@@ -352,10 +352,12 @@ def build_env(base: dict, provider_url: str, token: str, delegate_budget: int = 
 def settings_content(provider_url: str, token: str, delegate_budget: int = 3, gate: bool = True,
                      run_id: str | None = None, office_headers=None, local: str | None = None,
                      project: str | None = None, eager_tools: bool = False, local_pick: bool = False,
-                     watch_prefix: str | None = None, steer_dir: str | None = None) -> dict:
+                     watch_prefix: str | None = None, steer_dir: str | None = None,
+                     extra_hooks: dict | None = None) -> dict:
     """project: the session's project folder when known (child tasks: --project-dir); the boundary hook's interpreter
     and script must lie outside it. local_pick / watch_prefix: boundary_hook_entry's (a session launched with a local
-    pick). steer_dir: a child task's dir; its steering hook (steer_hook_entries) is installed."""
+    pick). steer_dir: a child task's dir; its steering hook (steer_hook_entries) is installed. extra_hooks: {event:
+    [entry]} ADDED after ours per event (a CortadOS Stack child task's bundle hooks, docs/STACK.md); None: nothing."""
     # disableAllHooks false: a user settings file cannot switch the boundary hook off while the header says it runs.
     content = {"env": launcher_env(provider_url, token, delegate_budget, run_id, office_headers, local,
                                    eager_tools=eager_tools),
@@ -369,6 +371,9 @@ def settings_content(provider_url: str, token: str, delegate_budget: int = 3, ga
     content["hooks"] = {"PreToolUse": pre}
     if steer_dir is not None:
         content["hooks"].update(steer_hook_entries(steer_dir, project))
+    if extra_hooks is not None:
+        from cortados_router import stack             # lazy: a session without the Stack never imports it
+        content["hooks"] = stack.merge_hooks(content["hooks"], extra_hooks)
     return content
 
 
@@ -1082,9 +1087,10 @@ def local_watch_prefix(base_env: dict) -> str:
 
 
 def prepare(argv: list, base_env: dict, managed_dirs=MANAGED_SETTINGS_DIRS, home: str | None = None,
-            stdin=None, out=None, fetch=None):
+            stdin=None, out=None, fetch=None, extra_hooks: dict | None = None):
     """`stdin` / `out`: the route menu's streams (no menu unless both are TTYs); `fetch(band)`: the route options
-    reader (default: GET /v1/cortados/route-options on the provider, ROUTE_OPTIONS_TIMEOUT_S)."""
+    reader (default: GET /v1/cortados/route-options on the provider, ROUTE_OPTIONS_TIMEOUT_S). `extra_hooks`:
+    settings_content's (child tasks only; not a command-line option)."""
     args, extra = parse(argv)
     check_passthrough(extra)
     if args.delegate_budget < 0:
@@ -1124,7 +1130,7 @@ def prepare(argv: list, base_env: dict, managed_dirs=MANAGED_SETTINGS_DIRS, home
                                                     local_pick=is_local_route(route),
                                                     watch_prefix=(local_watch_prefix(base_env)
                                                                   if is_local_route(route) else None),
-                                                    steer_dir=args.steer_dir),
+                                                    steer_dir=args.steer_dir, extra_hooks=extra_hooks),
                                    home)
     return (args, build_env(base_env, url, token, args.delegate_budget, args.run_id, office, args.local,
                             eager_tools=eager),

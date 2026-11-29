@@ -72,7 +72,7 @@ if __name__ == "__main__" and not __package__:
     # environment (it would shadow `tests`, `s1`, `cortados_router` in unrelated repos); put the root on sys.path here.
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from cortados_router import exec_hosts, paths, redact, session, steer as steer_notes, workspaces  # noqa: E402
+from cortados_router import exec_hosts, paths, redact, session, stack, steer as steer_notes, workspaces  # noqa: E402
 from cortados_router.safe_text import escape_controls, quoted  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -341,6 +341,10 @@ OUTCOME_INCOMPLETE = "incomplete"
 # too, before it sends anything.
 REMOTE_CAPABILITIES = ("depth", "delegate", "start_id", "cancel_tombstone", "status_tombstone", "start_refusal",
                        "cancel_many", "steer")
+# stack (#133, docs/STACK.md): the host resolves a start's profile/playbook/role with its own stack.json and pinned
+# CortadOS Stack checkout. Advertised by every current host but REQUIRED only of a start that names a profile (a host
+# without it refuses that start before anything is sent), so hosts without the Stack keep taking every other start.
+STACK_CAPABILITY = "stack"
 # The requester's cache of hosts that confirmed REMOTE_CAPABILITIES, in its tasks root: one handshake per host per
 # CAPABILITY_CACHE_S, so a plain start does not pay a second ssh round trip each time. Only a confirmation is cached
 # (a refused host is asked again next time: an updated checkout is picked up at once); an entry is keyed by the host's
@@ -1233,7 +1237,7 @@ def _invalidate(root: str, host) -> None:
         os.close(fd)
 
 
-def _cached_capabilities(root: str, host) -> bool:
+def _cached_capabilities(root: str, host, need=()) -> bool:
     """True when `host` confirmed REMOTE_CAPABILITIES less than CAPABILITY_CACHE_S ago under its current entry and no
     invalidation marker of it exists (CAPABILITY_INVALID, checked FIRST; an unreadable directory counts as invalid).
     An unreadable cache is no cache (the handshake is asked again)."""
@@ -1247,7 +1251,7 @@ def _cached_capabilities(root: str, host) -> bool:
         return False
     at, have = rec.get("at"), rec.get("capabilities")
     return (isinstance(at, (int, float)) and 0 <= time.time() - at < CAPABILITY_CACHE_S and isinstance(have, list)
-            and all(c in have for c in REMOTE_CAPABILITIES))
+            and all(c in have for c in REMOTE_CAPABILITIES + tuple(need)))
 
 
 def _update_capabilities(root: str, host, have, seen=frozenset()) -> None:
@@ -1494,11 +1498,12 @@ def _tombstoned(d: str) -> bool:
     return isinstance(res, dict) and res.get("tombstone") is True
 
 
-def _require_capabilities(root: str, target, what: str = "start_task") -> None:
+def _require_capabilities(root: str, target, what: str = "start_task", need=()) -> None:
     """Refuse ANY remote start on a host that does not speak the current remote-start protocol (fix round 4: older
     hosts are not supported), BEFORE anything is sent or recorded. Confirmed hosts are cached for CAPABILITY_CACHE_S
-    (_cached_capabilities), so only the first start in that window pays the handshake's ssh round trip."""
-    if _cached_capabilities(root, target):
+    (_cached_capabilities), so only the first start in that window pays the handshake's ssh round trip. `need`: more
+    capabilities this one request requires (STACK_CAPABILITY for a start with a profile)."""
+    if _cached_capabilities(root, target, need):
         return
     update = (f"update this host's cortados-router checkout ({target.router}) to the current main, or run the task on "
               "another host")
@@ -1513,7 +1518,11 @@ def _require_capabilities(root: str, target, what: str = "start_task") -> None:
     if missing:
         raise TaskError(f"{what} refused: execution host {target.describe()} lacks {', '.join(missing)} (an older "
                         f"cortados-router checkout there); nothing was sent: {update}")
-    _update_capabilities(root, target, have, seen)
+    _update_capabilities(root, target, have, seen)     # the current protocol is cached whatever this request needs
+    lacking = [c for c in need if c not in have]
+    if lacking:
+        raise TaskError(f"{what} refused: execution host {target.describe()} lacks {', '.join(lacking)} (an older "
+                        f"cortados-router checkout there); nothing was sent: {update}")
 
 
 def _duplicate_start(d: str, task_id: str, target, depth: int, delegate: bool) -> dict:
@@ -1845,12 +1854,18 @@ def _start_where() -> str:
 def _start(progress, task, cwd=None, orchestrator="cortados", permission_mode=None, allowed_tools=None,
            provider_url="", token_file=None, chrome=False, red=None, connectors=None, client=None,
            title=None, session_tag=None, repo=None, branch=None, host=None, parent_task_id=None, local=None,
-           origin=None, delegate=False, depth=None, task_id=None) -> dict:
-    """Nesting (docs/NESTED-TASKS.md), then _start_task. `task_id` is sent only by a requesting execution host
+           origin=None, delegate=False, depth=None, task_id=None, profile=None, playbook=None, role=None,
+           overlay=None) -> dict:
+    """Nesting (docs/NESTED-TASKS.md), then _start_task. `profile` / `playbook` / `role` [+ `overlay`]: run the child
+    under the CortadOS Stack (docs/STACK.md; all three or none, never inherited from a parent task). `task_id` is sent only by a requesting execution host
     (--remote): its remote-start intent, so the start is idempotent on that id. `delegate` (only from depth 0) makes the new task a
     sub-orchestrator; `depth` is sent only by a requesting execution host (--remote). Inside a sub-orchestrator the
     parent, the default host ('here': the sub-orchestrator's own) and the origin (the parent's, so the task stays in
     the main session's tree) are set here, and the whole start runs under its children guard."""
+    try:
+        stack_req = stack.request(profile, playbook, role, overlay)
+    except stack.StackError as exc:
+        raise TaskError(f"start_task refused: {exc}") from None
     caller = caller_identity()
     new_depth = check_depth(caller, delegate, chrome is True, depth)
     if caller is not None:
@@ -1868,7 +1883,7 @@ def _start(progress, task, cwd=None, orchestrator="cortados", permission_mode=No
         try:
             out = _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tools, provider_url,
                               token_file, chrome, red, connectors, client, title, session_tag, repo, branch, host,
-                              parent_task_id, local, origin, delegate, new_depth, caller, task_id)
+                              parent_task_id, local, origin, delegate, new_depth, caller, task_id, stack_req)
         except BaseException:
             tid = progress.get("recorded")
             if tid and _parent_cancelled(caller):
@@ -1931,7 +1946,7 @@ def _cwd_hint(msg: str, cwd, target) -> str:
 
 def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tools, provider_url, token_file, chrome,
                 red, connectors, client, title, session_tag, repo, branch, host, parent_task_id, local, origin,
-                delegate, depth, caller, requested_id=None) -> dict:
+                delegate, depth, caller, requested_id=None, stack_req=None) -> dict:
     """`client` (optional, e.g. "grokbot" from the bot gateway) is recorded in meta.json and every event line, so usage
     can be attributed to the caller. `red` carries the launch credentials (env token and token file's token as they are now). `permission_mode`
     None picks auto where the model supports it (resolve_permission_mode). `title` (<= 80 chars) and `session_tag`
@@ -1954,6 +1969,10 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
     elif chrome:
         raise TaskError("local is not used with chrome: true (login mode is not routed, so no request could go local); "
                         "omit one of them")
+    if stack_req is not None and chrome:
+        # Stage 1 (#133) covers routed children: login mode writes its own settings without the router's launcher.
+        raise TaskError("start_task refused: a CortadOS Stack profile is not used with chrome: true yet (stage 1 covers "
+                        "routed children only); omit one of them")
     if host is not None and not isinstance(host, str):
         raise TaskError("host must be the name of a configured execution host, or 'here' for this machine")
     target = _resolve_host(host)
@@ -1983,7 +2002,7 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
             origin = _origin_arg(parent_origin(root, parent_id))
         # Every remote start needs a host on the current protocol (fix round 4): asked BEFORE anything is recorded or
         # sent (cached per host, _require_capabilities), so an older host refuses with nothing launched.
-        _require_capabilities(root, target)
+        _require_capabilities(root, target, need=(STACK_CAPABILITY,) if stack_req else ())
         # The remote-start INTENT (review r1, P1): the id is chosen here and the stub (flagged start_unconfirmed) and
         # the parent's child record are written BEFORE the request is sent. The host starts the task under exactly
         # this id (idempotent: a second start with it launches nothing), so a lost or timed-out reply leaves a record
@@ -1996,7 +2015,10 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
                 "parent_task_id": parent_id,   # resolved here: the host's own env does not know this session
                 "origin": origin, **({"local": local} if local else {}),
                 # the caller's depth is known HERE (its process tree); the host records it and refuses what it forbids
-                "depth": depth, **({"delegate": True} if delegate else {})}
+                "depth": depth, **({"delegate": True} if delegate else {}),
+                # the HOST resolves these with its own stack.json and pinned checkout (#133); never this machine's
+                **({k: stack_req[k] for k in ("profile", "playbook", "role", "overlay") if stack_req[k] is not None}
+                   if stack_req else {})}
         stub_origin = clean_origin(origin)
         if stub_origin["origin_session"] is None and parent_id:
             stub_origin = {**stub_origin, **parent_origin(root, parent_id)}   # as the host does (_start, local branch)
@@ -2052,6 +2074,10 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
                 f"execution host {target.describe()} did not confirm depth {depth}"
                 + (" or delegate: true (it runs as a plain child task there and cannot start workers)" if delegate else "")
                 + " (an older cortados-router checkout there?). Update the checkout on that host.")
+        if stack_req and not (isinstance(out.get("stack"), dict) and out["stack"].get("pack_digest")):
+            out.setdefault("warnings", []).append(
+                f"execution host {target.describe()} did not confirm the CortadOS Stack bundle it started the task "
+                "under; check task_status there before trusting it")
         if local and out.get("local") != local:
             # An execution host on an older checkout ignores the option it does not know: say so, never imply it held.
             out.setdefault("warnings", []).append(
@@ -2071,6 +2097,14 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
     office = {k: start_red.text(v) for k, v in office.items()}
     if cwd is not None:
         _check_cwd_here(cwd, target)
+    stack_plan = None
+    if stack_req is not None:
+        # Resolved HERE, on the execution host, with its own stack.json and pinned checkout, before anything about the
+        # task exists: every refusal (no config, wrong commit, dirty tree, unknown profile, unresolved) starts nothing.
+        try:
+            stack_plan = stack.prepare(stack.load_config(), stack_req, target.name)
+        except stack.StackError as exc:
+            raise TaskError(f"start_task refused: {exc}") from None
     login = None
     if chrome:
         login = login_model(orchestrator)
@@ -2149,7 +2183,8 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
                                   start_red,
                                   chrome, max_s, exe, selected, login, office,
                                   workspace=ws_spec, ws_root=target.root, host_name=target.name, launchd=launchd,
-                                  local=local, origin_tag=org["origin_session"], depth=depth, delegate=delegate)
+                                  local=local, origin_tag=org["origin_session"], depth=depth, delegate=delegate,
+                                  stack_plan=stack_plan, title=office.get("title"))
         # Again with the child's launch env known: its credentials are the ones the export is checked against.
         launch_red = _start_redactor(red, env)
         _refuse_credentials(launch_red, caller_fields)
@@ -2264,6 +2299,13 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
            # server started with (before a /clear or a resume) is still found by that session (#127)
            "origin_session": org["origin_session"]}
     _nesting_fields(out, task_id, depth, delegate, caller)
+    if meta.get("stack"):
+        out["stack"] = meta["stack"]
+        if not meta["stack"].get("mode_confirmed"):
+            out.setdefault("warnings", []).append(
+                f"CortadOS Stack mode '{meta['stack']['mode']}' is set in the child's env (CSTACK_MODE / PACK_MODE), but "
+                "the pinned Stack's resolver does not confirm it implements that mode; a Stack without log mode "
+                "enforces (docs/STACK.md)")
     if ws_spec is not None:
         out["workspace"] = {"kind": ws_spec["kind"], "path": os.path.join(target.root, "active", task_id),
                             **({"repo": ws_spec["name"], "branch": ws_spec.get("branch") or workspaces.TASK_BRANCH_PREFIX + task_id}
@@ -2278,7 +2320,7 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
     if mode_note:
         out["permission_mode_note"] = mode_note
     if launch_warning:
-        out["warnings"] = [launch_warning]
+        out["warnings"] = [launch_warning] + out.get("warnings", [])
     if prune_errors:
         out["prune_errors"] = prune_errors[:20]     # bounded: it goes into a tool result
     return out
@@ -2388,8 +2430,9 @@ def _run_spec(cwd, max_s, meta, workspace=None, ws_root=None, launchd=False, chr
 
 def _prepare(d, task_id, task, cwd, orchestrator, permission_mode, tools, provider_url, token_file, red, chrome, max_s,
              exe, selected=None, login=None, office=None, workspace=None, ws_root=None, host_name=None, launchd=False,
-             local=None, origin_tag=None, depth=1, delegate=False):
-    """Everything before the spawn: settings, prompt, cmd.json, meta.json. Returns (meta, env, cmd). `origin_tag`: the
+             local=None, origin_tag=None, depth=1, delegate=False, stack_plan=None, title=None):
+    """Everything before the spawn: settings, prompt, cmd.json, meta.json. `stack_plan` (stack.prepare, #133): the
+    CortadOS Stack bundle's hooks are merged after ours, its env and files added; None leaves both as they were. Returns (meta, env, cmd). `origin_tag`: the
     task's orchestrator (clean_origin's origin_session), sent as x-cortados-origin on the child's routed requests.
     `depth` / `delegate` (check_depth): recorded in meta.json, the record caller_identity reads; a sub-orchestrator gets
     SUB_ORCHESTRATOR_DIRECTIVE and the cortados-route server."""
@@ -2458,11 +2501,21 @@ def _prepare(d, task_id, task, cwd, orchestrator, permission_mode, tools, provid
             extra += ["--mcp-config", conn]
             conn_note = ("no connectors selected; the sub-orchestrator has the user's Claude Code MCP servers plus "
                          "cortados-route\n")
-    base = {k: v for k, v in os.environ.items() if k not in STRIP_ENV}
+    # No Stack variable is ever inherited (a Stack-run sub-orchestrator's role, bundle and state dir stay its own, #133);
+    # a child whose parent ran without the Stack has none, so its env is unchanged.
+    base = stack.strip_env({k: v for k, v in os.environ.items() if k not in STRIP_ENV})
+    extra_hooks = stack.hook_events(stack_plan["bundle"]) if stack_plan else None
     try:
-        _args, env, cmd = session.prepare(launch + ["--"] + extra, base, MANAGED_DIRS)
+        _args, env, cmd = session.prepare(launch + ["--"] + extra, base, MANAGED_DIRS,
+                                          **({"extra_hooks": extra_hooks} if stack_plan else {}))
     except session.SessionError as exc:
         raise TaskError(f"cannot prepare the child session: {exc}") from None
+    if stack_plan:
+        # the task file's goal is the prompt as redacted with the launch credentials (prompt.txt is redacted later)
+        try:
+            env.update(stack.materialize(stack_plan, d, task_id, title, red.text(task)))
+        except stack.StackError as exc:
+            raise TaskError(f"start_task refused: {exc}") from None
     cmd[0] = exe
     _add_child_directive(cmd, SUB_ORCHESTRATOR_DIRECTIVE if delegate else CHILD_DIRECTIVE)
     env[NESTED_ENV] = "1"
@@ -2485,7 +2538,8 @@ def _prepare(d, task_id, task, cwd, orchestrator, permission_mode, tools, provid
             "steer": True,                      # its settings carry the steering hook: steer() may queue notes for it
             "workspace": {"kind": workspace["kind"], "repo": workspace.get("name"), "branch": workspace.get("branch")} if workspace else None,
             # argv carries only the model, settings path and flags; the token lives in the 0600 settings file and env.
-            "argv": cmd[1:], **({"office": office} if office else {})}
+            "argv": cmd[1:], **({"office": office} if office else {}),
+            **({"stack": stack_plan["record"]} if stack_plan else {})}
     _write_json(os.path.join(d, "cmd.json"), {"argv": cmd, **_run_spec(cwd, max_s, meta, workspace, ws_root, launchd, chrome),
                                               **({"env_file": env_file} if env_file else {})})
     _write_json(os.path.join(d, "meta.json"), meta)    # before Popen: a task dir always has its meta
@@ -2621,7 +2675,17 @@ def _event_fields(meta: dict) -> dict:
     parent = meta.get("parent_task_id")
     if isinstance(parent, str) and TASK_ID_RE.fullmatch(parent):
         out["parent_task_id"] = parent
+    if isinstance(meta.get("stack"), dict):
+        out["stack"] = stack_summary(meta["stack"])     # the CortadOS Stack bundle the task ran under (#133)
     return out
+
+
+def stack_summary(rec) -> dict | None:
+    """A task's CortadOS Stack record for events, list rows and the run export: everything but the overlay's path
+    (its sha256 stays), so no host path leaves meta.json and task_status."""
+    if not isinstance(rec, dict):
+        return None
+    return {k: v for k, v in rec.items() if k != "overlay"}
 
 
 def parent_origin(root: str, parent_id) -> dict:
@@ -2904,6 +2968,8 @@ def status(task_id, red=None, provider_url="", token="", deadline=None) -> dict:
         out["delegate"] = True
     if meta.get("parent_task_id"):
         out["parent_task_id"] = meta["parent_task_id"]
+    if isinstance(meta.get("stack"), dict):
+        out["stack"] = meta["stack"]                    # the CortadOS Stack bundle it runs under (#133)
     if meta.get("steer") is True:
         try:
             out["steer"] = steer_notes.counts(d)        # counts only: the note text never leaves the task dir here
@@ -3536,6 +3602,7 @@ def list_recent(n=20, ids=None) -> list:
                      **({"tombstone": True} if (res or {}).get("tombstone") is True else {}),
                      "task_preview": meta.get("task_preview"), "host": meta.get("host"),
                      **({"workspace": meta["workspace"]} if meta.get("workspace") else {}),
+                     **({"stack": stack_summary(meta["stack"])} if isinstance(meta.get("stack"), dict) else {}),
                      **clean_origin_meta(meta.get("origin"))})
     # Every host call of this listing shares LIST_HOSTS_DEADLINE_S (review r6, P2: the MCP client times a request out
     # at 60 s), and a host that failed once is not asked again in this listing.
@@ -4585,6 +4652,8 @@ def build_export_record(d: str, meta: dict, res: dict, red: "Redactor", router_r
         **({"lane": meta.get("lane"), "model": meta.get("model")} if meta.get("lane") else {}),
         "router_run": router_run if isinstance(router_run, dict) else None,
         "tool_uses": act.get("tool_uses") or {}, "tool_errors": act.get("tool_errors") or 0,
+        # the CortadOS Stack bundle the task ran under (#133); absent for a task without a profile
+        **({"stack": stack_summary(meta["stack"])} if isinstance(meta.get("stack"), dict) else {}),
     }
     error = res.get("error") or res.get("output_error") or res.get("redact_error")
     if isinstance(error, str):
@@ -5711,9 +5780,10 @@ def serve_remote(stdin=None, stdout=None) -> int:
                         title=args.get("title"), session_tag=args.get("session_tag"), repo=args.get("repo"),
                         branch=args.get("branch"), host=host.name, parent_task_id=args.get("parent_task_id"),
                         local=args.get("local"), origin=args.get("origin"), delegate=args.get("delegate", False),
-                        depth=args.get("depth"), task_id=args.get("task_id"))
+                        depth=args.get("depth"), task_id=args.get("task_id"), profile=args.get("profile"),
+                        playbook=args.get("playbook"), role=args.get("role"), overlay=args.get("overlay"))
         elif op == "capabilities":
-            out = {"capabilities": list(REMOTE_CAPABILITIES)}
+            out = {"capabilities": list(REMOTE_CAPABILITIES) + [STACK_CAPABILITY]}
         elif op == "steer" and _absent_here(args):
             tid = args["task_id"]
             return reply(False, f"no such task {tid}", {"absent": True, "task_id": tid})

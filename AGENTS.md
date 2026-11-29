@@ -51,6 +51,10 @@ is the long form.
   sub-orchestrators have a 6 h cap, every other child 3 h; docs/STEER-TASK.md),
   `steer.py` (standalone: a task's `steer.jsonl` note store and the child's PostToolUse/PostToolUseFailure hook that
   hands pending notes to its main loop as `additionalContext`, once; installed by `session.py --steer-dir`),
+  `stack.py` (#133 stage 1, opt-in: a `start_task` with `profile`/`playbook`/`role` resolves the CortadOS Stack bundle
+  on the execution host from `~/.config/cortados/stack.json`'s pinned clean checkout, merges its hooks after the router's,
+  sets `CSTACK_*` (incl. `CSTACK_MODE`) with matching `PACK_*` aliases; every child drops inherited Stack env; host
+  capability `stack`; docs/STACK.md; tests `tests/test_stack.py` with `tests/fixtures/fake-cstack`),
   `orchestrator_usage.py` (the owner's main Claude Code sessions' own tokens from local transcripts, direct-model
   subagents included as a sub-total; child-task transcripts, the provider's bridge/search-lane scratch-dir transcripts
   and provider-served messages excluded; sent in the heartbeat's `orchestrator` block, README "Work split"),

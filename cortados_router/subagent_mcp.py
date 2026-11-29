@@ -217,7 +217,20 @@ CHILD_TOOLS = [
                    "task as sensitive (red-teaming, a topic cloud models refuse): every request of the child carries "
                    "x-cortados-local: sensitive, so each one runs on the owner's local model when eligible (no effect "
                    "outside the machine, local node available) and stays on S1's route otherwise. 'prefer': local if "
-                   "eligible. Not with chrome: true (login mode is not routed)."}},
+                   "eligible. Not with chrome: true (login mode is not routed)."},
+         "profile": {"type": "string", "description": "Optional, with playbook and role (all three or none): run the "
+                     "child under the CortadOS Stack (docs/STACK.md). The execution host resolves the bundle with its "
+                     "own pinned Stack checkout (`cstack resolve`) and the child gets its hooks, brief and env; "
+                     "unknown values, a host without the Stack set up, or anything left unresolved refuse the start. "
+                     "Profiles: e.g. built-to-last, ship-fast, business (and the v0.1 aliases such as infra-strict). "
+                     "Never inherited: a sub-orchestrator passes it to each worker that needs it."},
+         "playbook": {"type": "string", "description": "With profile and role: the Stack playbook (e.g. feature, "
+                      "bug-fix, research)."},
+         "role": {"type": "string", "description": "With profile and playbook: the Stack role (e.g. worker, "
+                  "verifier, reviewer, planner, orchestrator)."},
+         "overlay": {"type": "string", "description": "Optional, with profile: absolute path of the project's Stack "
+                     "overlay file ON THE EXECUTION HOST (e.g. <repo>/.cstack/overlay.json); profiles that require "
+                     "project commands or banned APIs are refused without one."}},
          "required": ["task"]}},
     {"name": "task_status",
      "description": "State of a child task (running/succeeded/failed/cancelled), elapsed time, models used, and the final "
@@ -454,7 +467,9 @@ def call_child_tool(name: str, a: dict, cfg: dict) -> dict:
                            a.get("connectors"), client=cfg.get("client"), title=a.get("title"),
                            session_tag=cfg.get("session_tag"), repo=a.get("repo"), branch=a.get("branch"),
                            host=a.get("host"), parent_task_id=a.get("parent_task_id"), local=a.get("local"),
-                           origin=task_origin(cfg), delegate=a.get("delegate", False))
+                           origin=task_origin(cfg), delegate=a.get("delegate", False),
+                           profile=a.get("profile"), playbook=a.get("playbook"), role=a.get("role"),
+                           overlay=a.get("overlay"))
             if isinstance(out, dict) and out.get("origin_session") is None and cfg.get("client") != \
                     ct.BOT_ORIGIN and "origin_note" not in out:
                 # a nested task may have inherited its parent's origin (then origin_session is set): only a task that
