@@ -55,8 +55,10 @@ EXPOSED = ("start_task", "wait_task", "task_status", "list_tasks", "cancel_task"
 # start_task arguments forwarded to child_tasks as the bot sent them (#86: the owner's agent gets the owner's surface).
 # `task` is not in this list: the gateway builds the child's prompt (APPROVAL_DIRECTIVE + task). Anything else a bot
 # sends is dropped: child_tasks would ignore it anyway, and an unknown key is not a capability.
+# profile/playbook/role/overlay (#133): a bot naming a Stack profile gets a Stack-governed child, or child_tasks's own
+# refusal; dropping them would start the same task ungoverned (review of #133 stage 1, finding 1).
 START_PASSTHROUGH = ("cwd", "repo", "branch", "host", "title", "orchestrator", "permission_mode", "chrome",
-                     "connectors", "allowed_tools")
+                     "connectors", "allowed_tools", "profile", "playbook", "role", "overlay")
 # --- owner-approval rule (owner decision #86) -------------------------------------------------------------------------
 # The gateway sees a task before it starts and never again (the child runs on the execution host through the provider),
 # so the rule is enforced at the only point it can be: the prompt every child gets, and the one structured channel an

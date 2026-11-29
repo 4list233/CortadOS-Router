@@ -180,6 +180,28 @@ class StackUnitTests(unittest.TestCase):
         with self.assertRaisesRegex(stack.StackError, "answered mode 'enforce'"):
             stack.check_bundle(bundle, stack.request(**ACCEPT), cfg)
 
+    def test_a_bundle_setting_a_router_owned_variable_is_refused(self):
+        cfg = stack.load_config(self.conf())
+        req = stack.request(**ACCEPT)
+        plan = stack.prepare(cfg, req, "here")
+        stack.check_bundle(plan["bundle"], req, cfg)       # the resolver's own CSTACK_HOME / CSTACK_NODE echo passes
+        for name in ("CSTACK_APPROVAL_KEY_FILE", "PACK_APPROVAL_KEY_FILE", "CSTACK_MODE", "PACK_MODE",
+                     "CSTACK_STATE_DIR", "PACK_STATE_DIR", "CSTACK_TASK_FILE", "PACK_TASK_FILE",
+                     "CSTACK_BUNDLE_FILE", "PACK_BUNDLE_FILE", "PACK_HOME", "PACK_NODE"):
+            bundle = dict(plan["bundle"], env={**plan["bundle"]["env"], name: "/x"})
+            with self.assertRaisesRegex(stack.StackError, f"sets {name}, which only the router sets"):
+                stack.check_bundle(bundle, req, cfg)
+        bundle = dict(plan["bundle"], env={**plan["bundle"]["env"], "CSTACK_HOME": self.tmp})
+        with self.assertRaisesRegex(stack.StackError, "another CSTACK_HOME"):
+            stack.check_bundle(bundle, req, cfg)
+        # and the env the child gets never carries an approval key, whatever the bundle had
+        tdir = os.path.join(self.tmp, "tdir-ok")
+        os.makedirs(tdir)
+        env = stack.materialize(plan, tdir, "t1", None, "goal")
+        self.assertFalse([k for k in env if k.endswith("APPROVAL_KEY_FILE")])
+        self.assertEqual(env["CSTACK_HOME"], env["PACK_HOME"])
+        self.assertEqual(env["CSTACK_HOME"], os.path.join(self.home, "cstack"))
+
     def test_merge_hooks_keeps_ours_first_and_adds_theirs(self):
         ours = {"PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "ours"}]}],
                 "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "steer"}]}]}
@@ -420,6 +442,19 @@ class StackTaskTests(StackTaskBase):
         self.assertNotIn("overlay", row["stack"])                 # the path stays in meta.json / task_status
         self.assertEqual(row["stack"]["overlay_sha256"], out["stack"]["overlay_sha256"])
 
+    def test_a_credential_in_the_overlay_path_is_refused(self):
+        """Review finding 2: the overlay path is stored in meta.json's Stack record, so it is checked like cwd."""
+        self.configure()
+        tok = "tok-test-000000001"                                # the fixture's provider token
+        d = os.path.join(self.tmp, tok)
+        os.mkdir(d)
+        overlay = os.path.join(d, "overlay.json")
+        Path(overlay).write_text(json.dumps({"banned_apis": ["eval"]}))
+        text = self.refused(profile="needs-overlay", playbook="feature", role="worker", overlay=overlay)
+        self.assertIn("overlay contains a provider credential", text)
+        self.assertNotIn(tok, text)
+        self.assertTrue(self._no_task_started())
+
     def test_nothing_is_inherited_from_a_stack_run_parent(self):
         # A sub-orchestrator run under the Stack has these in its env; a worker it starts without a profile gets none.
         with mock.patch.dict(os.environ, {"CSTACK_ROLE": "orchestrator", "CSTACK_BUNDLE_FILE": "/x/bundle.json",
@@ -469,6 +504,19 @@ class StackRemoteTests(StackTaskBase):
         self.assertEqual([t for t in lst["tasks"] if t["task_id"] == tid][0]["stack"]["pack_commit"], air_commit)
         row = self.export_row(tid, home=os.path.join(self.air_home, "state"))
         self.assertEqual(row["stack"]["pack_commit"], air_commit)
+
+    def test_a_remote_start_refuses_a_credential_in_the_overlay_path_before_sending(self):
+        sent = []
+
+        def host(argv, stdin, timeout):
+            sent.append(json.loads(stdin)["op"])
+            return 1, b"", b"unexpected"
+        self._air(transport=host)
+        tok = "tok-test-000000001"
+        text = self.refused(**ACCEPT, overlay=f"/srv/{tok}/overlay.json", cwd=None)
+        self.assertIn("overlay contains a provider credential", text)
+        self.assertNotIn(tok, text)
+        self.assertNotIn("start", sent)
 
     def test_a_remote_refusal_settles_the_start_failed(self):
         self._air()

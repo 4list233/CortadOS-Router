@@ -110,6 +110,33 @@ class GatewayTest(unittest.TestCase):
         self.assertEqual((u["client"], u["tool"], u["outcome"], u["task_id"], u["owner_approval"]),
                          ("grokbot", "start_task", "ok", "task-0001-abcdef", False))
 
+    def test_stack_fields_are_forwarded_and_absent_without_a_profile(self):
+        """#133 review finding 1: a bot start naming a Stack profile reaches child_tasks with it (governed or refused
+        there), never as an ungoverned task; a start without one forwards no Stack field."""
+        stack = {"profile": "infra-strict", "playbook": "feature", "role": "worker",
+                 "overlay": "/Users/owner/code/p/.cstack/overlay.json"}
+        props = {t["name"]: t for t in bg.tool_list()}["start_task"]["inputSchema"]["properties"]
+        for k, v in stack.items():
+            self.assertIn(k, props, k)                             # advertised ...
+        self.assertIn("result", self.start(**stack))
+        fwd = self.child.calls[-1][1]
+        for k, v in stack.items():
+            self.assertEqual(fwd[k], v, k)                         # ... and forwarded as sent
+        self.finish_all()
+        self.assertIn("result", self.start())
+        fwd = self.child.calls[-1][1]
+        self.assertFalse([k for k in stack if k in fwd], fwd)
+
+    def test_a_stack_refusal_from_child_tasks_reaches_the_bot(self):
+        """Through the REAL start_task: a partial Stack request is refused there (before anything exists), and the bot
+        gets the refusal, never a task started without the Stack."""
+        gw = bg.Gateway(TOKEN, {}, child=subagent_mcp.call_child_tool, route=lambda *a, **k: {})
+        r = gw.handle({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                       "params": {"name": "start_task", "arguments": {"task": "x", "profile": "infra-strict"}}})
+        res = r.get("result") or {}
+        self.assertTrue(res.get("isError"), r)
+        self.assertIn("missing: playbook, role", res["content"][0]["text"])
+
     def test_cwd_anywhere_on_the_host_and_omitted_cwd(self):
         self.assertIn("result", self.start(cwd="/Users/owner/code/project"))
         self.assertEqual(self.child.calls[-1][1]["cwd"], "/Users/owner/code/project")   # not confined, not rewritten

@@ -1996,7 +1996,7 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
         # round 3, P1): what the task runs with is refused, labels and the prompt are redacted before they leave.
         start_red = _start_redactor(red)
         _refuse_credentials(start_red, {"cwd": cwd, "repo": repo, "branch": branch, "orchestrator": orchestrator,
-                                        "allowed_tools": tools, "session": session_tag})
+                                        "allowed_tools": tools, "session": session_tag, **_stack_fields(stack_req)})
         if caller is not None:
             # the host does not know the parent: send it the parent's origin, so the task joins the main session's tree
             origin = _origin_arg(parent_origin(root, parent_id))
@@ -2091,7 +2091,7 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
     # Caller text is checked against every known credential before anything about the task exists: a credential in
     # what the task runs with is refused, one in a label (the title) is redacted (#91 review round 2, P1).
     caller_fields = {"cwd": cwd, "repo": repo, "branch": branch, "orchestrator": orchestrator, "allowed_tools": tools,
-                     "session": session_tag}
+                     "session": session_tag, **_stack_fields(stack_req)}
     start_red = _start_redactor(red)
     _refuse_credentials(start_red, caller_fields)
     office = {k: start_red.text(v) for k, v in office.items()}
@@ -4324,6 +4324,15 @@ def _start_redactor(red, env=None) -> "Redactor":
     if env is not None:
         toks |= set(launch_tokens(env))
     return Redactor([t for t in toks if len(t) >= MIN_TOKEN_LEN])
+
+
+def _stack_fields(stack_req) -> dict:
+    """The Stack request's caller strings, for _refuse_credentials: the overlay path is stored in meta.json's Stack
+    record and sent to the execution host, so a credential in it is refused like one in cwd (review of #133 stage 1,
+    finding 2). It stays out of events, list rows and the export (_stack_public) as before."""
+    if not stack_req:
+        return {}
+    return {k: stack_req[k] for k in ("profile", "playbook", "role", "overlay") if stack_req.get(k) is not None}
 
 
 def _refuse_credentials(red: "Redactor", fields: dict) -> None:

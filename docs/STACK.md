@@ -68,8 +68,10 @@ On the execution host, before anything about the task exists:
    `CSTACK_ALLOWED_OUTWARD`, `CSTACK_NODE`, `CC_SAFETY_NET_HOME` for the role, `CC_SAFETY_NET_LEVEL`, ...) plus
    `CSTACK_STATE_DIR`, `CSTACK_TASK_FILE`, `CSTACK_BUNDLE_FILE`, `CSTACK_MODE`, and the same values under the deprecated
    `PACK_*` names for `HOME`, `NODE`, `MODE`, `STATE_DIR`, `TASK_FILE`, `BUNDLE_FILE` (identical values: the Stack's D-15
-   check sees no conflict and prints nothing).
-6. `CSTACK_APPROVAL_KEY_FILE` is NOT set: approval minting is #135. Without it the deny-outward hook refuses every
+   check sees no conflict and prints nothing). These are the router's: a bundle that sets `MODE`, `STATE_DIR`,
+   `TASK_FILE`, `BUNDLE_FILE`, `APPROVAL_KEY_FILE`, `HOME` or `NODE` under either prefix is refused, except
+   `CSTACK_HOME` / `CSTACK_NODE` equal to this host's own pinned `cstack/` and `pack_node` (the resolver echoes them).
+6. `CSTACK_APPROVAL_KEY_FILE` (or `PACK_APPROVAL_KEY_FILE`) is NOT set, and a bundle naming either is refused: approval minting is #135. Without it the deny-outward hook refuses every
    outward category whose grant needs a signed token (D-02), e.g. the integrator's merge to a protected branch; grants
    without a token, and everything not outward, are unaffected.
 
@@ -77,6 +79,11 @@ Remote starts carry `profile`/`playbook`/`role`/`overlay`; the HOST resolves wit
 commit, never the requester's. A start with a profile needs the host capability `stack` (asked in the same cached
 handshake as the rest of the protocol); a host without it refuses before anything is sent. A start without a profile
 does not need it. A host-side refusal settles the requester's record `start_failed` at once.
+
+The bot gateway (`bot_gateway.py`) forwards `profile`/`playbook`/`role`/`overlay` as the bot sent them, so a bot start
+naming a profile is governed or refused like the owner's, never started without the Stack. The four values are checked
+against every known credential like `cwd` (a match refuses the start, naming the field only), on the requester and
+again with the launch env.
 
 ## What is recorded
 

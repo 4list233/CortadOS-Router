@@ -53,6 +53,13 @@ ENV_PREFIXES = ("CSTACK_", "PACK_", "CC_SAFETY_NET_")
 # conflict and prints no deprecation line): the owner's #133 brief names PACK_HOME/NODE/MODE/STATE_DIR, the Stack's
 # main reads CSTACK_*; both spellings keep one pinned commit working across the rename.
 MIRRORED = ("HOME", "NODE", "MODE", "STATE_DIR", "TASK_FILE", "BUNDLE_FILE")
+# Names the ROUTER sets in the child's env (materialize) under both spellings; a bundle setting one is refused, never
+# overridden quietly (review of #133 stage 1, finding 3). APPROVAL_KEY_FILE is never set in stage 1 (approval minting is
+# #135): a bundle naming it would switch minting on. HOME and NODE are the exception for CSTACK_* only: the real
+# resolver echoes both (docs/STACK.md step 5), so they are accepted when they equal this host's own value and refused
+# otherwise; the router writes its own value either way.
+ROUTER_ENV = ("MODE", "STATE_DIR", "TASK_FILE", "BUNDLE_FILE", "APPROVAL_KEY_FILE", "HOME", "NODE")
+ECHOED_ENV = ("CSTACK_HOME", "CSTACK_NODE")
 BUNDLE_KEYS = ("cstack_digest", "cstack_version", "profile", "playbook", "role", "brief", "hooks", "env", "unresolved")
 
 
@@ -216,13 +223,24 @@ def check_bundle(bundle, req: dict, cfg: dict) -> None:
         raise StackError("cstack resolve's bundle env must map names to strings")
     if not all(k.startswith(ENV_PREFIXES) for k in env):
         raise StackError("cstack resolve's bundle env sets a variable outside CSTACK_*/CC_SAFETY_NET_*")
+    owned = sorted(p + n for p in ("CSTACK_", "PACK_") for n in ROUTER_ENV if p + n in env and p + n not in ECHOED_ENV)
+    if owned:
+        raise StackError("cstack resolve's bundle sets " + ", ".join(owned) + ", which only the router sets (approval "
+                         "minting is #135 and never on in stage 1); the start is refused")
     if env.get("CSTACK_NODE") not in (None, cfg["pack_node"]):
         raise StackError("cstack resolve's bundle names another Node than this host's pack_node")
+    if "CSTACK_HOME" in env and os.path.realpath(env["CSTACK_HOME"]) != stack_home(cfg):
+        raise StackError("cstack resolve's bundle names another CSTACK_HOME than this host's pinned checkout")
     if not isinstance(bundle["brief"], str) or not bundle["brief"].strip():
         raise StackError("cstack resolve's bundle has no brief")
     hook_events(bundle)
     if "mode" in bundle and bundle["mode"] != cfg["mode"]:
         raise StackError(f"cstack resolve answered mode {bundle['mode']!r}; this host's stack.json says {cfg['mode']!r}")
+
+
+def stack_home(cfg: dict) -> str:
+    """The Stack's home on this host: the pinned checkout's cstack/ (pack_home is already a realpath)."""
+    return os.path.realpath(os.path.join(cfg["pack_home"], STACK_DIR))
 
 
 def hook_events(bundle: dict) -> dict:
@@ -313,7 +331,7 @@ def materialize(plan: dict, task_dir: str, task_id: str, title, task_text: str) 
                          ) from None
     cfg = plan["cfg"]
     env = dict(plan["bundle"]["env"])
-    env.update({"CSTACK_HOME": env.get("CSTACK_HOME") or os.path.join(cfg["pack_home"], STACK_DIR),
+    env.update({"CSTACK_HOME": stack_home(cfg),
                 "CSTACK_NODE": cfg["pack_node"], "CSTACK_MODE": cfg["mode"], "CSTACK_STATE_DIR": state,
                 "CSTACK_TASK_FILE": task_file, "CSTACK_BUNDLE_FILE": bundle_file})
     for name in MIRRORED:
