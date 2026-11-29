@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+# A MINIMAL FAKE of the CortadOS Stack's resolver (4list233/cortados-stack, cstack/bin/cstack) for
+# tests/test_stack.py: the same command line, the same refusal shape (`cstack: error: ...`, exit 1) and the bundle keys
+# the router reads. Not the Stack: two hooks, three profiles, one playbook, three roles.
+import argparse
+import hashlib
+import json
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+PROFILES = {"infra-strict": [], "built-to-last": [], "needs-overlay": ["banned_apis"]}
+PLAYBOOKS = {"feature": ["worker", "orchestrator", "verifier"]}
+
+
+def fail(msg):
+    print(f"cstack: error: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def digest():
+    sha = hashlib.sha256()
+    for p in sorted(ROOT.rglob("*")):
+        if p.is_file() and "__pycache__" not in p.parts:
+            sha.update(str(p.relative_to(ROOT)).encode())
+            sha.update(p.read_bytes())
+    return "sha256:" + sha.hexdigest()
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="cstack")
+    sub = ap.add_subparsers(dest="command", required=True)
+    r = sub.add_parser("resolve")
+    r.add_argument("--profile", required=True)
+    r.add_argument("--playbook", required=True)
+    r.add_argument("--role", required=True)
+    r.add_argument("--overlay")
+    a = ap.parse_args()
+    if a.profile not in PROFILES:
+        fail(f"unknown profile '{a.profile}'; known profiles: {', '.join(sorted(PROFILES))}")
+    if a.playbook not in PLAYBOOKS:
+        fail(f"unknown playbook '{a.playbook}'")
+    if a.role not in PLAYBOOKS[a.playbook]:
+        fail(f"role '{a.role}' takes no part in playbook '{a.playbook}'")
+    overlay = json.load(open(a.overlay)) if a.overlay else {}
+    unresolved = [k for k in PROFILES[a.profile] if not overlay.get(k)]
+    node = os.environ.get("CSTACK_NODE", "")
+    if not (node and os.access(node, os.X_OK)):
+        unresolved.append("env.CSTACK_NODE")
+    py = lambda name: {"type": "command", "command": f'python3 "{ROOT}/hooks/{name}"', "timeout": 10}
+    bundle = {
+        "cstack_version": (ROOT / "VERSION").read_text().strip(), "cstack_digest": digest(),
+        "profile": a.profile, "playbook": a.playbook, "role": a.role, "unresolved": unresolved,
+        "brief": f"FAKE BRIEF for {a.profile}/{a.playbook}/{a.role}",
+        "hooks": {"hooks": {"SessionStart": [{"hooks": [py("inject_brief.py")]}],
+                            "PreToolUse": [{"matcher": "*", "hooks": [py("deny_push.py")]}]}},
+        "env": {"CSTACK_HOME": str(ROOT), "CSTACK_ROLE": a.role, "CSTACK_PROFILE": a.profile,
+                "CSTACK_PLAYBOOK": a.playbook, "CSTACK_NODE": node,
+                "CC_SAFETY_NET_HOME": str(ROOT / "policy" / "ccsn" / "no-outward")},
+    }
+    if (ROOT / "ECHO_MODE").exists():          # a Stack whose resolver reports the mode it was asked for
+        bundle["mode"] = os.environ.get("CSTACK_MODE", "enforce")
+    json.dump(bundle, sys.stdout, indent=2)
+    sys.stdout.write("\n")
+
+
+if __name__ == "__main__":
+    main()

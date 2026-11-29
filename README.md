@@ -1130,6 +1130,21 @@ is 0, a child task is 1, a child of a sub-orchestrator (a *worker*) is 2; there 
 - Workspaces: unchanged. A sub-orchestrator gives each worker `repo` with no `branch` (it gets `task/<id>`) or a new
   branch, never its own (refused while it holds it), then merges their branches into its own itself.
 
+### CortadOS Stack (opt-in, #133 stage 1)
+
+`start_task` takes `profile`, `playbook` and `role` (all three or none) and optionally `overlay` (an absolute path of
+a project overlay file on the execution host). With them the child runs under the CortadOS Stack
+(4list233/cortados-stack): the execution host checks its `~/.config/cortados/stack.json`
+(`pack_home`, `pack_commit`, `pack_node`, `mode`), refuses unless its checkout is clean at the pinned commit, runs
+`<pack_home>/cstack/bin/cstack resolve` and refuses on any error or `unresolved` entry. The bundle's hooks run after the
+router's own (boundary, steering) in the child's settings; its env, `CSTACK_STATE_DIR`, `CSTACK_TASK_FILE`,
+`CSTACK_BUNDLE_FILE` and `CSTACK_MODE` (with identical deprecated `PACK_*` aliases) are set for the child. A remote start
+needs the host capability `stack`. `meta.json`, `task_status`, events, list rows and the run export carry a `stack`
+record (`pack_digest` = the bundle's `cstack_digest`, `bundle_sha256`, `pack_commit`, `host`, `mode`). Without a
+profile nothing changes, except that no child inherits `CSTACK_*`/`PACK_*`/`CC_SAFETY_NET_*` from its launcher.
+`mode: "log"` takes effect only when the pinned commit contains the Stack's log mode (branch `log-only-mode`, 4febf1a
+or later); an older commit enforces. Design, refusals and gaps: `docs/STACK.md`.
+
 ### Task run export (Grounds capture)
 
 Each finished child task (any terminal state) is exported as one JSON line for another system (Grounds) to capture
