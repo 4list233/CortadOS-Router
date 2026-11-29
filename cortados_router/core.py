@@ -1644,8 +1644,10 @@ TOKEN_COLUMNS = (("tok_input", "INTEGER"), ("tok_output", "INTEGER"), ("tok_cach
 # The route pick that restricted the conversation's models (provider/routing.Pick.label: `R3:*`,
 # `R3:claude-opus-5-5+gpt-6.1-sol`, `any:<ids>`; band names and table ids only), NULL for a window-only pick (that is
 # band_window) and for no pick. Never cut: a cut label could name another pick (docs/ORCHESTRATOR-ROUTE-PICKER.md §6).
+# #95: a review's soft model avoidance (x-cortados-avoid-model) that was relaxed because no other route cleared the
+# band: JSON {avoided, model, reason}, NULL when nothing was avoided or the avoidance held. Metadata only.
 EXTRA_COLUMNS = TOKEN_COLUMNS + (("sensitive_cloud", "TEXT"), ("workload", "TEXT"), ("band_window", "TEXT"),
-                                 ("route_pick", "TEXT"))
+                                 ("route_pick", "TEXT"), ("exclude_relaxed", "TEXT"))
 
 
 def _db() -> sqlite3.Connection:
@@ -1741,6 +1743,17 @@ def log_route_pick(turn_id: str, label: str) -> bool:
         return False
     return _write_routes("log_route_pick", lambda c: c.execute("UPDATE routes SET route_pick=? WHERE turn_id=?",
                                                                (label, turn_id)), raise_final=False)
+
+
+def log_exclude_relaxed(turn_id: str, record: dict[str, Any]) -> bool:
+    """Mark a routes row as a review routed onto a model it was asked to avoid (#95, routing.choose: no other route
+    cleared the band). Only the record's known keys are written (`avoided` a list of model ids, `model`, `reason` a
+    fixed category). Never raises sqlite3.Error (as log_route): False when not written."""
+    rec = {"avoided": [str(m)[:128] for m in (record.get("avoided") or [])][:8],
+           "model": str(record.get("model") or "")[:128], "reason": str(record.get("reason") or "")[:64]}
+    return _write_routes("log_exclude_relaxed", lambda c: c.execute(
+        "UPDATE routes SET exclude_relaxed=? WHERE turn_id=?", (json.dumps(rec, sort_keys=True), turn_id)),
+        raise_final=False)
 
 
 def log_execution(route_id: str, provider: str, model: str) -> None:

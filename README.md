@@ -333,6 +333,7 @@ Legacy `WANGCAI_*` names still work and log a deprecation warning.
 |---|---|---|
 | `x-cortados-reveal` | request | ask for the real routed model + the lane's % remaining in the response's `model` field, instead of `cortados` |
 | `x-cortados-exclude-model` | request | comma list (≤8) of model ids this conversation must not route or pin to (independent reviews) |
+| `x-cortados-avoid-model` | request | the soft form (#95, sent by `start_task(review_of / exclude_models)` children): comma list (≤8) left out while another route clears the band, else taken and recorded as `exclude_relaxed`; a `sub/` pin on one is refused |
 | `x-cortados-run-id` | request | tag this request as part of a client-tracked run (`[A-Za-z0-9_-]{8,64}`), so later requests and `GET /v1/cortados/runs/<id>` can learn what it actually ran on |
 | `GET /v1/cortados/runs/<id>` | — | returns `{run_id, model, label, provider, models, builder_models}` for a tagged run (404 unknown id, 400 invalid); advisory, since any token holder can write to a run id |
 
@@ -1144,6 +1145,28 @@ record (`pack_digest` = the bundle's `cstack_digest`, `bundle_sha256`, `pack_com
 profile nothing changes, except that no child inherits `CSTACK_*`/`PACK_*`/`CC_SAFETY_NET_*` from its launcher.
 `mode: "log"` takes effect only when the pinned commit contains the Stack's log mode (branch `log-only-mode`, 4febf1a
 or later); an older commit enforces. Design, refusals and gaps: `docs/STACK.md`.
+
+### Review tasks: stay off the builder's model (#95)
+
+The builder never approves its own work; any model may review as long as it is a different task, but a review on the
+builder's own model is weaker, so it is avoided when another capable route exists.
+
+- `start_task(review_of: <task id>)`: the execution host reads that task's builder models (the runner keeps the
+  provider's `builder_models` in its `result.json` when the run ends; for a running task, or one from before this
+  field, the provider's run record is asked) and every routed request of the new child carries
+  `x-cortados-avoid-model: <ids>`. `exclude_models: [<ids>]` adds models by hand (or alone). At most 8 in all. The
+  resolved list is in the start result, `meta.json` and `task_status` as `exclude_models` (and `review_of`).
+- Soft, not strict: for each new conversation S1 routes with those models left out. When the chosen route clears the
+  band (its index reaches the required index) that is the route. When none does, or nothing else is available, the
+  provider asks once more without the avoidance and takes an avoided model only if it clears the band (or nothing else
+  ran at all); the routes row then records `exclude_relaxed` (`{avoided, model, reason}`) and the provider logs it. The
+  task never fails for it. Hard rules in `core.resolve` are untouched: this is a candidate filter.
+- Refused, nothing started: an `orchestrator` pin naming an avoided model (also friendly names: `GPT 6.1` for
+  `gpt-6.1-sol`), `review_of` naming a task this host has no record of, a task that ran on another host (start the
+  review there, or pass `exclude_models`), an unreadable record, `chrome: true` (login mode is not routed). The
+  provider refuses a `sub/` pin on an avoided model too. A remote start needs the host capability `review_of`.
+- Not covered: `route_task` calls the child makes, a local route pick and the sensitive rule keep only the strict
+  `x-cortados-exclude-model` (privacy wins over review independence).
 
 ### Task run export (Grounds capture)
 

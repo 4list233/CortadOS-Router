@@ -141,6 +141,23 @@ class CodexEndpointTests(unittest.TestCase):
         self.assertIn("api/claude-opus-5-5 is the excluded model", msg)
         self.assertEqual(seen, {})                           # refused before any routing or spend
 
+    def test_the_avoid_header_reaches_the_router_and_a_bad_one_is_refused(self):
+        # #95: the soft exclusion travels as its own kwarg; a request without the header calls the router as before
+        seen = []
+        self.reg.router = lambda body, client, **kw: seen.append(kw) or dict(self.route)
+        body = {"model": "cortados", "tools": [READ_TOOL], "messages": [{"role": "user", "content": "review"}]}
+        code, _ = self.send_with(body, {provider_server.AVOID_MODEL_HEADER: "claude-opus-5-5[1m], gpt-5.6-terra"})
+        self.assertEqual(code, 200)
+        self.assertEqual(seen, [{"avoid_model": "claude-opus-5-5[1m],gpt-5.6-terra"}])
+        seen.clear()
+        code, msg = self.send_with({**body, "messages": [{"role": "user", "content": "other"}]},
+                                   {provider_server.AVOID_MODEL_HEADER: "not a model"})
+        self.assertEqual(code, 400)
+        self.assertIn("x-cortados-avoid-model is not a list of model ids", msg["message"])
+        self.assertEqual(seen, [])
+        code, _ = self.send_with({**body, "messages": [{"role": "user", "content": "plain"}]}, {})
+        self.assertEqual((code, seen), (200, [{}]))
+
     def send_with(self, body, headers):
         # The same User-Agent as request(): an identity-less continuation is matched within its client (Registry.find).
         req = urllib.request.Request(self.url + "/v1/messages", data=json.dumps(body).encode(), method="POST",

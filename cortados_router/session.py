@@ -152,6 +152,14 @@ def parse_office_header(item: str) -> tuple[str, str]:
 # start_task's `local` option sends it on every request, so the provider may run each one on the owner's local model.
 LOCAL_MODES = ("sensitive", "prefer")
 
+# #95: the provider's soft model avoidance (provider/routing.AVOID_MODEL_HEADER; its grammar and cap are the strict
+# exclusion's, server._EXCLUDE_MODEL_RE / EXCLUDE_MODEL_MAX, checked by a test). A child task started with review_of or
+# exclude_models sends it on every request, so its routes stay off the work's builder models where another route can
+# take them.
+AVOID_MODEL_HEADER = routing.AVOID_MODEL_HEADER
+AVOID_MODEL_RE = re.compile(r"[A-Za-z0-9._/\[\]:-]{1,128}")
+AVOID_MODEL_MAX = 8
+
 
 # The provider's effect_boundary.HOOK_HEADER (checked by a test): this session's PreToolUse boundary hook is installed,
 # so a sensitive local-routed turn may offer file writes (docs/BOUNDARY-HOOK.md). Without it such a turn is read-only.
@@ -265,10 +273,24 @@ def steer_hook_entries(steer_dir: str, project: str | None = None, python: str |
     return {ev: [entry] for ev in STEER_HOOK_EVENTS}
 
 
-def custom_headers(run_id: str | None = None, office_headers=None, local: str | None = None) -> str:
+def avoid_header_value(models) -> str | None:
+    """The x-cortados-avoid-model value for `models` (model ids; #95: a review child task's builder models), or None
+    for none. Each id must match AVOID_MODEL_RE (the provider's header grammar) and at most AVOID_MODEL_MAX are sent:
+    the provider refuses a longer or malformed header, so it is refused here, before the launch."""
+    ids = list(dict.fromkeys(m.strip() for m in (models or ()) if isinstance(m, str) and m.strip()))
+    if not ids:
+        return None
+    if len(ids) > AVOID_MODEL_MAX or not all(AVOID_MODEL_RE.fullmatch(m) for m in ids):
+        raise SessionError(f"--avoid-model: at most {AVOID_MODEL_MAX} model ids (letters, digits, . _ / [ ] : -)")
+    return ",".join(ids)
+
+
+def custom_headers(run_id: str | None = None, office_headers=None, local: str | None = None,
+                   avoid_models=None) -> str:
     """ANTHROPIC_CUSTOM_HEADERS (newline-separated `name: value` lines). With a run id, every request of the session is
     recorded by the provider under it (GET /v1/cortados/runs/<id>); office headers (`name: value` items, OFFICE_HEADERS
-    only) tag it for the Office view; `local` (LOCAL_MODES only) adds x-cortados-local."""
+    only) tag it for the Office view; `local` (LOCAL_MODES only) adds x-cortados-local; `avoid_models` (model ids,
+    avoid_header_value) adds x-cortados-avoid-model (#95: a review stays off its builder's models where it can)."""
     # The boundary hook (BOUNDARY_HOOK_HEADER): settings_content always installs boundary_hook.py next to this header.
     lines = ["x-cortados-reveal: 1", BOUNDARY_HOOK_HEADER + ": 1"]
     if run_id:
@@ -282,6 +304,9 @@ def custom_headers(run_id: str | None = None, office_headers=None, local: str | 
         if local not in LOCAL_MODES:
             raise SessionError(f"--local must be one of {', '.join(LOCAL_MODES)}")
         lines.append("x-cortados-local: " + local)
+    avoid = avoid_header_value(avoid_models)
+    if avoid:
+        lines.append(AVOID_MODEL_HEADER + ": " + avoid)
     return "\n".join(lines)
 
 
@@ -312,7 +337,7 @@ def mcp_filtered(extra) -> bool:
 
 
 def launcher_env(provider_url: str, token: str, delegate_budget: int = 3, run_id: str | None = None,
-                 office_headers=None, local: str | None = None, eager_tools: bool = False) -> dict:
+                 office_headers=None, local: str | None = None, eager_tools: bool = False, avoid_models=None) -> dict:
     """Every variable the launcher sets (BLANKED ones as empty). `eager_tools` turns tool search off (TOOL_SEARCH_OFF):
     only for a bounded MCP catalog."""
     env = dict(
@@ -330,7 +355,7 @@ def launcher_env(provider_url: str, token: str, delegate_budget: int = 3, run_id
             "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "1",
             "CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL": "cortados",
             "ANTHROPIC_SMALL_FAST_MODEL": SMALL_FAST_MODEL,
-            "ANTHROPIC_CUSTOM_HEADERS": custom_headers(run_id, office_headers, local),
+            "ANTHROPIC_CUSTOM_HEADERS": custom_headers(run_id, office_headers, local, avoid_models),
             "CLAUDE_CODE_ENTRYPOINT": "cli",
             "CORTADOS_WHOLE_SESSION": "1",
             "CORTADOS_DELEGATE_BUDGET": str(delegate_budget),
@@ -343,24 +368,24 @@ def launcher_env(provider_url: str, token: str, delegate_budget: int = 3, run_id
 
 
 def build_env(base: dict, provider_url: str, token: str, delegate_budget: int = 3, run_id: str | None = None,
-              office_headers=None, local: str | None = None, eager_tools: bool = False) -> dict:
+              office_headers=None, local: str | None = None, eager_tools: bool = False, avoid_models=None) -> dict:
     # Kept in the process env too, so anything that reads the environment before settings load sees the same values.
     return {**base, **launcher_env(provider_url, token, delegate_budget, run_id, office_headers, local,
-                                   eager_tools=eager_tools)}
+                                   eager_tools=eager_tools, avoid_models=avoid_models)}
 
 
 def settings_content(provider_url: str, token: str, delegate_budget: int = 3, gate: bool = True,
                      run_id: str | None = None, office_headers=None, local: str | None = None,
                      project: str | None = None, eager_tools: bool = False, local_pick: bool = False,
                      watch_prefix: str | None = None, steer_dir: str | None = None,
-                     extra_hooks: dict | None = None) -> dict:
-    """project: the session's project folder when known (child tasks: --project-dir); the boundary hook's interpreter
+                     extra_hooks: dict | None = None, avoid_models=None) -> dict:
+    """avoid_models: custom_headers' (a review child task's builder models, #95). project: the session's project folder when known (child tasks: --project-dir); the boundary hook's interpreter
     and script must lie outside it. local_pick / watch_prefix: boundary_hook_entry's (a session launched with a local
     pick). steer_dir: a child task's dir; its steering hook (steer_hook_entries) is installed. extra_hooks: {event:
     [entry]} ADDED after ours per event (a CortadOS Stack child task's bundle hooks, docs/STACK.md); None: nothing."""
     # disableAllHooks false: a user settings file cannot switch the boundary hook off while the header says it runs.
     content = {"env": launcher_env(provider_url, token, delegate_budget, run_id, office_headers, local,
-                                   eager_tools=eager_tools),
+                                   eager_tools=eager_tools, avoid_models=avoid_models),
                "enabledPlugins": {PLUGIN_ID: False}, "disableAllHooks": False}
     # always: the header in env promises it (no hook, no edits)
     pre = [boundary_hook_entry(project, local_pick=local_pick, watch_prefix=watch_prefix)]
@@ -1001,6 +1026,8 @@ def parse(argv: list):
     ap.add_argument("--office-header", action="append", default=[], help=argparse.SUPPRESS)
     # child tasks: x-cortados-local on every request of the session (start_task's `local` option)
     ap.add_argument("--local", default=None, help=argparse.SUPPRESS)   # checked by custom_headers (SessionError)
+    # child tasks: x-cortados-avoid-model on every request (start_task's review_of / exclude_models, #95); repeatable
+    ap.add_argument("--avoid-model", action="append", default=[], help=argparse.SUPPRESS)
     # child tasks: the child's project folder; the boundary hook's interpreter and script must lie outside it
     ap.add_argument("--project-dir", default=None, help=argparse.SUPPRESS)
     # child tasks only (child_tasks.start, after its connector budget check): tool search off, TOOL_SEARCH_OFF
@@ -1122,18 +1149,20 @@ def prepare(argv: list, base_env: dict, managed_dirs=MANAGED_SETTINGS_DIRS, home
                                   delegation_mcp_config(url, args.token_file, base_env), home)
         extra = list(extra) + [STRICT_MCP_FLAG, "--mcp-config", mcp_path]
     eager = bool(args.eager_tools or mcp_filtered(extra))      # a bounded MCP catalog only (TOOL_SEARCH_OFF)
+    avoid = args.avoid_model
     check_managed(set(launcher_env(url, token, args.delegate_budget, args.run_id, office, args.local,
-                                   eager_tools=eager)), managed_dirs)
+                                   eager_tools=eager, avoid_models=avoid)), managed_dirs)
     settings_path = write_settings(args.settings_dir or SETTINGS_DIR,
                                    settings_content(url, token, args.delegate_budget, not args.no_gate, args.run_id,
                                                     office, args.local, args.project_dir, eager_tools=eager,
+                                                    avoid_models=avoid,
                                                     local_pick=is_local_route(route),
                                                     watch_prefix=(local_watch_prefix(base_env)
                                                                   if is_local_route(route) else None),
                                                     steer_dir=args.steer_dir, extra_hooks=extra_hooks),
                                    home)
     return (args, build_env(base_env, url, token, args.delegate_budget, args.run_id, office, args.local,
-                            eager_tools=eager),
+                            eager_tools=eager, avoid_models=avoid),
             build_argv(model, directive, extra, settings_path))
 
 

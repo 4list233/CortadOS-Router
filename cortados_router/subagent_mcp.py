@@ -218,6 +218,16 @@ CHILD_TOOLS = [
                    "x-cortados-local: sensitive, so each one runs on the owner's local model when eligible (no effect "
                    "outside the machine, local node available) and stays on S1's route otherwise. 'prefer': local if "
                    "eligible. Not with chrome: true (login mode is not routed)."},
+         "review_of": {"type": "string", "description": "Optional: the task id (t<14 digits>-<8 hex>) of the task whose "
+                       "work this one reviews. The execution host reads that task's builder models (task_status's "
+                       "router_run.builder_models) from its own record and every routed request of this child avoids "
+                       "them: S1 skips them while another model clears the band, and only when none does takes the "
+                       "best of them (recorded as exclude_relaxed on the route; the task never fails for it). The task "
+                       "must have run on the same execution host. An `orchestrator` pin naming one of them is refused. "
+                       "Not with chrome: true."},
+         "exclude_models": {"type": "array", "items": {"type": "string"}, "description": "Optional: model ids "
+                            "(e.g. ['claude-opus-5-5']) every routed request of this child avoids, as for review_of "
+                            "(and added to its builder models); at most 8 in all."},
          "profile": {"type": "string", "description": "Optional, with playbook and role (all three or none): run the "
                      "child under the CortadOS Stack (docs/STACK.md). The execution host resolves the bundle with its "
                      "own pinned Stack checkout (`cstack resolve`) and the child gets its hooks, brief and env; "
@@ -469,7 +479,8 @@ def call_child_tool(name: str, a: dict, cfg: dict) -> dict:
                            host=a.get("host"), parent_task_id=a.get("parent_task_id"), local=a.get("local"),
                            origin=task_origin(cfg), delegate=a.get("delegate", False),
                            profile=a.get("profile"), playbook=a.get("playbook"), role=a.get("role"),
-                           overlay=a.get("overlay"))
+                           overlay=a.get("overlay"), exclude_models=a.get("exclude_models"),
+                           review_of=a.get("review_of"))
             if isinstance(out, dict) and out.get("origin_session") is None and cfg.get("client") != \
                     ct.BOT_ORIGIN and "origin_note" not in out:
                 # a nested task may have inherited its parent's origin (then origin_session is set): only a task that

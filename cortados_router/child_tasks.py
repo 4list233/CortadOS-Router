@@ -75,6 +75,7 @@ if __name__ == "__main__" and not __package__:
 
 from cortados_router import exec_hosts, paths, redact, session, stack, steer as steer_notes, workspaces  # noqa: E402
 from cortados_router.safe_text import escape_controls, quoted  # noqa: E402
+from cortados_router.provider import routing as _routing  # noqa: E402  (model names only; session loads it anyway)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TASKS_DIR = "~/.config/cortados/tasks"
@@ -346,6 +347,10 @@ REMOTE_CAPABILITIES = ("depth", "delegate", "start_id", "cancel_tombstone", "sta
 # CortadOS Stack checkout. Advertised by every current host but REQUIRED only of a start that names a profile (a host
 # without it refuses that start before anything is sent), so hosts without the Stack keep taking every other start.
 STACK_CAPABILITY = "stack"
+# review_of (#95): the host takes a start's `review_of` / `exclude_models`, resolves review_of's builder models from its
+# own task record and sends them as x-cortados-avoid-model on the child's requests. Required only of a start that names
+# either: an older host would ignore both and route the review freely.
+REVIEW_CAPABILITY = "review_of"
 # The requester's cache of hosts that confirmed REMOTE_CAPABILITIES, in its tasks root: one handshake per host per
 # CAPABILITY_CACHE_S, so a plain start does not pay a second ssh round trip each time. Only a confirmation is cached
 # (a refused host is asked again next time: an updated checkout is picked up at once); an entry is keyed by the host's
@@ -718,6 +723,111 @@ def pin_model(name) -> str:
         return session.resolve_model(name)
     except session.SessionError as exc:
         raise TaskError(str(exc)) from None
+
+
+def model_ids(value, what: str = "exclude_models") -> list:
+    """start_task's exclude_models (#95): a list of model ids (session.AVOID_MODEL_RE, the provider's header grammar),
+    stripped and de-duplicated in order; None or [] for none. Anything else is refused, never ignored."""
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(m, str) for m in value):
+        raise TaskError(f"{what} must be a list of model ids (e.g. [\"claude-opus-5-5\"])")
+    ids = list(dict.fromkeys(m.strip() for m in value if m.strip()))
+    for m in ids:
+        if not session.AVOID_MODEL_RE.fullmatch(m):
+            raise TaskError(f"{what}: {quoted(m)} is not a model id (letters, digits, . _ / [ ] : -, up to 128)")
+    return ids
+
+
+def _model_words(name: str) -> set:
+    """A model name's identity words for the pin check: routing.normalize_model (aliases, sub/, [1m]) then name_tokens
+    (release date dropped, version digits merged)."""
+    return set(_routing.name_tokens(_routing.normalize_model(name) or ""))
+
+
+def pinned_avoided(orchestrator, avoid: list) -> "str | None":
+    """The avoided model (#95) a pinned orchestrator names, or None ('cortados', or a pin naming another model). A pin
+    matches when its words are all words of an avoided id (`opus`, `claude-opus-5-5[1m]` and a friendly `GPT 6.1` for
+    gpt-6.1-sol all match), so a friendly pin cannot slip past; the provider refuses such a pin too, on the child's
+    first request (routing.choose)."""
+    model = pin_model(orchestrator)
+    if not avoid or not model.startswith("sub/"):
+        return None
+    words = _model_words(model)
+    for m in avoid:
+        if words and words <= _model_words(m):
+            return m
+    return None
+
+
+def _run_builders(rec) -> "list | None":
+    """The builder models of a provider run record (fetch_run): builder_models (the entries that had tools), else every
+    model it routed to when none had tools (conservative: soft avoidance costs little); None without a usable list."""
+    if not isinstance(rec, dict) or rec.get("error"):
+        return None
+    for key in ("builder_models", "models"):
+        got = [m for m in (rec.get(key) or []) if isinstance(m, str) and m]
+        if got:
+            return got
+    return [] if isinstance(rec.get("builder_models"), list) else None
+
+
+def review_builders(review_of, provider_url: str = "") -> tuple:
+    """(builder model ids, note or None) of task `review_of` on THIS host (#95). Read from its result.json (the runner
+    records the provider's builder_models there when the run ends), else asked of the provider (GET
+    /v1/cortados/runs/<id>: a running task, or one that ended before this field existed). A login-mode task is its
+    login model. Refused, never guessed: an unknown id, a task that ran on another host (a stub here), or a record
+    that cannot be read; the caller can pass exclude_models instead."""
+    if not (isinstance(review_of, str) and TASK_ID_RE.fullmatch(review_of)):
+        raise TaskError("review_of must be a task id (t<14 digits>-<8 hex>)")
+    here = exec_hosts.short_hostname()
+    d = os.path.join(tasks_dir(), review_of)
+    if os.path.exists(os.path.join(d, REMOTE_STUB)):
+        rec = _read_json(os.path.join(d, REMOTE_STUB)) or {}
+        raise TaskError(f"review_of: task {review_of} ran on execution host {rec.get('host') or '?'}, not here "
+                        f"({here}); start the review there (host: {rec.get('host') or '?'}), or pass exclude_models "
+                        "(task_status's router_run.builder_models)")
+    try:
+        meta = _read_json(os.path.join(d, "meta.json"))
+    except RecordError:
+        meta = None
+    if not isinstance(meta, dict):
+        raise TaskError(f"review_of: no task {review_of} on {here} (unknown, or its record was cleaned up); pass "
+                        "exclude_models instead")
+    if meta.get("lane"):                        # login mode: not routed, its model is the login model
+        return ([meta["model"]] if isinstance(meta.get("model"), str) and meta["model"] else []), None
+    try:
+        res = _read_json(os.path.join(d, "result.json"))
+    except RecordError:
+        res = None
+    if isinstance(res, dict) and isinstance(res.get("builder_models"), list):
+        return [m for m in res["builder_models"] if isinstance(m, str) and m], None
+    url = provider_url
+    if not url:
+        try:
+            url = session.resolve_provider_url()
+        except session.ProviderURLError:
+            url = ""
+    rec = None
+    for token in _host_tokens() or [""]:
+        rec = fetch_run(url, token, review_of)
+        if not str(rec.get("error") or "").startswith("provider returned HTTP 401"):
+            break
+    got = _run_builders(rec)
+    if got is None:
+        raise TaskError(f"review_of: the builder models of task {review_of} could not be read "
+                        f"({(rec or {}).get('error') or 'no run record'}); pass exclude_models instead")
+    note = None if isinstance(res, dict) else f"task {review_of} is still running: its builder models so far"
+    return got, note
+
+
+def avoid_list(exclude_models: list, builders: list) -> list:
+    """The models a review child stays off (#95): exclude_models then review_of's builders, de-duplicated, at most
+    session.AVOID_MODEL_MAX (the provider refuses a longer header)."""
+    ids = list(dict.fromkeys(list(exclude_models) + [m for m in builders if session.AVOID_MODEL_RE.fullmatch(m)]))
+    if len(ids) > session.AVOID_MODEL_MAX:
+        raise TaskError(f"exclude_models and review_of name {len(ids)} models; at most {session.AVOID_MODEL_MAX}")
+    return ids
 
 
 def claude_bin(host_claude=None) -> str:
@@ -1858,8 +1968,10 @@ def _start(progress, task, cwd=None, orchestrator="cortados", permission_mode=No
            provider_url="", token_file=None, chrome=False, red=None, connectors=None, client=None,
            title=None, session_tag=None, repo=None, branch=None, host=None, parent_task_id=None, local=None,
            origin=None, delegate=False, depth=None, task_id=None, profile=None, playbook=None, role=None,
-           overlay=None) -> dict:
-    """Nesting (docs/NESTED-TASKS.md), then _start_task. `profile` / `playbook` / `role` [+ `overlay`]: run the child
+           overlay=None, exclude_models=None, review_of=None) -> dict:
+    """Nesting (docs/NESTED-TASKS.md), then _start_task. `exclude_models` (model ids) / `review_of` (a task id whose
+    builder models the host resolves, review_builders): the child's requests carry x-cortados-avoid-model (#95).
+    `profile` / `playbook` / `role` [+ `overlay`]: run the child
     under the CortadOS Stack (docs/STACK.md; all three or none, never inherited from a parent task). `task_id` is sent only by a requesting execution host
     (--remote): its remote-start intent, so the start is idempotent on that id. `delegate` (only from depth 0) makes the new task a
     sub-orchestrator; `depth` is sent only by a requesting execution host (--remote). Inside a sub-orchestrator the
@@ -1869,6 +1981,11 @@ def _start(progress, task, cwd=None, orchestrator="cortados", permission_mode=No
         stack_req = stack.request(profile, playbook, role, overlay)
     except stack.StackError as exc:
         raise TaskError(f"start_task refused: {exc}") from None
+    review = {"exclude_models": model_ids(exclude_models)}
+    if review_of not in (None, ""):
+        if not (isinstance(review_of, str) and TASK_ID_RE.fullmatch(review_of)):
+            raise TaskError("review_of must be a task id (t<14 digits>-<8 hex>)")
+        review["review_of"] = review_of
     caller = caller_identity()
     new_depth = check_depth(caller, delegate, chrome is True, depth)
     if caller is not None:
@@ -1886,7 +2003,7 @@ def _start(progress, task, cwd=None, orchestrator="cortados", permission_mode=No
         try:
             out = _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tools, provider_url,
                               token_file, chrome, red, connectors, client, title, session_tag, repo, branch, host,
-                              parent_task_id, local, origin, delegate, new_depth, caller, task_id, stack_req)
+                              parent_task_id, local, origin, delegate, new_depth, caller, task_id, stack_req, review)
         except BaseException:
             tid = progress.get("recorded")
             if tid and _parent_cancelled(caller):
@@ -1949,7 +2066,7 @@ def _cwd_hint(msg: str, cwd, target) -> str:
 
 def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tools, provider_url, token_file, chrome,
                 red, connectors, client, title, session_tag, repo, branch, host, parent_task_id, local, origin,
-                delegate, depth, caller, requested_id=None, stack_req=None) -> dict:
+                delegate, depth, caller, requested_id=None, stack_req=None, review=None) -> dict:
     """`client` (optional, e.g. "grokbot" from the bot gateway) is recorded in meta.json and every event line, so usage
     can be attributed to the caller. `red` carries the launch credentials (env token and token file's token as they are now). `permission_mode`
     None picks auto where the model supports it (resolve_permission_mode). `title` (<= 80 chars) and `session_tag`
@@ -1960,7 +2077,9 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
     none known is recorded as an explicit missing parent. `local` (session.LOCAL_MODES) makes every request of the
     child carry x-cortados-local (the provider's sensitive-request routing); login mode (chrome) is not routed, so the
     two are refused together. `origin` ({session, project, device}, subagent_mcp.task_origin) names the main session
-    that started it: meta.json's `origin` and every event's origin_* fields (clean_origin)."""
+    that started it: meta.json's `origin` and every event's origin_* fields (clean_origin). `review` (_start's
+    {exclude_models, review_of?}, #95): resolved on the host that runs the child (review_builders), sent there as is."""
+    review = review or {"exclude_models": []}
     tools = _validate(task, cwd, orchestrator, permission_mode, allowed_tools)
     parent_id, parent_note = resolve_parent(parent_task_id)
     if not isinstance(chrome, bool):
@@ -1972,6 +2091,16 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
     elif chrome:
         raise TaskError("local is not used with chrome: true (login mode is not routed, so no request could go local); "
                         "omit one of them")
+    reviewing = bool(review["exclude_models"] or review.get("review_of"))
+    if reviewing and chrome:
+        # Login mode is not routed: no request of the child could be kept off a model, so the option would be a lie.
+        raise TaskError("review_of / exclude_models are not used with chrome: true (login mode is not routed, so no "
+                        "request could be kept off the builder's model); omit one of them")
+    if review["exclude_models"]:
+        hit = pinned_avoided(orchestrator, review["exclude_models"])
+        if hit:
+            raise TaskError(f"start_task refused: orchestrator {quoted(orchestrator)} is {hit}, a model this review "
+                            "must avoid (exclude_models); pin another model or use cortados")
     if stack_req is not None and chrome:
         # Stage 1 (#133) covers routed children: login mode writes its own settings without the router's launcher.
         raise TaskError("start_task refused: a CortadOS Stack profile is not used with chrome: true yet (stage 1 covers "
@@ -2005,7 +2134,8 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
             origin = _origin_arg(parent_origin(root, parent_id))
         # Every remote start needs a host on the current protocol (fix round 4): asked BEFORE anything is recorded or
         # sent (cached per host, _require_capabilities), so an older host refuses with nothing launched.
-        _require_capabilities(root, target, need=(STACK_CAPABILITY,) if stack_req else ())
+        _require_capabilities(root, target, need=((STACK_CAPABILITY,) if stack_req else ())
+                              + ((REVIEW_CAPABILITY,) if reviewing else ()))
         # The remote-start INTENT (review r1, P1): the id is chosen here and the stub (flagged start_unconfirmed) and
         # the parent's child record are written BEFORE the request is sent. The host starts the task under exactly
         # this id (idempotent: a second start with it launches nothing), so a lost or timed-out reply leaves a record
@@ -2019,6 +2149,9 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
                 "origin": origin, **({"local": local} if local else {}),
                 # the caller's depth is known HERE (its process tree); the host records it and refuses what it forbids
                 "depth": depth, **({"delegate": True} if delegate else {}),
+                # #95: the HOST resolves review_of from its own task record (the builder ran there)
+                **({"exclude_models": review["exclude_models"]} if review["exclude_models"] else {}),
+                **({"review_of": review["review_of"]} if review.get("review_of") else {}),
                 # the HOST resolves these with its own stack.json and pinned checkout (#133); never this machine's
                 **({k: stack_req[k] for k in ("profile", "playbook", "role", "overlay") if stack_req[k] is not None}
                    if stack_req else {})}
@@ -2081,6 +2214,10 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
             out.setdefault("warnings", []).append(
                 f"execution host {target.describe()} did not confirm the CortadOS Stack bundle it started the task "
                 "under; check task_status there before trusting it")
+        if reviewing and not isinstance(out.get("exclude_models"), list):
+            out.setdefault("warnings", []).append(
+                f"execution host {target.describe()} did not confirm the models this review avoids "
+                "(exclude_models); the child's requests may not carry x-cortados-avoid-model. Check task_status there.")
         if local and out.get("local") != local:
             # An execution host on an older checkout ignores the option it does not know: say so, never imply it held.
             out.setdefault("warnings", []).append(
@@ -2100,6 +2237,17 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
     office = {k: start_red.text(v) for k, v in office.items()}
     if cwd is not None:
         _check_cwd_here(cwd, target)
+    avoid, review_note = [], None
+    if reviewing:
+        # #95: resolved HERE, on the host whose task records hold review_of, before anything about the task exists.
+        builders, review_note = (review_builders(review["review_of"], provider_url) if review.get("review_of")
+                                 else ([], None))
+        avoid = avoid_list(review["exclude_models"], builders)
+        hit = pinned_avoided(orchestrator, avoid)
+        if hit:
+            raise TaskError(f"start_task refused: orchestrator {quoted(orchestrator)} is {hit}, a model this review "
+                            "must avoid (" + (f"it built task {review['review_of']}" if hit in builders
+                                              else "exclude_models") + "); pin another model or use cortados")
     stack_plan = None
     if stack_req is not None:
         # Resolved HERE, on the execution host, with its own stack.json and pinned checkout, before anything about the
@@ -2187,7 +2335,7 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
                                   chrome, max_s, exe, selected, login, office,
                                   workspace=ws_spec, ws_root=target.root, host_name=target.name, launchd=launchd,
                                   local=local, origin_tag=org["origin_session"], depth=depth, delegate=delegate,
-                                  stack_plan=stack_plan, title=office.get("title"))
+                                  stack_plan=stack_plan, title=office.get("title"), avoid_models=avoid)
         # Again with the child's launch env known: its credentials are the ones the export is checked against.
         launch_red = _start_redactor(red, env)
         _refuse_credentials(launch_red, caller_fields)
@@ -2218,6 +2366,10 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
             meta["launch_warning"] = launch_warning
         if local:
             meta["local"] = local
+        if reviewing:
+            meta["exclude_models"] = avoid        # what the child's requests avoid (x-cortados-avoid-model), #95
+            if review.get("review_of"):
+                meta["review_of"] = review["review_of"]
         if office.get("title"):
             meta["title"] = launch_red.text(office["title"])
         meta[META_TEXT_MARK] = True             # every caller text above was redacted or refused with launch_red
@@ -2320,6 +2472,15 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
                    "waits for the Chrome lock while another browser task runs (task_status shows phase 'queued')")
     if local:
         out["local"] = local
+    if reviewing:
+        out["exclude_models"] = avoid
+        if review.get("review_of"):
+            out["review_of"] = review["review_of"]
+        if not avoid:
+            out.setdefault("warnings", []).append(
+                f"review_of: task {review.get('review_of')} has no recorded builder model, so nothing is avoided")
+        if review_note:
+            out.setdefault("warnings", []).append(review_note)
     if mode_note:
         out["permission_mode_note"] = mode_note
     if launch_warning:
@@ -2433,7 +2594,7 @@ def _run_spec(cwd, max_s, meta, workspace=None, ws_root=None, launchd=False, chr
 
 def _prepare(d, task_id, task, cwd, orchestrator, permission_mode, tools, provider_url, token_file, red, chrome, max_s,
              exe, selected=None, login=None, office=None, workspace=None, ws_root=None, host_name=None, launchd=False,
-             local=None, origin_tag=None, depth=1, delegate=False, stack_plan=None, title=None):
+             local=None, origin_tag=None, depth=1, delegate=False, stack_plan=None, title=None, avoid_models=None):
     """Everything before the spawn: settings, prompt, cmd.json, meta.json. `stack_plan` (stack.prepare, #133): the
     CortadOS Stack bundle's hooks are merged after ours, its env and files added; None leaves both as they were. Returns (meta, env, cmd). `origin_tag`: the
     task's orchestrator (clean_origin's origin_session), sent as x-cortados-origin on the child's routed requests.
@@ -2454,6 +2615,8 @@ def _prepare(d, task_id, task, cwd, orchestrator, permission_mode, tools, provid
         launch += ["--office-header", f"{_OFFICE_HEADER_OF[k]}: {v}"]
     if local:                                   # validated by _start; session.py checks it again
         launch += ["--local", local]
+    for m in avoid_models or ():                # #95: avoid_list checked them; session.avoid_header_value again
+        launch += ["--avoid-model", m]
     if cwd:                                     # the boundary hook's interpreter and script must lie outside it
         launch += ["--project-dir", cwd]
     if isinstance(origin_tag, str) and ORIGIN_SESSION_RE.fullmatch(origin_tag):
@@ -2973,6 +3136,10 @@ def status(task_id, red=None, provider_url="", token="", deadline=None) -> dict:
         out["parent_task_id"] = meta["parent_task_id"]
     if isinstance(meta.get("stack"), dict):
         out["stack"] = meta["stack"]                    # the CortadOS Stack bundle it runs under (#133)
+    if isinstance(meta.get("exclude_models"), list):
+        out["exclude_models"] = meta["exclude_models"]  # what its requests avoid (#95)
+    if meta.get("review_of"):
+        out["review_of"] = meta["review_of"]
     if meta.get("steer") is True:
         try:
             out["steer"] = steer_notes.counts(d)        # counts only: the note text never leaves the task dir here
@@ -5666,6 +5833,11 @@ def _run(d: str, lock_fd=None) -> int:
     except RecordError:
         meta = {}
     router_run = _runner_router_run(meta, os.path.basename(d))
+    builders = _run_builders(router_run)
+    if builders is not None:
+        # #95: kept with the result (the provider forgets runs on restart), so a later start_task(review_of=<this id>)
+        # can keep the review off these models (review_builders).
+        result["builder_models"] = [str(m)[:128] for m in builders][:session.AVOID_MODEL_MAX * 4]
     if not result.get("error"):
         # #97: a child whose last request failed at the API. The result record says so (is_error), or its text IS the
         # error (Claude Code's "API Error: ...", with is_error false in some versions), or the provider's record shows
@@ -5793,9 +5965,10 @@ def serve_remote(stdin=None, stdout=None) -> int:
                         branch=args.get("branch"), host=host.name, parent_task_id=args.get("parent_task_id"),
                         local=args.get("local"), origin=args.get("origin"), delegate=args.get("delegate", False),
                         depth=args.get("depth"), task_id=args.get("task_id"), profile=args.get("profile"),
-                        playbook=args.get("playbook"), role=args.get("role"), overlay=args.get("overlay"))
+                        playbook=args.get("playbook"), role=args.get("role"), overlay=args.get("overlay"),
+                        exclude_models=args.get("exclude_models"), review_of=args.get("review_of"))
         elif op == "capabilities":
-            out = {"capabilities": list(REMOTE_CAPABILITIES) + [STACK_CAPABILITY]}
+            out = {"capabilities": list(REMOTE_CAPABILITIES) + [STACK_CAPABILITY, REVIEW_CAPABILITY]}
         elif op == "steer" and _absent_here(args):
             tid = args["task_id"]
             return reply(False, f"no such task {tid}", {"absent": True, "task_id": tid})
