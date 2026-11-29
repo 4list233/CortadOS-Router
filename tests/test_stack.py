@@ -202,6 +202,38 @@ class StackUnitTests(unittest.TestCase):
         self.assertEqual(env["CSTACK_HOME"], env["PACK_HOME"])
         self.assertEqual(env["CSTACK_HOME"], os.path.join(self.home, "cstack"))
 
+    def test_bundle_env_is_an_allowlist_and_identity_must_match_the_request(self):
+        cfg = stack.load_config(self.conf())
+        req = stack.request(**ACCEPT)
+        plan = stack.prepare(cfg, req, "here")
+        base = plan["bundle"]["env"]
+        self.assertTrue(set(base) <= stack.ALLOWED_BUNDLE_ENV)       # the resolver's normal output passes
+        stack.check_bundle(plan["bundle"], req, cfg)
+
+        def refused(extra, pattern):
+            bundle = dict(plan["bundle"], env={**base, **extra})
+            with self.assertRaisesRegex(stack.StackError, pattern) as cm:
+                stack.check_bundle(bundle, req, cfg)
+            for v in extra.values():                                  # the value never reaches the message
+                self.assertNotIn(v, str(cm.exception))
+        refused({"CSTACK_ROLE": "admin-x9"}, r"sets CSTACK_ROLE to another role")
+        refused({"PACK_PROFILE": "lax-x9"}, r"sets PACK_PROFILE to another profile")
+        refused({"CSTACK_PLAYBOOK": "hotfix-x9"}, r"sets CSTACK_PLAYBOOK to another playbook")
+        refused({"PACK_ROLE": "admin-x9"}, r"sets PACK_ROLE to another role")
+        refused({"CSTACK_FOO": "secret-x9"}, r"env sets CSTACK_FOO, not a variable")
+        refused({"CSTACK_OVERLAY": "/secret-x9"}, r"env sets CSTACK_OVERLAY, not a variable")
+        refused({"CC_SAFETY_NET_OTHER": "secret-x9"}, r"env sets CC_SAFETY_NET_OTHER, not a variable")
+        refused({"NODE_OPTIONS": "--require=/secret-x9"}, r"env sets NODE_OPTIONS, not a variable")
+        refused({"PATH": "/secret-x9"}, r"env sets PATH, not a variable")
+        refused({"CSTACK_VERSION": "9.9.9-x9"}, r"CSTACK_VERSION to another version")
+        refused({"CSTACK_ALLOWED_OUTWARD": "push-x9", "PACK_ALLOWED_OUTWARD": "none-x9"},
+                r"CSTACK_ALLOWED_OUTWARD/PACK_ALLOWED_OUTWARD to different values")
+        # allowlisted names with the right values pass, under either spelling
+        ok = dict(plan["bundle"], env={**base, "PACK_ROLE": req["role"], "CSTACK_VERSION": plan["bundle"]["cstack_version"],
+                                       "CSTACK_ALLOWED_OUTWARD": "", "PACK_ALLOWED_OUTWARD": "",
+                                       "CC_SAFETY_NET_LEVEL": "strict"})
+        stack.check_bundle(ok, req, cfg)
+
     def test_merge_hooks_keeps_ours_first_and_adds_theirs(self):
         ours = {"PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "ours"}]}],
                 "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "steer"}]}]}
@@ -549,6 +581,17 @@ class StackRealResolveTests(unittest.TestCase):
         with self.assertRaisesRegex(stack.StackError, "cstack: error: .*nope"):
             stack.resolve(self.cfg, stack.request("nope", "feature", "worker"))
 
+    def test_the_real_bundle_env_is_within_the_allowlist(self):
+        overlay = os.path.join(self.tmp, "allow-overlay.json")
+        Path(overlay).write_text(json.dumps({
+            "cstack_overlay": 1, "project": "router-test", "profile": "infra-strict",
+            "commands": {"lint": "true", "typecheck": "true", "full_suite": "true"}, "banned_apis": ["eval"]}))
+        plan = stack.prepare(self.cfg, stack.request("infra-strict", "feature", "worker", overlay), "here")
+        env = plan["bundle"]["env"]
+        self.assertTrue(set(env) <= stack.ALLOWED_BUNDLE_ENV, sorted(set(env) - stack.ALLOWED_BUNDLE_ENV))
+        self.assertEqual((env["CSTACK_PROFILE"], env["CSTACK_PLAYBOOK"], env["CSTACK_ROLE"]),
+                         ("infra-strict", "feature", "worker"))
+
     def _push_main(self, cfg, name):
         """Resolve an infra-strict worker with `cfg`, materialize it and run its real deny-outward hook on a push to
         main, with the env the router gives the child. Returns (completed process, child env)."""
@@ -572,8 +615,11 @@ class StackRealResolveTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("CORTADOS_TEST_CSTACK_NODE"), "set CORTADOS_TEST_CSTACK_NODE to a Node >= 22")
     def test_infra_strict_worker_refuses_a_push_to_main(self):
-        p, _ = self._push_main(self.cfg, "enforce")
+        p, env = self._push_main(self.cfg, "enforce")
         self.assertEqual(p.returncode, 2, p.stderr)
+        # the real resolver's env passed the allowlist and carries the requested identity
+        self.assertEqual((env["CSTACK_PROFILE"], env["CSTACK_PLAYBOOK"], env["CSTACK_ROLE"]),
+                         ("infra-strict", "feature", "worker"))
 
     @unittest.skipUnless(os.environ.get("CORTADOS_TEST_CSTACK_NODE"), "set CORTADOS_TEST_CSTACK_NODE to a Node >= 22")
     def test_log_mode_allows_and_logs_the_would_block(self):

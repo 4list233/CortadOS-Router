@@ -60,6 +60,22 @@ MIRRORED = ("HOME", "NODE", "MODE", "STATE_DIR", "TASK_FILE", "BUNDLE_FILE")
 # otherwise; the router writes its own value either way.
 ROUTER_ENV = ("MODE", "STATE_DIR", "TASK_FILE", "BUNDLE_FILE", "APPROVAL_KEY_FILE", "HOME", "NODE")
 ECHOED_ENV = ("CSTACK_HOME", "CSTACK_NODE")
+# The only names a bundle's env may set (review of #133 stage 1, round 2: an unchecked env could give the hooks another
+# identity than the one requested and recorded, or reach the child's runtime, e.g. NODE_OPTIONS). Taken from what the
+# resolver at the pinned commit 4febf1a actually emits: cstack/lib/cstack_bundle.py `_env` sets CSTACK_HOME, _VERSION,
+# _PROFILE, _PLAYBOOK, _ROLE, _ALLOWED_OUTWARD, _STOP_GATE_MAX, _STOP_GATE_TIMEOUT and, for a role running the safety
+# net, CSTACK_NODE plus the four CC_SAFETY_NET_* below. Each CSTACK_ name is also accepted under its deprecated PACK_
+# alias (D-15), except the router-owned ones (ROUTER_ENV keeps its own rule). Anything else refuses the start, naming
+# the variable, never its value. A Stack release emitting a new name needs this list extended (deliberately).
+STACK_ENV_NAMES = ("HOME", "VERSION", "PROFILE", "PLAYBOOK", "ROLE", "ALLOWED_OUTWARD", "STOP_GATE_MAX",
+                   "STOP_GATE_TIMEOUT", "NODE")
+SAFETY_NET_ENV = ("CC_SAFETY_NET_HOME", "CC_SAFETY_NET_LEVEL", "CC_SAFETY_NET_PROJECT_TIGHTEN_ONLY",
+                  "CC_SAFETY_NET_NO_UPDATE_CHECK")
+ALLOWED_BUNDLE_ENV = frozenset(
+    [p + n for p in ("CSTACK_", "PACK_") for n in STACK_ENV_NAMES] + list(SAFETY_NET_ENV))
+# Identity names: must equal the validated request exactly under either spelling (the resolver at 4febf1a emits no
+# overlay variable, so CSTACK_OVERLAY is not allowed at all).
+IDENTITY_ENV = ("PROFILE", "PLAYBOOK", "ROLE")
 BUNDLE_KEYS = ("cstack_digest", "cstack_version", "profile", "playbook", "role", "brief", "hooks", "env", "unresolved")
 
 
@@ -221,12 +237,28 @@ def check_bundle(bundle, req: dict, cfg: dict) -> None:
     env = bundle["env"]
     if not isinstance(env, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in env.items()):
         raise StackError("cstack resolve's bundle env must map names to strings")
-    if not all(k.startswith(ENV_PREFIXES) for k in env):
-        raise StackError("cstack resolve's bundle env sets a variable outside CSTACK_*/CC_SAFETY_NET_*")
     owned = sorted(p + n for p in ("CSTACK_", "PACK_") for n in ROUTER_ENV if p + n in env and p + n not in ECHOED_ENV)
     if owned:
         raise StackError("cstack resolve's bundle sets " + ", ".join(owned) + ", which only the router sets (approval "
                          "minting is #135 and never on in stage 1); the start is refused")
+    # Names only, never values: a refusal goes into a tool result and the value could be anything.
+    unknown = sorted(k for k in env if k not in ALLOWED_BUNDLE_ENV)
+    if unknown:
+        raise StackError("cstack resolve's bundle env sets " + ", ".join(unknown)[:ERROR_CHARS] + ", not a variable "
+                         "the pinned Stack's resolver emits (docs/STACK.md, bundle env allowlist); the start is refused")
+    for n in IDENTITY_ENV:
+        for name in ("CSTACK_" + n, "PACK_" + n):
+            if name in env and env[name] != req[n.lower()]:
+                raise StackError(f"cstack resolve's bundle env sets {name} to another {n.lower()} than the one "
+                                 f"requested ({req[n.lower()]!r}); the start is refused")
+    for name in ("CSTACK_VERSION", "PACK_VERSION"):
+        if name in env and env[name] != bundle["cstack_version"]:
+            raise StackError(f"cstack resolve's bundle env sets {name} to another version than its cstack_version")
+    split = sorted(n for n in STACK_ENV_NAMES
+                   if "CSTACK_" + n in env and "PACK_" + n in env and env["CSTACK_" + n] != env["PACK_" + n])
+    if split:
+        raise StackError("cstack resolve's bundle env sets " + ", ".join("CSTACK_" + n + "/PACK_" + n for n in split)
+                         + " to different values (D-15 conflict); the start is refused")
     if env.get("CSTACK_NODE") not in (None, cfg["pack_node"]):
         raise StackError("cstack resolve's bundle names another Node than this host's pack_node")
     if "CSTACK_HOME" in env and os.path.realpath(env["CSTACK_HOME"]) != stack_home(cfg):

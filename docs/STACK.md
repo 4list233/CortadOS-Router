@@ -71,6 +71,17 @@ On the execution host, before anything about the task exists:
    check sees no conflict and prints nothing). These are the router's: a bundle that sets `MODE`, `STATE_DIR`,
    `TASK_FILE`, `BUNDLE_FILE`, `APPROVAL_KEY_FILE`, `HOME` or `NODE` under either prefix is refused, except
    `CSTACK_HOME` / `CSTACK_NODE` equal to this host's own pinned `cstack/` and `pack_node` (the resolver echoes them).
+   **Bundle env allowlist** (`stack.ALLOWED_BUNDLE_ENV`): besides that rule, the bundle's `env` may set only the names
+   the resolver at the pinned commit 4febf1a emits (`cstack/lib/cstack_bundle.py` `_env`): `CSTACK_HOME`,
+   `CSTACK_VERSION`, `CSTACK_PROFILE`, `CSTACK_PLAYBOOK`, `CSTACK_ROLE`, `CSTACK_ALLOWED_OUTWARD`,
+   `CSTACK_STOP_GATE_MAX`, `CSTACK_STOP_GATE_TIMEOUT`, `CSTACK_NODE` (each also under its deprecated `PACK_*` alias, but
+   `PACK_HOME`/`PACK_NODE` stay the router's), and `CC_SAFETY_NET_HOME`, `CC_SAFETY_NET_LEVEL`,
+   `CC_SAFETY_NET_PROJECT_TIGHTEN_ONLY`, `CC_SAFETY_NET_NO_UPDATE_CHECK`. Any other name (another `CSTACK_*`, or
+   `NODE_OPTIONS`, `PATH`, ...) refuses the start, naming the variable, never its value. `PROFILE`, `PLAYBOOK` and
+   `ROLE` under either prefix must equal the validated request exactly (so the hooks enforce the identity that was
+   requested and recorded); `VERSION` must equal the bundle's `cstack_version`; a `CSTACK_X`/`PACK_X` pair with
+   different values is refused. The resolver emits no overlay variable, so none is allowed. A Stack release that
+   emits a new name needs the list extended, deliberately.
 6. `CSTACK_APPROVAL_KEY_FILE` (or `PACK_APPROVAL_KEY_FILE`) is NOT set, and a bundle naming either is refused: approval minting is #135. Without it the deny-outward hook refuses every
    outward category whose grant needs a signed token (D-02), e.g. the integrator's merge to a protected branch; grants
    without a token, and everything not outward, are unaffected.
