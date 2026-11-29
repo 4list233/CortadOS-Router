@@ -25,6 +25,7 @@ export default {
       {
         "origin": "aaaaaaaaaaaaaaa1",
         "kind": "session",
+        "name": null,
         "project": "CortadOS-Router",
         "device": "pro",
         "status": "working",

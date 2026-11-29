@@ -317,6 +317,7 @@ export default {
         "tokens": null,
         "client": null,
         "client_source": null,
+        "name": null,
         "elapsed_s": 900.0,
         "tasks": {
           "running": 1,
@@ -379,6 +380,7 @@ export default {
       {
         "origin": "3f9a1c2e9b7d4a10",
         "kind": "session",
+        "name": null,
         "project": "CortadOS-Router",
         "device": "pro",
         "status": "working",
@@ -531,6 +533,7 @@ export default {
       {
         "origin": null,
         "kind": "unattributed",
+        "name": null,
         "project": null,
         "device": null,
         "status": "n/a",
@@ -637,6 +640,7 @@ export default {
       {
         "origin": "grokbot",
         "kind": "bot",
+        "name": null,
         "project": null,
         "device": null,
         "status": "n/a",
