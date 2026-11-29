@@ -143,11 +143,116 @@ class AvoidRoutingTests(unittest.TestCase):
         self.assertEqual(self.calls[0]["notes"], [])
         self.assertNotIn(routing.EXCLUDE_RELAXED_KEY, r)
 
+    # --- fix round 1, finding 1: the soft fallback inside a restricted cloud model-set pick ------------------------
+    def pick(self):
+        p, err = routing.route_pick(core, f"any:{OPUS}+{TERRA}", None, "cortados")
+        self.assertIsNone(err)
+        self.assertTrue(p.restricts and not p.local)
+        return p
+
+    def test_a_mixed_pick_relaxes_onto_its_capable_avoided_model(self):
+        self.avoiding = _answer("codex-cli", TERRA, 0.5)          # the pick's other model: under the band
+        with mock.patch.object(routing, "pick_shortfall", return_value=None):   # the pick can meet the turn (OPUS)
+            r = self.choose(avoid_model=OPUS, route_pick=self.pick())
+        self.assertEqual((r["provider"], r["model"]), ("claude-cli", OPUS))
+        rec = r[routing.EXCLUDE_RELAXED_KEY]
+        self.assertEqual(rec, {"avoided": [OPUS], "reason": "no other route clears the band", "model": OPUS})
+        self.assertEqual([(c["log"], OPUS in c["excluded"]) for c in self.calls],
+                         [(True, True), (False, False), (True, False)])
+        self.assertEqual(self.relaxed, [("r-avoid", rec)])
+        self.assertNotIn(routing.PICK_ESCALATED_KEY, r)
+
+    def test_an_exhausted_pick_uses_its_avoided_model_rather_than_refusing(self):
+        self.avoiding = {"error": "No authenticated, available model fits.", "last_route": None}   # TERRA spent
+        with mock.patch.object(routing, "pick_shortfall", return_value=None), \
+                mock.patch.object(routing, "pick_refusal", side_effect=AssertionError("refused (E2)")):
+            r = self.choose(avoid_model=OPUS, route_pick=self.pick())
+        self.assertNotIn("error", r)
+        self.assertEqual(r["model"], OPUS)
+        self.assertEqual(r[routing.EXCLUDE_RELAXED_KEY]["reason"], "no other route available")
+        self.assertEqual(len(self.relaxed), 1)
+
+    def test_a_pick_whose_other_model_clears_the_band_keeps_the_avoidance(self):
+        with mock.patch.object(routing, "pick_shortfall", return_value=None):
+            r = self.choose(avoid_model=OPUS, route_pick=self.pick())
+        self.assertEqual(r["model"], TERRA)
+        self.assertNotIn(routing.EXCLUDE_RELAXED_KEY, r)
+        self.assertEqual(len(self.calls), 1)
+
     def test_clears_band(self):
         self.assertTrue(routing._clears_band(_answer("p", "m", 0.8, 0.8)))
         self.assertFalse(routing._clears_band(_answer("p", "m", 0.79, 0.8)))
         self.assertTrue(routing._clears_band({"route": {"chosen": {"index": None}, "required_index": 0.8}}))
         self.assertTrue(routing._clears_band({}))
+
+
+class OneDecisionTests(unittest.TestCase):
+    """Fix round 1, finding 2: one S1 decision per request through the REAL execution_routing.select, so a degraded
+    answer (timeout, 503), which the score cache never keeps, is not asked again by the probe or the relaxation."""
+
+    def setUp(self):
+        self._keep = (core.STATE, core.lane_health, core.log_exclude_relaxed, core.decide, core.log_route)
+        core.STATE = Path(tempfile.mkdtemp(prefix="cortados-avoid-s1-"))   # never the live router.db
+        core.lane_health = lambda: {}
+        core.log_exclude_relaxed = lambda turn_id, rec: True
+        core.log_route = lambda *a, **k: None
+        routing.execution_routing._scores.clear()
+        self.addCleanup(routing.execution_routing._scores.clear)
+        # core.resolve reads the scarcity cache; a throwaway home is always "due", and the background sample would open
+        # the real vendor CLIs: the switch keeps it on disk, and a cache-only read is forced on top of it
+        env = mock.patch.dict(os.environ, {"CORTADOS_SCARCITY_REFRESH": "off"})
+        env.start()
+        self.addCleanup(env.stop)
+        sc = core._scarcity_module()
+        real_current = sc.current
+        cur = mock.patch.object(sc, "current", lambda *a, **k: real_current(*a, **{**k, "refresh": False}))
+        cur.start()
+        self.addCleanup(cur.stop)
+        self.sampled = []
+        smp = mock.patch.object(sc, "sample", lambda *a, **k: self.sampled.append(1) or {})   # never a vendor CLI
+        smp.start()
+        self.addCleanup(smp.stop)
+        self.addCleanup(lambda: self.assertEqual(self.sampled, [], "a scarcity sample was attempted"))
+
+    def tearDown(self):
+        core.STATE, core.lane_health, core.log_exclude_relaxed, core.decide, core.log_route = self._keep
+
+    def run_degraded(self, error):
+        asked = []
+
+        def decide(request, meta):
+            asked.append(request)
+            return {"degraded": True, "answers": None, "error": error, "engine": "s1", "engine_ms": 0}
+        core.decide = decide
+        served = {m for _, m in routing.served_routes(core)}
+        # avoid every served Codex model: the degraded scorer withholds Claude, so the avoiding select finds nothing
+        # and the probe and relaxation both run
+        codex = sorted(m for p, m in routing.served_routes(core) if p == "codex-cli")
+        self.assertTrue(codex and served)
+        r = routing.choose(core, {"model": "cortados", "messages": [{"role": "user", "content": "review the diff"}]},
+                           client="claude-cli", conversation_id="c-" + error, claude_bin="python3", codex_bin="python3",
+                           avoid_model=",".join(codex[:8]))
+        return asked, r
+
+    def test_the_scorer_is_asked_once_under_a_timeout(self):
+        asked, r = self.run_degraded("timeout")
+        # the avoiding select, the probe and the relaxation all ran (relaxed onto an avoided Codex model) on one answer
+        self.assertEqual(r.get(routing.EXCLUDE_RELAXED_KEY, {}).get("reason"), "no other route available", r)
+        self.assertEqual(len(asked), 1, r)
+
+    def test_the_scorer_is_asked_once_under_a_503(self):
+        asked, r = self.run_degraded("HTTP 503")
+        self.assertEqual(len(asked), 1, r)
+
+    def test_select_reuses_a_given_decision(self):
+        core.decide = lambda *a, **k: self.fail("S1 asked although the decision was given")
+        given = {"degraded": True, "answers": None, "error": "timeout", "engine": "s1", "engine_ms": 0}
+        r = routing.execution_routing.select(
+            routing._NoClaudeWhenDegraded(core), prompt="x", session_id="s", platform="cortados-provider",
+            face="provider", constraints={"allowed_routes": list(routing.served_routes(core))},
+            credential_resolver=lambda **k: None, decision=given, log=False)
+        self.assertEqual(r["decision"], given)
+        self.assertIsNot(r["decision"], given)                  # a copy: the caller's record is never changed
 
 
 class ExcludeRelaxedColumnTests(unittest.TestCase):
@@ -334,6 +439,31 @@ class ReviewStartTests(ChildTaskBase):
         self.assertIn(f"x-cortados-avoid-model: {OPUS}", self.headers(os.path.join(self.air_root, "archive", tid)))
         # the requester sent review_of as is: nothing was resolved here
         self.assertFalse(os.path.exists(os.path.join(ct.tasks_dir(), self.BUILDER)))
+
+    def test_a_replayed_remote_start_returns_the_existing_review(self):
+        # fix round 1, finding 3: the replay (same requester-chosen id) answers with the task it started, even when the
+        # builder's record is no longer readable on the host: a refusal would read as "nothing started" to the requester
+        self._air()
+        air_tasks = os.path.join(self.air_home, "tasks")
+        builder = self.builder(air_tasks)
+        tid = "t20261129120000-cafef00d"
+        req = {"v": ct.exec_hosts.PROTOCOL, "op": "start", "host": "air",
+               "args": {"task": "review", "depth": 1, "task_id": tid, "review_of": self.BUILDER}}
+        argv = ["ssh", "-o", "BatchMode=yes", "--", "air-fake", "x"]
+        first = json.loads(ct.exec_hosts.TRANSPORT(argv, json.dumps(req).encode(), 60)[1])
+        self.assertTrue(first.get("ok"), first)
+        self.assertEqual((first["result"]["task_id"], first["result"]["exclude_models"]), (tid, [OPUS]))
+        self.assertNotIn("duplicate", first["result"])
+        import shutil
+        shutil.rmtree(builder)                                  # the builder's record is gone on the host
+        second = json.loads(ct.exec_hosts.TRANSPORT(argv, json.dumps(req).encode(), 60)[1])
+        self.assertTrue(second.get("ok"), second)
+        self.assertEqual((second["result"]["task_id"], second["result"]["duplicate"]), (tid, True))
+        self.assertEqual(sorted(os.listdir(air_tasks)), [tid])  # nothing else started
+        # a fresh id with the same unreadable builder is still refused (the check did not go away)
+        fresh = json.loads(ct.exec_hosts.TRANSPORT(argv, json.dumps(
+            {**req, "args": {**req["args"], "task_id": "t20261129120001-cafef00d"}}).encode(), 60)[1])
+        self.assertFalse(fresh.get("ok"), fresh)
 
     def test_remote_review_of_unknown_on_the_host_is_refused(self):
         self._air()

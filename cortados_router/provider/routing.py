@@ -1510,20 +1510,32 @@ def choose(core, body: dict[str, Any], *, client: str, conversation_id: str, cla
     # rules, so it is passed whenever the client sent one, not only with a previous route.
     hold_ok = floor_admits(core, min_left_pct, codex_home) if min_left_pct is not None else None
 
+    # Fix round 1, finding 2 (#95): one S1 decision per request. The first select's answer (degraded too: the score
+    # cache keeps only healthy ones) is reused by every later select here (the avoidance probe and relaxation, a pick
+    # escalation, the API lane's re-route), so S1 timing out is never asked again within the request (core.decide).
+    scored: dict[str, Any] = {}
+
     def select(**extra) -> dict[str, Any]:
-        return execution_routing.select(
+        got = execution_routing.select(
             _NoClaudeWhenDegraded(core), prompt=request_text(body.get("messages") or [], standalone=not body.get("tools")),
             session_id=conversation_id, platform=PLATFORM, face="provider", entrypoint="provider", input_fit=fit,
             constraints=constraints,
             credential_resolver=_credentials(claude_bin, codex_bin), log_platform=f"provider:{client}",
             supports_accounts=True,   # this endpoint applies the routed account's login (server.Registry → bridge CLAUDE_CONFIG_DIR)
             **({"previous": previous} if previous else {}),
-            **({"hold_ok": hold_ok} if hold_ok is not None else {}), **extra)
-    r = select()
-    if avoid_routes and relaxed is None and not restrict and (r.get("error") or not _clears_band(r)):
+            **({"hold_ok": hold_ok} if hold_ok is not None else {}),
+            **({"decision": scored["decision"]} if "decision" in scored else {}), **extra)
+        if "decision" not in scored and isinstance(got.get("decision"), dict):
+            scored["decision"] = got["decision"]
+        return got
+
+    def soft_fallback(r: dict[str, Any]) -> dict[str, Any]:
         # #95: without the avoided models nothing clears the band (or nothing is available at all). Asked once more
-        # without them, unlogged; taken only when that answer IS an avoided model and it clears the band where the
-        # avoiding route did not (or the avoiding select failed). Otherwise the avoiding answer stands.
+        # without them, unlogged, within the current allowed set (under a restricted pick: the pick's routes); taken
+        # only when that answer IS an avoided model and it clears the band where the avoiding route did not (or the
+        # avoiding select failed). Otherwise the avoiding answer stands.
+        if not avoid_routes or relaxed is not None or not (r.get("error") or not _clears_band(r)):
+            return r
         avoiding = constraints["excluded_routes"]
         constraints["excluded_routes"] = list(strict_routes)
         probe = select(log=False)
@@ -1531,8 +1543,17 @@ def choose(core, body: dict[str, Any], *, client: str, conversation_id: str, cla
         if not probe.get("error") and hit_avoided(probe.get("model")) and (r.get("error") or _clears_band(probe)):
             relax("no other route available" if r.get("error") else "no other route clears the band")
             r = select(**({"route_id": r["route_id"]} if r.get("route_id") else {}))   # replaces the avoiding row
+        return r
+    r = select()
     if restrict:
+        # E3 is judged on the pick's capability (the required index and the frontier flag of every selected model,
+        # avoided ones included), which the avoidance does not change, so it is asked first: an escalation leaves the
+        # pick, and the avoidance applies to the escalated pool as to any unrestricted route.
         short = pick_shortfall(core, pick_models, r.get("last_route") if r.get("error") else r.get("route"))
+        if not short:
+            # Fix round 1, finding 1 (#95): the soft fallback inside the pick's own routes, before a refusal (E2) is
+            # final: a capable avoided model in the pick beats a weaker or spent other one, recorded as exclude_relaxed.
+            r = soft_fallback(r)
         if short:
             # E3 (owner 2026-11-24): the turn needs more than every selected model can give (capability, judged on the
             # index and the frontier flag, never on availability), so the conversation escalates to the route normal
@@ -1544,7 +1565,13 @@ def choose(core, body: dict[str, Any], *, client: str, conversation_id: str, cla
             logger.info("route pick %s escalated: %s", route_pick.label, short[1])
             constraints["allowed_routes"] = [p for p in full_allowed if p[0] != API_PROVIDER]
             constraints["notes"] = base_notes + [f"route pick escalated: {short[1]}"]
-            r = select(**({"route_id": r["route_id"]} if r.get("route_id") else {}))
+            if avoid_routes and relaxed is not None:
+                # The pick named only avoided models and was relaxed for them; the escalation leaves the pick, so the
+                # avoidance applies again (its own soft fallback below may still relax it, recorded).
+                relaxed = None
+                constraints["excluded_routes"] = strict_routes + avoid_routes
+                constraints["notes"] += ["avoidance re-applied: the route pick escalated"]
+            r = soft_fallback(select(**({"route_id": r["route_id"]} if r.get("route_id") else {})))
             if not r.get("error"):
                 r = {**r, PICK_ESCALATED_KEY: {"label": route_pick.label, "reason": short[0], "required": req}}
         elif r.get("error"):
@@ -1559,6 +1586,8 @@ def choose(core, body: dict[str, Any], *, client: str, conversation_id: str, cla
                 return pick_refusal(core, route_pick, live_pairs, r, body, claude_bin=claude_bin, codex_bin=codex_bin,
                                     min_left_pct=min_left_pct, codex_home=codex_home)
             r = moved
+    else:
+        r = soft_fallback(r)
     if not r.get("error") and r.get("provider") == API_PROVIDER:
         why = request_sensitivity(body, r, local)
         if why is not None:

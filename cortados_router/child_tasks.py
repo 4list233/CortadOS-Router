@@ -2225,6 +2225,15 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
                 "there?); the child's requests may not carry x-cortados-local. Update the checkout on that host.")
         return out
     task_id = requested_id or _new_id()
+    if requested_id is not None:
+        # #95 fix round 1, finding 3: a replayed remote start (same requester-chosen id) answers with the existing task
+        # or tombstone BEFORE any input is resolved again (review_of reads the builder's record, the Stack its checkout,
+        # the cwd and workspace the filesystem): a builder record that became unreadable since must not turn the replay
+        # into a refusal, which the requester reads as "nothing started" although the task exists. The depth/delegate
+        # checks ran before this. The same check stands at the mkdir below for a start racing this one.
+        existing = os.path.join(_private_root(), task_id)
+        if os.path.lexists(existing):
+            return _duplicate_start(existing, task_id, target, depth, delegate)
     ws_spec = _workspace_request(task_id, cwd, repo, branch, target)   # validated before anything is created
     # The Office "project" is the cwd's basename, or the repository name for a workspace the runner will create.
     office = office_tags(cwd if cwd else (ws_spec or {}).get("name"), title, session_tag)
