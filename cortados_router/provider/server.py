@@ -46,6 +46,10 @@ import threading
 import time
 import urllib.parse
 import uuid
+try:
+    import resource
+except ImportError:                                     # Windows has no resource module.
+    resource = None
 from collections import OrderedDict, deque
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -4839,6 +4843,29 @@ def serve(host: str, port: int, token: str, *, claude_bin: str, codex_bin: str, 
         compaction_store.STORE.shutdown()                   # then drain them (bounded) and count what did not run
 
 
+def raise_nofile_limit() -> None:
+    """Give the provider's sockets and CLI pipes headroom without changing the hard limit."""
+    # #146: the Air's inherited soft limit of 256 exhausted on 2026-11-24, killing every task.
+    # 65536 supplies headroom for concurrent bridges; never lower an already higher soft limit.
+    log = logging.getLogger(__name__)
+    if resource is None:
+        log.info("RLIMIT_NOFILE unavailable on this platform; leaving file limits unchanged")
+        return
+    before = None
+    try:
+        before = resource.getrlimit(resource.RLIMIT_NOFILE)
+        soft, hard = before
+        target = 65536 if hard == resource.RLIM_INFINITY else min(hard, 65536)
+        if soft != resource.RLIM_INFINITY and soft < target:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+        after = resource.getrlimit(resource.RLIMIT_NOFILE)
+    except (OSError, ValueError) as exc:
+        log.warning("Unable to raise RLIMIT_NOFILE (before=%s); continuing with existing limits: %s",
+                    before, exc)
+        return
+    log.info("RLIMIT_NOFILE before=%s after=%s", before, after)
+
+
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--host", default="127.0.0.1")
@@ -4861,6 +4888,7 @@ def main(argv=None) -> None:
         # sampler as binary-missing, never resolved on PATH (agy_isolation.resolve_binary)
         os.environ["CORTADOS_AGY_BIN"] = a.agy_bin
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    raise_nofile_limit()
     token = getenv("CORTADOS_PROVIDER_TOKEN")
     if not token:
         token = secrets.token_urlsafe(24)
