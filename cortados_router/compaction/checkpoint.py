@@ -245,6 +245,14 @@ def _level(pol, pct, used, window, history, model, idle_s, ttl_class, fresh) -> 
     return "ok", "%d tokens%s" % (used, " of %d" % window if window else note)
 
 
+def _parse_json(text: str, source: str):
+    # Corrupt checkpoint state follows the fail-closed path used for invalid status values.
+    try:
+        return json.loads(text)
+    except (ValueError, RecursionError) as exc:
+        raise StatusError("malformed %s JSON: %s" % (source, exc)) from exc
+
+
 def read_restarts(path: Optional[str]) -> List[dict]:
     """Restart log: one JSON object per line, {"ts": epoch seconds, "forced": bool}."""
     if not path or not os.path.exists(path):
@@ -253,7 +261,7 @@ def read_restarts(path: Optional[str]) -> List[dict]:
     with open(path, encoding="utf-8") as fh:
         for ln in fh:
             if ln.strip():
-                r = json.loads(ln)
+                r = _parse_json(ln, "restart log")
                 if not isinstance(r, dict) or not isinstance(r.get("ts"), (int, float)):
                     raise StatusError("bad restart log line: %r" % ln.strip())
                 out.append(r)
@@ -279,7 +287,7 @@ def _read_history(path: Optional[str]) -> List[float]:
         for ln in fh:
             ln = ln.strip()
             if ln:
-                v = json.loads(ln)
+                v = _parse_json(ln, "history")
                 if not isinstance(v, (int, float)) or isinstance(v, bool):
                     raise StatusError("history line is not a number: %r" % ln)
                 out.append(float(v))
@@ -302,7 +310,7 @@ def cmd_check(args) -> int:
         return 0
     try:
         with open(args.status_file, encoding="utf-8") as fh:
-            pct, used, window = read_status(json.load(fh))
+            pct, used, window = read_status(_parse_json(fh.read(), "status"))
         level, reason = classify(pol, pct, used, window, _read_history(args.history_file), args.model or "",
                                  args.idle_seconds, args.cache_ttl_class or "", args.fresh,
                                  read_restarts(args.restart_log), args.now)

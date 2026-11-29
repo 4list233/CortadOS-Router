@@ -28,7 +28,18 @@ def ok_provider(obj):
     return _open
 
 
-class RouteTaskTests(unittest.TestCase):
+class IsolatedChildEnvironment(unittest.TestCase):
+    def setUp(self):
+        # #142: only deliberate per-test child claims should apply, not the runner's identity.
+        clean = {k: v for k, v in os.environ.items() if k not in (
+            "CORTADOS_CHILD_TASK", "CORTADOS_TASK_ID", "CORTADOS_TASK_DEPTH", "CORTADOS_TASK_DELEGATE",
+            "CORTADOS_WHOLE_SESSION", "CORTADOS_DELEGATE_BUDGET", "CORTADOS_PARENT_TASK_ID")}
+        patch = unittest.mock.patch.dict(os.environ, clean, clear=True)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+
+class RouteTaskTests(IsolatedChildEnvironment):
     def test_refused_inside_a_child_task(self):
         from cortados_router import child_tasks
         self.assertEqual(m.NESTED_ENV, child_tasks.NESTED_ENV)
@@ -168,7 +179,7 @@ class RouteTaskTests(unittest.TestCase):
         self.assertIn("could not reach", r["content"][0]["text"])
 
 
-class ProtocolTests(unittest.TestCase):
+class ProtocolTests(IsolatedChildEnvironment):
     CFG = {"url": "http://x:8432", "token": "t-test-0001"}
 
     def test_initialize_lists_capabilities(self):
@@ -249,7 +260,7 @@ import threading
 import time
 
 
-class RobustnessTests(unittest.TestCase):
+class RobustnessTests(IsolatedChildEnvironment):
     CFG = {"url": "http://x:8432", "token": "t-test-0001"}
 
     def test_truncated_response_is_an_error_not_a_crash(self):
@@ -280,7 +291,7 @@ class RobustnessTests(unittest.TestCase):
         self.assertEqual(r2["result"]["protocolVersion"], "2025-06-18")
 
 
-class ResponsivenessTests(unittest.TestCase):
+class ResponsivenessTests(IsolatedChildEnvironment):
     def test_ping_is_answered_while_a_slow_call_is_blocked(self):
         gate = threading.Event()
         orig = m.route_task
@@ -320,7 +331,7 @@ from pathlib import Path
 SERVER = Path(__file__).resolve().parents[1] / "cortados_router" / "subagent_mcp.py"
 
 
-class TokenSafetyTests(unittest.TestCase):
+class TokenSafetyTests(IsolatedChildEnvironment):
     def test_error_text_never_contains_the_token(self):
         tok = "synthetic-review-secret"
 
@@ -448,7 +459,7 @@ class TokenSafetyTests(unittest.TestCase):
         self._assert_no_token_trace(r["content"][0]["text"], tok)
 
 
-class DeepNestCrashTests(unittest.TestCase):
+class DeepNestCrashTests(IsolatedChildEnvironment):
     def test_deeply_nested_line_does_not_crash_the_server(self):
         salt_dir = tempfile.mkdtemp()                   # the server creates its Office salt at start: never in ~
         self.addCleanup(shutil.rmtree, salt_dir, True)
@@ -484,7 +495,7 @@ class DeepNestCrashTests(unittest.TestCase):
             p.wait(timeout=5)
 
 
-class EmbeddedNewlineTokenTests(unittest.TestCase):
+class EmbeddedNewlineTokenTests(IsolatedChildEnvironment):
     def test_token_with_embedded_newline_is_rejected_without_leak(self):
         tok = "synthetic-review-\nsecret-0123456789"
         called = {"n": 0}
@@ -508,7 +519,7 @@ class EmbeddedNewlineTokenTests(unittest.TestCase):
         self.assertEqual(seen["token"], "cortados-provider-token-0123456789")   # printable token passes the check
 
 
-class ConfigResolutionTests(unittest.TestCase):
+class ConfigResolutionTests(IsolatedChildEnvironment):
     """Env overrides files; an unexpanded URL placeholder is a source-named configuration error."""
     import os as _os
     import tempfile as _tempfile

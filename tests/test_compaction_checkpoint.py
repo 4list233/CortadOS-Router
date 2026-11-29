@@ -778,6 +778,34 @@ class Round3RegressionTests(unittest.TestCase):
         self.assertEqual(hist, ["10000", "35000"])  # the unchanged refresh did not become a turn
 
 
+class MalformedCheckpointTests(unittest.TestCase):
+    def test_malformed_status_history_and_restart_fail_closed(self):
+        for kind, option, label in (("status", "--status-file", "status"),
+                                    ("history", "--history-file", "history"),
+                                    ("restart", "--restart-log", "restart log")):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as d:
+                status = os.path.join(d, "status.json")
+                with open(status, "w") as fh:
+                    json.dump({"context_window": {"total_input_tokens": 1000,
+                                                  "context_window_size": 200000}}, fh)
+                bad = status if kind == "status" else os.path.join(d, kind)
+                with open(bad, "w") as fh:
+                    fh.write("{broken\n")
+                args = ["check", "--status-file", status]
+                if kind != "status":
+                    args += [option, bad]
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = checkpoint.main(args)
+                self.assertEqual(rc, 2)
+                self.assertEqual(out.getvalue(), "")
+                self.assertIn("error: malformed %s JSON" % label, err.getvalue())
+                if kind != "status":
+                    reader = checkpoint._read_history if kind == "history" else checkpoint.read_restarts
+                    with self.assertRaisesRegex(checkpoint.StatusError, "malformed %s JSON" % label):
+                        reader(bad)
+
+
 class Round4RegressionTests(unittest.TestCase):
     """Findings of the 6e237ac review."""
 
