@@ -8,8 +8,8 @@ import * as nodeModule from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { mapTree, orchestratorFamily, OfficeGateway, runPolling, RETURN_KEEP_S, RETURN_LABEL, RETURN_SEPARATOR,
-  hostName, hostLabel } from './adapter.mjs';
+import { mapTree, mapServers, orchestratorFamily, OfficeGateway, runPolling, RETURN_KEEP_S, RETURN_LABEL,
+  RETURN_SEPARATOR, hostName, hostLabel, roomColor, roomHash, ROOM_COLORS, NEUTRAL_ROOM_COLOR } from './adapter.mjs';
 
 const HERE = new URL('.', import.meta.url);
 const SAMPLE = JSON.parse(await readFile(new URL('fixtures/sample-tree.json', HERE), 'utf8'));
@@ -83,7 +83,8 @@ test('ids are stable across polls and status changes', () => {
 test('the nameplate is title over model; metadata only', () => {
   const agents = mapTree(sample());
   const root = agents.find(a => a.id === `office-${MINE}-task-${ROOT}`);
-  assert.equal(root.name, 'Build the tree');
+  // office round 2: "<orchestrator name> › <task title>"; this session sent no name, so its project names the room
+  assert.equal(root.name, 'CortadOS-Router › Build the tree');
   assert.equal(root.role, 'claude-sonnet-5 · Air');            // the host badge: where it runs (#77 brand)
   const orch = agents.find(a => a.id === `office-${OTHER}-orchestrator`);
   assert.equal(orch.name, 'Grounds');
@@ -345,24 +346,49 @@ test('the patch file embeds claw3d/cortadosRooms.ts byte for byte and stays a sm
   const hook = parts.find(p => p.startsWith('a/src/features/retro-office/RetroOffice3D.tsx'));
   const changed = hook.split('\n').filter(l => /^[+-](?![+-])/.test(l));
   // 45: the 22-line hook plus the rooms' own storage namespace (review round 1), which renames upstream's own
-  // storageNamespace in its five furniture-source and save lines (10 changed lines)
-  assert.ok(changed.length <= 45, 'RetroOffice3D.tsx hook is ' + changed.length + ' changed lines');
-  assert.equal(parts.length, 2);
+  // storageNamespace in its five furniture-source and save lines (10 changed lines); office round 2 adds the signs'
+  // import, their memo (3 lines) and their one render line
+  assert.ok(changed.length <= 50, 'RetroOffice3D.tsx hook is ' + changed.length + ' changed lines');
+  // office round 2: the door signs and floor tints, a new file embedded byte for byte too
+  const signs = parts.find(p => p.startsWith('a/src/features/retro-office/objects/cortadosSigns.tsx'));
+  assert.ok(signs && /^new file mode/m.test(signs));
+  const signLines = signs.split('\n').filter(l => l.startsWith('+') && !l.startsWith('+++')).map(l => l.slice(1));
+  assert.equal(signLines.join('\n') + '\n', await readFile(new URL('claw3d/cortadosSigns.tsx', HERE), 'utf8'));
+  // office round 2 fix: the nameplate rule in the stock agent model, and the one-line gateway hook for the server room
+  const plates = parts.find(p => p.startsWith('a/src/features/retro-office/objects/agents.tsx'));
+  const plateLines = plates.split('\n').filter(l => /^[+-](?![+-])/.test(l));
+  assert.ok(plateLines.length <= 32, 'agents.tsx hook is ' + plateLines.length + ' changed lines');
+  assert.match(plates, /^\+.*cortadosNameplate\(agentId, name, subtitle, hovered\)/m);
+  const client = parts.find(p => p.startsWith('a/src/lib/gateway/openclaw/GatewayBrowserClient.ts'));
+  const clientLines = client.split('\n').filter(l => /^[+-](?![+-])/.test(l));
+  assert.deepEqual(clientLines.map(l => l[0]), ['+', '+'], 'an import and one call, nothing removed');
+  assert.match(client, /^\+ {4}cortadosNoteGatewayFrame\(parsed\);/m);
+  assert.equal(parts.length, 5);
 });
 
-test('layout: 8 rooms, each a head desk, 2 report desks and 6 team desks, inside the 1800 x 720 office', needsTs, () => {
+test('layout: 7 orchestrator rooms (a head desk, 2 report desks, 6 team desks) and the server room, in 1800 x 720', needsTs, () => {
   const layout = rooms.buildCortadosRoomsLayout();
   assert.ok(rooms.isCortadosLayout(layout));
   assert.equal(rooms.isCortadosLayout([{ _uid: 'office_0', type: 'desk_cubicle', x: 0, y: 0 }]), false);
+  // a floor saved by an earlier build (round 2: closed side walls, desks in the server room) is rebuilt once
+  const round2 = [{ _uid: 'cortados_r7_console0', type: 'desk_cubicle', x: 0, y: 0 },
+    { _uid: 'cortados_r7_wall_back', type: 'wall', x: 0, y: 0, w: 430, h: 8 }];
+  assert.equal(rooms.isCortadosLayout(round2), false);
   const desks = deskItemsOf(layout);
-  assert.equal(desks.length, rooms.CORTADOS_ROOMS * (1 + rooms.CORTADOS_REPORT_DESKS + rooms.CORTADOS_TEAM_DESKS));
+  assert.equal(desks.length, rooms.CORTADOS_ORCHESTRATOR_ROOMS * (1 + rooms.CORTADOS_REPORT_DESKS +
+    rooms.CORTADOS_TEAM_DESKS));
   assert.equal(rooms.CORTADOS_ROOMS, 8);
+  assert.equal(rooms.CORTADOS_ORCHESTRATOR_ROOMS, 7);
+  assert.equal(rooms.CORTADOS_SERVER_ROOM, 7);
   assert.equal(rooms.CORTADOS_TEAM_DESKS, 6);
+  // the server room is walls only: its racks and console are drawn from the bridge's data, nobody sits there
+  assert.deepEqual([...new Set(layout.filter(i => i._uid.startsWith('cortados_r7_')).map(i => i.type))], ['wall']);
   assert.equal(new Set(layout.map(i => i._uid)).size, layout.length);
   for (const i of layout) {
-    assert.ok(i.x >= 0 && i.y >= 0 && i.x + (i.w ?? 100) <= 1800 && i.y + (i.h ?? 55) <= 720, i._uid);
+    const [w, h] = [i.w ?? 100, i.h ?? 55];
+    assert.ok(i.x >= 0 && i.y >= 0 && i.x + w <= 1800 && i.y + h <= 720, i._uid);
   }
-  // no desk overlaps a wall or another desk (desk_cubicle footprint 100 x 55, geometry.ts ITEM_FOOTPRINT)
+  // no desk overlaps a wall or another desk (footprints: geometry.ts ITEM_FOOTPRINT)
   const box = i => i.type === 'wall' ? [i.x, i.y, i.w, i.h] : [i.x, i.y, 100, 55];
   const solid = layout.filter(i => i.type === 'wall' || i.type === 'desk_cubicle');
   for (const a of desks) {
@@ -372,6 +398,53 @@ test('layout: 8 rooms, each a head desk, 2 report desks and 6 team desks, inside
       assert.ok(ax + aw <= bx || bx + bw <= ax || ay + ah <= by || by + bh <= ay, a._uid + ' overlaps ' + b._uid);
     }
   }
+});
+
+test('the corridor is open: side walls stop short of it, the bottom row sits on the 25 px grid', needsTs, () => {
+  const layout = rooms.buildCortadosRoomsLayout();
+  for (let room = 0; room < rooms.CORTADOS_ROOMS; room += 1) {
+    const r = rooms.cortadosRoomRect(room);
+    const sides = layout.filter(i => i._uid.startsWith(`cortados_r${room}_wall_left`) ||
+      i._uid.startsWith(`cortados_r${room}_wall_right`));
+    assert.equal(sides.length, 2, String(room));
+    for (const w of sides) {
+      if (r.top) assert.equal(w.y + w.h, r.y + r.h - rooms.CORTADOS_CORRIDOR_GAP, w._uid);
+      else assert.equal(w.y, r.y + rooms.CORTADOS_CORRIDOR_GAP, w._uid);
+    }
+    assert.equal(r.y % 25 === 10 || r.y % 25 === 0, true, 'room ' + room + ' at y ' + r.y);
+  }
+  assert.equal(rooms.cortadosRoomRect(4).y % 25, 0);
+});
+
+// Claw3D's own navigation grid (core/navigation.ts buildNavGrid + astar), from a checkout with the patches applied:
+// every seat must be reachable from every spawn point Claw3D can pick (pickSpawnPoint: x 100..900, y 100..600) and
+// from every other seat. Before the office round 2 fix: 3119 of 12716 spawn-seat pairs and 1028 of 4556 seat pairs.
+test('every seat is reachable on Claw3D\'s own navigation grid (CORTADOS_CLAW3D_CHECKOUT)', needsTs, async t => {
+  const checkout = process.env.CORTADOS_CLAW3D_CHECKOUT;
+  if (!checkout) return t.skip('CORTADOS_CLAW3D_CHECKOUT is not set: no Claw3D 51337f7 checkout');
+  const src = join(checkout, 'src');
+  // Claw3D's "@/..." imports resolve to <checkout>/src/....ts for this module graph only
+  const loader = 'data:text/javascript,' + encodeURIComponent(`
+    import { existsSync } from 'node:fs'; import { pathToFileURL } from 'node:url';
+    let SRC; export function initialize(d) { SRC = d.src; }
+    export async function resolve(spec, ctx, next) {
+      if (spec.startsWith('@/')) for (const ext of ['.ts', '.tsx']) {
+        const f = SRC + '/' + spec.slice(2) + ext; if (existsSync(f)) return next(pathToFileURL(f).href, ctx); }
+      return next(spec, ctx); }`);
+  nodeModule.register(loader, { data: { src } });
+  const nav = await import(pathToFileURL(join(src, 'features/retro-office/core/navigation.ts')).href);
+  const layout = rooms.buildCortadosRoomsLayout();
+  const grid = nav.buildNavGrid(layout);
+  const seats = nav.getDeskLocations(layout);
+  assert.equal(seats.length, 63);
+  const failed = [];
+  for (let x = 100; x <= 900; x += 50) for (let y = 100; y <= 600; y += 50) for (const s of seats) {
+    if (!nav.astar(x, y, s.x, s.y, grid).length) failed.push(`${x},${y} -> ${s.x},${s.y}`);
+  }
+  for (const a of seats) for (const b of seats) {
+    if (a !== b && !nav.astar(a.x, a.y, b.x, b.y, grid).length) failed.push(`${a.x},${a.y} -> ${b.x},${b.y}`);
+  }
+  assert.deepEqual(failed.slice(0, 5), [], failed.length + ' unreachable');
 });
 
 test('allocation: orchestrator at the head desk, team in order, reporters beside it, everyone held', needsTs, () => {
@@ -392,10 +465,10 @@ test('allocation: orchestrator at the head desk, team in order, reporters beside
   assert.ok(Object.values(holds).every(Boolean));
 });
 
-test('overflow: a 9th orchestrator and a 7th teammate stay unseated (stock behaviour); 3 reporters seat 2', needsTs, () => {
+test('overflow: an 8th orchestrator and a 7th teammate stay unseated (stock behaviour); 3 reporters seat 2', needsTs, () => {
   const desks = deskItemsOf(rooms.buildCortadosRoomsLayout());
   const people = [];
-  for (let g = 0; g < 9; g += 1) {
+  for (let g = 0; g < 8; g += 1) {
     const tag = g.toString(16).padStart(16, 'c');
     people.push({ id: `office-${tag}-orchestrator` });
     for (let t = 0; t < 7; t += 1) people.push({ id: `office-${tag}-task-t2026112410000${t}-a000000${g}` });
@@ -405,14 +478,15 @@ test('overflow: a 9th orchestrator and a 7th teammate stay unseated (stock behav
   }
   const { desks: seat } = rooms.allocateCortadosDesks(people, desks, {}, rooms.createCortadosRoomState());
   const seated = tag => people.filter(p => p.id.startsWith(`office-${tag}-`) && p.id in seat);
-  for (let g = 0; g < 8; g += 1) {
+  for (let g = 0; g < 7; g += 1) {
     const tag = g.toString(16).padStart(16, 'c');
     const s = seated(tag);
     assert.equal(s.length, 1 + 6 + 2, tag);                         // head + 6 team + 2 report desks
     assert.ok(!(`office-${tag}-task-t20261124100006-a000000${g}` in seat), 'the 7th teammate stands');
     assert.ok(!(`office-${tag}-task-t20261124101002-b000000${g}` in seat), 'the 3rd reporter stands');
   }
-  assert.equal(seated('8'.padStart(16, 'c')).length, 0);           // no 9th room
+  assert.equal(seated('7'.padStart(16, 'c')).length, 0);           // the 8th room is the server room (B8)
+  for (const i of Object.values(seat)) assert.ok(!desks[i]._uid.startsWith('cortados_r7_'), 'never in the server room');
   assert.equal(new Set(Object.values(seat)).size, Object.keys(seat).length);   // one person per desk
 });
 
@@ -435,6 +509,150 @@ test('sticky: rooms and seats never move while their people stay; a freed room i
   const t = 'task-t20261124100000-a0000001';
   r = rooms.allocateCortadosDesks([p(b), { id: `office-${b}-${t}`, subtitle: 'done · gpt-6.1' }], desks, {}, state);
   assert.equal(desks[r.desks[`office-${b}-${t}`]]._uid, 'cortados_r1_report0');
+});
+
+// ---- office round 2: the server room, door signs, room colours ----
+const SERVERS = JSON.parse(await readFile(new URL('fixtures/sample-servers.json', HERE), 'utf8'));
+
+test('server room: nobody is seated there; it is never an orchestrator room', needsTs, () => {
+  const desks = deskItemsOf(rooms.buildCortadosRoomsLayout());
+  const state = rooms.createCortadosRoomState();
+  const agents = mapTree(sample()).map(a => ({ id: a.id, subtitle: a.role, name: a.name }));
+  const { desks: seat } = rooms.allocateCortadosDesks(agents, desks, {}, state);
+  assert.ok(!Object.values(seat).some(i => desks[i]._uid.startsWith('cortados_r7_')));
+  assert.ok(![...state.roomByGroup.values()].includes(7));
+  // the round-2 server-room figures (and anything else in the servers group) are not ours to place any more
+  for (const id of ['office-servers-host-air', 'office-servers-s1', 'office-servers-orchestrator',
+    'office-servers-task-t20261124100000-a0000001']) {
+    assert.equal(rooms.isCortadosAgentId(id), false, id);
+    assert.equal(rooms.cortadosPlaceOf({ id }), null, id);
+  }
+  // a stale room 7 in the sticky state is dropped
+  const stale = { roomByGroup: new Map([[MINE, 7]]), deskByAgent: new Map() };
+  rooms.allocateCortadosDesks([{ id: `office-${MINE}-orchestrator` }], desks, {}, stale);
+  assert.equal(stale.roomByGroup.get(MINE), 0);
+});
+
+test('B9: the rack sign colour per state (green up, amber stale, red down, grey unknown), drawn from cortadosRooms.ts', needsTs, async () => {
+  assert.deepEqual(rooms.CORTADOS_SERVER_STATE_COLOR,
+    { up: '#22c55e', stale: '#f59e0b', down: '#ef4444', unknown: '#94a3b8' });
+  // the signs file has no palette of its own: every rack is coloured by state through that table
+  const signs = await readFile(new URL('claw3d/cortadosSigns.tsx', HERE), 'utf8');
+  assert.match(signs, /CORTADOS_SERVER_STATE_COLOR as STATE_COLOR/);
+  assert.match(signs, /const color = STATE_COLOR\[rack\.state\];/);
+  assert.doesNotMatch(signs, /const STATE_COLOR/);
+  // a stale rack is a room the gateway hook accepts, with its state kept
+  const room = mapServers(structuredClone(SERVERS));
+  room.racks[0] = { ...room.racks[0], state: 'stale', note: 'stale · seen 18 min ago' };
+  assert.equal(rooms.cortadosParseServerRoom(room).racks[0].state, 'stale');
+  assert.equal(rooms.cortadosParseServerRoom({ racks: [{ ...room.racks[0], state: 'late' }], s1: null }), null);
+});
+
+test('server room data: the gateway hook keeps our bridge\'s room and ignores anything else', needsTs, () => {
+  const room = mapServers(structuredClone(SERVERS));
+  assert.deepEqual(rooms.cortadosParseServerRoom(room), room);
+  const seen = [];
+  const off = rooms.subscribeCortadosServerRoom(() => seen.push(rooms.getCortadosServerRoom()));
+  rooms.cortadosNoteGatewayFrame({ type: 'res', id: 'c', ok: true, payload: { type: 'hello-ok', adapterType: 'cortados-office',
+    snapshot: { cortadosServers: room } } });
+  assert.deepEqual(rooms.getCortadosServerRoom(), room);
+  // another gateway's hello, other events, a malformed room: ignored, the last good room stays
+  for (const frame of [null, 'x', { type: 'res', payload: { type: 'hello-ok', adapterType: 'openclaw', snapshot: {
+    cortadosServers: { racks: [], s1: null } } } }, { type: 'event', event: 'presence', payload: { servers: null } },
+  { type: 'event', event: 'office.snapshot', payload: { servers: { racks: [{ host: 'Air!', name: 'x', state: 'up', note: 'n' }] } } },
+  { type: 'event', event: 'office.snapshot', payload: { servers: { racks: Array(9).fill(room.racks[0]), s1: null } } },
+  { type: 'event', event: 'office.snapshot', payload: { servers: { racks: [], s1: { ...room.s1, alert: 'no' } } } },
+  { type: 'event', event: 'office.snapshot', payload: { servers: { racks: [{ ...room.racks[0], note: 'x'.repeat(81) }], s1: null } } },
+  { type: 'event', event: 'office.snapshot', payload: { agents: [] } }]) {
+    rooms.cortadosNoteGatewayFrame(frame);
+    assert.deepEqual(rooms.getCortadosServerRoom(), room, JSON.stringify(frame)?.slice(0, 80));
+  }
+  // the next snapshot replaces it; null (no servers view) clears it
+  const next = { racks: room.racks.slice(0, 2), s1: null };
+  rooms.cortadosNoteGatewayFrame({ type: 'event', event: 'office.snapshot', payload: { agents: [], servers: next } });
+  assert.deepEqual(rooms.getCortadosServerRoom(), next);
+  rooms.cortadosNoteGatewayFrame({ type: 'event', event: 'office.snapshot', payload: { agents: [], servers: null } });
+  assert.equal(rooms.getCortadosServerRoom(), null);
+  off();
+  assert.equal(seen.length, 3);
+});
+
+test('server room plan: one rack per host along the open side, the console in front, all inside the room', needsTs, () => {
+  const r = rooms.cortadosRoomRect(rooms.CORTADOS_SERVER_ROOM);
+  for (const n of [0, 1, 4, 5, 8, 12]) {
+    const plan = rooms.cortadosServerRoomPlan(n);
+    assert.equal(plan.racks.length, Math.min(n, rooms.CORTADOS_RACKS_MAX));
+    const inside = s => s.x >= r.x + 8 && s.x + s.w <= r.x + r.w - 8 && s.y >= r.y && s.y + s.d <= r.y + r.h - 8;
+    for (const s of plan.racks) assert.ok(inside(s), JSON.stringify(s));
+    assert.ok(inside(plan.console));
+    for (let i = 1; i < plan.racks.length; i += 1) assert.ok(plan.racks[i].x >= plan.racks[i - 1].x + plan.racks[i - 1].w);
+    // racks along the open (corridor) side, facing into the room; the console between them and the back wall
+    for (const s of plan.racks) assert.ok(plan.console.y >= s.y + s.d, 'the console stands in front');
+    assert.equal(plan.front, 1);
+    for (const s of plan.racks) assert.ok(s.y <= r.y + rooms.CORTADOS_CORRIDOR_GAP, 'by the open side');
+  }
+});
+
+test('nameplates: heads and the hovered person in full, everyone else the short task part', needsTs, () => {
+  const tree = sample();
+  tree.orchestrators.items.find(g => g.origin === MINE).name = 'Office round 2 with a long session name';
+  const by = Object.fromEntries(mapTree(tree).map(a => [a.id, a]));
+  const plate = (id, hovered = false) => rooms.cortadosNameplate(id, by[id].name, by[id].role, hovered);
+  const head = plate(`office-${MINE}-orchestrator`);
+  assert.equal(head.full, true);
+  assert.equal(head.title, 'Office round 2 with a lon…');
+  assert.equal(head.title.length, rooms.CORTADOS_PLATE_FULL);
+  assert.equal(head.subtitle, 'CortadOS-Router · claude-opus-5 · Pro');
+  const task = plate(`office-${MINE}-task-${ROOT}`);
+  assert.deepEqual(task, { title: 'Build the t…', subtitle: null, full: false });
+  assert.ok(task.title.length <= rooms.CORTADOS_PLATE_SHORT);
+  const hovered = plate(`office-${MINE}-task-${ROOT}`, true);
+  assert.equal(hovered.full, true);
+  assert.ok(hovered.title.startsWith('Office round 2'), hovered.title);
+  assert.ok(hovered.title.endsWith('…') && hovered.title.length <= rooms.CORTADOS_PLATE_FULL);
+  assert.equal(hovered.subtitle, 'claude-sonnet-5 · Air');
+  // no "›" (the lobby's people): the whole name, short
+  assert.deepEqual(rooms.cortadosNameplate('office-lobby-routed-c-000000000012', 'Quick question', 'x', false),
+    { title: 'Quick quest…', subtitle: null, full: false });
+  // anyone else keeps the stock plate
+  assert.equal(rooms.cortadosNameplate('main', 'Main agent', 'x', false), null);
+  assert.equal(rooms.cortadosNameplate(`office-${MINE}-orchestrator`, 7, null, false).title, '');
+});
+
+test('door signs: each room in use named after its orchestrator, in its colour; the server room always', needsTs, () => {
+  const desks = deskItemsOf(rooms.buildCortadosRoomsLayout());
+  const state = rooms.createCortadosRoomState();
+  const tree = sample();
+  tree.orchestrators.items.find(g => g.origin === MINE).name = 'Office round 2';
+  const agents = mapTree(tree).map(a => ({ id: a.id, subtitle: a.role, name: a.name }));
+  rooms.allocateCortadosDesks(agents, desks, {}, state);
+  const signs = rooms.cortadosRoomSigns(agents, state);
+  const by = Object.fromEntries(signs.map(s => [s.group, s]));
+  assert.equal(by[MINE].label, 'Office round 2');
+  assert.equal(by[MINE].room, 0);
+  assert.equal(by[OTHER].label, 'Grounds');
+  assert.equal(by.grokbot.label, 'Grok Bot');
+  assert.equal(by.unattributed.label, 'Unattributed');
+  assert.equal(by.servers.label, 'Server room');
+  assert.equal(by.servers.room, 7);
+  for (const s of signs) {
+    assert.equal(s.color, roomColor(s.group), s.group);
+    assert.equal(s.color, rooms.cortadosRoomColor(s.group));
+  }
+  // the server room's sign stands even with nobody seated
+  assert.deepEqual(rooms.cortadosRoomSigns([], rooms.createCortadosRoomState()).map(s => s.label), ['Server room']);
+  const long = rooms.cortadosRoomSigns([{ id: `office-${MINE}-orchestrator`, name: 'x'.repeat(80) }],
+    { roomByGroup: new Map([[MINE, 0]]), deskByAgent: new Map() });
+  assert.equal(long[0].label.length, 40);
+});
+
+test('room colours agree between the adapter and the patch', needsTs, () => {
+  assert.deepEqual(rooms.CORTADOS_ROOM_COLORS, [...ROOM_COLORS]);
+  assert.equal(rooms.CORTADOS_NEUTRAL_ROOM_COLOR, NEUTRAL_ROOM_COLOR);
+  for (const k of [MINE, OTHER, 'grokbot', 'unattributed', 'lobby', 'servers', '', 'a']) {
+    assert.equal(rooms.cortadosRoomHash(k), roomHash(k), k);
+    assert.equal(rooms.cortadosRoomColor(k), roomColor(k), k);
+  }
 });
 
 test('a desk or person placed by hand always wins', needsTs, () => {

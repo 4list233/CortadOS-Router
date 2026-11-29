@@ -3,6 +3,52 @@ import { SHARED_SALT_TRIES, SHARED_SALT_RETRY_MS } from './register'
 import officeVectors from './office-vectors.fixture'
 import { resolveProviderUrl, officeTitle, officeName, baseName, sessionTag, officeHeaderLines, OFFICE_SALT_KEY, OFFICE_BEAT_MIN_MS, OFFICE_BEAT_REFRESH_MS, OFFICE_BEAT_TIMEOUT_MS } from './register'
 import { BG_SWEEP_SH, BG_SWEEP_MS, sweepBackgroundRuns } from './register'
+import { officeSessionName, sessionNameFromRecords, OFFICE_NAME_TYPES, OFFICE_SESSION_NAME_MAX, OFFICE_IPV4_RE, OFFICE_IPV6_RE, hasAddress } from './register'
+
+// Office round 2 (owner 2026-11-27): the session's name, from the transcript's title records only.
+test('session name: the newest /rename title wins, else the newest AI title, else none', () => {
+  const lines = [
+    '{"type":"ai-title","aiTitle":"Office brand round","sessionId":"s"}',
+    '{"type":"user","message":{"content":"{\\"type\\":\\"custom-title\\",\\"customTitle\\":\\"from a prompt\\"}"}}',
+    '{"type":"ai-title","aiTitle":"Office round 2","sessionId":"s"}',
+  ]
+  expect(sessionNameFromRecords(lines.join('\n'))).toBe('Office round 2')
+  expect(sessionNameFromRecords([...lines, '{"type":"custom-title","customTitle":"Rooms","sessionId":"s"}',
+    '{"type":"ai-title","aiTitle":"Later AI title","sessionId":"s"}'].join('\n'))).toBe('Rooms')
+  // a quoted record inside a message is never taken: only a line that is itself a title record counts
+  expect(sessionNameFromRecords(lines[1])).toBe(null)
+  expect(sessionNameFromRecords('')).toBe(null)
+  expect(sessionNameFromRecords('not json\n{"type":"custom-title","customTitle":7}')).toBe(null)
+  expect(OFFICE_NAME_TYPES).toEqual(['custom-title', 'ai-title'])
+})
+
+test('session name: the provider\'s rule, address filter included (vectors from tests.test_child_tasks)', () => {
+  // the provider's own pattern sources, written into the fixture by Python: a change on either side fails here
+  const p = (officeVectors as any).address_patterns
+  expect(OFFICE_IPV4_RE.source).toBe(p.ipv4)
+  expect(OFFICE_IPV6_RE.source).toBe(p.ipv6)
+  for (const [raw, want] of (officeVectors as any).session_name) expect(officeSessionName(raw)).toBe(want)
+  expect(hasAddress('Debug 192.168.1.10')).toBe(true)
+  expect(hasAddress('qwen2.5:7b')).toBe(false)
+})
+
+test('session name: an address-like newest title is omitted, and an older title does not come back', () => {
+  const lines = [
+    '{"type":"custom-title","customTitle":"Rooms"}',
+    '{"type":"custom-title","customTitle":"Debug 192.168.1.10"}',
+    '{"type":"ai-title","aiTitle":"Office round 2"}',
+  ]
+  expect(sessionNameFromRecords(lines.join('\n'))).toBe('Office round 2')
+  expect(sessionNameFromRecords(lines.slice(0, 2).join('\n'))).toBe(null)
+})
+
+test('session name: printable ASCII, spaces collapsed, at most 64 characters', () => {
+  expect(officeSessionName('  Fix   the\trouter  ')).toBe('Fix the router')
+  expect(officeSessionName('café — rooms')).toBe('caf rooms')
+  expect(officeSessionName('x'.repeat(100))!.length).toBe(OFFICE_SESSION_NAME_MAX)
+  expect(officeSessionName('éé')).toBe(null)
+  expect(officeSessionName(undefined)).toBe(null)
+})
 import { routedChildSettings, BOUNDARY_HOOK_PY, BOUNDARY_HOOK_GUARD_HEAD, BOUNDARY_HOOK_GUARD_TAIL, ROUTED_CHILD_ENV, boundaryHookPython, boundaryHookCommand } from './register'
 import { MODEL_DIRECTIVE_RE, modelDirective, directiveModelId } from './register'
 import { lastJsonLine, parseResult, cleanCompletion, scrubToken, normalizeUsage, parseList, mainLoopAllows, validToolName, resolveAllowSet, resolveTimeoutMs, refusesAgent, isDelegationTool, AGENT_REFUSAL, ORCHESTRATOR_DIRECTIVE, isReview, headerSafeModel, excludeRefusalReason, register, newRunId, parseRunRecord, resetWorkerModels, trackedWorkerModels, trackWorkerModels, builderModelsOf, resolveMaxTurns, fmtSecs, isSessionUuid, FIND_TRANSCRIPT_SH, partialFromTranscript, newSessionId, STOP_ON_DEAD_TOOL, resolveBackgroundTimeoutMs, BG_LAUNCH_SH, BG_CLEANUP_SH, BACKGROUND_DATA_BOUNDARY, backgroundData, isBgDir } from './register'
@@ -1389,7 +1435,7 @@ test('officeName and sessionTag agree with the Python copies (tests/test_child_t
 })
 
 /** The mod registered with a full host stand-in: the store, session id/root/model, hostname, clock and fetch. */
-function officeHarness(opts: { officeView?: boolean; providerUrl?: string; fileUrl?: string; sharedSalt?: string | null } = {}) {
+function officeHarness(opts: { officeView?: boolean; providerUrl?: string; fileUrl?: string; sharedSalt?: string | null; titles?: string } = {}) {
   const handlers: Record<string, any> = {}
   const on = (event: string, filterOrHandler: any, maybeHandler?: any) => {
     const key = maybeHandler ? `${event}:${filterOrHandler?.tool ?? filterOrHandler?.command ?? ''}` : event
@@ -1408,7 +1454,8 @@ function officeHarness(opts: { officeView?: boolean; providerUrl?: string; fileU
   let onSleep: (() => void) | null = null
   const $ = {
     store: { get: async (k: string) => store[k], set: async (k: string, v: unknown) => { store[k] = v } },
-    session: { id: async () => sid, root: async () => '/Users/someone/Ai/CortadOS-Router', model: async () => 'claude-opus-5-5' },
+    session: { id: async () => sid, root: async () => '/Users/someone/Ai/CortadOS-Router', model: async () => 'claude-opus-5-5',
+      info: async () => ({ transcriptPath: '/tmp/test-transcript.jsonl' }) },
     // only the salt retry's sleep returns: the background sweep session.start begins sleeps for good (an instant
     // sleep would spin its loop without ever yielding)
     clock: { now: async () => now, sleep: (ms: number) => ms === SHARED_SALT_RETRY_MS
@@ -1417,6 +1464,8 @@ function officeHarness(opts: { officeView?: boolean; providerUrl?: string; fileU
       run: async (argv: string[], o: any) => {
         if (argv[0] === 'hostname') return { exitCode: 0, stdout: 'pro\n', stderr: '' }
         if (argv[0] === 'sh') return { exitCode: 0, stdout: '\0\0/tmp/test-home', stderr: '' }
+        // the session name's title records (office round 2): grep exits 1 when the session is not named yet
+        if (argv[0] === '/usr/bin/grep') return { exitCode: opts.titles ? 0 : 1, stdout: opts.titles ?? '', stderr: '' }
         childHeaders.push(String(o.env.ANTHROPIC_CUSTOM_HEADERS))
         return { exitCode: 0, stdout: JSON.stringify({ result: 'done', model: 'cortados' }), stderr: '', isStdoutTruncated: false }
       },
@@ -1442,6 +1491,34 @@ function officeHarness(opts: { officeView?: boolean; providerUrl?: string; fileU
     setShared(v: string | null) { shared = v }, setSessionId(v: string) { sid = v },
     onSleep(f: (() => void) | null) { onSleep = f } }
 }
+
+test('the heartbeat carries the session name from the transcript title records, and none when it is unnamed', async () => {
+  const h = officeHarness({ titles: '{"type":"ai-title","aiTitle":"Office round 2"}\n{"type":"custom-title","customTitle":"Rooms"}\n' })
+  await h.handlers['tool.call'](h.$, { tool: 'Bash' }, async (e: any) => e)
+  await h.settle()
+  expect(h.beats[0].body.name).toBe('Rooms')
+  expect(h.logs).toEqual([])
+  const g = officeHarness()
+  await g.handlers['tool.call'](g.$, { tool: 'Bash' }, async (e: any) => e)
+  await g.settle()
+  expect('name' in g.beats[0].body).toBe(false)
+  expect(g.logs).toEqual([])
+})
+
+test('an address-like session title is left out of every heartbeat, and the ended heartbeat still lands', async () => {
+  // Reviewer 2026-11-28: the provider refused the whole heartbeat for such a name (it now drops it); the mod omits it.
+  const h = officeHarness({ titles: '{"type":"custom-title","customTitle":"Debug 192.168.1.10"}\n' })
+  const next = async (e: any) => e
+  await h.handlers['tool.call'](h.$, { tool: 'Bash' }, next)
+  await h.settle()
+  await h.handlers['session.end'](h.$, {}, next)
+  expect(h.beats.map((b) => b.body.status)).toEqual(['working', 'ended'])
+  for (const b of h.beats) {
+    expect('name' in b.body).toBe(false)
+    expect(b.init.body).not.toContain('192.168')
+  }
+  expect(h.logs).toEqual([])
+})
 
 test('routed requests carry the office tags before the run id, never the raw session id', async () => {
   const h = officeHarness()

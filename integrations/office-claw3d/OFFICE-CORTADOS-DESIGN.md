@@ -251,7 +251,130 @@ change of direction. Build steps for (a), when decided: the MCP tool and its rem
 (`--remote`), the hook script and its entry in the child's settings (`session.py`), a size cap and a test that the
 hook never runs a note as a command, and the tree flag.
 
+## C. Office round 2 (built 2026-11-27, branch `office-round-2`, not deployed)
+
+The owner answered B1-B4 and B6 on 2026-11-27. The office is read-only and stays so: steering (B4) is built separately
+as an orchestrator-only tool, and the Office gets **no** write path. What was built, per decision:
+
+### C.1 Orchestrator name = its Claude Code session name (B1)
+
+**Where the name comes from.** Claude Code keeps a session's name in the session's own transcript
+(`$.session.info().transcriptPath`, `~/.claude/projects/<project>/<session id>.jsonl`) as one-line records: a
+`custom-title` record (`customTitle`) each time the owner runs `/rename`, and an `ai-title` record with the short title
+Claude Code gives the session itself (what `/resume` and the terminal title show). The routed-subagents mod
+(`integrations/claude-mod/cortados-routed-subagents/hooks/register.ts`, `readOfficeSessionName`) reads only those
+records, with a fixed-string `grep -F -e '"type":"custom-title"' -e '"type":"ai-title"'` over that file at most once a
+minute, parses each matched line and checks its top-level `type` (inside a message the same words are JSON-escaped,
+`\"type\":\"…\"`, so the pattern cannot match message text). The newest custom title wins, else the newest AI title.
+It is cut to 64 printable ASCII characters and sent as the session heartbeat's new optional field `name`
+(`POST /v1/cortados/office/heartbeat`). Nothing else of the transcript is read or sent; the mod sends no name for a
+session that has none yet. The Claude Code mod API has no session-name accessor (`$.session` offers id, model, root,
+info…, checked against the 2.1.332 types), which is why the transcript is the source.
+
+**Provider.** `office.validate_heartbeat` accepts `name` (rule `office.SESSION_NAME_RE`: printable ASCII, 1-64 chars, no
+address-looking string; anything else refuses the heartbeat with 400 `name`). The floor's orchestrator carries it
+(`_orchestrator`), the conversations section's orchestrator item carries it (both the heartbeat-only and the routed
+main-loop case), and the tree's session group publishes it as `name` (`live._TREE_GROUP_KEYS`). A bot or unattributed
+group has `name: null`.
+
+**Office.** The room's name, door sign and the orchestrator's nameplate first line are the session name; unknown (an
+older mod, a session not named yet) they fall back to the current identifier, the project (`CortadOS-Router`), then
+"Orchestrator". Named, the plate's second line keeps the project: `CortadOS-Router · claude-opus-5 · Pro`. Every child
+(task, a task's helper, the orchestrator's routed helper) is named `<orchestrator name> › <task title>`
+(`adapter.CHILD_SEPARATOR`), the orchestrator part cut to 24 characters and the whole line to 64. The Grok Bot keeps its
+fixed label (and its tasks read `Grok Bot › …`); the unattributed and "No orchestrator" rooms have no prefix.
+
+### C.2 Personal touches (B2)
+
+- **Room colour.** Seven colours (`adapter.ROOM_COLORS`, the same list as `cortadosRooms.ts CORTADOS_ROOM_COLORS`, a test
+  keeps them equal), one per room by FNV-1a of the room's key (session tag or named origin), so a session keeps its
+  colour across polls, restarts and room moves. The rooms patch tints the room's floor and its door sign's stripe with
+  it; the room's people wear it as their trousers (the voxel profile's `bottomColor`; the family keeps the top). The
+  colours are Claw3D's own clothing list (`src/lib/avatars/profile.ts AGENT_AVATAR_CLOTHING_COLOR_OPTIONS`: sky, mint,
+  amber, rose, violet, cream, graphite), because `normalizeAgentAvatarProfile` replaces any other value with a random
+  one. The eighth, slate (`#64748b`), is the unattributed, "No orchestrator" and server rooms' grey.
+- **Door sign.** A plate on each room's back wall with the room's name (the orchestrator's name, else the room's
+  label), drawn by the rooms patch from the head-desk person's name.
+- **Avatars by model family** (Claude / GPT / local, plus Grok, Ollama, unknown): unchanged, already built.
+- **Host badge.** The existing `host` field, unchanged: the nameplate subtitle ends with `· Air` / `· Pro` / `· Studio`
+  for every person whose host is known (A.4).
+
+### C.3 Server room (B3)
+
+**Endpoint: `GET /v1/cortados/office/servers`**, under the existing `office:read` scope (`clients.SCOPES`; exact path,
+GET only, no query: `?…` is a 400), built by `live.office_servers` from the same memoised collect as the tree. Exact
+fields:
+
+```
+{ "version": 1, "generated_at": <epoch s>,
+  "hosts": { "as_of": <epoch s|null>, "status": "ok|partial|error", "errors": [{"source","error"}],
+             "truncated": <bool>, "items": [ { "name": "air|pro|studio|pc|<host slug>",
+                                               "state": "up|stale|down|unknown", "as_of": <epoch s|null>,
+                                               "provider": <bool> } ] },          // at most 8, air/studio/pro first
+  "s1": { "status": "up|down|unknown",        // the provider's own probe
+          "health": "up|down|unknown|null",   // the S1 host's own heartbeat
+          "model": "<served model id, version in the name>|null", "as_of": <epoch s|null>,
+          "probe_ms", "p50_ms", "p90_ms",     // probe latency; S1 scoring time p50/p90 over the last hour
+          "calls_1h", "scored_1h",            // routed calls in the last hour; of those, scored by S1 (not degraded)
+          "degraded_pct_1h": <number|null>, "degraded": <bool>,   // degraded = the routing check warns (live.s1_routing)
+          "errors": [{"source","error"}] } }
+```
+
+A host is `up` when it is the provider host (it is answering) or its heartbeat is fresh, `down` when its heartbeat went
+stale, `unknown` when it never sent one since the provider started. Numbers and fixed words only: no hardware figure,
+job, flag, account, token, routed-call row or request text (`tests/test_office_tree.py ServerRoom`).
+
+**Bridge.** `adapter.POLL_PATHS` is the bridge's whole list of GETs (office, tree, servers); `pollServers` requests
+exactly `/v1/cortados/office/servers` beside the configured office URL with the same rules (no redirect, HTTPS off
+loopback, the office:read token from its file). The tree still decides the roster: a failed servers poll keeps the last
+good server room and says so on stderr; a provider without the endpoint draws every orchestrator room and an empty
+server room. `mapServers` validates the view whole before it replaces the last one.
+
+**Office mode.** Studio's server never serves the provider's path: the browser only ever talks to Studio, and the
+server room reaches it through the gateway socket as data (below). As the owner asked, `office-mode.cjs` lists
+`/v1/cortados/office/servers` among its exact entries as **GET only** (HEAD and every other method 403), with that
+reason; a GET there reaches Next, which has no such page (404), and the office:read token is never in Studio. The list
+test pins the entry and its one method.
+
+**The room.** A fixed room of the floor (see C.5 for where). Hosts and S1 are not people (office round 2 fix, owner
+2026-11-27: as figures they walked the floor and filled the roster). The bridge sends the room as data,
+`snapshot.cortadosServers` in its hello and `payload.servers` in every `office.snapshot` event: `racks`, one per host
+(`{host, name "Air", state up|stale|down|unknown, note}`, note `up · provider`, `up · 8 s ago`, `stale · seen 18 min ago`,
+`down · seen 30 min ago` or `no heartbeat`; `stale` for the first 10 minutes past the heartbeat's freshness limit, B9), and `s1` (`{name "S1 · <served model>", state, note "up · p50 181 ms · p90 420 ms · 90 scored/h"
+(· degraded when the routing check warns), alert (down or degraded), working (scored in the last hour)}`). One line in
+Studio's `GatewayBrowserClient.handleMessage` hands every frame to `cortadosRooms.ts cortadosNoteGatewayFrame`, which
+keeps only those two frames' room, validated field by field (a malformed one is dropped, the last good one stays).
+`objects/cortadosSigns.tsx` draws a rack per host along the room's open side, facing in, with a status strip and a
+sign (name over note, green / amber / red / grey), and the S1 console in front of them with its sign; no desks or chairs. A
+bot origin named `servers` is refused, so it can never be an orchestrator's room.
+
+### C.4 Event console (B6): still [ESCALATE], hidden by default
+
+No owner answer. Built default: the Agent Event Console stays hidden unless the Studio build sets
+`NEXT_PUBLIC_CORTADOS_DEBUG=1` (Next inlines it at build time; `deploy-air.sh` does not set it, so the Air's Studio never
+shows it). Onboarding stays hidden unconditionally.
+
 ## [ESCALATE] for the owner
+
+Decided 2026-11-27 and built in C: B1 (session name, prefix `<name> › <title>`), B2 (colour, door sign, family avatar,
+host badge), B3 (narrow `office:read` endpoint), B4 (steering outside the Office; the Office stays read-only).
+Decided by the owner 2026-11-28, all as built except B9, which changed:
+
+- **B5. Raw `device` in the tree.** Kept in the provider's tree, never forwarded to the browser (the adapter drops it).
+- **B6. Event console.** Hidden unless the Studio build sets `NEXT_PUBLIC_CORTADOS_DEBUG=1` (C.4).
+- **B7. Claude Code's own title as the name.** When the owner never ran `/rename`, the room takes Claude Code's own short
+  session title (`ai-title`).
+- **B8. Where the server room sits.** The floor's 8th room slot (bottom right), leaving 7 orchestrator rooms (C.5); an
+  8th orchestrator waits unseated.
+- **B9. A stopped heartbeat is amber "stale", then red "down".** A host whose heartbeat passed its freshness limit
+  (`ttl_s`) shows amber `stale · seen N min ago` for its first 10 minutes past it (`live.SERVER_STALE_WINDOW_S`: it may
+  only have missed a post or two), then red `down · seen N min ago`. Computed by the provider in `live._server_host`
+  (`GET /v1/cortados/office/servers`); the adapter writes the note and `cortadosRooms.ts CORTADOS_SERVER_STATE_COLOR`
+  colours the rack sign (green up, amber stale, red down, grey unknown).
+- **B10. Shared room colours.** Accepted: seven colours by hash, so two live rooms share one about 1 time in 7 per pair;
+  their door signs still differ.
+
+### Earlier list (2026-11-25), kept for the record
 
 - **B1. Orchestrator names.** Coffee codenames from the session tag (recommended; next free name on a collision,
   sticky while the room lives), project + host + short id, or owner-chosen names? And: tie children to their
