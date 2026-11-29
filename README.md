@@ -1084,6 +1084,9 @@ export succeeded (see "Task run export" below). A task record that
   call, once, as `additionalContext` ("Steering note from the owner's orchestrator: …"). Remote tasks: forwarded to the
   host by id (remote op `steer`, a required host capability). `task_status` shows `steer: {pending, delivered}`;
   `child-tasks.jsonl` gets `steer_sent` / `steer_delivered` with ids only, never the text. The Office stays read-only.
+  Who may steer is a guard rail at the same trust level as cancel/start (every task runs as the owner's OS user; real
+  isolation is #138); a note's text is kept like the prompt (the task's transcript and run export only); delivery is
+  at most once (a crash between marking and output can drop a note).
 - The token is read from `~/.config/cortados/provider-token` (or `CORTADOS_PROVIDER_TOKEN_FILE`). Both it and
   `CORTADOS_PROVIDER_TOKEN` are redacted from everything the tools return; a token shorter than 8 characters is refused
   (it could not be redacted safely). The desktop app

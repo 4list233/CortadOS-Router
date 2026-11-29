@@ -51,6 +51,11 @@ docs/NESTED-TASKS.md "How depth is enforced"):
   to be in a child without a runner above it (caller_identity's refusal).
 - The bot gateway does not expose the tool (`bot_gateway.EXPOSED` is unchanged): steering is the owner's only.
 
+**This is a guard rail, not isolation** (review finding, owner 2026-11-27). The rule that only the main session (and a
+sub-orchestrator, for its own workers) can steer is at the same trust level as the rules for `cancel_task` and
+`start_task`: every task runs as the owner's OS user, so a worker or plain child is refused through the tool, but
+nothing stops a process running as that user from writing `steer.jsonl` itself. Real isolation between tasks is #138.
+
 A worker of a sub-orchestrator on ANOTHER host is not reachable from the main session by id (the main session holds no
 stub for it, the same as task_status); the main session steers the sub-orchestrator, which relays. [ESCALATE] 3.
 
@@ -84,10 +89,11 @@ stub for it, the same as task_status); the main session steers the sub-orchestra
    `{"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "Steering note from the owner's
    orchestrator: <text>"}}` (one paragraph per note, oldest first). Claude Code adds `additionalContext` to the model's
    context with that tool result.
-3. **Exactly once.** Under the same flock, the hook appends each delivered id to `<task dir>/steer-delivered.jsonl`
+3. **At most once.** Under the same flock, the hook appends each delivered id to `<task dir>/steer-delivered.jsonl`
    (fsynced) BEFORE it writes its output, and never takes an id that file holds. A hook call that dies before marking
-   leaves the note pending for the next boundary; one that dies between marking and writing loses that note (at most
-   once, never twice). The runner logs `steer_delivered` for each newly marked id (it checks the file about once a
+   leaves the note pending for the next boundary; one that dies (or a child that crashes) between marking and writing its
+   output loses that note. Delivery is **at most once**, never twice; a dropped note is not retried, and the runner
+   still logs it as `steer_delivered` (review finding, owner 2026-11-27). The runner logs `steer_delivered` for each newly marked id (it checks the file about once a
    second while the child runs, and once more after it exits).
 4. **Bound per boundary.** One hook call delivers notes up to `MAX_CONTEXT_CHARS` (8000) in total; the rest wait for the
    next boundary. (Our bound: Claude Code documents no limit, and a large block of injected text would crowd the tool
@@ -130,9 +136,10 @@ a note. The directive text of a child does not promise steering; the note's own 
   never its length. The Office and live views ignore these events (they read started / finished / cancelled only).
 - `task_status`: `steer: {pending: <n>, delivered: <n>}` for a task that has steering (its host's counts for a remote
   task).
-- The note text lives only in the task dir (`steer.jsonl`, 0600, in a 0700 dir; pruned with the task dir) and, once
-  delivered, in the child's own conversation: its redacted `stdout.log` and its run export (`task-runs.jsonl`), like the
-  prompt.
+- A note's text is kept like the task prompt (review finding, owner 2026-11-27): in the task dir (`steer.jsonl`, 0600,
+  in a 0700 dir; pruned with the task dir) and, once delivered, in the task's own transcript (its redacted
+  `stdout.log`) and the Grounds run export (`task-runs.jsonl`). It is never in the Office or live views, `task_status`,
+  `list_tasks` or the event log (`child-tasks.jsonl`), which carry ids and counts only.
 
 ## [ESCALATE] — owner decisions (defaults built)
 
