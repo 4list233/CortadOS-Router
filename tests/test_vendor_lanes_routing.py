@@ -4,7 +4,11 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+from cortados_router import core
+from tests.test_provider_routing import EASY, scored
+from tests.test_provider import EndpointHarness
 
 from cortados_router.provider import routing
 
@@ -38,3 +42,188 @@ class VendorConfigTests(unittest.TestCase):
     def test_default_served_unchanged(self):
         from cortados_router import core
         self.assertEqual({p for p, _ in routing.served_routes(core)}, {"claude-cli", "codex-cli"})
+
+    def test_schema_boundaries(self):
+        for cfg in [{"auto": 1}, {"pins": "yes"}, {"timeout_s": True}, {"timeout_s": 29},
+                    {"timeout_s": 1801}, {"models": "model"}, {"models": [1]},
+                    {"pins": True}, {"auto": True, "binary": None}]:
+            with self.subTest(cfg=cfg):
+                self.path.write_text(json.dumps({"cursor": cfg}))
+                self.assertFalse(self.config().state()["cursor"]["auto"])
+                self.assertFalse(self.config().state()["cursor"]["pins"])
+        for timeout in (30, 1800):
+            self.path.write_text(json.dumps({"cursor": {"pins": True, "binary": "/fake", "timeout_s": timeout}}))
+            self.assertTrue(self.config().state()["cursor"]["pins"])
+
+    def test_lane_invalid_does_not_disable_other_lane(self):
+        self.path.write_text(json.dumps({"cursor": {"bad": True},
+            "antigravity": {"pins": True, "binary": "/fake/agy"}}))
+        self.assertTrue(self.config().state()["antigravity"]["pins"])
+        self.assertFalse(self.config().state()["cursor"]["pins"])
+
+    def test_state_hides_paths_and_rereads(self):
+        self.path.write_text(json.dumps({"cursor": {"auto": True, "binary": "/private/fake"}}))
+        self.assertNotIn("/private", json.dumps(self.config().state()))
+        self.path.write_text("{}")
+        self.assertFalse(self.config().state()["cursor"]["auto"])
+
+
+class VendorRoutingTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "lanes.json"
+        self.path.write_text(json.dumps({lane: {"auto": True, "pins": True, "binary": "/fake/bin"}
+                                        for lane in ("cursor", "antigravity")}))
+        self.env = patch.dict(os.environ, {"CORTADOS_VENDOR_LANES_CONFIG": str(self.path)})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        for p in (patch.object(core, "STATE", Path(self.tmp.name)), patch.object(core, "lane_health", return_value={}),
+                  patch.object(core, "decide", side_effect=scored(EASY))):
+            p.start()
+            self.addCleanup(p.stop)
+        routing.execution_routing._scores.clear()
+        self.body = {"model": "cortados", "messages": [{"role": "user", "content": "rename a variable"}]}
+
+    def choose(self, body=None, **kw):
+        return routing.choose(core, body or self.body, client="test", conversation_id="test",
+                              claude_bin="python3", codex_bin="python3", **kw)
+
+    def test_served_enabled(self):
+        providers = {p for p, _ in routing.served_routes(core)}
+        self.assertIn("cursor-cli", providers)
+        self.assertIn("agy-cli", providers)
+        self.assertEqual(routing.SERVED_PROVIDERS, ("claude-cli", "codex-cli"))
+
+    def test_admitted_cursor_can_be_chosen(self):
+        pairs = [p for p in routing.served_routes(core) if p[0] == "cursor-cli"]
+        with patch.object(routing, "served_routes", return_value=pairs):
+            result = self.choose()
+        self.assertNotIn("error", result, result)
+        self.assertEqual(result["provider"], "cursor-cli")
+
+    def test_outward_blast_and_degraded_remove_vendors(self):
+        pairs = routing.served_routes(core)
+        real_resolve = core.resolve
+        seen = []
+        def resolve(decision, *args, **kw):
+            seen.append(tuple(kw.get("allowed_routes") or ()))
+            return real_resolve(decision, *args, **kw)
+        for answers, degraded in [(dict(EASY, outward=True), False), (dict(EASY, blast_radius=2), False),
+                                  (EASY, True), (dict(EASY, outward=0), False)]:
+            with self.subTest(answers=answers, degraded=degraded), patch.object(core, "resolve", side_effect=resolve):
+                result = routing._NoClaudeWhenDegraded(core).resolve(
+                    {"answers": answers, "degraded": degraded}, allowed_routes=pairs)
+                self.assertTrue(all(p[0] not in ("cursor-cli", "agy-cli") for p in seen[-1]))
+                if result.get("chosen"):
+                    self.assertNotIn(result["chosen"]["provider"], ("cursor-cli", "agy-cli"))
+
+    def test_responses_not_offered(self):
+        result = self.choose(dict(self.body, **{routing.NO_LOCAL_KEY: True}))
+        self.assertNotIn(result.get("provider"), ("cursor-cli", "agy-cli"))
+
+    def test_agy_zero_ceiling(self):
+        pairs = [p for p in routing.served_routes(core) if p[0] == "agy-cli"]
+        with patch.object(routing, "served_routes", return_value=pairs):
+            result = self.choose()
+        self.assertIn("error", result)
+
+    def test_pins_skip_s1_and_unknown_refused(self):
+        adapter = Mock()
+        adapter.models.return_value = frozenset({"test-model"})
+        with patch("cortados_router.provider.vendor_lane.adapter_for", return_value=adapter), \
+                patch.object(core, "decide", side_effect=AssertionError("pin scored")):
+            result = self.choose(dict(self.body, model="sub/cursor:test-model"))
+            self.assertEqual(result["provider"], "cursor-cli")
+            self.assertTrue(result["pinned"])
+            self.assertTrue(self.choose(dict(self.body, model="sub/cursor:missing"))["client_error"])
+        self.path.write_text("{}")
+        self.assertIn("pins switch off", self.choose(dict(self.body, model="sub/cursor:test-model"))["error"])
+
+    def test_vendor_pin_exclusion_normalizes(self):
+        self.assertEqual(routing.normalize_model("sub/cursor:test-model"), "test-model")
+        result = self.choose(dict(self.body, model="sub/cursor:test-model"), exclude_model="test-model")
+        self.assertTrue(result["client_error"])
+
+
+class VendorEndpointTests(EndpointHarness):
+    HEADERS = {"x-claude-code-session-id": "vendor-test"}
+
+    def setUp(self):
+        super().setUp()
+        self.path = Path(self.scratch) / "lanes.json"
+        self.path.write_text(json.dumps({"cursor": {"auto": True, "pins": True, "binary": "/fake/bin"}}))
+        self.env = patch.dict(os.environ, {"CORTADOS_VENDOR_LANES_CONFIG": str(self.path)})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.adapter = Mock()
+        self.adapter.models.return_value = frozenset({"test-model"})
+        self.ap = patch("cortados_router.provider.vendor_lane.adapter_for", return_value=self.adapter)
+        self.ap.start()
+        self.addCleanup(self.ap.stop)
+        self.reply = {"content": [{"type": "text", "text": "vendor ok"}], "stop_reason": "end_turn",
+                      "usage": {"input_tokens": 5, "output_tokens": 2}}
+        self.cp = patch("cortados_router.provider.vendor_lane.complete", return_value=self.reply)
+        self.complete = self.cp.start()
+        self.addCleanup(self.cp.stop)
+        self.reg.router = self.router
+        self.reg.local_recheck = lambda body, route: (True, "admitted")
+        self.body = {"model": "sub/cursor:test-model", "messages": [{"role": "user", "content": "hi"}]}
+        self.calls = []
+        self.executed = []
+        self.reg.executed = self.executed.append
+
+    def router(self, body, client, **kwargs):
+        self.calls.append(dict(body))
+        if body.get("_no_vendor_lanes"):
+            return {"provider": "claude-cli", "model": "fake-model", "band": "R1", "route_id": "fallback"}
+        return {"provider": "cursor-cli", "model": "test-model", "band": "R1", "route_id": "vendor",
+                "pinned": body.get("model", "").startswith("sub/")}
+
+    def test_pin_nonstream(self):
+        reply = self.post(self.body)
+        self.assertEqual(reply["type"], "message")
+        self.assertEqual(reply["content"], self.reply["content"])
+        self.assertEqual(reply["usage"]["input_tokens"], 5)
+        self.assertEqual(self.complete.call_args.args[0], self.body)
+
+    def test_pin_stream(self):
+        reply = self.post(dict(self.body, stream=True))
+        self.assertIn("event: message_start", reply)
+        self.assertIn("event: message_stop", reply)
+        self.assertIn("vendor ok", reply)
+
+    def test_pin_failure_no_fallback(self):
+        from cortados_router.provider.vendor_sandbox import LaneError
+        self.complete.side_effect = LaneError("timeout")
+        self.assertEqual(self.status_of(self.body), 503)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_auto_failure_reroutes_once(self):
+        from cortados_router.provider.vendor_sandbox import LaneError
+        self.complete.side_effect = LaneError("model-unavailable")
+        reply = self.post(dict(self.body, model="cortados"))
+        self.assertEqual(reply["type"], "message")
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.calls[-1]["_vendor_lane_error"], "model-unavailable")
+        self.assertEqual(self.complete.call_count, 1)
+
+    def test_continuation_becomes_outward_moves_off(self):
+        body = dict(self.body, model="cortados", tools=[{"name": "Read", "input_schema": {"type": "object"}}])
+        self.post(body)
+        self.reg.local_recheck = lambda body, route: (False, "outward effect")
+        later = dict(body, messages=body["messages"] + [{"role": "assistant", "content": self.reply["content"]},
+                     {"role": "user", "content": "publish it"}])
+        reply = self.post(later)
+        self.assertEqual(reply["type"], "message")
+        self.assertEqual(self.complete.call_count, 1)
+        self.assertTrue(self.calls[-1]["_no_vendor_lanes"])
+
+    def test_pinned_continuation_keeps_lane(self):
+        body = dict(self.body, tools=[{"name": "Read", "input_schema": {"type": "object"}}])
+        self.post(body)
+        self.reg.local_recheck = lambda body, route: self.fail("pin must not score")
+        later = dict(body, messages=body["messages"] + [{"role": "assistant", "content": self.reply["content"]},
+                     {"role": "user", "content": "again"}])
+        self.assertEqual(self.post(later)["content"], self.reply["content"])
+        self.assertEqual(self.complete.call_count, 2)

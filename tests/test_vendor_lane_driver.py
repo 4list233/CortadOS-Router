@@ -1,8 +1,160 @@
-"""Driver contract tests (fakes only)."""
+"""Driver contract: no CLI, sandbox or real vendor state."""
+import importlib.util
+import sys
+import types
 import unittest
+from unittest.mock import Mock, patch
+
+from cortados_router.provider import vendor_lane
+from cortados_router.provider.vendor_sandbox import LaneError, RunResult
 
 
-class DriverImportTests(unittest.TestCase):
-    def test_complete_available(self):
-        from cortados_router.provider import vendor_lane
-        self.assertTrue(callable(vendor_lane.complete))
+class Unsupported(Exception):
+    pass
+
+
+class ReplyFormatError(Exception):
+    pass
+
+
+class DriverTests(unittest.TestCase):
+    def setUp(self):
+        self.bridge = types.ModuleType("cortados_router.provider.text_tools")
+        self.bridge.Unsupported, self.bridge.ReplyFormatError = Unsupported, ReplyFormatError
+        self.bridge.render_prompt = Mock(return_value="prompt")
+        self.bridge.parse_reply = Mock(return_value=([{"type": "text", "text": "ok"}], "end_turn"))
+        self.bridge.corrective_prompt = Mock(return_value="corrected")
+        self.patch = patch.dict(sys.modules, {"cortados_router.provider.text_tools": self.bridge})
+        self.patch.start()
+        self.addCleanup(self.patch.stop)
+        # Import uses the package attribute when another test imported the real bridge first.
+        import cortados_router.provider as package
+        self.attr = patch.object(package, "text_tools", self.bridge, create=True)
+        self.attr.start()
+        self.addCleanup(self.attr.stop)
+        self.adapter = Mock()
+        self.adapter.max_prompt_bytes = 100
+        self.adapter.models.return_value = frozenset({"model"})
+        self.output = types.SimpleNamespace(text="reply", usage={"input_tokens": 10, "output_tokens": 2})
+        self.adapter.parse_output.return_value = self.output
+        self.adapter.cleanup_argv.return_value = None
+        self.runner = Mock(return_value=RunResult("out", "", 0, 1, "/fake/work"))
+        self.body = {"messages": [{"role": "user", "content": "hi"}]}
+
+    def complete(self, **kwargs):
+        return vendor_lane.complete(self.body, self.adapter, "model", timeout_s=60, runner=self.runner, **kwargs)
+
+    def test_factory_passes_binary_and_restricts_models(self):
+        module = types.ModuleType("cortados_router.provider.cursor_lane")
+        module.CursorAdapter = Mock(return_value=self.adapter)
+        with patch.dict(sys.modules, {"cortados_router.provider.cursor_lane": module}):
+            adapter = vendor_lane.adapter_for("cursor", {"binary": "/fake/bin", "models": ["model"]})
+            module.CursorAdapter.assert_called_once_with("/fake/bin")
+            self.assertEqual(adapter.models(), frozenset({"model"}))
+            restricted = vendor_lane.adapter_for("cursor", {"binary": "/fake/bin", "models": ["missing"]})
+            with self.assertRaises(LaneError):
+                restricted.models()
+
+    def test_success_text(self):
+        reply = self.complete()
+        self.assertEqual(reply["content"], [{"type": "text", "text": "ok"}])
+        self.assertTrue(reply["id"].startswith("msg_"))
+        self.assertEqual(reply["usage"], {"input_tokens": 10, "output_tokens": 2})
+        self.adapter.preflight.assert_called_once()
+        self.adapter.cleanup.assert_called_once_with("/fake/work", self.output)
+
+    def test_success_tool_call(self):
+        blocks = [{"type": "tool_use", "id": "toolu_fake", "name": "Read", "input": {"path": "x"}}]
+        self.body.update(tools=[{"name": "Read"}], tool_choice={"type": "any"})
+        self.bridge.parse_reply.return_value = blocks, "tool_use"
+        reply = self.complete()
+        self.assertEqual(reply["stop_reason"], "tool_use")
+        self.bridge.parse_reply.assert_called_once_with("reply", self.body["tools"], self.body["tool_choice"])
+
+    def test_corrective_retry_and_usage_sum(self):
+        self.bridge.parse_reply.side_effect = [ReplyFormatError("format"), ([{"type": "text", "text": "ok"}], "end_turn")]
+        reply = self.complete()
+        self.assertEqual(reply["usage"], {"input_tokens": 20, "output_tokens": 4})
+        self.assertEqual(self.runner.call_count, 2)
+        self.assertEqual(self.adapter.cleanup.call_count, 2)
+        self.assertEqual(self.adapter.argv.call_args_list[1].args[0], "corrected")
+
+    def test_second_bad_reply_fails(self):
+        self.bridge.parse_reply.side_effect = ReplyFormatError("format")
+        with self.assertRaises(LaneError) as caught:
+            self.complete()
+        self.assertEqual(caught.exception.kind, "bad-output")
+        self.assertEqual(self.adapter.cleanup.call_count, 2)
+
+    def test_lane_error_passes_through(self):
+        self.adapter.preflight.side_effect = LaneError("not-signed-in")
+        with self.assertRaises(LaneError) as caught:
+            self.complete()
+        self.assertEqual(caught.exception.kind, "not-signed-in")
+        self.runner.assert_not_called()
+
+    def test_model_unavailable_never_runs(self):
+        self.adapter.models.return_value = frozenset()
+        with self.assertRaises(LaneError) as caught:
+            self.complete()
+        self.assertEqual(caught.exception.kind, "model-unavailable")
+        self.runner.assert_not_called()
+
+    def test_too_large_counts_utf8(self):
+        self.bridge.render_prompt.return_value = "é" * 51
+        with self.assertRaises(LaneError) as caught:
+            self.complete()
+        self.assertEqual(caught.exception.kind, "too-large")
+        self.runner.assert_not_called()
+
+    def test_unsupported(self):
+        self.bridge.render_prompt.side_effect = Unsupported("image")
+        with self.assertRaises(LaneError) as caught:
+            self.complete()
+        self.assertEqual(caught.exception.kind, "unsupported")
+        self.runner.assert_not_called()
+
+    def test_cleanup_when_output_parse_fails(self):
+        self.adapter.parse_output.side_effect = LaneError("vendor-error")
+        with self.assertRaises(LaneError):
+            self.complete()
+        self.adapter.cleanup.assert_called_once_with("/fake/work", None)
+
+    def test_cleanup_when_reply_parser_crashes(self):
+        self.bridge.parse_reply.side_effect = RuntimeError("fake")
+        with self.assertRaises(RuntimeError):
+            self.complete()
+        self.adapter.cleanup.assert_called_once()
+
+    def test_cleanup_error_never_hides_success(self):
+        self.adapter.cleanup.side_effect = RuntimeError("fake")
+        self.assertEqual(self.complete()["stop_reason"], "end_turn")
+
+    def test_cleanup_argv_same_sandbox_short_timeout(self):
+        self.adapter.cleanup_argv.return_value = ["/fake/bin", "clean"]
+        self.complete()
+        self.assertEqual(self.runner.call_count, 2)
+        self.assertEqual(self.runner.call_args.args, (["/fake/bin", "clean"],))
+        self.assertEqual(self.runner.call_args.kwargs["timeout_s"], 30)
+
+    def test_cleanup_argv_error_ignored(self):
+        self.adapter.cleanup_argv.return_value = ["/fake/bin", "clean"]
+        self.runner.side_effect = [RunResult("out", "", 0, 1, "/fake/work"), LaneError("timeout")]
+        self.assertEqual(self.complete()["stop_reason"], "end_turn")
+
+    def test_corrective_prompt_size_rechecked(self):
+        self.bridge.parse_reply.side_effect = ReplyFormatError("format")
+        self.bridge.corrective_prompt.return_value = "x" * 101
+        with self.assertRaises(LaneError) as caught:
+            self.complete()
+        self.assertEqual(caught.exception.kind, "too-large")
+        self.assertEqual(self.runner.call_count, 1)
+
+
+@unittest.skipUnless(importlib.util.find_spec("cortados_router.provider.text_tools"), "text_tools not merged yet")
+class IntegratedBridgeTests(unittest.TestCase):
+    def test_real_reply_grammar(self):
+        from cortados_router.provider import text_tools
+        blocks, stop = text_tools.parse_reply('{"text":"ok","tool_calls":[]}', [], None)
+        self.assertEqual(stop, "end_turn")
+        self.assertEqual(blocks, [{"type": "text", "text": "ok"}])

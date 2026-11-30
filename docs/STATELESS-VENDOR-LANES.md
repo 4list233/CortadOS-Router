@@ -249,11 +249,56 @@ Modules (all stdlib; tests use fakes only, never a real vendor CLI, never `sandb
 
 See "Build contract" above; details are filled in by each worker.
 
+### Routing and switches
+
+The provider reads `~/.config/cortados/vendor-lanes.json` on each decision/turn
+(`CORTADOS_VENDOR_LANES_CONFIG` overrides the path). Both lanes default **off**.
+The only top-level keys are `cursor` and `antigravity`; each lane accepts
+`auto` and `pins` (booleans, default false), `binary` (absolute path, required when enabled),
+`timeout_s` (integer 30–1800, default 600), and optional `models` (an allowlist subset of the
+adapter's inventory). Unknown keys, invalid types, unreadable/malformed files and relative/missing
+enabled binaries fail closed. `vendor_lanes_config.state()` exposes only auto/pins/fixed-word why,
+not paths. No service restart is needed to change these switches. Scarcity's `--agy-bin` /
+`CORTADOS_AGY_BIN` is unrelated and cannot enable a serving lane.
+
+`auto` adds the lane's table pairs to execution routing. The shared `local_admission` gate
+requires non-degraded S1, outward exactly false and integer blast_radius 0 or 1; rejected pairs
+are removed before final selection without changing core's hard rules. Every automatic vendor
+continuation rechecks admission. A rejected continuation or retryable lane failure retires that
+binding and retries once on cloud execution lanes with the client's complete history; no vendor
+bytes have been sent. The fallback route notes record the fixed lane-error kind. An unlisted
+Cursor table id therefore fails as model-unavailable and reroutes, not as a guessed model id.
+**Antigravity auto remains contained**: `ceiling_tokens.antigravity = 0` is unchanged, so core's
+fit gate still refuses it even with auto enabled. Lifting that ceiling requires an owner decision.
+
+`sub/cursor:<exact model id>` and `sub/agy:<exact model id>` require the corresponding
+`pins` switch. They bypass S1 admission (the client's choice), not isolation/preflight,
+inventory validation or the hard turn deadline. Disabled pins return 503 naming the switch;
+unknown models return the normal client error. A failed pinned turn returns 503 with a fixed
+kind and never falls back. Both lanes currently serve **/v1/messages only**; /v1/responses
+does not offer these lanes (as with local/API relays). No routing tables or inventory are changed
+by enabling a switch.
+
 ## Owner setup steps
 
-Not final. Finding 1 has to be decided first. Raw facts so far: a `cortados-lane` user, a root-owned copy of each CLI
-at a fixed absolute path, one NOPASSWD sudoers rule for one root-owned wrapper, a vendor sign-in as that user for
-each CLI, a swarm-off `config.json` in that user's `~/.gemini/config/`, and agy self-update pinned.
+Use the owner's GUI-session provider under the same macOS user (the 2026-11-30 probe resolves
+the old separate-user/login proposal). Before enabling, confirm that session can reach the vendor login,
+the pinned binary/version and adapter config guards pass, swarm is off for agy and the Seatbelt profile
+blocks self-update. Do not run a live probe from tests or a Background child task.
+
+Create the config explicitly, initially with auto false, for example:
+
+```json
+{
+  "cursor": {"auto": false, "pins": true, "binary": "/absolute/path/to/cursor-agent", "timeout_s": 600},
+  "antigravity": {"auto": false, "pins": false, "binary": "/absolute/path/to/agy", "timeout_s": 600}
+}
+```
+
+Use an inventory-listed exact model with a Messages client and the qualified sub/ spelling above
+for an owner-approved live pin check. Only then consider enabling auto; agy still has the zero-ceiling
+containment and Cursor's obsolete table model ids need a separately reviewed inventory/table update.
+No setup step is performed automatically by this build.
 
 ## Band proposal
 
