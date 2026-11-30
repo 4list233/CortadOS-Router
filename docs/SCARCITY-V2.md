@@ -1,8 +1,39 @@
 # Scarcity v2: one standardized usage, equal end-of-window use, expiry pressure, burn-up and drain work
 
-Design only (2026-11-24). Nothing here is built; no production code changed. Branch `scarcity-v2-design`, on top of
-#143 (`83d2197`, routing table v21, under review). The replay script is `scripts/scarcity_v2_replay.py`; it runs offline
-on a read-only copy of the router's state.
+Design 2026-11-24 (branch `scarcity-v2-design`, on top of #143). The replay script is `scripts/scarcity_v2_replay.py`;
+it runs offline on a read-only copy of the router's state.
+
+**Build status (2026-11-29, branch `scarcity-v2-controller`, routing table v24).** Step 4 shipped earlier. Steps 1–3:
+- **1, the metric** (`cortados_router/standard_usage.py`; `python3 -B cortados_router/core.py standard` on a copied
+  home). `unitcost.learn` also learns `eq_per_pct`; `tokens_per_pct` is unchanged. Not yet in the live view or the
+  dashboard (step 8).
+- **2, the controller in shadow** (`cortados_router/scarcity_v2.py`, `selection.scarcity_v2.shadow: true`). On every
+  scored decision, `core.resolve` returns the controller's pick as `scarcity_v2`. router.db keeps it in `v2_pick` and
+  `v2_shadow`, and `scripts/scarcity_v2_shadow_report.py` compares it with today's pick on a copy of router.db. The
+  replay calls `scarcity_v2.allocate`.
+- **3, routing by the controller**, behind **`selection.scarcity_v2.enabled`** (default **false**). With the flag on,
+  its pick goes first among the routes that cleared every rule, and the underuse split, the switching margin and
+  `ceiling_underuse` are skipped for that decision. The hard rules are unchanged. With the flag off, routing is
+  exactly as without the block.
+
+Where the build differs from the text below, and why:
+- **The shadow never calls the host's admission check (`hold_ok`).** A shadow must not touch the host, so its pick may
+  name a route the client's quota floor would refuse (its record says `admission: not checked`). With the flag on,
+  the check applies.
+- **A degraded decision is never routed by the controller**, even with the flag on. v21's ranking and the no-Claude
+  rule stay as they are.
+- **The owner's forecast `o_p` has two parts** (item 9):
+  - his direct use of the login, measured as Δused minus the ledger's $-eq / K over the window so far;
+  - his routed orchestrator main loop: rows with a band window and no child-task run. Its $-eq/h is spread over the
+    subscription pools in proportion to K and left out of the flexible demand R.
+- **The "10 points lower" cap** (§2.4) applies only to a pool sized by neither an owner prior nor a confident learned
+  K. The owner's priors (12.5 / 11) count as confident.
+- **Demand is priced at the chosen model, not the base model** (the log does not keep the base model yet), and comes
+  from the trailing 24 h only, with no same-hours-last-week blend yet.
+- **Not built in steps 1–3:**
+  - K is not learned with the owner's heartbeat tokens;
+  - pins are not routed by the controller (step 5);
+  - no burn-up (6), no drain (7), no dashboard or live view (8).
 
 ## 0. Summary
 

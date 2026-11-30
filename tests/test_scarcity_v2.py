@@ -161,7 +161,9 @@ INPUTS = {"demand": {"flex_eq_h": 9.0, "owner_band_eq_h": 0.0, "forced_eq_h": {"
           "owner_pct_h": {"claude": 0.39}, "errors": []}
 
 
-class Shadow(unittest.TestCase):
+class ShadowBase(unittest.TestCase):
+    """The §3.4 state behind core.resolve (fake readings, fixed measured inputs); no tests of its own, so the flag
+    tests (tests/test_scarcity_v2_flag.py) can share it."""
     T_SHADOW = table_with(shadow=True)
 
     def setUp(self):
@@ -188,6 +190,8 @@ class Shadow(unittest.TestCase):
         return core.resolve(d, "interactive", input_fit={"input_tokens": 40000}, allowed_routes=allowed,
                             execution=True, accounts_aware=True, **kw)
 
+
+class Shadow(ShadowBase):
     def test_shadow_is_recorded_and_changes_nothing(self):
         for i in range(40):
             for d in (dec(), dec(steps=3, ambiguity=2, novelty=2, blast=2), dec(work_kind="planning", steps=1)):

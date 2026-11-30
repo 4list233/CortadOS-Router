@@ -1573,13 +1573,38 @@ def resolve(decision: dict[str, Any], unit_kind: str = "interactive", history_ch
         # `scarcity_v2` for the routes row. It never changes cands, the rules or the choice, and it never calls the
         # host's admission check (hold_ok): a shadow must not touch the host, so its pick may name a route the
         # client's quota floor would refuse (the record says `admission: not checked`).
+        #
+        # Routing by the controller (#147 step 3, selection.scarcity_v2.enabled, default OFF): with the flag on, the
+        # controller's pick among the routes that cleared EVERY rule above (available, index >= the target, the
+        # host's admission check) goes first, and v21's underuse split, switching margin and ceiling_underuse do not
+        # run for this decision. The hard rules are untouched: the outward floor and band, the required index, fit,
+        # health, ceiling_work, api_lane_refusal and reserve accounts all ran before; the pick only reorders what they
+        # left. A degraded scorer is never routed by it (its no-Claude rule stays exactly as today), and a controller
+        # that cannot run, or has no planned pool with a qualifying route, leaves v21's ranking in place and says so.
         v2cfg = scarcity_v2_cfg(t)
+        v2_on = v2cfg.get("enabled") is True
         v2 = None
-        if v2cfg.get("shadow") is True:
+        if v2_on:
+            v2 = _scarcity_v2_pick(cands, split_key, lambda c: ok_of(c) and c["index"] >= target and admits(c), v2cfg)
+        elif v2cfg.get("shadow") is True:
             v2 = _scarcity_v2_pick(cands, split_key, lambda c: ok_of(c) and c["index"] >= target, v2cfg)
             v2["admission"] = "not checked"
+        v2_routed = False
+        if v2_on:
+            if decision.get("degraded") or not decision.get("answers"):
+                rules.append("scarcity v2: degraded scorer; today's ranking stands")
+            elif v2.get("route") is not None:
+                pick = v2["route"]
+                cands.remove(pick); cands.insert(0, pick)
+                v2_routed = True
+                al = v2["alloc"]
+                rules.append(f"scarcity v2: {pick['lane']}/{pick['model']} for this conversation (water level "
+                             f"{al['L']:g}%, {al['flex']:g} $-eq/h flexible demand; {v2['pick']['why']})")
+            else:
+                rules.append("scarcity v2: " + (f"controller failed ({v2['error']})" if v2.get("error")
+                                                else "no planned pool has a qualifying route") + "; today's ranking stands")
         split = None
-        if split_key and us.get("enabled"):
+        if split_key and us.get("enabled") and not v2_routed:
             qualifies = lambda c: ok_of(c) and c["index"] >= target and admits(c)
             first = next((c for c in cands if qualifies(c)), None)
             min_loss = float(us.get("min_loss_pct", 0) or 0)
@@ -1600,7 +1625,7 @@ def resolve(decision: dict[str, Any], unit_kind: str = "interactive", history_ch
         # client's previous route would undo the split for every route within the margin.
         margin = float(sel.get("switch_margin_points", 0) or 0)
         prev = (previous or {}).get(band) if isinstance(previous, dict) else None
-        if margin > 0 and not split and isinstance(prev, dict) and prev.get("model"):
+        if margin > 0 and not split and not v2_routed and isinstance(prev, dict) and prev.get("model"):
             best = next((c for c in cands if ok_of(c) and c["index"] >= target), None)
             held = next((c for c in cands if c["model"] == prev["model"] and c["lane"] == prev.get("lane")
                          and ok_of(c) and c["index"] >= target), None)
@@ -1635,7 +1660,7 @@ def resolve(decision: dict[str, Any], unit_kind: str = "interactive", history_ch
             elif cur:
                 rules.append(f"session moves off {cur['lane']}/{cur['model']}: " + ("pool spent" if not ok_of(cur) else "band rose" if band_rose else "outgrown" if cur["index"] < target else f"cost {cur['cost']} vs best {best_cost}"))
         cu = sel.get("ceiling_underuse") or {}
-        if D is not None and D >= int(cu.get("min_D", 6)):
+        if D is not None and D >= int(cu.get("min_D", 6)) and not v2_routed:
             # #143: never a route the host's admission check (the client's quota floor) refuses.
             spare = [c for c in cands if c.get("ceiling") and ok_of(c) and sc_of(c) <= float(cu.get("attract_when_scarcity_below", -0.3))
                      and admits(c)]
