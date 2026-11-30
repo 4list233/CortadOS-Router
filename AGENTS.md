@@ -112,6 +112,8 @@ is the long form.
   `dashboard.html` (`GET /dashboard`). `dashboard_auth.py` is the dashboard's password login (CLI `set-password` /
   `clear-password` / `status` / `logout-all`; sessions open only the read views and `local:switch` through
   `Handler._owner_or_session`, never the model endpoints; README "Dashboard password").
+  `provider/vendor_lanes_config.py` — fail-closed per-lane auto/pin switches (default off, no CLI probes).
+  `provider/vendor_lane.py` — one stateless vendor turn, lazy adapter factory, text-tool corrective retry and cleanup.
 - `tables/` — routing table, budgets, generated model scores and tiers (`*.generated.json` are built
   nightly by `tables/benchmarks/build_tiers.py`; do not hand-edit them).
 - `s1/` — S1 scorer: dataset, labelling, SFT, evaluation, serving, nightly job.

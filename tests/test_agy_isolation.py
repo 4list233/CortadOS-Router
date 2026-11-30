@@ -57,6 +57,32 @@ class SettingsAllowlist(unittest.TestCase):
             self.assertRegex(str(cm.exception), why)
         return str(cm.exception)
 
+    def test_1520_files_fail_closed(self):
+        marker = self.home / ".gemini/config/.migrated"
+        project = self.home / ".gemini/config/projects/default-cli-project.json"
+        project.parent.mkdir()
+        for path in (marker, project):
+            for raw in (b"x" * (iso.SETTINGS_MAX_BYTES + 1), b"\xff"):
+                with self.subTest(file=path.name, case="bytes"):
+                    path.write_bytes(raw)
+                    with self.assertRaises(iso.SettingsRefused):
+                        self.check()
+                    path.unlink()
+            path.symlink_to(self.home / "missing")
+            with self.assertRaises(iso.SettingsRefused):
+                self.check()
+            path.unlink()
+            with mock.patch("os.open", side_effect=PermissionError("private")):
+                with self.assertRaises(iso.SettingsRefused):
+                    self.check()
+        marker.write_text("")
+        for value in ([], {"projectResources": []}, {"id": 3}, {"name": None}):
+            project.write_text(json.dumps(value))
+            with self.assertRaises(iso.SettingsRefused):
+                self.check()
+        project.write_text('{"id":"default","name":"default","projectResources":{}}')
+        self.check()
+
     def test_the_real_install_passes(self):
         self.check()
         self.assertEqual(self.mcp.stat().st_size, 0)
@@ -153,6 +179,31 @@ class SettingsAllowlist(unittest.TestCase):
     def test_values_are_never_echoed(self):
         msg = self.refused({"trustedWorkspaces": ["/Users/private-name/x", 3]})
         self.assertNotIn("private-name", msg)
+
+
+class Version120(unittest.TestCase):
+    setUp = SettingsAllowlist.setUp
+
+    def test_migration_marker_exactly_empty_regular_file(self):
+        p = self.home / ".gemini/config/.migrated"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"")
+        iso.check_settings(self.home)
+        p.write_bytes(b"x")
+        with self.assertRaises(iso.SettingsRefused):
+            iso.check_settings(self.home)
+
+    def test_default_project_allowlist(self):
+        p = self.home / ".gemini/config/projects/default-cli-project.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        good = {"id": "test", "name": "default", "projectResources": {}}
+        p.write_text(json.dumps(good))
+        iso.check_settings(self.home)
+        for extra in ({"tools": {}}, {"auth": {}}, {"billing": {}}, {"mcp": {}},
+                      {"unknown": True}, {"projectResources": {"resource": {}}}, {"id": 3}):
+            p.write_text(json.dumps({**good, **extra}))
+            with self.subTest(extra=extra), self.assertRaises(iso.SettingsRefused):
+                iso.check_settings(self.home)
 
 
 class SubscriptionProof(unittest.TestCase):
@@ -257,6 +308,14 @@ class OneLaunchPath(unittest.TestCase):
             self.assertNotIn(n, names)
         for n in names:
             self.assertTrue(iso.allowed(n) or n == "PATH" or n.startswith("__CF") or n.startswith("__PYVENV"), n)
+
+    def test_models_120_tab_columns_and_stderr_notice(self):
+        self.bin.write_text(FAKE_AGY.format(py=sys.executable, log=str(self.log))
+                           .replace("gemini-4-neon-high        ", "gemini-4-neon-high\\t")
+                           + '\nprint("Fetching available models...", file=sys.stderr)\n')
+        out = iso.run_models(str(self.bin), self.environ, {}, workdir=self.tmp / "models")
+        self.assertIn("gemini-4-neon-high\tGemini 4 Neon", out)
+        self.assertNotIn("Fetching available", out)
 
     def test_relative_binary_is_refused_and_never_searched_on_path(self):
         with mock.patch("subprocess.run", side_effect=AssertionError("must not run")):

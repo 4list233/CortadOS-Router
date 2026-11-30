@@ -20,6 +20,14 @@ The session's `--provider-url` and the Claude mod's explicit `providerUrl` remai
 overrides; leave them unset to use the shared file. Restart long-running clients
 after editing it. HTTPS uses each client's normal certificate verification.
 
+## Stateless vendor lanes
+
+Cursor (`cursor-cli`) and Antigravity (`agy-cli`) serving lanes are off by default, controlled by
+`~/.config/cortados/vendor-lanes.json` with independent `auto` / `pins` switches. Messages clients can
+opt into `sub/cursor:<model>` / `sub/agy:<model>`; automatic turns require non-degraded, low-blast-radius
+admission, and agy's zero context ceiling still blocks auto routing. See
+[setup, isolation and routing](docs/STATELESS-VENDOR-LANES.md#routing-and-switches).
+
 ## Two ways to use it
 
 **As a model provider (the main path).** The router exposes a single model named `cortados` over an HTTP endpoint. Point any coding tool at it; each new conversation is scored once and routed to a model, which it keeps for its follow-up turns, while a standalone tool-less request is routed on its own. The chosen model's text comes back, and its tool calls run in the client (a tool bridge). Claude Code talks to it on `/v1/messages`, Codex on `/v1/responses`. A client can instead pin a model (`sub/<model>`, `api/<model>`; see the table below) and skip S1 entirely. See `docs/PROVIDER-PLAN.md`.

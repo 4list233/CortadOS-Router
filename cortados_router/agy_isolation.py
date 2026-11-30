@@ -251,11 +251,22 @@ def _settings_problems(node: Any, schema: Any, path: str, out: list[str]) -> Non
 def _read(p: Path, label: str) -> tuple[bool, str]:
     """(exists, text) of one file, read-only. Over the size cap or unreadable: SettingsRefused (fail closed)."""
     try:
+        # macOS system aliases are not mutable vendor configuration parents.
+        for parent in (p, *p.parents):
+            if str(parent) not in ("/var", "/tmp", "/etc") and parent.is_symlink():
+                raise SettingsRefused("settings symlink refused")
         if not p.exists():
             return False, ""
-        if p.stat().st_size > SETTINGS_MAX_BYTES:
-            raise SettingsRefused(f"{label} is over {SETTINGS_MAX_BYTES} bytes; not read")
-        return True, p.read_text()
+        import stat
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > SETTINGS_MAX_BYTES:
+                raise SettingsRefused("settings file refused")
+            raw = stream.read(SETTINGS_MAX_BYTES + 1)
+        if len(raw) > SETTINGS_MAX_BYTES:
+            raise SettingsRefused("settings file too large")
+        return True, raw.decode("utf-8")
     except SettingsRefused:
         raise
     except (OSError, ValueError) as exc:
@@ -334,6 +345,15 @@ def check_settings(home: str | os.PathLike) -> None:
     exists, text = _read(home / CONFIG_RELPATH, CONFIG_RELPATH)
     if exists:
         _check_schema(_json(text, CONFIG_RELPATH), CONFIG_SCHEMA, CONFIG_RELPATH)
+    # 1.5.20: migration marker is exactly a zero-byte regular file; project resources were empty.
+    marker = home / ".gemini/config/.migrated"
+    exists, marker_text = _read(marker, "agy migration marker")
+    if exists and marker_text != "":
+        raise SettingsRefused("agy migration marker refused")
+    project = ".gemini/config/projects/default-cli-project.json"
+    exists, text = _read(home / project, project)
+    if exists:
+        _check_schema(_json(text, project), {"id": str, "name": str, "projectResources": {}}, project)
     _check_mcp_config(home)
     _check_gemini_cli_settings(home)
 

@@ -60,6 +60,7 @@ from cortados_router.provider import effect_boundary
 from cortados_router.provider import floor
 from cortados_router.provider import local_lane
 from cortados_router.provider import sensitive_notice
+from cortados_router.provider import vendor_lanes_config
 
 logger = logging.getLogger("cortados.provider.routing")
 
@@ -658,7 +659,10 @@ def served_routes(core) -> tuple[tuple[str, str], ...]:
     rows = [r for m in (core.model_scores() or {}).get("models", []) for r in m.get("reach", [])]
     rows += [r for band in core.table()["candidates"].values() for r in band]
     pairs = {(CLONED_PROVIDERS.get(r["provider"], r["provider"]), r["model"]) for r in rows}
-    served = {p for p in pairs if p[0] in SERVED_PROVIDERS}
+    configs = vendor_lanes_config.load()
+    enabled = {vendor_lanes_config.PROVIDERS[k]: v for k, v in configs.items() if v["auto"]}
+    served = {p for p in pairs if p[0] in SERVED_PROVIDERS or
+              (p[0] in enabled and ("models" not in enabled[p[0]] or p[1] in enabled[p[0]]["models"]))}
     # Expand each Claude pair across configured accounts (claude-cli, claude-cli#b, …) so a second-account candidate
     # survives the allowlist filter in execution_routing.select; one account leaves this unchanged. A broken accounts
     # config refuses Claude (drops its pairs) rather than serving it on an ambient login.
@@ -699,7 +703,17 @@ class _NoClaudeWhenDegraded:
             # the API credit lane runs Claude models too (#143): withheld exactly like the Claude CLI
             allowed_routes = tuple(p for p in (allowed_routes or ())
                                    if _base_provider(p[0]) not in CLAUDE_PROVIDERS and p[0] != API_PROVIDER)
-        return self._core.resolve(decision, *args, allowed_routes=allowed_routes, **kw)
+
+        result = self._core.resolve(decision, *args, allowed_routes=allowed_routes, **kw)
+        # resolve is pure. Inspect its real band, then remove unavailable vendor pairs and resolve again, without
+        # touching its hard rules or repeating S1. Ordinary/off-by-default calls still resolve exactly once.
+        if any(p[0] in vendor_lanes_config.PROVIDERS.values() for p in (allowed_routes or ())):
+            admitted, _ = local_admission(decision.get("answers"), result.get("band"), decision.get("degraded"))
+            if not admitted:
+                allowed_routes = tuple(p for p in (allowed_routes or ())
+                                       if p[0] not in vendor_lanes_config.PROVIDERS.values())
+                return self._core.resolve(decision, *args, allowed_routes=allowed_routes, **kw)
+        return result
 
 
 def _credentials(claude_bin: str, codex_bin: str) -> Callable[..., None]:
@@ -715,6 +729,13 @@ def _credentials(claude_bin: str, codex_bin: str) -> Callable[..., None]:
             why = api_credits.key_problem()
             if why:
                 raise execution_routing.CredentialsUnavailable(f"{requested}: {why}")
+            return
+
+        if base in vendor_lanes_config.PROVIDERS.values():
+            lane = next(k for k, v in vendor_lanes_config.PROVIDERS.items() if v == base)
+            cfg = vendor_lanes_config.load()[lane]
+            if not cfg["auto"]:
+                raise execution_routing.CredentialsUnavailable("vendor lane auto switch off")
             return
         if base not in SERVED_PROVIDERS:
             raise execution_routing.CredentialsUnavailable(f"{requested} is not served by this endpoint")
@@ -792,6 +813,9 @@ def normalize_model(name: str | None) -> str | None:
             if not m:
                 return ""
             break
+    vp = vendor_pin(m)
+    if vp is not None:
+        m = vp[1]
     # Claude Code's /model menu names: `opusplan` runs Opus (it plans on Opus), `default` is the account default. A
     # builder reporting its model as one of these must still match, or the review would not be kept off it.
     return {**SUB_ALIASES, "opusplan": SUB_ALIASES["opus"], "default": SUB_DEFAULT}.get(m, m)
@@ -875,6 +899,8 @@ def resolve_pin(core, name: str) -> str | None:
     only narrows the lane. The model field is the only input: prompt text is never searched, so a passing mention of
     a model in a request cannot pin it."""
     raw = (name or "").strip()
+    if vendor_pin(raw) is not None:
+        return raw
     key = model_key(raw)
     if not key:
         return None
@@ -953,7 +979,8 @@ def pinnable_models(core) -> list[tuple[str, str]]:
     from the tables, never a list kept here), one entry per model on its base provider (accounts are chosen at pin
     time, not by the client). Claude first, then Codex, each sorted by id. A broken accounts config drops the Claude
     models here exactly as served_routes does (a pin of one would be refused with the config error)."""
-    out = sorted({(_base_provider(p), m) for p, m in served_routes(core)},
+    out = sorted({(_base_provider(p), m) for p, m in served_routes(core)
+                  if p not in vendor_lanes_config.PROVIDERS.values()},
                  key=lambda pm: (list(PIN_VENDORS).index(pm[0]) if pm[0] in PIN_VENDORS else len(PIN_VENDORS), pm[1]))
     for p, m in out:
         if p not in PIN_VENDORS:     # a served backend with no vendor row would be pinned without its capacity gates
@@ -1426,6 +1453,48 @@ def _clears_band(r: dict[str, Any]) -> bool:
     return idx >= req
 
 
+def vendor_pin(name):
+    """Explicit vendor-qualified ids only: never steal an existing cloud or local pin."""
+    prefix, sep, model = name.partition(":")
+    lane = vendor_lanes_config.PIN_PREFIXES.get(prefix)
+    return (lane, model) if sep and lane else None
+
+
+def choose_vendor_pin(core, body, name, *, client, conversation_id):
+    lane, model = vendor_pin(name)
+    if body.get(NO_LOCAL_KEY):
+        return {"client_error": True, "error": "vendor lanes serve Messages only"}
+    cfg = vendor_lanes_config.load()[lane]
+    if not cfg["pins"]:
+        # Permanent until the owner turns the switch on: a client error, not a retryable 503 (R2 finding 6).
+        return {"client_error": True, "error": f"vendor lane {lane}: pins switch off"}
+    from cortados_router.provider import vendor_lane
+    from cortados_router.provider.vendor_sandbox import LaneError, pin_client_error
+    try:
+        adapter = vendor_lane.adapter_for(lane, cfg)
+        if not pin_name_ok(model) or model not in adapter.models():
+            return {"client_error": True, "error": "vendor pin model-unavailable"}
+    except LaneError as exc:
+        if pin_client_error(exc.kind):
+            return {"client_error": True, "error": f"vendor lane {lane}: {exc.kind}"}
+        return {"error": "vendor pin model-unavailable"}
+    except ImportError:
+        return {"error": "vendor pin model-unavailable"}
+    provider = vendor_lanes_config.PROVIDERS[lane]
+    chosen = {"lane": lane, "provider": provider, "model": model, "account": None,
+              "config_dir": None, "reserve": False, "pool": None}
+    route = {"band": "pin", "chosen": chosen, "answers": None, "subagents": 0, "verifier": False,
+             "hard_rules": ["vendor lane pinned by client"], "skipped": None}
+    decision = {"answers": None, "degraded": False, "engine": "pin", "engine_ms": None}
+    route_id = "execution:provider:pin:" + uuid.uuid4().hex[:12]
+    core.log_route(route_id, {"session_id": conversation_id, "platform": f"provider:{client}",
+                   "unit_kind": "interactive", "actual_model": None,
+                   "request": request_text(body.get("messages") or [], standalone=not body.get("tools"))[:8000]},
+                   decision, route)
+    return {"router": execution_routing.ROUTER, "provider": provider, "model": model, "band": "pin",
+            "pinned": True, "route_id": route_id, "vendor_lane": lane, "decision": decision, "route": route}
+
+
 def choose(core, body: dict[str, Any], *, client: str, conversation_id: str, claude_bin: str = "claude",
            codex_bin: str = "codex", exclude_model: str | None = None,
            min_left_pct: float | None = None, codex_home: str | None = None,
@@ -1490,6 +1559,10 @@ def choose(core, body: dict[str, Any], *, client: str, conversation_id: str, cla
         # here, shown only through log_safe, so it never reaches a provider log line or error raw.
         return {"router": execution_routing.ROUTER, "client_error": True,
                 "error": f"sub/{shown_pin(pinned)} is not a model name this endpoint could serve"}
+    if pinned and vendor_pin(pinned) is not None:
+        if hit(vendor_pin(pinned)[1]):
+            return {"client_error": True, "error": "vendor pin is the excluded model"}
+        return choose_vendor_pin(core, body, pinned, client=client, conversation_id=conversation_id)
     if pinned:
         # A friendly or undated name becomes its one pin name here, before the exclusion check, so that check sees the
         # model the pin means. A name that means nothing stays as typed: choose_pinned refuses it with the pinnable list.
@@ -1531,9 +1604,16 @@ def choose(core, body: dict[str, Any], *, client: str, conversation_id: str, cla
         # A sensitive transcript keeps the sensitive routing (it must not leave for a cloud classifier unasked).
         logger.info("side query naming %s: sensitive (%s), routed as any request", shown_pin(named), sensitive)
     constraints: dict[str, Any] = {"allowed_routes": list(served_routes(core))}
+    constraints: dict[str, Any] = {"allowed_routes": [p for p in served_routes(core)
+        if not ((body.get(NO_LOCAL_KEY) or body.get("_no_vendor_lanes"))
+                and p[0] in vendor_lanes_config.PROVIDERS.values())]}
     # #143: the API credit lane competes as a scored candidate for a request it may take (api_lane_pairs). Added before
     # the exclusions below, so x-cortados-exclude-model keeps a review off a model on this lane too.
     constraints["allowed_routes"] += api_lane_pairs(core, body, constraints["allowed_routes"], local=local)
+    if body.get("_vendor_lane_error") in ("not-signed-in", "timeout", "exec-failed", "bad-output",
+            "model-unavailable", "rate-limited", "vendor-error", "too-large", "unsupported", "binary-missing",
+            "settings-refused", "forbidden-env", "sandbox-unavailable"):
+        constraints["notes"] = ["vendor lane: " + body["_vendor_lane_error"]]
     if excluded_models:
         constraints["excluded_routes"] = []
         for item in items:
@@ -1549,7 +1629,7 @@ def choose(core, body: dict[str, Any], *, client: str, conversation_id: str, cla
                         "error": f"x-cortados-exclude-model: {shown_pin(item)} names no model this endpoint serves; "
                                  "the review could not be kept off it"}
             constraints["excluded_routes"] += [r for r in routes if r not in constraints["excluded_routes"]]
-        constraints["notes"] = [f"excluded by client: {names}"]   # select logs it with the route
+        constraints["notes"] = list(constraints.get("notes") or []) + [f"excluded by client: {names}"]   # select logs it with the route
     strict_routes = list(constraints.get("excluded_routes") or [])
     avoid_routes = [[p, r] for p, r in constraints["allowed_routes"]
                     if any(model_key(r) == model_key(m) for m in avoided_models) and [p, r] not in strict_routes]
