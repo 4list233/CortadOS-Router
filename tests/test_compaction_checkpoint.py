@@ -778,6 +778,89 @@ class Round3RegressionTests(unittest.TestCase):
         self.assertEqual(hist, ["10000", "35000"])  # the unchanged refresh did not become a turn
 
 
+class MalformedCheckpointTests(unittest.TestCase):
+    def test_invalid_utf8_checkpoint_files_fail_closed(self):
+        for kind, option in (("breaker", "--breaker-file"), ("status", "--status-file"),
+                             ("history", "--history-file"), ("restart", "--restart-log")):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as d:
+                status = os.path.join(d, "status.json")
+                with open(status, "w", encoding="utf-8") as fh:
+                    json.dump({"context_window": {"total_input_tokens": 1000}}, fh)
+                bad = status if kind == "status" else os.path.join(d, kind)
+                payload = b"\xff\xfe"
+                with open(bad, "wb") as fh:
+                    fh.write(payload)
+                args = ["check", "--status-file", status]
+                if kind != "status":
+                    args += [option, bad]
+                rc, out, err = CliTests.run_cli(self, *args)
+                if kind == "breaker":
+                    self.assertEqual(rc, 0)
+                    self.assertIn("escalate breaker tripped (marker unreadable:", out)
+                    self.assertEqual(err, "")
+                else:
+                    self.assertEqual(rc, 2)
+                    self.assertEqual(out, "")
+                    self.assertIn("error:", err)
+                with open(bad, "rb") as fh:
+                    self.assertEqual(fh.read(), payload)
+
+    def test_invalid_breaker_marker_stays_tripped(self):
+        for payload in ("{broken", "[" * 2000 + "0" + "]" * 2000,
+                        "[]", "42", "null", '"text"', "true"):
+            with self.subTest(payload=payload[:40]), tempfile.TemporaryDirectory() as d:
+                marker = os.path.join(d, "breaker.json")
+                with open(marker, "w") as fh:
+                    fh.write(payload)
+                # A held breaker must not consult status or clear its marker, even if corrupt.
+                rc, out, err = CliTests.run_cli(
+                    self, "check", "--status-file", os.path.join(d, "missing"),
+                    "--breaker-file", marker)
+                self.assertEqual(rc, 0)
+                self.assertIn("escalate breaker tripped (marker unreadable:", out)
+                self.assertEqual(err, "")
+                self.assertEqual(_read(marker), payload)
+                with self.assertRaises(checkpoint.StatusError):
+                    checkpoint._parse_json(payload, "breaker marker", require_object=True)
+
+    def test_non_object_status_fails_closed(self):
+        with tempfile.TemporaryDirectory() as d:
+            status = os.path.join(d, "status.json")
+            with open(status, "w") as fh:
+                fh.write("[]")
+            rc, out, err = CliTests.run_cli(self, "check", "--status-file", status)
+            self.assertEqual(rc, 2)
+            self.assertEqual(out, "")
+            self.assertIn("status JSON is not an object", err)
+
+
+    def test_malformed_status_history_and_restart_fail_closed(self):
+        for kind, option, label in (("status", "--status-file", "status"),
+                                    ("history", "--history-file", "history"),
+                                    ("restart", "--restart-log", "restart log")):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as d:
+                status = os.path.join(d, "status.json")
+                with open(status, "w") as fh:
+                    json.dump({"context_window": {"total_input_tokens": 1000,
+                                                  "context_window_size": 200000}}, fh)
+                bad = status if kind == "status" else os.path.join(d, kind)
+                with open(bad, "w") as fh:
+                    fh.write("{broken\n")
+                args = ["check", "--status-file", status]
+                if kind != "status":
+                    args += [option, bad]
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = checkpoint.main(args)
+                self.assertEqual(rc, 2)
+                self.assertEqual(out.getvalue(), "")
+                self.assertIn("error: malformed %s JSON" % label, err.getvalue())
+                if kind != "status":
+                    reader = checkpoint._read_history if kind == "history" else checkpoint.read_restarts
+                    with self.assertRaisesRegex(checkpoint.StatusError, "malformed %s JSON" % label):
+                        reader(bad)
+
+
 class Round4RegressionTests(unittest.TestCase):
     """Findings of the 6e237ac review."""
 
