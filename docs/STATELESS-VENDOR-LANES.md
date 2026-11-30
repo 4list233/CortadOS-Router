@@ -1,6 +1,11 @@
 # Stateless vendor lanes: Antigravity (`agy`) and Cursor (`cursor-agent`)
 
-Status: **design approved by the owner 2026-11-29 (#144 "PR B", #78), not built.** The lanes stay off.
+Status: **design approved by the owner 2026-11-29 (#144 "PR B", #78); build in progress on `stateless-vendor-lanes`
+(sub-orchestrator t20261130065156-82abd1f1, 2026-11-30).** The lanes stay off by default.
+
+**Owner decision 2026-11-29 (replaces the "empty box as a separate macOS user", (3) below):** both CLIs run as the
+SAME user inside a macOS `sandbox-exec` (Seatbelt) profile, because both keep their login in the owner's login
+Keychain, which a separate user cannot reach headlessly.
 Related: #111 (stateless per-turn lanes), docs/AGY-LANE.md (agy isolation, pools), docs/PROVIDER-PLAN.md.
 
 The approved design: (1) each backend turn is a fresh headless CLI process in a new empty folder, given the whole
@@ -106,9 +111,143 @@ and output format, compliance with a strict tool-call reply format, and swarm be
 3. agy 1.5.20 allowlist re-survey, and pinning its self-update for the lane user.
 4. Whether `--json-schema` (agy) can carry the tool-call reply format.
 
+## Probe 2026-11-30: the gui session reaches the Keychain (resolves finding 1)
+
+Run by t20261130065156-82abd1f1 on the Air. Method: a one-shot LaunchAgent bootstrapped into `gui/501` (the path
+`child_tasks._launch_launchd` uses for connector tasks), running a small Python script in a fresh `mktemp -d` folder,
+output to a file, then `launchctl bootout`. The provider itself runs in that same domain (`com.cortados.provider` in
+`launchctl print gui/501`).
+
+- `launchctl managername` → `Aqua`. `security show-keychain-info …/login.keychain-db` → `no-timeout` (unlocked).
+  The same commands from a child task (a plain detached spawn) → `Background` / `User interaction is not allowed.`
+  So: **the provider's LaunchAgent can reach both logins; a child-task session cannot.** Tests and workers never
+  need the Keychain; live checks must run in the gui domain.
+- cursor-agent `2026.11.22-e9042b2`: `--version`, `--help`, `status` (`✓ Logged in as <email>`), `models` all work.
+  Headless surface: `-p/--print` ("Has access to all tools, including write and shell"), `--output-format
+  text|json|stream-json`, `--mode plan|ask` (ask = read-only Q&A), `--model <id>`, `--list-models`, `--trust`
+  (trust the workspace without prompting), `--sandbox enabled|disabled`, `--workspace`, `--resume`/`--continue`,
+  `--api-key`/`-e --endpoint` (never pass), `-f/--force`/`--yolo`/`--approve-mcps`/`--auto-review`/`-w` (never pass),
+  subcommands `mcp`, `plugin`, `worker`, `persist`, `login`/`logout`, `update`, `create-chat`, `ls`/`resume`
+  (never pass). cursor-agent is a bash script (`#!/usr/bin/env bash`, uses `realpath`, `dirname`, `basename`) that
+  execs `<version dir>/node`. Its model list (2026-11-30) no longer has the ids `tables/routing-table.json` names for
+  the cursor lane's R2/R3 candidates (`claude-opus-5-thinking-high`, …): it has `claude-sonnet-5-*`,
+  `claude-opus-4-7-*`, `gpt-5.6-terra-*`, `gpt-5.6-luna-*`, `claude-haiku-5-5-*`, `gpt-5.4-*`, … (inventory refresh needed).
+- agy `1.5.20` **is signed in** when run from the gui domain: `agy models` lists 27 ids (machine ids, tab-separated,
+  e.g. `gemini-4-neon-high\tGemini 4 Neon (High)`, `claude-opus-5-5-high`, `gpt-oss-120b-medium`; 1.5.16 printed
+  display names in columns). The spike's "not signed in" was the Background session.
+- 1.5.20 files (key names/types only): `~/.gemini/config/` = `.migrated`, `config.json`
+  (`{"plugins":{"swarm":{"enabled":bool}}}`), `mcp_config.json` (0 bytes), `projects/default-cli-project.json`;
+  `~/.gemini/antigravity-cli/settings.json` = `{"trustedWorkspaces": list}`; `~/.gemini/settings.json` absent;
+  `antigravity-cli/` also holds `brain`, `builtin`, `cache`, `cli.log`, `conversation_summaries.db(-shm,-wal)`,
+  `conversations`, `crashes`, `history.jsonl`, `implicit`, `installation_id`, `jetbox_summaries_proto.pb`,
+  `jetski_state.pbtxt`, `last_check.timestamp`, `log`, `presence`, `updater/{update.lock,update_status.json}`.
+  `~/.cursor/`: `agent-cli-state.json`, `ai-tracking`, `auth.json`, `chats/<32-hex>/`, `cli-config.json` (has
+  `permissions.allow` (1 entry), `approvalMode`, `sandbox.{mode,networkAccess}`, `authInfo`, `model`, …),
+  `plugins`, `projects/<workspace path with / → ->/`, `skills-cursor`, `statsig-cache.json`; no `mcp.json`.
+
+### Live "reply ok" turns (one per lane, inside the Seatbelt profile below, empty `mktemp -d` cwd)
+
+- **agy**: `agy -p "Reply with exactly the word ok and nothing else." --output-format json --model
+  gemini-3.8-flash-low --mode plan --print-timeout 90s` → exit 0 in 5.8 s, stdout one JSON object
+  `{"conversation_id": "<uuid>", "status": "SUCCESS", "response": "ok\n", "duration_seconds": 2.3, "num_turns": 1,
+  "usage": {"input_tokens": 10044, "output_tokens": 1, "thinking_tokens": 0, "cache_read_tokens": 0, "total_tokens":
+  10045}}`. The cwd stayed empty; agy added one entry each to `antigravity-cli/conversations`, `brain`, `implicit`.
+  No workspace-trust prompt blocked print mode.
+- **cursor-agent**: `cursor-agent -p --output-format json --mode ask --trust --sandbox disabled --model
+  gpt-5.4-nano-none "<same prompt>"` → exit 0 in 8.8 s, stdout `{"type": "result", "subtype": "success", "is_error":
+  false, "duration_ms": 2202, "duration_api_ms": 2202, "result": "ok", "session_id": "<uuid>", "request_id": "<uuid>",
+  "usage": {"inputTokens": 12183, "outputTokens": 5, "cacheReadTokens": 1536, "cacheWriteTokens": 0}}`. The cwd stayed
+  empty; one new `~/.cursor/chats/<hex>` and one `~/.cursor/projects/<slug of the cwd>` appeared.
+  `--sandbox enabled` fails inside our profile (`Sandbox mode is enabled but not available on this system`, exit 1,
+  before any model call): cursor's own sandbox is Seatbelt too and does not nest. **The lane passes `--sandbox
+  disabled`; our profile is the boundary.**
+
+### The Seatbelt profile that worked (2026-11-30, both CLIs: `status`/`models` and the ok turns)
+
+```
+(version 1)
+(allow default)
+(deny network*)
+(allow network-outbound (remote tcp "*:443"))
+(allow network-outbound (literal "/private/var/run/mDNSResponder"))
+(allow system-socket)
+(allow network-bind (local ip "localhost:*"))          ; agy binds 127.0.0.1:0 ("listen tcp 127.0.0.1:0: bind: operation not permitted" without it)
+(allow network-inbound (local ip "localhost:*"))
+(allow network-outbound (remote ip "localhost:*"))
+(deny process-exec*)
+(allow process-exec* (subpath "<cursor version dir>") (literal "<agy binary>")
+  (literal "/usr/bin/env") (literal "/bin/bash") (literal "/bin/realpath") (literal "/usr/bin/dirname")
+  (literal "/usr/bin/basename") (literal "/usr/bin/security") (literal "/bin/sh"))
+(deny file-read* (subpath "<HOME>"))
+(allow file-read* (literal "<HOME>") (literal "<HOME>/.local") (literal "<HOME>/.local/bin") (literal "<HOME>/.local/share")
+  (subpath "<HOME>/.cursor") (subpath "<HOME>/.gemini") (subpath "<HOME>/.local/share/cursor-agent")
+  (literal "<HOME>/.local/bin/agy") (literal "<HOME>/.local/bin/cursor-agent")
+  (subpath "<HOME>/Library/Keychains") (subpath "<HOME>/Library/Caches"))
+(deny file-write*)
+(allow file-write* (subpath "<workdir>") (subpath "/private<workdir>") (subpath "<HOME>/.cursor") (subpath "<HOME>/.gemini")
+  (subpath "<HOME>/Library/Caches") (subpath "/private/var/folders") (literal "/dev/null") (literal "/dev/tty") (regex #"^/dev/ttys"))
+```
+
+Checked inside it: `cat <HOME>/.config/cortados/exec-hosts.json` → `Operation not permitted`; exec of `/usr/bin/curl`
+→ `Operation not permitted`; both CLIs' `status`/`models` and the ok turns work. Seatbelt cannot filter by host name,
+so network is "outbound TCP 443 + DNS + loopback" (vendor endpoints are not pinned). The lane's profile is per lane
+(the cursor lane does not get `~/.gemini` and vice versa) and writes the binary's own install dir nowhere, which
+also blocks agy's self-update (it cannot replace `~/.local/bin/agy`).
+
+## Build contract (the interfaces the workers code against)
+
+Modules (all stdlib; tests use fakes only, never a real vendor CLI, never `sandbox-exec` for real in the unit suite):
+
+1. `cortados_router/provider/text_tools.py` — the text tool bridge, pure.
+   - `render_prompt(body: dict) -> str`: an Anthropic Messages request (`system`, `messages`, `tools`,
+     `tool_choice`) → one self-contained prompt: fixed lane instructions (you are a text-only model behind a harness;
+     you never run tools yourself; to call a tool, answer in the reply format), the tool catalog (name, description,
+     input JSON schema), the whole conversation as labelled turns (user text, assistant text, assistant tool calls,
+     tool results with their ids), then the reply-format rules. Raises `Unsupported(reason)` for content the lane
+     cannot carry (images, documents, server tools, `thinking`-only turns are dropped, not refused).
+   - Reply format: exactly ONE JSON object `{"text": str, "tool_calls": [{"name": str, "input": object}]}` (the
+     model may wrap it in one ```json fence; nothing else around it). `REPLY_JSON_SCHEMA` is its JSON Schema (for
+     agy's `--json-schema`).
+   - `parse_reply(text: str, tools: list[dict]) -> tuple[list[dict], str]`: → Anthropic content blocks (`text`,
+     `tool_use` with ids `toolu_` + 24 hex) and `stop_reason` (`tool_use` if any call, else `end_turn`). Raises
+     `ReplyFormatError(reason)` (fixed words) for: no/extra JSON, wrong keys/types, an undeclared tool name, an input
+     that is not an object or misses a schema-required key, empty reply, `tool_choice` violated.
+   - `corrective_prompt(prompt: str, error: ReplyFormatError) -> str`: the original prompt plus one short fixed
+     correction (never echoes the bad reply verbatim beyond a bounded excerpt).
+   - `to_responses_items(blocks) -> list[dict]`: the same reply as Responses `message` / `function_call` items.
+2. `cortados_router/provider/vendor_sandbox.py` — Seatbelt profile + one sandboxed process per turn.
+   - `class LaneError(Exception)` with `.kind` (one of `LANE_ERROR_KINDS`) and `.retryable` (re-route to another
+     lane) ; messages are fixed words, never vendor output or prompt text. Kinds: `not-signed-in` (retryable),
+     `timeout` (r), `exec-failed` (r), `bad-output` (r), `model-unavailable` (r), `rate-limited` (r), `vendor-error`
+     (r), `too-large` (r), `unsupported` (r), `binary-missing` (r), `settings-refused` (r), `forbidden-env` (r),
+     `sandbox-unavailable` (r). (All retryable for the turn: the conversation re-routes; the kind tells the views why.)
+   - `@dataclass(frozen=True) SandboxSpec`: `binary` (absolute), `exec_literals`, `exec_subpaths`, `read_literals`,
+     `read_subpaths`, `write_subpaths` (all absolute, beyond the per-turn workdir), `loopback: bool`.
+   - `build_profile(spec, *, workdir: str, home: str) -> str`: the profile text above, generated; refuses (ValueError)
+     a path that is not absolute or holds `"`, `\`, a newline or NUL.
+   - `run(argv, *, spec, env, timeout_s, refusal_patterns=(), stdin_text=None, tmp_root=None,
+     sandbox_exec="/usr/bin/sandbox-exec", max_output_bytes=4_000_000) -> RunResult(stdout, stderr, exit_code,
+     elapsed_s, workdir)`: fresh 0700 workdir (`mkdtemp` under `tmp_root` or the realpath of the system temp dir),
+     profile file 0600 OUTSIDE the workdir, `sandbox-exec -f <profile> <argv…>` with `cwd=workdir`,
+     `start_new_session=True`, stdin closed (or `stdin_text`), stdout/stderr read in threads with the cap; any
+     `refusal_patterns` `(compiled regex, kind)` matching stdout/stderr → kill the process group at once → `LaneError(kind)`;
+     the hard wall-clock deadline → SIGTERM the group, 2 s, SIGKILL → `LaneError("timeout")`; the workdir and profile
+     are always removed (`finally`). `argv[0]` must equal `spec.binary`.
+3. Per-lane adapters (same shape), `cortados_router/provider/cursor_lane.py` and `…/agy_lane.py`:
+   `lane`, `provider` (`cursor-cli` / `agy-cli`), `max_prompt_bytes`, `preflight()` (binary configured + absolute +
+   exists, env allowlist, config guards; raises LaneError), `sandbox_spec() -> SandboxSpec`, `env() -> dict`,
+   `argv(prompt, model, timeout_s) -> list[str]`, `refusal_patterns()`, `parse_output(stdout, stderr, exit_code) ->
+   LaneOutput(text, usage: {"input_tokens","output_tokens"}, vendor_ref)` (raises LaneError), `cleanup(workdir,
+   output_or_None) -> list[str]` (removes that turn's saved vendor chat; notes only, never raises),
+   `models() -> frozenset[str]` (the lane's allowed model ids, from `tables/inventory/<lane>.txt`).
+4. `cortados_router/provider/vendor_lane.py` — the driver: `complete(body, adapter, model, *, timeout_s,
+   runner=vendor_sandbox.run) -> dict` (an Anthropic message: `content`, `stop_reason`, `usage`): preflight → size check
+   → render → run → parse_output → parse_reply; on `ReplyFormatError` ONE corrective retry (a second fresh process);
+   a second failure → `LaneError("bad-output")`; cleanup after every run. Server and routing wiring call it.
+
 ## Design
 
-Not yet written: the text tool bridge, lane backends and routing workers were not started (see below).
+See "Build contract" above; details are filled in by each worker.
 
 ## Owner setup steps
 
