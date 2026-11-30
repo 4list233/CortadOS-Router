@@ -2704,8 +2704,10 @@ def _credential_helper(git_abs: str):
     the value through the shell)."""
     import pwd
     try:
-        p = subprocess.run([git_abs, "--exec-path"], capture_output=True, text=True, timeout=GIT_TIMEOUT_S,
-                           env={"PATH": _PUSH_PATH, "GIT_CONFIG_NOSYSTEM": "1", "HOME": "/nonexistent"})
+        # cwd "/": never the runner's own directory, which could be inside a worktree (git discovers no repository for
+        # --exec-path, but the push path runs no git where a worker's config could be found, #161 review round 5)
+        p = subprocess.run([git_abs, "--exec-path"], capture_output=True, text=True, timeout=GIT_TIMEOUT_S, cwd="/",
+                           stdin=subprocess.DEVNULL, env={"PATH": _PUSH_PATH, "GIT_CONFIG_NOSYSTEM": "1", "HOME": "/nonexistent"})
         home = pwd.getpwuid(os.getuid()).pw_dir
     except (OSError, KeyError, subprocess.TimeoutExpired):
         return None

@@ -287,7 +287,8 @@ work) and the reason is recorded:
      not consulted). Objects are named by their ids and re-hashed by the remote: a rewritten object file cannot land
      under the tested id. `_PushSandbox.run` refuses any other working directory. The git calls, in order:
      `init --bare` (no repository), `config --file - --no-includes --list -z` (the clone's config bytes on stdin, as
-     data), `ls-remote --symref <url> HEAD`, `cat-file -t <commit>`, `rev-parse --verify <commit>^{tree}`, `push`;
+     data), `ls-remote --symref <url> HEAD`, `cat-file -t <commit>`, `rev-parse --verify <commit>^{tree}`, `push`.
+     Before them, `git --exec-path` (in `/`, no repository) finds the credential helper;
    - the command: `git push --porcelain --no-verify --no-follow-tags --recurse-submodules=no <the runner's push URL>
      <head.commit>:refs/heads/<branch>`. Exactly one ref, at exactly the tested commit, never forced (a remote that
      moved rejects it: `failed:rejected`), no tags, no submodules.
