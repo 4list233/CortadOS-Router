@@ -33,6 +33,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -339,14 +340,7 @@ def demand_from_routes(rows: list[dict[str, Any]], prices: dict[str, float], now
 
 # ------------------------------------------------------------------ cache-only readers
 _cache: dict[str, Any] = {"key": None, "value": None}
-
-
-def _stat_key(p: Path) -> tuple[int, int] | None:
-    try:
-        st = p.stat()
-        return (st.st_size, st.st_mtime_ns)
-    except OSError:
-        return None
+_cache_lock = threading.Lock()
 
 
 def _ro(path: Path) -> sqlite3.Connection:
@@ -429,16 +423,25 @@ def _history_rows(path: Path, since: float, tail_bytes: int = 4 << 20) -> list[t
 def inputs(home: Path, reading: dict[str, Any], prices: dict[str, float], unit_costs: dict[str, Any],
            cfg: dict[str, Any], now: float | None = None, max_age_s: float = 300.0) -> dict[str, Any]:
     """The measured inputs (demand and the owner's direct-use rates) from `home` (CORTADOS_HOME): router.db,
-    usage.db and scarcity-history.jsonl, read-only. Cached on the three files' size/mtime and a 5-minute clock tick,
-    so a routing decision reads them at most once per tick. Never raises: a read that fails gives empty inputs and
+    usage.db and scarcity-history.jsonl, read-only. Cached per home for one 5-minute clock tick (not on the files'
+    mtimes: router.db changes with every logged route, so a file key would re-read 24 h of routes and a week of the
+    ledger on every routing decision), so the provider reads them at most once per tick, under a lock (concurrent
+    decisions wait for the one read instead of repeating it). Never raises: a read that fails gives empty inputs and
     names the error (`errors`), and the controller then plans on the readings alone."""
     now = time.time() if now is None else now
     home = Path(home)
     files = (home / "router.db", home / "usage.db", home / "scarcity-history.jsonl")
-    key = (str(home), tuple(_stat_key(p) for p in files), int(now // max_age_s),
-           json.dumps(sorted(prices.items())) if len(prices) < 400 else len(prices))
-    if _cache["key"] == key:
-        return _cache["value"]
+    key = (str(home), int(now // max_age_s), json.dumps(sorted(prices.items())) if len(prices) < 400 else len(prices))
+    with _cache_lock:
+        if _cache["key"] == key:
+            return _cache["value"]
+        value = _read_inputs(files, reading, prices, unit_costs, cfg, now)
+        _cache.update(key=key, value=value)
+        return value
+
+
+def _read_inputs(files: tuple[Path, Path, Path], reading: dict[str, Any], prices: dict[str, float],
+                 unit_costs: dict[str, Any], cfg: dict[str, Any], now: float) -> dict[str, Any]:
     errors: list[str] = []
     try:
         demand = demand_from_routes(_routes_rows(files[0], now - DEMAND_HOURS * 3600), prices, now)
@@ -457,9 +460,7 @@ def inputs(home: Path, reading: dict[str, Any], prices: dict[str, float], unit_c
         owner = owner_direct_rates(_history_rows(files[2], since), _ledger_rows(files[1], since, prices), sizes, now)
     except Exception as exc:
         errors.append(f"owner: {type(exc).__name__}")
-    value = {"demand": demand, "owner_pct_h": owner, "errors": errors}
-    _cache.update(key=key, value=value)
-    return value
+    return {"demand": demand, "owner_pct_h": owner, "errors": errors}
 
 
 def table_lines(pools: list[dict[str, Any]]) -> list[str]:

@@ -205,7 +205,7 @@ class MeasuredInputs(unittest.TestCase):
 
     def test_inputs_read_a_home_read_only_and_cache(self):
         home = Path(tempfile.mkdtemp(prefix="su-home-"))
-        n = time.time()
+        n = (time.time() // 300) * 300 + 10                    # early in a 5-minute tick: n + 1 stays inside it
         c = sqlite3.connect(home / "router.db")
         c.execute("CREATE TABLE routes (turn_id TEXT, ts REAL, lane TEXT, model TEXT, band TEXT, degraded INTEGER, "
                   "engine TEXT, tok_input INTEGER, tok_output INTEGER, tok_cache_read INTEGER, tok_cache_write INTEGER)")
@@ -227,9 +227,16 @@ class MeasuredInputs(unittest.TestCase):
         self.assertAlmostEqual(got["demand"]["flex_eq_h"], 4.8 / 24)
         # moved 8 % in 8 h; the ledger explains $11 / 11 = 1 % → 7 % / 8 h
         self.assertAlmostEqual(got["owner_pct_h"]["codex"], 0.875)
-        # cached: the same answer without reading again
+        # cached for the tick: the same answer without reading again, even after another route is logged (router.db
+        # changes with every route; re-reading it on every decision is what the tick avoids)
+        c = sqlite3.connect(home / "router.db")
+        c.execute("INSERT INTO routes VALUES ('t2', ?, 'codex', 'gpt-6.1-sol', 'R2', 0, 's1', 2400000, 0, 0, 0)", (n,))
+        c.commit(); c.close()
         with mock.patch.object(su, "_routes_rows", side_effect=AssertionError("re-read")):
-            self.assertIs(su.inputs(home, reading, prices, {}, {}, n), got)
+            self.assertIs(su.inputs(home, reading, prices, {}, {}, n + 1), got)
+        # the next tick reads again
+        later = su.inputs(home, reading, prices, {}, {}, n + 301)
+        self.assertIsNot(later, got)
 
     def test_inputs_never_raise(self):
         home = Path(tempfile.mkdtemp(prefix="su-home-"))
