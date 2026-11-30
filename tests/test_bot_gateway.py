@@ -114,7 +114,9 @@ class GatewayTest(unittest.TestCase):
         """#133 review finding 1: a bot start naming a Stack profile reaches child_tasks with it (governed or refused
         there), never as an ungoverned task; a start without one forwards no Stack field."""
         stack = {"profile": "infra-strict", "playbook": "feature", "role": "worker",
-                 "overlay": "/Users/owner/code/p/.cstack/overlay.json"}
+                 "overlay": "/Users/owner/code/p/.cstack/overlay.json",
+                 # #161: the Stack task file's fields, forwarded too
+                 "acceptance": ["make check"], "owned_paths": ["src/**"], "acceptance_paths": ["exam/**"]}
         props = {t["name"]: t for t in bg.tool_list()}["start_task"]["inputSchema"]["properties"]
         for k, v in stack.items():
             self.assertIn(k, props, k)                             # advertised ...

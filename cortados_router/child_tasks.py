@@ -347,6 +347,11 @@ REMOTE_CAPABILITIES = ("depth", "delegate", "start_id", "cancel_tombstone", "sta
 # CortadOS Stack checkout. Advertised by every current host but REQUIRED only of a start that names a profile (a host
 # without it refuses that start before anything is sent), so hosts without the Stack keep taking every other start.
 STACK_CAPABILITY = "stack"
+# The Stack request's fields a remote start sends (the host validates them again with stack.request). The task-file
+# fields (#161) need the host capability STACK_TASK_CAPABILITY: a host on an older checkout would drop them and start
+# a task whose stop gate is BLOCKED on every Stop, so it is refused before anything is sent.
+STACK_ARGS = ("profile", "playbook", "role", "overlay") + stack.TASK_FIELDS
+STACK_TASK_CAPABILITY = "stack-task-file"
 # review_of (#95): the host takes a start's `review_of` / `exclude_models`, resolves review_of's builder models from its
 # own task record and sends them as x-cortados-avoid-model on the child's requests. Required only of a start that names
 # either: an older host would ignore both and route the review freely.
@@ -1968,17 +1973,18 @@ def _start(progress, task, cwd=None, orchestrator="cortados", permission_mode=No
            provider_url="", token_file=None, chrome=False, red=None, connectors=None, client=None,
            title=None, session_tag=None, repo=None, branch=None, host=None, parent_task_id=None, local=None,
            origin=None, delegate=False, depth=None, task_id=None, profile=None, playbook=None, role=None,
-           overlay=None, exclude_models=None, review_of=None) -> dict:
+           overlay=None, exclude_models=None, review_of=None, acceptance=None, owned_paths=None,
+           acceptance_paths=None) -> dict:
     """Nesting (docs/NESTED-TASKS.md), then _start_task. `exclude_models` (model ids) / `review_of` (a task id whose
     builder models the host resolves, review_builders): the child's requests carry x-cortados-avoid-model (#95).
-    `profile` / `playbook` / `role` [+ `overlay`]: run the child
-    under the CortadOS Stack (docs/STACK.md; all three or none, never inherited from a parent task). `task_id` is sent only by a requesting execution host
+    `profile` / `playbook` / `role` [+ `overlay`, and the task file's `acceptance` / `owned_paths` / `acceptance_paths`,
+    #161]: run the child under the CortadOS Stack (docs/STACK.md; all three or none, never inherited from a parent task). `task_id` is sent only by a requesting execution host
     (--remote): its remote-start intent, so the start is idempotent on that id. `delegate` (only from depth 0) makes the new task a
     sub-orchestrator; `depth` is sent only by a requesting execution host (--remote). Inside a sub-orchestrator the
     parent, the default host ('here': the sub-orchestrator's own) and the origin (the parent's, so the task stays in
     the main session's tree) are set here, and the whole start runs under its children guard."""
     try:
-        stack_req = stack.request(profile, playbook, role, overlay)
+        stack_req = stack.request(profile, playbook, role, overlay, acceptance, owned_paths, acceptance_paths)
     except stack.StackError as exc:
         raise TaskError(f"start_task refused: {exc}") from None
     review = {"exclude_models": model_ids(exclude_models)}
@@ -2135,6 +2141,8 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
         # Every remote start needs a host on the current protocol (fix round 4): asked BEFORE anything is recorded or
         # sent (cached per host, _require_capabilities), so an older host refuses with nothing launched.
         _require_capabilities(root, target, need=((STACK_CAPABILITY,) if stack_req else ())
+                              + ((STACK_TASK_CAPABILITY,) if stack_req and any(stack_req.get(k) for k in
+                                                                               stack.TASK_FIELDS) else ())
                               + ((REVIEW_CAPABILITY,) if reviewing else ()))
         # The remote-start INTENT (review r1, P1): the id is chosen here and the stub (flagged start_unconfirmed) and
         # the parent's child record are written BEFORE the request is sent. The host starts the task under exactly
@@ -2153,8 +2161,7 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
                 **({"exclude_models": review["exclude_models"]} if review["exclude_models"] else {}),
                 **({"review_of": review["review_of"]} if review.get("review_of") else {}),
                 # the HOST resolves these with its own stack.json and pinned checkout (#133); never this machine's
-                **({k: stack_req[k] for k in ("profile", "playbook", "role", "overlay") if stack_req[k] is not None}
-                   if stack_req else {})}
+                **({k: stack_req[k] for k in STACK_ARGS if stack_req.get(k) is not None} if stack_req else {})}
         stub_origin = clean_origin(origin)
         if stub_origin["origin_session"] is None and parent_id:
             stub_origin = {**stub_origin, **parent_origin(root, parent_id)}   # as the host does (_start, local branch)
@@ -2857,10 +2864,11 @@ def _event_fields(meta: dict) -> dict:
 
 def stack_summary(rec) -> dict | None:
     """A task's CortadOS Stack record for events, list rows and the run export: everything but the overlay's path
-    (its sha256 stays), so no host path leaves meta.json and task_status."""
+    (its sha256 stays), so no host path leaves meta.json and task_status, and without the task-file fields (#161: the
+    acceptance commands and path lists stay in meta.json and task_status; every event and export row would repeat them)."""
     if not isinstance(rec, dict):
         return None
-    return {k: v for k, v in rec.items() if k != "overlay"}
+    return {k: v for k, v in rec.items() if k != "overlay" and k not in stack.TASK_FIELDS}
 
 
 def parent_origin(root: str, parent_id) -> dict:
@@ -4508,10 +4516,11 @@ def _start_redactor(red, env=None) -> "Redactor":
 def _stack_fields(stack_req) -> dict:
     """The Stack request's caller strings, for _refuse_credentials: the overlay path is stored in meta.json's Stack
     record and sent to the execution host, so a credential in it is refused like one in cwd (review of #133 stage 1,
-    finding 2). It stays out of events, list rows and the export (_stack_public) as before."""
+    finding 2). It stays out of events, list rows and the export (_stack_public) as before. The task-file fields
+    (#161) too: the child runs the acceptance command and the paths are stored, so a credential in one is refused."""
     if not stack_req:
         return {}
-    return {k: stack_req[k] for k in ("profile", "playbook", "role", "overlay") if stack_req.get(k) is not None}
+    return {k: stack_req[k] for k in STACK_ARGS if stack_req.get(k) is not None}
 
 
 def _refuse_credentials(red: "Redactor", fields: dict) -> None:
@@ -5975,9 +5984,12 @@ def serve_remote(stdin=None, stdout=None) -> int:
                         local=args.get("local"), origin=args.get("origin"), delegate=args.get("delegate", False),
                         depth=args.get("depth"), task_id=args.get("task_id"), profile=args.get("profile"),
                         playbook=args.get("playbook"), role=args.get("role"), overlay=args.get("overlay"),
-                        exclude_models=args.get("exclude_models"), review_of=args.get("review_of"))
+                        exclude_models=args.get("exclude_models"), review_of=args.get("review_of"),
+                        acceptance=args.get("acceptance"), owned_paths=args.get("owned_paths"),
+                        acceptance_paths=args.get("acceptance_paths"))
         elif op == "capabilities":
-            out = {"capabilities": list(REMOTE_CAPABILITIES) + [STACK_CAPABILITY, REVIEW_CAPABILITY]}
+            out = {"capabilities": list(REMOTE_CAPABILITIES) + [STACK_CAPABILITY, STACK_TASK_CAPABILITY,
+                                                                REVIEW_CAPABILITY]}
         elif op == "steer" and _absent_here(args):
             tid = args["task_id"]
             return reply(False, f"no such task {tid}", {"absent": True, "task_id": tid})

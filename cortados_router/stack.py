@@ -77,19 +77,96 @@ ALLOWED_BUNDLE_ENV = frozenset(
 # overlay variable, so CSTACK_OVERLAY is not allowed at all).
 IDENTITY_ENV = ("PROFILE", "PLAYBOOK", "ROLE")
 BUNDLE_KEYS = ("cstack_digest", "cstack_version", "profile", "playbook", "role", "brief", "hooks", "env", "unresolved")
+# The task-file fields a start may give (#161). The Stack's hooks read exactly these from task.json: the stop gate runs
+# `acceptance.command` as the step `task` (cstack/hooks/stop_gate.py; without it every Stop is BLOCKED "step 'task' has
+# no command", CORE-05), protect-verifier-specs keeps writes inside `owned_paths` and away from `acceptance_paths`
+# (cstack/hooks/protect_verifier_specs.py), and D-12's risk triggers read both path lists.
+TASK_FIELDS = ("acceptance", "owned_paths", "acceptance_paths")
+# Bounds: one command is a line someone types, not a script (a script belongs in a file the command runs); the record
+# goes into meta.json and task_status. A list is joined with ` && ` for the Stack's single `acceptance.command`.
+ACCEPTANCE_MAX_CHARS = 4000
+ACCEPTANCE_MAX_STEPS = 16
+# Characters a LIST element may not hold (each element must stay one pipeline): joined with ` && `, an element with
+# `||`, `;`, a background `&` or a `#` comment would change what the other elements mean, e.g. `a && b` then `c || true`
+# becomes `a && b && c || true`, which passes when `a` fails, and the Stack's own mask check (stop_gate.py N6) only
+# reads the END of the joined line. A compound command is given as ONE string, which reaches the Stack unchanged.
+LIST_SEPARATOR_RE = re.compile(r"\|\||;|#|(?<![&>])&(?![&>])")
+PATHS_MAX = 64
+PATH_MAX_CHARS = 512
+CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
 class StackError(Exception):
     pass
 
 
-def request(profile=None, playbook=None, role=None, overlay=None) -> dict | None:
+def _acceptance(value) -> list | None:
+    """`acceptance`: one command (a string) or a list of them, validated; returned as a list (None when not given)."""
+    if value in (None, "", []):
+        return None if value is None else _fail("acceptance must be a runnable command (or a list of them), not empty")
+    many = isinstance(value, list)
+    cmds = value if many else [value]
+    if not all(isinstance(c, str) for c in cmds):
+        _fail("acceptance must be a string (one command) or a list of strings")
+    if len(cmds) > ACCEPTANCE_MAX_STEPS:
+        _fail(f"acceptance has more than {ACCEPTANCE_MAX_STEPS} commands")
+    for c in cmds:
+        if not c.strip():
+            _fail("acceptance has a blank command (a blank step would pass as a shell no-op)")
+        if CONTROL_RE.search(c):
+            _fail("acceptance commands are one line each, without control characters (a multi-line script belongs "
+                  "in a file the command runs)")
+        if many and len(cmds) > 1 and LIST_SEPARATOR_RE.search(c):
+            _fail("an acceptance LIST element may not contain ||, ;, a background & or # (joined with && it would "
+                  "change what the other commands mean); give a compound command as one string instead")
+    cmds = [c.strip() for c in cmds]
+    if len(" && ".join(cmds)) > ACCEPTANCE_MAX_CHARS:
+        _fail(f"acceptance is longer than {ACCEPTANCE_MAX_CHARS} characters")
+    return cmds
+
+
+def _paths(name: str, value) -> list | None:
+    """`owned_paths` / `acceptance_paths`: a non-empty list of repo-relative globs, checked by the Stack's own rules
+    (cstack/lib/cstack_paths.py normalize_pattern: no absolute or ~ path, no backslash, no `..` segment) so a pattern the
+    hooks would reject is refused at start instead of failing every write closed. Kept as given; the Stack normalizes."""
+    if value is None:
+        return None
+    if not isinstance(value, list) or not value:
+        _fail(f"{name} must be a non-empty list of repo-relative paths or globs (omit it for none)")
+    if len(value) > PATHS_MAX:
+        _fail(f"{name} has more than {PATHS_MAX} entries")
+    for p in value:
+        if not isinstance(p, str) or not p.strip():
+            _fail(f"{name} entries must be non-empty strings")
+        if len(p) > PATH_MAX_CHARS or CONTROL_RE.search(p):
+            _fail(f"{name} entries are at most {PATH_MAX_CHARS} characters, without control characters")
+        if p.startswith(("/", "~")) or re.match(r"^[A-Za-z]:[\\/]", p):
+            _fail(f"{name} entries must be repo-relative, not absolute")
+        if "\\" in p:
+            _fail(f"{name} entries use '/', not a backslash")
+        if ".." in p.split("/"):
+            _fail(f"{name} entries may not contain a '..' segment")
+    return list(value)
+
+
+def _fail(msg: str):
+    raise StackError(msg)
+
+
+def request(profile=None, playbook=None, role=None, overlay=None, acceptance=None, owned_paths=None,
+            acceptance_paths=None) -> dict | None:
     """The validated Stack request of a start, or None when the start names none of it (then nothing else here runs).
     All three of profile, playbook and role are required together: the Stack's resolve takes all three and has no
     default (README "Router contract" 1), so none is invented here. `overlay`: an absolute path of a project overlay
-    file on the execution host, optional."""
+    file on the execution host, optional. `acceptance` / `owned_paths` / `acceptance_paths` (#161): the task file's
+    fields (TASK_FIELDS), optional, only with a profile."""
     given = {"profile": profile, "playbook": playbook, "role": role}
+    task_given = [k for k, v in (("acceptance", acceptance), ("owned_paths", owned_paths),
+                                 ("acceptance_paths", acceptance_paths)) if v is not None]
     if all(v in (None, "") for v in given.values()) and overlay in (None, ""):
+        if task_given:
+            raise StackError(f"{', '.join(task_given)} go into the CortadOS Stack task file: they need profile, "
+                             "playbook and role (a task without the Stack has no task file)")
         return None
     missing = [k for k, v in given.items() if v in (None, "")]
     if missing:
@@ -103,7 +180,23 @@ def request(profile=None, playbook=None, role=None, overlay=None) -> dict | None
     elif not (isinstance(overlay, str) and os.path.isabs(overlay) and "\n" not in overlay and len(overlay) <= 4096):
         raise StackError("overlay must be the absolute path of a project overlay file on the execution host "
                          "(e.g. <repo>/.cstack/overlay.json)")
-    return {**given, "overlay": overlay}
+    return {**given, "overlay": overlay, "acceptance": _acceptance(acceptance),
+            "owned_paths": _paths("owned_paths", owned_paths),
+            "acceptance_paths": _paths("acceptance_paths", acceptance_paths)}
+
+
+def task_contents(task_id: str, goal: str, title, req: dict) -> dict:
+    """The Stack's task.json: `id` (approval tokens), `goal` / `title` (D-12's sensitive-content triggers) and, when the
+    start gave them, `acceptance` ({"command": ...}: the stop gate's step `task`; a list joined with ` && `, each
+    element one pipeline, _acceptance), `owned_paths` and `acceptance_paths`. Nothing else: no field the Stack does not
+    read (an outward allowance has no task-file field in the Stack, docs/STACK.md "Outward effects")."""
+    task = {"id": task_id, "goal": goal, **({"title": title} if isinstance(title, str) and title else {})}
+    if req.get("acceptance"):
+        task["acceptance"] = {"command": " && ".join(req["acceptance"])}
+    for k in ("owned_paths", "acceptance_paths"):
+        if req.get(k):
+            task[k] = list(req[k])
+    return task
 
 
 def config_path() -> str:
@@ -337,7 +430,10 @@ def prepare(cfg: dict, req: dict, host_name: str) -> dict:
     if req.get("overlay"):
         record["overlay"] = req["overlay"]
         record["overlay_sha256"] = _sha256_file(req["overlay"])
-    return {"bundle": bundle, "record": record, "cfg": cfg}
+    for k in TASK_FIELDS:                       # metadata (commands and paths), recorded as given (#161)
+        if req.get(k):
+            record[k] = list(req[k])
+    return {"bundle": bundle, "record": record, "cfg": cfg, "req": req}
 
 
 def materialize(plan: dict, task_dir: str, task_id: str, title, task_text: str) -> dict:
@@ -346,9 +442,8 @@ def materialize(plan: dict, task_dir: str, task_id: str, title, task_text: str) 
     root = os.path.join(task_dir, STACK_DIR)
     state = os.path.join(root, "state")
     bundle_file, task_file = os.path.join(root, "bundle.json"), os.path.join(root, "task.json")
-    # The task file: what the Stack's hooks read (id for approval tokens; goal/title for its sensitive-content risk
-    # triggers). No owned_paths or acceptance: start_task has no field for them yet (docs/STACK.md, "What it lacks").
-    task = {"id": task_id, "goal": task_text, **({"title": title} if isinstance(title, str) and title else {})}
+    # The task file: what the Stack's hooks read (task_contents; acceptance and paths only when the start gave them, #161).
+    task = task_contents(task_id, task_text, title, plan.get("req") or {})
     try:
         os.mkdir(root, 0o700)
         os.mkdir(state, 0o700)

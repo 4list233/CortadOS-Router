@@ -13,6 +13,27 @@ default, so the router invents none) and optionally `overlay`, the absolute path
 execution host (e.g. `<repo>/.cstack/overlay.json`; profiles that `require` project commands or banned APIs resolve
 only with one).
 
+Optional, only with a profile, the **task file's fields** (#161), written into `cstack/task.json`:
+
+- `acceptance`: the task's acceptance command, the Stack stop gate's step `task` (`acceptance.command`). Without it,
+  a worker's (or integrator's) every Stop records `BLOCKED` "step 'task' has no command" (CORE-05) and, after
+  `max_repairs`, ends BLOCKED, never done: the 2026-11-29 first Stack run (t20261129225821-04d3bd69) ended that way.
+  One string is passed unchanged (a compound command is fine); a list is joined with ` && `, and then no element may
+  hold `||`, `;`, a background `&` or `#` (joined, `a && b` + `c || true` would read `a && b && c || true`, which
+  passes when `a` fails, and the Stack's own mask check reads only the end of the line). One line per command, no
+  control characters, at most 16 commands and 4000 characters in all. The stop gate runs it with `shell=True` from
+  the project folder, then every command the profile requires (the overlay's `lint`, `typecheck`, `full_suite`, ...);
+  the command must exit non-zero on failure.
+- `owned_paths`: repo-relative paths or globs; the Stack's protect-verifier-specs hook then refuses writes outside them
+  (CORE-13).
+- `acceptance_paths`: the verifier-owned exam and fixtures, read-only to a worker (CORE-02).
+
+Both path lists are non-empty lists of at most 64 entries of at most 512 characters, checked by the Stack's own
+`normalize_pattern` rules (no absolute or `~` path, no backslash, no `..` segment), so a pattern the hooks would
+reject is refused at start instead of failing every write closed. Any other value is refused with the reason and
+nothing starts. A credential in any of them is refused, like one in `cwd`. Without them `task.json` is exactly what
+it was (`id`, `goal`, `title`).
+
 A task without them behaves exactly as before: nothing in `stack.py` runs, `stack.json` is never read, the settings
 file and env are what they were (`test_no_profile_start_is_unchanged_and_never_reads_the_config`). One change applies to
 every child: Stack variables (`CSTACK_*`, `PACK_*`, `CC_SAFETY_NET_*`) are never inherited from the launching process,
@@ -57,7 +78,8 @@ On the execution host, before anything about the task exists:
    invalid overlay). A bundle with anything in `unresolved` is refused too (cstack README, Router contract 2: the task is
    BLOCKED on the overlay or the host, not run with a guess).
 3. In the task dir (outside every worktree): `cstack/bundle.json` (the bundle), `cstack/task.json` (`id`, `goal` = the
-   prompt as redacted at start, `title`) and `cstack/state/`, all 0600/0700. A failure writing them (disk full, a
+   prompt as redacted at start, `title`, and `acceptance` / `owned_paths` / `acceptance_paths` when given) and
+   `cstack/state/`, all 0600/0700. A failure writing them (disk full, a
    permission error) refuses the start with the reason and the task dir is rolled back.
 4. The bundle's `hooks` fragment is merged into the child's 0600 settings file AFTER the router's own hooks: per event,
    ours first and unchanged (the boundary hook, the steering hook), then the Stack's (SessionStart `inject_brief`,
@@ -72,7 +94,7 @@ On the execution host, before anything about the task exists:
    `TASK_FILE`, `BUNDLE_FILE`, `APPROVAL_KEY_FILE`, `HOME` or `NODE` under either prefix is refused, except
    `CSTACK_HOME` / `CSTACK_NODE` equal to this host's own pinned `cstack/` and `pack_node` (the resolver echoes them).
    **Bundle env allowlist** (`stack.ALLOWED_BUNDLE_ENV`): besides that rule, the bundle's `env` may set only the names
-   the resolver at the pinned commit 4febf1a emits (`cstack/lib/cstack_bundle.py` `_env`): `CSTACK_HOME`,
+   the resolver at the pinned commit 4febf1a emits, unchanged at 03397f4 (`cstack/lib/cstack_bundle.py` `_env`): `CSTACK_HOME`,
    `CSTACK_VERSION`, `CSTACK_PROFILE`, `CSTACK_PLAYBOOK`, `CSTACK_ROLE`, `CSTACK_ALLOWED_OUTWARD`,
    `CSTACK_STOP_GATE_MAX`, `CSTACK_STOP_GATE_TIMEOUT`, `CSTACK_NODE` (each also under its deprecated `PACK_*` alias, but
    `PACK_HOME`/`PACK_NODE` stay the router's), and `CC_SAFETY_NET_HOME`, `CC_SAFETY_NET_LEVEL`,
@@ -86,12 +108,14 @@ On the execution host, before anything about the task exists:
    outward category whose grant needs a signed token (D-02), e.g. the integrator's merge to a protected branch; grants
    without a token, and everything not outward, are unaffected.
 
-Remote starts carry `profile`/`playbook`/`role`/`overlay`; the HOST resolves with its own `stack.json` and pinned
+Remote starts carry `profile`/`playbook`/`role`/`overlay` and the task-file fields; the HOST resolves with its own `stack.json` and pinned
 commit, never the requester's. A start with a profile needs the host capability `stack` (asked in the same cached
 handshake as the rest of the protocol); a host without it refuses before anything is sent. A start without a profile
-does not need it. A host-side refusal settles the requester's record `start_failed` at once.
+does not need it. A start with a task-file field also needs the capability `stack-task-file` (#161): an older host
+would drop the fields and start a worker whose stop gate is BLOCKED at every Stop. A host-side refusal settles the requester's record `start_failed` at once.
 
-The bot gateway (`bot_gateway.py`) forwards `profile`/`playbook`/`role`/`overlay` as the bot sent them, so a bot start
+The bot gateway (`bot_gateway.py`) forwards `profile`/`playbook`/`role`/`overlay` and the task-file fields as the bot
+sent them, so a bot start
 naming a profile is governed or refused like the owner's, never started without the Stack. The four values are checked
 against every known credential like `cwd` (a match refuses the start, naming the field only), on the requester and
 again with the launch env.
@@ -104,8 +128,11 @@ again with the launch env.
 {"profile": "infra-strict", "playbook": "feature", "role": "worker", "mode": "log",
  "pack_digest": "sha256:…", "bundle_sha256": "sha256:…", "pack_version": "0.2.0",
  "pack_commit": "<the host's pinned commit>", "host": "air", "mode_confirmed": false,
- "overlay": "/abs/overlay.json", "overlay_sha256": "sha256:…"}
+ "overlay": "/abs/overlay.json", "overlay_sha256": "sha256:…",
+ "acceptance": ["<command>", "..."], "owned_paths": ["src/**"], "acceptance_paths": ["tests/exam/**"]}
 ```
+
+The task-file fields appear only when the start gave them (`acceptance` always as a list).
 
 - `pack_digest` is the resolver's own `cstack_digest` (sha256 over every Stack data, doc, hook and vendored file, so it
   names the exact Stack the task ran under). `bundle_sha256` is sha256 of the canonical bundle (sorted keys, no
@@ -114,35 +141,52 @@ again with the launch env.
 - `mode_confirmed` is true only when the bundle itself echoes `mode`; otherwise `start_task` warns that the pinned Stack
   does not confirm it implements that mode.
 - The `started` and `finished` events in `child-tasks.jsonl`, the `list_tasks` rows and the run export (#91) carry the
-  same record without the overlay's path (its sha256 stays).
+  same record without the overlay's path (its sha256 stays) and without the task-file fields (they stay in `meta.json`
+  and `task_status`).
 
-## Log mode and the one-week trial
+## The shadow trial (enforce, every refusal logged)
 
-The owner's 2026-11-28 decision: one week of `mode: "log"` before enforcing. In log mode the Stack's hooks (branch
-`log-only-mode` of cortados-stack) allow every call and append would-block lines to `$CSTACK_STATE_DIR/would-block.jsonl`
-(the task dir's `cstack/state/would-block.jsonl`); a missing or unknown mode is enforce there. The router only passes the
-mode through; it does not interpret it.
+The owner's 2026-11-29 decision (#165 option A, the Stack's D-26) replaced the planned week of log mode: the trial runs
+in `mode: "enforce"`, and every refusal any Stack hook makes (policy or trust boundary, a hook error, a failing stop
+gate) appends one redacted JSON line to `$CSTACK_STATE_DIR/refusals.jsonl`, i.e. the task dir's
+`cstack/state/refusals.jsonl`. `cstack trial-report` summarises those files after the trial. The Stack's resolver
+refuses `CSTACK_MODE=log` unless its dev-only `CSTACK_DEV_ALLOW_LOG_MODE=1` is set (the router never sets it), and
+the hooks then enforce; the dev log mode's own file is `would-block.jsonl`, which the trial does not use. The stop
+gate's verdict is in `cstack/state/acceptance.json` (`PASS`, `FAIL` or `BLOCKED`).
 
-The hooks read `CSTACK_MODE`; `PACK_MODE` is a deprecated alias, and the two set to different values fail closed
-(enforce). The router sets `CSTACK_MODE` and a `PACK_MODE` with the identical value, so there is never a conflict.
+The router only passes the mode through; it does not interpret it. The hooks read `CSTACK_MODE`; `PACK_MODE` is a
+deprecated alias, and the two set to different values fail closed (enforce). The router sets `CSTACK_MODE` and a
+`PACK_MODE` with the identical value, so there is never a conflict. Since the pinned commit 03397f4 the resolver echoes
+the effective `mode` in the bundle, so `mode_confirmed` is true and `start_task` no longer warns.
 
-Caveat: `mode: "log"` takes effect only when the pinned `pack_commit` contains the Stack's log mode (branch
-`log-only-mode` of cortados-stack, commit 4febf1a or a descendant). With an older commit `CSTACK_MODE=log` is exported
-but the hooks ENFORCE. Pin such a commit before starting the trial. The resolver at 4febf1a does not echo the mode, so
-`mode_confirmed` stays false and `start_task` warns on every Stack start; that warning is the router saying it cannot
-check the pin, not that log mode is missing.
+## Changing the mode
 
-## Switching to enforce
+The mode is `stack.json`'s `mode`, per host. Nothing in the router changes; new tasks get the new `CSTACK_MODE` and
+their records say so. Running tasks keep the mode they started with.
 
-After the trial, set `"mode": "enforce"` in each host's `stack.json` (and pin the commit that passed the re-review).
-Nothing in the router changes; new tasks get `CSTACK_MODE=enforce` and their records say `"mode": "enforce"`. Running
-tasks keep the mode they started with.
+## Outward effects (push) are the Stack's, not the task file's
+
+A Stack worker cannot push, and nothing the router writes can change that (#161 finding, checked against the pinned
+pack 03397f4 and live on the Pro, 2026-11-29). Allowed outward categories are the playbook's `outward_effects`
+intersected with the role's grants in `cstack/policy/outward.json` (`cstack_bundle.allowed_outward`), exported as
+`CSTACK_ALLOWED_OUTWARD`. `push` and `merge` are granted only to `integrator` (no token) and `executor` (with a token),
+so a `feature` worker's bundle has `CSTACK_ALLOWED_OUTWARD=""`, and `deny_outward` checks the role's grant again
+whatever that variable says (`cstack_outward.decide`). Separately, the worker's safety-net home `policy/ccsn/no-outward`
+has a hard-stop rule `cstack-outward-git/git-push` ("Workers do not push; hand back to the integrator"). No hook reads
+any task-file field about outward effects, and the router may not set `CSTACK_ALLOWED_OUTWARD` itself (bundle env
+allowlist, step 5). So `start_task` has no `allowed_outward` field: it would look like a grant and grant nothing.
+
+To get a worker's branch to the remote, either (a) the router pushes the task's own branch after the task ends, when
+its `cstack/state/acceptance.json` says `PASS` (no Stack change; the Stack's design, "hand back to the integrator";
+the workspace settling already knows the branch), or (b) a cortados-stack change adds a narrow task-file grant, e.g.
+`"push_own_branch": {"remote": "origin", "branch": "<task branch>"}`, honoured only for role `worker` by `deny_outward`
+(exactly one `git push <remote> <branch>:<branch>` or `HEAD:<branch>`, never force, never a protected branch, after
+`push_problems` is empty) AND by a matching exception in the `no-outward` safety-net rulebook, with the task file
+already protected from the agent (CORE-02). (a) is the smaller and keeps the Stack's role model.
 
 ## What it lacks (stage 1)
 
-- Task acceptance, `owned_paths` and `acceptance_paths`: `start_task` has no field for them, so `task.json` carries only
-  `id`, `goal`, `title`. The Stack's stop-gate (worker, integrator) then finds no task acceptance command and records
-  BLOCKED, sending the worker back up to `max_repairs` times before it may end (in enforce mode).
+- A worker's push of its own branch (see "Outward effects").
 - Overlay auto-detection for `repo` workspaces: the worktree exists only once the runner prepares it, after the start
   has resolved; pass `overlay` explicitly.
 - Stack follow-ups: the router still has to read `.cstack/state/acceptance.json` after a worker ends, spawn verifiers,

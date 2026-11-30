@@ -240,7 +240,23 @@ CHILD_TOOLS = [
                   "verifier, reviewer, planner, orchestrator)."},
          "overlay": {"type": "string", "description": "Optional, with profile: absolute path of the project's Stack "
                      "overlay file ON THE EXECUTION HOST (e.g. <repo>/.cstack/overlay.json); profiles that require "
-                     "project commands or banned APIs are refused without one."}},
+                     "project commands or banned APIs are refused without one."},
+         # a plain array (no anyOf: not every client of this schema reads it); a single string is accepted too
+         "acceptance": {"type": "array", "items": {"type": "string"},
+                        "description": "Optional, with profile: the task's acceptance command(s), written into the "
+                        "Stack task file (task.json `acceptance.command`), which the Stack's stop gate runs from the "
+                        "project folder before the child may end (without it a worker's Stop is BLOCKED: 'step task "
+                        "has no command'). One element is passed unchanged (compound commands allowed); several are "
+                        "joined with && and may not hold ||, ;, a background & or #. A single string is accepted as "
+                        "one command. One line each, at most 4000 characters in all, at most 16. Must exit non-zero "
+                        "on failure."},
+         "owned_paths": {"type": "array", "items": {"type": "string"}, "description": "Optional, with profile: the "
+                         "only repo-relative paths or globs the child may write (Stack task file; its "
+                         "protect-verifier-specs hook refuses writes elsewhere). No absolute paths, '..' or "
+                         "backslashes; at most 64."},
+         "acceptance_paths": {"type": "array", "items": {"type": "string"}, "description": "Optional, with profile: "
+                              "repo-relative paths or globs of the verifier-owned exam and fixtures, read-only to "
+                              "the worker (Stack task file). Same rules as owned_paths."}},
          "required": ["task"]}},
     {"name": "task_status",
      "description": "State of a child task (running/succeeded/failed/cancelled), elapsed time, models used, and the final "
@@ -480,7 +496,8 @@ def call_child_tool(name: str, a: dict, cfg: dict) -> dict:
                            origin=task_origin(cfg), delegate=a.get("delegate", False),
                            profile=a.get("profile"), playbook=a.get("playbook"), role=a.get("role"),
                            overlay=a.get("overlay"), exclude_models=a.get("exclude_models"),
-                           review_of=a.get("review_of"))
+                           review_of=a.get("review_of"), acceptance=a.get("acceptance"),
+                           owned_paths=a.get("owned_paths"), acceptance_paths=a.get("acceptance_paths"))
             if isinstance(out, dict) and out.get("origin_session") is None and cfg.get("client") != \
                     ct.BOT_ORIGIN and "origin_note" not in out:
                 # a nested task may have inherited its parent's origin (then origin_session is set): only a task that
