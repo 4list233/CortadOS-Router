@@ -2511,44 +2511,175 @@ def _config_problem(common: str):
     return None
 
 
-# Every git call of the push path sees objects exactly as their ids name them. Reason (#161 review, finding 1): with
-# refs/replace/<candidate> -> another commit, a worker can be tested on the replacement's tree while rev-parse still
-# answers the candidate's id, and the push then sends the original commit, never tested. Replacement processing is
-# off in the environment and in the command line, and a clone holding any replace ref or a grafts file is refused
-# outright (they have no use in a task's clone). The repo-locating variables are dropped so nothing in the host's own
-# environment can point these calls at another repository or object store.
-_PUSH_ENV_DROP = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
-                  "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_REPLACE_REF_BASE", "GIT_GRAFT_FILE", "GIT_NAMESPACE",
-                  "GIT_SHALLOW_FILE", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CEILING_DIRECTORIES")
+# The push path's git runs in an environment the router builds from nothing (#161 review round 4, docs/STACK.md
+# "Automatic push: threat model"). Reason: the worker runs as the owner, so every file git would read by default
+# (~/.gitconfig, $XDG_CONFIG_HOME/git/config, a system file under a user-writable prefix, the files those include) and
+# every program it would start from them (credential.helper, core.sshCommand, core.askPass, insteadOf, http.proxy, ...)
+# is something the worker could have written; `git config --global` is not a path any Stack hook sees. So: no inherited
+# variable at all; HOME and XDG_CONFIG_HOME are a fresh 0700 directory the router made for this one push
+# (_PushSandbox); no system file (GIT_CONFIG_NOSYSTEM); the global file is that directory's own empty file; a fixed
+# PATH; git and the credential helper by absolute path. Replacement processing is off in the environment and on the
+# command line (#161 review round 1: refs/replace/<candidate> would let a worker be tested on one tree and pushed with
+# another), hooks off, and only https may be spoken (ssh, ext::, file:// and the rest refused by git itself).
+_PUSH_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 _PUSH_GIT_PRE = ("-c", "core.useReplaceRefs=false", "-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0",
-                 "-c", "maintenance.auto=false")
+                 "-c", "maintenance.auto=false", "-c", "core.fsmonitor=false", "-c", "core.askPass=/usr/bin/false",
+                 "-c", "core.sshCommand=/usr/bin/false", "-c", "protocol.allow=never",
+                 "-c", "protocol.https.allow=always", "-c", "credential.helper=")
+# A push from the router's own bare repository (_PushSandbox) borrows the clone's objects through
+# objects/info/alternates. git would ask the alternate (the clone) for its refs by running `git for-each-ref` there, which
+# reads the clone's config; nothing is needed from those refs (the remote's advertised tips decide what is sent), so the
+# command is a no-op program.
+_PUSH_MIRROR_PRE = ("-c", "core.alternateRefsCommand=/usr/bin/true")
+# Test seam only (tests/test_stack_push.py sets it): also accept `file:///abs/path` push URLs and let git speak file://,
+# so the suite pushes to a bare repository in a temp dir. Never set on a host. An environment variable rather than a
+# module attribute because the end-to-end tests push from a real runner process. It is the runner's own environment,
+# fixed before any child exists; the URL must still be the start request's own (trusted_push_url).
+TEST_FILE_PUSH_ENV = "CORTADOS_TEST_PUSH_FILE_URLS"
+# The helper the push authenticates with: the git installation's own osxkeychain helper (beside git-remote-https in
+# `git --exec-path`), run by absolute path (_credential_helper). Reason: that is how the execution hosts' clones authenticate today (the
+# Xcode/Homebrew git's system config sets `credential.helper osxkeychain`; checked on the Pro 2026-11-30), and the
+# system file itself is not read any more. Must be a regular file not writable by group or others; missing (a host that
+# authenticates another way) means no helper: the push then fails to authenticate (`failed:git`) and the work is held,
+# never an inherited one.
+_CREDENTIAL_HELPER_NAME = "git-credential-osxkeychain"
+_SAFE_HELPER_PATH = re.compile(r"/[A-Za-z0-9/._+-]+")      # git runs it through the shell, verbatim: nothing to quote
 
 
-def _push_env() -> dict:
-    env = {k: v for k, v in os.environ.items() if k not in _PUSH_ENV_DROP and not k.startswith("GIT_CONFIG_KEY_")
-           and not k.startswith("GIT_CONFIG_VALUE_")}
-    env.update({"GIT_TERMINAL_PROMPT": "0", "GIT_NO_REPLACE_OBJECTS": "1"})
-    return env
+def _test_file_urls() -> bool:
+    return os.environ.get(TEST_FILE_PUSH_ENV) == "1"
 
 
-def _push_git(args, cwd, timeout=GIT_TIMEOUT_S):
-    """(returncode, stdout, stderr) of git with replacement objects off and hooks off (_PUSH_GIT_PRE, _push_env).
-    Raises WorkspaceError when git cannot run or times out."""
+def _git_abs() -> str:
+    """git by absolute path, resolved once per push on the runner's own PATH (the host's entry sets it; a child cannot
+    change the runner's environment). Raises WorkspaceError when there is none."""
+    import shutil
+    found = shutil.which(GIT)
+    if not found or not os.path.isabs(found):
+        raise WorkspaceError("git is not installed or not on PATH on this execution host")
+    return found
+
+
+def _credential_helper(git_abs: str):
+    """The `credential.helper` value for the push (see _CREDENTIAL_HELPER_NAME), or None. The git installation's own
+    osxkeychain helper by absolute path, run with HOME set to the user's home directory from the password database
+    (not from any environment): the macOS keychain lookup follows $HOME (checked on the Pro 2026-11-30: with the
+    sandbox's HOME it finds no credential), while git itself keeps the sandbox's HOME. Both paths must be plain (git runs
+    the value through the shell)."""
+    import pwd
     try:
-        p = subprocess.run([GIT, *_PUSH_GIT_PRE, *args], cwd=cwd, capture_output=True, text=True, timeout=timeout,
-                           env=_push_env())
-    except FileNotFoundError:
-        raise WorkspaceError("git is not installed or not on PATH on this execution host") from None
-    except subprocess.TimeoutExpired:
-        raise GitTimeoutError(f"git {args[0]} did not finish within {timeout:g} s") from None
-    return p.returncode, p.stdout, p.stderr
+        p = subprocess.run([git_abs, "--exec-path"], capture_output=True, text=True, timeout=GIT_TIMEOUT_S,
+                           env={"PATH": _PUSH_PATH, "GIT_CONFIG_NOSYSTEM": "1", "HOME": "/nonexistent"})
+        home = pwd.getpwuid(os.getuid()).pw_dir
+    except (OSError, KeyError, subprocess.TimeoutExpired):
+        return None
+    helper = os.path.join(p.stdout.strip(), _CREDENTIAL_HELPER_NAME) if p.returncode == 0 else ""
+    if not helper or not _SAFE_HELPER_PATH.fullmatch(helper) or not _SAFE_HELPER_PATH.fullmatch(home):
+        return None
+    try:
+        st = os.stat(helper)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o022 or not os.access(helper, os.X_OK):
+        return None
+    return f"!HOME={home} {helper}"
 
 
-def _push_git_ok(args, cwd) -> str:
-    code, out, err = _push_git(args, cwd)
+class _PushSandbox:
+    """The push path's isolated git: a fresh 0700 directory (HOME, XDG_CONFIG_HOME, the empty global config) under
+    `parent` (the task's own runner directory: outside the worktree and the temp dir, so not a path a confined worker
+    may write), and in it a bare repository whose config is the router's, which borrows the clone's objects. Removed on
+    exit."""
+
+    def __init__(self, parent, common):
+        self.parent, self.common = parent, common
+
+    def __enter__(self):
+        import shutil
+        self._rmtree = shutil.rmtree
+        self.git = _git_abs()
+        self.helper = _credential_helper(self.git)
+        self.home = tempfile.mkdtemp(prefix="push-", dir=self.parent)     # 0700, a name nobody chose in advance
+        try:
+            self.global_config = os.path.join(self.home, "gitconfig")
+            with open(self.global_config, "x"):
+                pass
+            self.mirror = os.path.join(self.home, "mirror.git")
+            code, _, err = self.run(["init", "-q", "--bare", "--template=", self.mirror], cwd=self.home)
+            if code != 0:
+                raise WorkspaceError(f"could not create the push repository: {err.strip()[-300:]}")
+            with open(os.path.join(self.mirror, "objects", "info", "alternates"), "w") as f:
+                f.write(os.path.realpath(os.path.join(self.common, "objects")) + "\n")
+        except BaseException:
+            self._rmtree(self.home, ignore_errors=True)
+            raise
+        return self
+
+    def __exit__(self, *exc):
+        self._rmtree(self.home, ignore_errors=True)
+
+    def env(self, git_dir=None) -> dict:
+        env = {"PATH": _PUSH_PATH, "HOME": self.home, "XDG_CONFIG_HOME": self.home, "TMPDIR": self.home,
+               "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": self.global_config, "GIT_TERMINAL_PROMPT": "0",
+               "GIT_NO_REPLACE_OBJECTS": "1", "LC_ALL": "C"}
+        if git_dir:
+            env["GIT_DIR"] = git_dir
+        return env
+
+    def pre(self, mirror=False):
+        pre = list(_PUSH_GIT_PRE)
+        if self.helper:                    # after the reset in _PUSH_GIT_PRE: the only helper git consults
+            pre += ["-c", "credential.helper=" + self.helper]
+        if _test_file_urls():
+            pre += ["-c", "protocol.file.allow=always"]
+        if mirror:
+            pre += list(_PUSH_MIRROR_PRE)
+        return pre
+
+    def run(self, args, cwd, timeout=GIT_TIMEOUT_S, mirror=False):
+        """(returncode, stdout, stderr) of the isolated git in `cwd` (the clone or the worktree), or, with `mirror`, in
+        the router's own bare repository. Raises WorkspaceError when git cannot run or times out."""
+        try:
+            p = subprocess.run([self.git, *self.pre(mirror), *args], cwd=self.mirror if mirror else cwd,
+                               capture_output=True, text=True, timeout=timeout,
+                               env=self.env(self.mirror if mirror else None))
+        except FileNotFoundError:
+            raise WorkspaceError("git is not installed or not on PATH on this execution host") from None
+        except subprocess.TimeoutExpired:
+            raise GitTimeoutError(f"git {args[0]} did not finish within {timeout:g} s") from None
+        return p.returncode, p.stdout, p.stderr
+
+
+def _push_git(sb, args, cwd, timeout=GIT_TIMEOUT_S, mirror=False):
+    """sb.run: one seam for the tests to fail a single git call of the push path."""
+    return sb.run(args, cwd, timeout=timeout, mirror=mirror)
+
+
+def _push_git_ok(sb, args, cwd, mirror=False) -> str:
+    code, out, err = _push_git(sb, args, cwd, mirror=mirror)
     if code != 0:
         raise WorkspaceError(f"git {' '.join(args[:2])} failed (exit {code}): {err.strip()[-400:]}")
     return out
+
+
+_GITHUB_HTTPS_RE = re.compile(r"https://github\.com/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/([A-Za-z0-9._-]{1,100})")
+
+
+def push_url_problem(url):
+    """(the URL git is given, None) when `url` is one the router may push to, else (None, why). Only
+    `https://github.com/<owner>/<name>[.git]` (no user, port, query or fragment), pushed as
+    `https://github.com/<owner>/<name>.git`. Reason (#161 review round 4): ssh would need the user's ssh config and
+    agent, which the worker can write to or use; any other host has no credential to be given. Under the test seam
+    only, also `file:///<absolute path>`."""
+    if not isinstance(url, str):
+        return None, "no push URL"
+    base = normalize_clone_url(url)
+    m = _GITHUB_HTTPS_RE.fullmatch(base)
+    if m and m.group(2) not in (".", ".."):
+        return f"https://github.com/{m.group(1)}/{m.group(2)}.git", None
+    if _test_file_urls() and base.startswith("file:///") and "/../" not in base + "/":
+        return base, None
+    return None, "the automatic push speaks only https://github.com/<owner>/<name>; this clone URL is not one"
 
 
 def normalize_clone_url(url) -> str:
@@ -2563,14 +2694,15 @@ def normalize_clone_url(url) -> str:
 
 def trusted_push_url(spec, rec):
     """The URL the router may push a task's branch to, decided by the RUNNER before the child exists (#161 review
-    round 3): the start request's own clone URL (`spec["url"]`, from the `repo` argument; prepare() refused a clone
-    whose origin differs), or, for a start that named an existing clone by name, the clone's origin as prepare() read
-    it before the child was spawned. The runner keeps it in memory, never in a file the worker could rewrite
-    (workspace.json, meta.json and the clone's config are all writable by a process of the same user). None when
-    there is none (a folder task, or a record without a URL): the push is then skipped (`url_unverified`)."""
+    rounds 3 and 4): the start request's own clone URL (`spec["url"]`, from the `repo` argument; prepare() refused a
+    clone whose origin differs) and nothing else. The runner keeps it in memory, never in a file the worker could
+    rewrite (workspace.json, meta.json and the clone's config are all writable by a process of the same user). None
+    for a start that named an existing clone by name: the clones under repos/ are shared, so an earlier or concurrent
+    task could have set that clone's origin to a URL of its choosing, and prepare() accepts a name-only start's origin
+    uncompared; such a task is never pushed (`url_unverified`, held). None too for a folder task."""
     if not isinstance(spec, dict) or spec.get("kind") != "repo" or not isinstance(rec, dict):
         return None
-    url = spec.get("url") or rec.get("url")
+    url = spec.get("url")
     return url if isinstance(url, str) and url and not url.startswith("-") else None
 
 
@@ -2586,34 +2718,14 @@ def _clone_origin_url(common: str):
     return vals[0] if len(vals) == 1 else None
 
 
-def _url_rewrite_problem(url: str, cwd: str):
-    """Why git could send a push for `url` somewhere else, or None. `url.<base>.insteadOf` / `pushInsteadOf` rewrite
-    every URL starting with their value, from any config scope git reads (the clone's own config is already limited to
-    the allowlist; this covers the global and system files, which a same-user process can also edit). Any matching
-    rule refuses: the router pushes to the URL it recorded or not at all. Asked of git in the push path's own
-    environment and directory, so it sees exactly the configuration the push would."""
-    try:
-        code, out, err = _push_git(["config", "-z", "--get-regexp", r"^url\..*\.(insteadof|pushinsteadof)$"], cwd=cwd)
-    except WorkspaceError as exc:
-        return f"could not read git's URL rewrite rules: {exc}"
-    if code == 1 and not out:
-        return None                                     # no rule at all
-    if code != 0:
-        return f"could not read git's URL rewrite rules (git config exit {code}): {err.strip()[-300:]}"
-    for entry in out.split("\0"):
-        key, _, value = entry.partition("\n")
-        if key and value and url.startswith(value):
-            return f"git config rule {key.lower()!r} would rewrite the push URL"
-    return None
-
-
-def _remote_default_branch(url: str, cwd: str):
+def _remote_default_branch(sb, url: str):
     """(name, None) of the branch the remote's HEAD names, asked of the remote at `url` (`git ls-remote --symref`,
     replacement and hooks off, the push path's environment, PUSH_TIMEOUT_S), or (None, why) when it cannot be
     established: git fails or times out, or the remote reports no symbolic HEAD (detached, empty, or a server that
     does not advertise it). The caller refuses the push then; nothing falls back to the clone's cached origin/HEAD."""
     try:
-        code, out, err = _push_git(["ls-remote", "--symref", url, "HEAD"], cwd=cwd, timeout=PUSH_TIMEOUT_S)
+        code, out, err = _push_git(sb, ["ls-remote", "--symref", url, "HEAD"], None, timeout=PUSH_TIMEOUT_S,
+                                   mirror=True)
     except WorkspaceError as exc:
         return None, f"could not ask the remote for its default branch: {exc}"
     if code != 0:
@@ -2686,21 +2798,22 @@ def _head_problem(head, branch: str):
     return None
 
 
-def push_task_branch(rec: dict, head, writers_alive=None, push_url=None) -> dict:
-    """Push exactly the commit the stop gate tested, to the task's own branch, at the URL the workspace was cloned
-    from. `rec` is the active workspace record (prepare()'s), `head` the PASS record's `head` object
+def push_task_branch(rec: dict, head, writers_alive=None, push_url=None, scratch_dir=None) -> dict:
+    """Push exactly the commit the stop gate tested, to the task's own branch, at the URL the task was started with.
+    `rec` is the active workspace record (prepare()'s), `head` the PASS record's `head` object
     (stack.read_acceptance; None when the record has none), `push_url` the URL the runner decided at start
-    (trusted_push_url, held in the runner's memory; None: `skipped:url_unverified`). The URL is never taken from `rec`
-    or the clone: `rec["url"]` and the clone's remote.origin.url must each equal it (normalize_clone_url, else
-    `skipped:url_mismatch`), and no insteadOf/pushInsteadOf rule in any config scope may match it (`url_rewritten`).
-    Reason (#161 review round 3): workspace.json and the clone's config are writable by the worker, and a URL read from
-    either would send the push, with the owner's credentials, to a repository the worker chose. Returns {"stack_push": "pushed" | "skipped:<code>" |
+    (trusted_push_url, held in the runner's memory; None: `skipped:url_unverified`), `scratch_dir` the directory the
+    push's isolated git home is made in (the task's runner dir; None: the system temp dir). The threat model is
+    docs/STACK.md "Automatic push: threat model": nothing a worker confined by the Stack's rules can write decides the
+    push's destination, its transport or a program it runs. Returns {"stack_push": "pushed" | "skipped:<code>" |
     "failed:<code>", "stack_push_detail": why, "stack_push_sha": the commit when known}. Never raises.
 
     The proof is the commit id, never a file time (#161 review): PASS names `head.commit` and its `head.tree`, and a
     commit id names its tree and history for good once replacement objects are off. Pushed only when ALL hold (each
     one's failure is a skip: the folder stays and settle() holds it):
       - `head` is present (else `stack_too_old`), names a commit and a tree, `clean: true`, on the task's own branch;
+      - the URL is `https://github.com/<owner>/<name>` (push_url_problem, else `url_scheme`), and workspace.json's
+        URL and the clone's single remote.origin.url each equal it (else `url_mismatch`);
       - the task's process group is gone (`writers_alive`, as for settle());
       - the branch is not protected (PROTECTED_BRANCHES), and the remote, asked directly (`ls-remote --symref`),
         names a default branch that is not it (none established: `default_branch_unknown`);
@@ -2711,15 +2824,16 @@ def push_task_branch(rec: dict, head, writers_alive=None, push_url=None) -> dict
       - with replacement off: `head.commit` is a commit, its tree is `head.tree`, and refs/heads/<branch> is exactly
         `head.commit` now (a later commit, reset or rebase moves it: `head_moved_after_pass`);
       - the worktree is clean now too (an extra refusal: settle would hold it anyway).
-    Then `git push <url> <head.commit>:refs/heads/<branch>` from the clone (not the worktree, whose .git file the agent
-    could repoint), replacement and hooks off, no force, no tags, no submodules."""
+    Then `git push <url> <head.commit>:refs/heads/<branch>` from the router's own bare repository (_PushSandbox: its
+    config is the router's, the clone's objects borrowed by alternates), in the isolated environment, replacement and
+    hooks off, https only, no force, no tags, no submodules."""
     path, repo_dir, branch, rec_url = rec.get("path"), rec.get("repo_dir"), rec.get("branch"), rec.get("url")
     if rec.get("kind") != "repo" or not all(isinstance(v, str) and v for v in (path, repo_dir, branch, rec_url)):
         return push_result("skipped:no_repository", "the task has no repository worktree")
     if not isinstance(push_url, str) or not push_url:
-        return push_result("skipped:url_unverified", "no push URL recorded by this task's runner at start (a "
-                                                     "recovered or older run): nothing is pushed")
-    url = push_url
+        return push_result("skipped:url_unverified", "this task's runner recorded no push URL at start (a start that "
+                                                     "named a shared clone by name, or a recovered or older run): "
+                                                     "nothing is pushed")
     try:
         check_branch(branch)
     except WorkspaceError as exc:
@@ -2730,8 +2844,9 @@ def push_task_branch(rec: dict, head, writers_alive=None, push_url=None) -> dict
     if problem:
         return push_result("skipped:" + problem[0], problem[1])
     commit, tree = head["commit"], head["tree"]
-    if url.startswith("-"):
-        return push_result("skipped:git_state", "the clone URL starts with '-'", commit)
+    url, why = push_url_problem(push_url)
+    if url is None:
+        return push_result("skipped:url_scheme", why, commit)
     if _writers_running(writers_alive):
         return push_result("skipped:writers_running", WRITERS_RUNNING, commit)
     common = os.path.join(repo_dir, ".git")
@@ -2754,13 +2869,20 @@ def push_task_branch(rec: dict, head, writers_alive=None, push_url=None) -> dict
     if normalize_clone_url(_clone_origin_url(common)) != want:
         return push_result("skipped:url_mismatch", "the clone's remote.origin.url is not the one this task was "
                                                    "started with (changed, missing or set twice)", commit)
-    problem = _url_rewrite_problem(url, repo_dir)
-    if problem:
-        return push_result("skipped:url_rewritten", problem, commit)
     if os.path.lexists(os.path.join(common, "info", "grafts")):
         return push_result("skipped:replace_refs", "the clone has an info/grafts file", commit)
     try:
-        replaced = _push_git_ok(["for-each-ref", "--format=%(refname)", "refs/replace/"], cwd=repo_dir).strip()
+        with _PushSandbox(scratch_dir, common) as sb:
+            return _push_checked(sb, rec, commit, tree, url, root, common, worktrees)
+    except (OSError, WorkspaceError) as exc:
+        return push_result("skipped:git_state", f"the push's git environment could not be set up: {exc}", commit)
+
+
+def _push_checked(sb, rec, commit, tree, url, root, common, worktrees) -> dict:
+    """push_task_branch's git checks and the push itself, every call in the isolated environment `sb`."""
+    path, repo_dir, branch = rec["path"], rec["repo_dir"], rec["branch"]
+    try:
+        replaced = _push_git_ok(sb, ["for-each-ref", "--format=%(refname)", "refs/replace/"], repo_dir).strip()
     except WorkspaceError as exc:
         return push_result("skipped:git_state", str(exc), commit)
     if replaced or _holds_anything(os.path.join(common, "refs", "replace")):
@@ -2769,7 +2891,7 @@ def push_task_branch(rec: dict, head, writers_alive=None, push_url=None) -> dict
     # The remote's default branch, asked of the remote itself, never the clone's cached refs/remotes/origin/HEAD:
     # the worker can delete or repoint that ref, and it goes stale when the remote's default changes (#161 review
     # round 2). Not established -> refused (fail closed).
-    default, why = _remote_default_branch(url, repo_dir)
+    default, why = _remote_default_branch(sb, url)
     if default is None:
         return push_result("skipped:default_branch_unknown", why, commit)
     if default.casefold() == branch.casefold():
@@ -2786,22 +2908,24 @@ def push_task_branch(rec: dict, head, writers_alive=None, push_url=None) -> dict
                                                        "switched)", commit)
     target = "refs/heads/" + branch
     try:
-        kind = _push_git(["cat-file", "-t", commit], cwd=repo_dir)
+        # Object checks in the router's own repository (no refs/replace, no grafts there; objects by id only).
+        kind = _push_git(sb, ["cat-file", "-t", commit], None, mirror=True)
         if kind[0] != 0 or kind[1].strip() != "commit":
             return push_result("skipped:git_state", "the tested commit is not a commit in the clone", commit)
-        got_tree = _push_git_ok(["rev-parse", "--verify", "--end-of-options", commit + "^{tree}"], cwd=repo_dir).strip()
+        got_tree = _push_git_ok(sb, ["rev-parse", "--verify", "--end-of-options", commit + "^{tree}"], None,
+                                mirror=True).strip()
         if got_tree != tree:
             return push_result("skipped:tree_mismatch", "the tested commit's tree is not the tree the stop gate "
                                                         "recorded", commit)
-        tip = _push_git(["rev-parse", "--verify", "--quiet", "--end-of-options", target + "^{commit}"], cwd=repo_dir)
+        tip = _push_git(sb, ["rev-parse", "--verify", "--quiet", "--end-of-options", target + "^{commit}"], repo_dir)
         if tip[0] != 0 or tip[1].strip() != commit:
             return push_result("skipped:head_moved_after_pass", "the branch no longer points at the commit the stop "
                                                                 "gate tested", commit)
-        gitdir = _push_git_ok(["rev-parse", "--absolute-git-dir"], cwd=path).strip()
+        gitdir = _push_git_ok(sb, ["rev-parse", "--absolute-git-dir"], path).strip()
         if not _same_dir(gitdir, admin):
             return push_result("skipped:git_state", "the worktree's git dir is not its registered admin dir", commit)
-        dirty = _push_git_ok(["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"],
-                             cwd=path)
+        dirty = _push_git_ok(sb, ["status", "--porcelain=v1", "-z", "--untracked-files=all",
+                                  "--ignore-submodules=none"], path)
     except WorkspaceError as exc:
         return push_result("skipped:git_state", str(exc), commit)
     if dirty.strip("\0"):
@@ -2809,8 +2933,9 @@ def push_task_branch(rec: dict, head, writers_alive=None, push_url=None) -> dict
     # A refused push exits non-zero, and its porcelain status line (stdout) is what says "rejected".
     refspec = f"{commit}:{target}"
     try:
-        code, out, err = _push_git(["push", "--porcelain", "--no-verify", "--no-follow-tags",
-                                    "--recurse-submodules=no", url, refspec], cwd=repo_dir, timeout=PUSH_TIMEOUT_S)
+        code, out, err = _push_git(sb, ["push", "--porcelain", "--no-verify", "--no-follow-tags",
+                                        "--recurse-submodules=no", url, refspec], None, timeout=PUSH_TIMEOUT_S,
+                                   mirror=True)
     except GitTimeoutError:
         return push_result("failed:timeout", f"git push did not finish within {PUSH_TIMEOUT_S:g} s", commit)
     except WorkspaceError as exc:

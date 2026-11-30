@@ -56,7 +56,8 @@ is the long form.
   sets `CSTACK_*` (incl. `CSTACK_MODE`) with matching `PACK_*` aliases; optional task-file fields `acceptance` / `owned_paths` /
   `acceptance_paths` go into its `task.json` (#161; host capability `stack-task-file`); a `worker`'s own branch is pushed by
   the runner when `cstack/state/acceptance.json` says PASS and its `head` (the tested commit + tree) is still the branch tip,
-  checked with replacement objects off
+  checked with replacement objects off, only for a start that named an `https://github.com/` URL, from a router-made bare
+  repository in an environment built from nothing (threat model: docs/STACK.md "Automatic push: threat model")
   (`stack.read_acceptance`, `workspaces.push_task_branch`, `child_tasks._stack_push`; host capability `stack-push`;
   tests `tests/test_stack_push.py`); every child drops inherited Stack env; host
   capability `stack`; docs/STACK.md; tests `tests/test_stack.py` with `tests/fixtures/fake-cstack`),

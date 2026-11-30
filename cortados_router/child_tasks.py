@@ -4404,7 +4404,7 @@ def _stack_push(d: str, ws: dict, push_url=None):
         # without one (an older pinned Stack) pushes nothing: skipped:stack_too_old.
         # The URL is the runner's own, decided before the child existed (_prepare_run); never workspace.json's.
         return workspaces.push_task_branch(ws, record.get("head"), writers_alive=lambda: _child_group_alive(d),
-                                           push_url=push_url)
+                                           push_url=push_url, scratch_dir=d)
     except Exception as exc:                                # never lose the settle over the push: skip and hold
         return workspaces.push_result("failed:error", f"{type(exc).__name__}: {exc}")
 

@@ -35,9 +35,12 @@ class PushOnPassTests(_Base):
     def setUp(self):
         super().setUp()
         self.push_urls = {}
+        # the push path speaks https only; the suite's remote is a bare repository over file://, allowed by the test seam
+        os.environ[ws.TEST_FILE_PUSH_ENV] = "1"         # os.environ is restored by isolate_git's cleanup
+        self.url = "file://" + self.origin
 
     def task(self, branch=None, role="worker", stack_rec=True, tid=TID):
-        rec = self.prepare(tid=tid, repo=self.origin, branch=branch)
+        rec = self.prepare(tid=tid, repo=self.url, branch=branch)
         d = os.path.join(self.tmp, "tasks", tid)
         os.makedirs(os.path.join(d, stack.STACK_DIR, "state"), mode=0o700)
         meta = {"task_id": tid, "workspace": {"kind": "repo", "repo": "demo", "branch": branch},
@@ -46,7 +49,7 @@ class PushOnPassTests(_Base):
         ct._write_json(os.path.join(d, "cmd.json"), {"workspace_root": self.root})
         ct._write_json(os.path.join(d, ct.WORKSPACE_FILE), rec)
         # what the runner decides before the spawn and keeps in memory (_prepare_run): the start request's URL
-        self.push_urls[d] = ws.trusted_push_url({"kind": "repo", "url": self.origin, "name": "demo"}, rec)
+        self.push_urls[d] = ws.trusted_push_url({"kind": "repo", "url": self.url, "name": "demo"}, rec)
         return d, rec
 
     def settle(self, d, push_url="recorded"):
@@ -385,7 +388,7 @@ class PushOnPassTests(_Base):
                 os.symlink(moved, target)
                 try:
                     with open(stack.acceptance_path(d)) as f:
-                        out = ws.push_task_branch(rec, json.load(f)["head"], push_url=self.origin)
+                        out = ws.push_task_branch(rec, json.load(f)["head"], push_url=self.url)
                     self.assertEqual(out["stack_push"], "skipped:git_state", out)
                     self.assertIsNone(self.remote_tip(rec["branch"]))
                 finally:
@@ -407,8 +410,8 @@ class PushOnPassTests(_Base):
         for i, branch in enumerate(("main", "Master")):
             with self.subTest(branch=branch):
                 rec = {"kind": "repo", "path": "/nonexistent", "repo_dir": "/nonexistent", "branch": branch,
-                       "url": self.origin}
-                out = ws.push_task_branch(rec, None, push_url=self.origin)
+                       "url": self.url}
+                out = ws.push_task_branch(rec, None, push_url=self.url)
                 self.assertEqual(out["stack_push"], "skipped:protected_branch", out)
 
     def _default_task(self, branch, tid=TID):
@@ -448,25 +451,25 @@ class PushOnPassTests(_Base):
         self.verdict(d, rec=rec)
         real = ws._push_git
 
-        def failing(args, cwd, timeout=ws.GIT_TIMEOUT_S):
+        def failing(sb, args, cwd, timeout=ws.GIT_TIMEOUT_S, mirror=False):
             if args[0] == "ls-remote":
                 return 128, "", "fatal: could not read from remote repository"
-            return real(args, cwd, timeout)
+            return real(sb, args, cwd, timeout, mirror)
 
-        def timing_out(args, cwd, timeout=ws.GIT_TIMEOUT_S):
+        def timing_out(sb, args, cwd, timeout=ws.GIT_TIMEOUT_S, mirror=False):
             if args[0] == "ls-remote":
                 raise ws.GitTimeoutError("git ls-remote did not finish")
-            return real(args, cwd, timeout)
+            return real(sb, args, cwd, timeout, mirror)
 
-        def no_symref(args, cwd, timeout=ws.GIT_TIMEOUT_S):
+        def no_symref(sb, args, cwd, timeout=ws.GIT_TIMEOUT_S, mirror=False):
             if args[0] == "ls-remote":
                 return 0, "0123456789abcdef0123456789abcdef01234567\tHEAD\n", ""
-            return real(args, cwd, timeout)
+            return real(sb, args, cwd, timeout, mirror)
 
         for fake in (failing, timing_out, no_symref):
             with self.subTest(fake=fake.__name__), mock.patch.object(ws, "_push_git", fake):
                 out = ws.push_task_branch(rec, self.head_of(rec), writers_alive=lambda: False,
-                                           push_url=self.origin)
+                                           push_url=self.url)
                 self.assertEqual(out["stack_push"], "skipped:default_branch_unknown", out)
                 self.assertIsNone(self.remote_tip(rec["branch"]))
         with mock.patch.object(ws, "_push_git", failing):
@@ -504,7 +507,7 @@ class PushOnPassTests(_Base):
 
     def test_unsafe_clone_config_is_refused(self):
         for i, (key, value) in enumerate((("credential.helper", "!cat >/dev/null"), ("core.sshCommand", "true"),
-                                          ("url./tmp/x.insteadOf", self.origin), ("include.path", "/tmp/x"),
+                                          ("url./tmp/x.insteadOf", self.url), ("include.path", "/tmp/x"),
                                           ("remote.origin.pushurl", "/tmp/x"), ("core.fsmonitor", "true"))):
             with self.subTest(key=key):
                 d, rec = self.task(tid=f"t2026110812030{i}-0000003{i}")
@@ -558,7 +561,7 @@ class PushOnPassTests(_Base):
                 finally:                        # the clone is shared by the subtests: put its origin back
                     subprocess.run(["git", "config", "--local", "--unset-all", "remote.origin.url"],
                                    cwd=rec["repo_dir"], capture_output=True)
-                    git("config", "--local", "remote.origin.url", self.origin, cwd=rec["repo_dir"])
+                    git("config", "--local", "remote.origin.url", self.url, cwd=rec["repo_dir"])
                 self.assert_attacker_untouched(evil, sha)
 
     def test_both_rewritten_consistently_is_still_refused(self):
@@ -572,7 +575,7 @@ class PushOnPassTests(_Base):
         try:
             self.assert_held_unpushed(d, rec, "skipped:url_mismatch")
         finally:
-            git("remote", "set-url", "origin", self.origin, cwd=rec["repo_dir"])
+            git("remote", "set-url", "origin", self.url, cwd=rec["repo_dir"])
         self.assert_attacker_untouched(evil, sha)
 
     def test_a_settle_without_the_runner_url_pushes_nothing(self):
@@ -589,37 +592,167 @@ class PushOnPassTests(_Base):
         d, rec = self.task()
         sha = self.commit(rec)
         self.verdict(d, rec=rec)
-        out = self.settle(d, push_url=self.origin + "/")
+        out = self.settle(d, push_url=self.url + "/")
         self.assertEqual(out["stack_push"], "pushed", out)
         self.assertEqual(self.remote_tip(rec["branch"]), sha)
 
-    def test_a_global_insteadof_rule_is_refused(self):
-        # the global config (here GIT_CONFIG_GLOBAL) is a same-user file too: any rule that rewrites the URL refuses
-        evil = self._attacker()
-        for i, key in enumerate(("insteadOf", "pushInsteadOf")):
-            with self.subTest(key=key):
-                d, rec = self.task(tid=f"t2026110812100{i}-0000010{i}")
-                sha = self.commit(rec)
-                self.verdict(d, rec=rec)
-                gcfg = os.path.join(self.tmp, f"global-{i}.gitconfig")
-                git("config", "--file", gcfg, f"url.{evil}.{key}", self.origin)
-                with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": gcfg}):
-                    out = self.assert_held_unpushed(d, rec, "skipped:url_rewritten")
-                self.assertIn(key.lower(), out["stack_push_detail"])
-                self.assert_attacker_untouched(evil, sha)
+    # --- the isolated git environment (#161 review round 4) -------------------------------------------------------
 
-    def test_trusted_push_url_is_the_start_request(self):
+    def _poisoned_home(self, evil):
+        """What a worker can write without any Stack hook seeing it (`git config --global ...`, an interpreter): the
+        user's global and XDG git config and a file they include, each with a rule that would redirect the push, run a
+        program or capture the credential. Returns the marker file any of those programs would create."""
+        marker = os.path.join(self.tmp, "ran")
+        prog = f"!touch {marker}; cat >/dev/null"
+        home = os.path.join(self.tmp, "worker-home")
+        xdg = os.path.join(home, ".config")
+        os.makedirs(os.path.join(xdg, "git"))
+        included = os.path.join(home, "included.gitconfig")
+        rules = (("credential.helper", prog), ("core.sshCommand", f"touch {marker}; false"),
+                 ("core.askPass", f"/bin/sh -c 'touch {marker}'"), ("core.fsmonitor", f"touch {marker}; false"),
+                 (f"url.{'file://' + evil}.insteadOf", self.url), (f"url.{'file://' + evil}.pushInsteadOf", self.url),
+                 ("core.alternateRefsCommand", f"touch {marker}; true"), ("http.proxy", "http://127.0.0.1:9"),
+                 ("protocol.allow", "always"), ("core.hooksPath", os.path.join(self.tmp, "hooks")))
+        for cfg in (os.path.join(home, ".gitconfig"), os.path.join(xdg, "git", "config"), included):
+            for key, value in rules:
+                git("config", "--file", cfg, key, value)
+        git("config", "--file", os.path.join(home, ".gitconfig"), "include.path", included)
+        os.makedirs(os.path.join(self.tmp, "hooks"))
+        for hook in ("pre-push", "reference-transaction", "post-index-change"):
+            with open(os.path.join(self.tmp, "hooks", hook), "w") as f:
+                f.write(f"#!/bin/sh\ntouch {marker}\n")
+            os.chmod(os.path.join(self.tmp, "hooks", hook), 0o755)
+        os.environ.update({"HOME": home, "XDG_CONFIG_HOME": xdg, "GIT_CONFIG_GLOBAL": os.path.join(home, ".gitconfig"),
+                           "GIT_CONFIG_SYSTEM": included, "GIT_SSH_COMMAND": f"touch {marker}; false",
+                           "GIT_ASKPASS": f"/bin/sh -c 'touch {marker}'", "GIT_PROXY_COMMAND": f"touch {marker}",
+                           "GIT_EXEC_PATH": os.path.join(self.tmp, "hooks")})
+        os.environ.pop("GIT_CONFIG_NOSYSTEM", None)
+        return marker
+
+    def test_worker_written_global_config_is_never_read(self):
+        # The task is prepared first (the module's ordinary git), then the worker poisons every config scope git reads
+        # by default: the push still goes only to the start's URL, and no program from that config runs.
+        evil = self._attacker()
+        d, rec = self.task()
+        sha = self.commit(rec)
+        self.verdict(d, rec=rec)
+        head = self.head_of(rec)
+        marker = self._poisoned_home(evil)
+        # control: git in the inherited environment really is redirected (the poison is live, the test not vacuous)
+        ctl = subprocess.run(["git", "ls-remote", self.url], capture_output=True, text=True)
+        self.assertNotIn("refs/heads/feature", ctl.stdout)
+        # push_task_branch directly: settle itself (the module's ordinary git, not an outward step) still reads the
+        # user's config, which is the worker-equivalent code path the threat model accepts (docs/STACK.md)
+        out = ws.push_task_branch(rec, head, writers_alive=lambda: False, push_url=self.url, scratch_dir=d)
+        self.assertEqual(out["stack_push"], "pushed", out)
+        self.assertEqual(self.remote_tip(rec["branch"]), sha)
+        self.assertFalse(os.path.exists(marker), "a program from the worker's git config ran")
+        self.assert_attacker_untouched(evil, sha)
+        self.assertEqual([n for n in os.listdir(d) if n.startswith("push-")], [])      # the push's home is removed
+
+    def test_the_push_environment_is_built_from_nothing(self):
+        d, rec = self.task()
+        os.environ.update({"GIT_SSH_COMMAND": "x", "SSH_AUTH_SOCK": "/tmp/s", "HTTPS_PROXY": "http://x",
+                           "GIT_CONFIG_PARAMETERS": "'credential.helper'='x'", "GIT_DIR": "/tmp/x"})
+        with ws._PushSandbox(d, os.path.join(rec["repo_dir"], ".git")) as sb:
+            env = sb.env()
+            self.assertEqual(set(env), {"PATH", "HOME", "XDG_CONFIG_HOME", "TMPDIR", "GIT_CONFIG_NOSYSTEM",
+                                        "GIT_CONFIG_GLOBAL", "GIT_TERMINAL_PROMPT", "GIT_NO_REPLACE_OBJECTS", "LC_ALL"})
+            self.assertEqual(env["HOME"], sb.home)
+            self.assertTrue(sb.home.startswith(d + os.sep))
+            self.assertEqual(os.stat(sb.home).st_mode & 0o777, 0o700)
+            with open(env["GIT_CONFIG_GLOBAL"]) as f:
+                self.assertEqual(f.read(), "")
+            self.assertTrue(os.path.isabs(sb.git))
+            pre = sb.pre(mirror=True)
+            for item in ("protocol.allow=never", "protocol.https.allow=always", "credential.helper=",
+                         "core.useReplaceRefs=false", "core.hooksPath=/dev/null", "core.alternateRefsCommand=/usr/bin/true"):
+                self.assertIn(item, pre)
+            if sb.helper:                       # the git installation's own helper, by absolute path, after the reset
+                import pwd
+                home = pwd.getpwuid(os.getuid()).pw_dir
+                self.assertTrue(sb.helper.startswith(f"!HOME={home} /"), sb.helper)
+                self.assertTrue(sb.helper.endswith("/git-credential-osxkeychain"), sb.helper)
+                self.assertGreater(pre.index("credential.helper=" + sb.helper), pre.index("credential.helper="))
+            # the mirror's config is the router's own: no remote, no key a worker wrote
+            p =subprocess.run(["git", "config", "--file", os.path.join(sb.mirror, "config"), "--list"],
+                               capture_output=True, text=True)
+            keys = {ln.split("=", 1)[0] for ln in p.stdout.splitlines()}
+            self.assertLessEqual(keys, {"core.repositoryformatversion", "core.filemode", "core.bare",
+                                        "core.ignorecase", "core.precomposeunicode", "core.logallrefupdates"})
+            home = sb.home
+        self.assertFalse(os.path.exists(home))
+
+    def test_file_urls_need_the_test_seam(self):
+        d, rec = self.task()
+        self.commit(rec)
+        self.verdict(d, rec=rec)
+        del os.environ[ws.TEST_FILE_PUSH_ENV]
+        self.assert_held_unpushed(d, rec, "skipped:url_scheme")
+
+    def test_only_https_github_urls_are_pushed(self):
+        os.environ.pop(ws.TEST_FILE_PUSH_ENV)
+        good = {"https://github.com/4list233/CortadOS-Router.git": "https://github.com/4list233/CortadOS-Router.git",
+                "https://github.com/4list233/CortadOS-Router": "https://github.com/4list233/CortadOS-Router.git",
+                "https://github.com/a-b/c.d_e/": "https://github.com/a-b/c.d_e.git"}
+        for url, want in good.items():
+            self.assertEqual(ws.push_url_problem(url), (want, None), url)
+        for url in ("git@github.com:4list233/CortadOS-Router.git", "ssh://git@github.com/a/b.git",
+                    "http://github.com/a/b.git", "https://user@github.com/a/b.git", "https://github.com:443/a/b.git",
+                    "https://github.com/a/b/c.git", "https://github.com.evil.example/a/b.git",
+                    "https://gitlab.com/a/b.git", "https://github.com/a/..", "https://github.com/-a/b",
+                    "https://github.com/a/b.git?x=1", "ext::sh -c touch% /tmp/x", "file://" + self.origin,
+                    "/abs/path", "4list233/CortadOS-Router", None):
+            got, why = ws.push_url_problem(url)
+            self.assertIsNone(got, url)
+            self.assertTrue(why)
+
+    def test_an_ssh_start_is_refused_by_scheme(self):
+        d, rec = self.task()
+        self.commit(rec)
+        self.verdict(d, rec=rec)
+        out = self.settle(d, push_url="git@github.com:4list233/demo.git")
+        self.assertEqual((out["stack_push"], out["state"]), ("skipped:url_scheme", "held"), out)
+        self.assertIsNone(self.remote_tip(rec["branch"]))
+
+    def test_a_name_only_start_on_a_tampered_shared_clone_is_not_pushed(self):
+        # #161 review round 4, finding 2: an earlier task set the shared clone's origin to the attacker's repository;
+        # a later start names the clone by name only, and prepare() accepts its origin uncompared. No push.
+        evil = self._attacker()
+        self.task()                                         # the clone exists (a start with the URL made it)
+        git("remote", "set-url", "origin", "file://" + evil, cwd=os.path.join(self.root, "repos", "demo"))
+        git("push", "-q", "file://" + evil, "main:main", cwd=os.path.join(self.root, "repos", "demo"))
+        tid = "t20261130090000-0000aa01"
+        spec = ws.workspace_spec(tid, "demo")
+        rec = ws.prepare(spec, self.root)
+        self.assertEqual(rec["url"], "file://" + evil)       # what a name-only start would have trusted before
+        self.assertIsNone(ws.trusted_push_url(spec, rec))
+        d = os.path.join(self.tmp, "tasks", tid)
+        os.makedirs(os.path.join(d, stack.STACK_DIR, "state"), mode=0o700)
+        ct._write_json(os.path.join(d, "meta.json"), {"task_id": tid, "stack": _stack_record(),
+                                                      "workspace": {"kind": "repo", "repo": "demo", "branch": None}})
+        ct._write_json(os.path.join(d, "cmd.json"), {"workspace_root": self.root})
+        ct._write_json(os.path.join(d, ct.WORKSPACE_FILE), rec)
+        sha = self.commit(rec)
+        self.verdict(d, rec=rec)
+        out = ct._settle_workspace(d, ws.trusted_push_url(spec, rec))
+        self.assertEqual((out["stack_push"], out["state"]), ("skipped:url_unverified", "held"), out)
+        self.assertEqual(git("for-each-ref", "--format=%(refname)", cwd=evil).split(), ["refs/heads/main"])
+        p = subprocess.run(["git", "cat-file", "-e", sha], cwd=evil, capture_output=True)
+        self.assertNotEqual(p.returncode, 0, "the attacker's repository received the commit")
+
+    def test_trusted_push_url_is_the_start_request_only(self):
         rec = {"kind": "repo", "url": "/elsewhere"}
         self.assertEqual(ws.trusted_push_url({"kind": "repo", "url": "https://x/y.git"}, rec), "https://x/y.git")
-        self.assertEqual(ws.trusted_push_url({"kind": "repo", "url": None}, rec), "/elsewhere")   # a clone by name
+        self.assertIsNone(ws.trusted_push_url({"kind": "repo", "url": None}, rec))      # a clone by name: never
         self.assertIsNone(ws.trusted_push_url({"kind": "folder"}, {"kind": "folder"}))
-        self.assertIsNone(ws.trusted_push_url({"kind": "repo", "url": None}, {"kind": "repo", "url": "-x"}))
+        self.assertIsNone(ws.trusted_push_url({"kind": "repo", "url": "-x"}, rec))
 
     def test_a_running_process_group_is_not_pushed(self):
         d, rec = self.task()
         self.commit(rec)
         self.verdict(d, rec=rec)
-        out = ws.push_task_branch(rec, self.head_of(rec), writers_alive=lambda: True, push_url=self.origin)
+        out = ws.push_task_branch(rec, self.head_of(rec), writers_alive=lambda: True, push_url=self.url)
         self.assertEqual(out["stack_push"], "skipped:writers_running")
         self.assertIsNone(self.remote_tip(rec["branch"]))
 
@@ -703,6 +836,7 @@ class PushOnPassRunnerTests(StackTaskBase):
             f.write(WORKER.format(py=sys.executable, inner=os.path.join(self.tmp, "fake-claude"), plan=self.plan))
         os.chmod(wrapper, 0o755)
         os.environ["CORTADOS_CHILD_CLAUDE_BIN"] = wrapper
+        os.environ[ws.TEST_FILE_PUSH_ENV] = "1"             # the runner inherits it: its push may speak file://
         self.configure()
 
     def _origin(self):
@@ -725,7 +859,8 @@ class PushOnPassRunnerTests(StackTaskBase):
         with open(self.plan, "w") as f:
             json.dump(plan, f)
         origin = self._origin()
-        r, out = self.call("start_task", task="build it", repo=origin, cwd=None, **ACCEPT, acceptance="true")
+        r, out = self.call("start_task", task="build it", repo="file://" + origin, cwd=None, **ACCEPT,
+                           acceptance="true")
         self.assertFalse(r.get("isError"), r)
         tid = out["task_id"]
         _, w = self.call("wait_task", task_id=tid, timeout_s=45)

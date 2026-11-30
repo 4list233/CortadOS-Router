@@ -198,7 +198,7 @@ work) and the reason is recorded:
 3. The branch is the one the task was started on (`meta.json`'s workspace branch, `task/<task_id>` when none was
    named), is not protected (`main`, `master`, `trunk`, `develop`, `development`, `production`, `prod`, `release`,
    `stable`, `gh-pages`, compared case-insensitively) and is not the remote's default branch, asked of the remote
-   itself (`git ls-remote --symref <clone URL> HEAD`, hooks and replacement off, a timeout). Never the clone's cached
+   itself (`git ls-remote --symref <push URL> HEAD`, in the push's isolated environment, a timeout). Never the clone's cached
    `origin/HEAD`: the worker can delete or repoint it, and it goes stale. When the remote's default cannot be
    established (git fails, times out, or reports no symbolic HEAD) the push is refused, `skipped:default_branch_unknown`,
    and the folder is held.
@@ -218,9 +218,8 @@ work) and the reason is recorded:
    - `head` is present. A record without it (an older pinned Stack) pushes nothing: `skipped:stack_too_old`, held;
    - `head.commit` and `head.tree` are object ids, `head.clean` is `true` (else `dirty_worktree`) and `head.branch` is
      the task's own branch (else `branch_mismatch`);
-   - every git call of the push path runs with `GIT_NO_REPLACE_OBJECTS=1` and `-c core.useReplaceRefs=false`, hooks
-     off, and without the host environment's repository-locating `GIT_*` variables (`GIT_DIR`, `GIT_REPLACE_REF_BASE`,
-     `GIT_OBJECT_DIRECTORY`, `GIT_CONFIG_*`, ...);
+   - every git call of the push path runs in the isolated environment of step 6 (nothing inherited, replacement
+     objects and hooks off);
    - the clone holds no `refs/replace/*` and no `info/grafts` (`replace_refs`). Reason: with `refs/replace/<candidate>`
      naming another commit, a worker could be tested on the replacement's tree while `rev-parse` still answers the
      candidate's id, and the push would send the candidate, never tested;
@@ -231,25 +230,50 @@ work) and the reason is recorded:
      reset or rebase after the gate). The router reads no ref file itself; git's answer with replacement off is the
      proof, not a file time;
    - the worktree is clean now too (an extra refusal; settle would hold it anyway);
-   - the push URL is the runner's own (#161 review round 3). The runner decides it in `_prepare_run`, before the child
-     is spawned (`workspaces.trusted_push_url`: the start request's clone URL, from the `repo` argument, which
-     `prepare()` already matched to the clone; for a start naming an existing clone by name, the clone's origin as
-     `prepare()` read it), and keeps it in memory only: `workspace.json`, `meta.json` and the clone's config are all
-     writable by a process of the same user, so a URL read from any of them could send the push, with the owner's
-     credentials, to a repository the worker chose. A settle without it (a run recovered by another process) pushes
-     nothing (`url_unverified`). `workspace.json`'s `url` and the clone's single `remote.origin.url` must each equal it
-     (trailing `/` and `.git` ignored, as `prepare()` does; else `url_mismatch`), and no `url.*.insteadOf` /
-     `pushInsteadOf` rule in any config scope git reads (local, global, system) may match it (`url_rewritten`); the
-     clone's own config may hold neither anyway (allowlist), nor `remote.*.pushurl`.
+   - the push URL is the runner's own (#161 review rounds 3 and 4). The runner decides it in `_prepare_run`, before
+     the child is spawned (`workspaces.trusted_push_url`), and keeps it in memory only: `workspace.json`, `meta.json`
+     and the clone's config are all writable by a process of the same user. It is the start request's own clone URL
+     (the `repo` argument) and nothing else: a start that named an existing clone by name only is never pushed
+     (`url_unverified`, held), because the clones under `repos/` are shared and an earlier or concurrent task could
+     have set that clone's origin. A settle without it (a run recovered by another process) pushes nothing either.
+     The URL must be `https://github.com/<owner>/<name>[.git]` (no user, port, query; `workspaces.push_url_problem`),
+     pushed as `https://github.com/<owner>/<name>.git`; anything else, ssh included, is `url_scheme`. `workspace.json`'s
+     `url` and the clone's single `remote.origin.url` must each equal it (trailing `/` and `.git` ignored, as
+     `prepare()` does; else `url_mismatch`). There is no `repo: "owner/name"` form: `workspaces.parse_repo` takes a
+     string with a `/` as a clone path, so such a start clones nothing useful and is never pushed.
    The earlier design inferred "nothing changed since PASS" from file ctimes. The review showed two holes (replacement
    objects; a ref file's ctime does not prove its path stayed the same: a parent directory replaced or symlinked after
    PASS). The ctime inference is gone; only the `acceptance_touched` check on the record itself remains, as an extra
    refusal.
-6. The push: `git -c core.useReplaceRefs=false -c core.hooksPath=/dev/null push --porcelain --no-verify
-   --no-follow-tags --recurse-submodules=no <the runner's push URL> <head.commit>:refs/heads/<branch>`, run from the clone
-   (not the worktree, whose `.git` file the agent could repoint), `GIT_NO_REPLACE_OBJECTS=1`, `GIT_TERMINAL_PROMPT=0`,
-   the host's own credentials. Exactly one ref, at exactly the tested commit, never forced (a remote that moved rejects
-   it: `failed:rejected`), no tags, no submodules.
+6. The push runs in an isolated git (`workspaces._PushSandbox`, #161 review round 4):
+   - the environment is built from nothing: `PATH=/usr/bin:/bin:/usr/sbin:/sbin`, `HOME`, `XDG_CONFIG_HOME` and
+     `TMPDIR` = a fresh 0700 directory made for this one push inside the task's runner directory (`mkdtemp`, removed
+     afterwards), `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL` = an empty file in it, `GIT_TERMINAL_PROMPT=0`,
+     `GIT_NO_REPLACE_OBJECTS=1`, `LC_ALL=C`. No other variable: no `GIT_SSH*`, `SSH_*`, `*_PROXY`, `GIT_ASKPASS`,
+     `GIT_CONFIG_*` parameters, repository-locating `GIT_*`. git runs by absolute path (resolved on the runner's PATH);
+   - every call carries `-c core.useReplaceRefs=false -c core.hooksPath=/dev/null -c gc.auto=0
+     -c maintenance.auto=false -c core.fsmonitor=false -c core.askPass=/usr/bin/false -c core.sshCommand=/usr/bin/false
+     -c protocol.allow=never -c protocol.https.allow=always -c credential.helper= -c credential.helper=<the helper>`
+     (the empty value clears every helper read before it; command-line config is read last);
+   - **auth** is preserved exactly as the hosts authenticate today: the system git config of the Xcode / Homebrew git
+     sets `credential.helper osxkeychain` (checked on the Pro 2026-11-30; `gh` is logged in to the keyring but is not
+     git's helper). The system file is no longer read, so the router names the same helper itself: the git
+     installation's own `git-credential-osxkeychain` from `git --exec-path`, by absolute path, a regular file not
+     writable by group or others, run as `!HOME=<the user's home from the password database> <path>`, because the
+     macOS keychain lookup follows `$HOME` (with the sandbox's HOME it finds nothing) while git itself keeps the
+     sandbox's HOME. A host without that helper gets none: the push fails to authenticate (`failed:git`) and is held,
+     never authenticated by an inherited helper. Checked on the Pro: `git credential fill` in the sandbox returns the
+     github.com credential, and a `--dry-run` push of this branch through the sandbox authenticates;
+   - the object and push commands run in a **bare repository the router makes inside that directory** (`git init
+     --bare --template=`), whose config is the router's own and which borrows the clone's objects through
+     `objects/info/alternates` (`-c core.alternateRefsCommand=/usr/bin/true`, so git does not run `for-each-ref`
+     inside the clone and read its config). Objects are named by their ids; the remote rejects a pack that does not
+     hold the commit the refspec names. Only the reads that need the clone itself (its `refs/replace`, the branch tip,
+     the worktree's git dir and `git status`) run there, in the same environment, with the clone's config on the
+     allowlist (step 4);
+   - the command: `git push --porcelain --no-verify --no-follow-tags --recurse-submodules=no <the runner's push URL>
+     <head.commit>:refs/heads/<branch>`. Exactly one ref, at exactly the tested commit, never forced (a remote that
+     moved rejects it: `failed:rejected`), no tags, no submodules.
 
 Then settle runs as usual: pushed and clean → `archive/`, else `held/`.
 
@@ -259,8 +283,8 @@ characters) and `stack_push_sha` in the workspace record (`workspace.json`, `ind
 and in the run export's `workspace`. Codes: `skipped:` `acceptance_missing`, `acceptance_not_regular`,
 `acceptance_malformed`, `acceptance_touched`, `acceptance_not_pass`, `acceptance_fail`, `acceptance_blocked`,
 `stack_too_old`, `writers_running`, `branch_mismatch`, `protected_branch`, `git_config`, `git_state`, `replace_refs`,
-`tree_mismatch`, `head_moved_after_pass`, `dirty_worktree`, `no_repository`, `url_unverified`, `url_mismatch`,
-`url_rewritten`, `default_branch_unknown`; `failed:` `rejected`, `timeout`, `git`, `error`.
+`tree_mismatch`, `head_moved_after_pass`, `dirty_worktree`, `no_repository`, `url_unverified`, `url_scheme`,
+`url_mismatch`, `default_branch_unknown`; `failed:` `rejected`, `timeout`, `git`, `error`.
 
 **Remote hosts**: the host's runner settles and pushes, so nothing travels. A start whose role is `worker` with a
 `repo` needs the host capability `stack-push`. A host without it is refused before anything is sent, because it would
@@ -270,14 +294,74 @@ hold every such worker's branch unpushed.
 the stop gate's own is the Stack's trust boundary (acceptance.json is a trust path no tool call may write). A process
 that left the task's process group (e.g. `setsid`) could write a PASS with any `head` outright; file checks cannot tell
 that apart. The binding needs the host's pinned Stack to include `acceptance-head`: until it does, every worker is held
-with `stack_too_old` and nothing is pushed. `head.clean` is the gate's own reading at PASS time.
-The push URL is bound to the start, not to the files the worker can reach. What a same-user process outside the Stack's
-rules (one whose actions no hook sees) could still do: for a start that named a clone by name, a previous task that
-rewrote that shared clone's `remote.origin.url` decides the URL the next task records (a start with a URL is refused at
-prepare by the mismatch); it could also add an `insteadOf` rule or a credential helper to the user's global git config
-after the check and before the push (a race of milliseconds), or read the runner's memory where the OS allows a
-same-user debugger. Each is outside what file checks can prove; the Stack's sandbox (Router contract 7-9) is what
-closes them.
+with `stack_too_old` and nothing is pushed. `head.clean` is the gate's own reading at PASS time. See the threat model
+below for what the push does and does not defend.
+
+### Automatic push: threat model
+
+Written for #161 review round 4 so later reviews judge the push against a stated model, not against every same-user
+action imaginable.
+
+**Who the worker is.** A Stack worker is a Claude Code child running as the owner's own macOS user. It already holds
+the owner's git credentials (the keychain, `gh`'s keyring token) and network access. A worker that **escapes** the
+Stack's rules (an interpreter, a computed command, a detached process: cortados-stack `cstack/README.md` §Limits; no OS
+sandbox yet, Router #138) can push anywhere itself. The automatic push therefore has two goals:
+
+1. **No capability beyond an escaped worker.** Whatever the router's push does, an escaped worker could already have
+   done with its own process. Nothing more is claimed against it.
+2. **Hold against a worker confined by the Stack's rules.** A confined worker is one whose every action passes the
+   pinned Stack's hooks (cortados-stack `cstack/hooks/`, pinned commit in `stack.json`): `deny_outward` and
+   cc-safety-net's `no-outward` home refuse `git push` and other outward effects for the `worker` role;
+   `protect_verifier_specs` limits file tools (checked exactly) and shell writes it can read to the worktree and the
+   system temp dir, and refuses the trust paths (the task file, bundle, state dir incl. `acceptance.json`, the Stack
+   itself, `~/.claude`, any `.claude` directory). For the confined worker, the automatic push must not let it choose
+   **where** the work goes, **how** it travels (transport, proxy, credential) or **any program** the push runs.
+
+**What a confined worker can still influence** (read from the pinned Stack, commit 0246408): its hooks only see paths
+a command names. They do not see what git commands write by themselves, and `git config` is not a writer the shell
+reader lists. So a confined worker can still change:
+- the worktree's files, the task's branch and its commits;
+- **the shared clone's `.git`** (refs, objects, `objects/info/alternates`, `info/grafts`, `refs/replace`, and
+  `.git/config` through `git config` / `git remote set-url`), shared with every other task on that clone;
+- **the user's global and XDG git config** (`git config --global ...`: `credential.helper`, `core.sshCommand`,
+  `include.path`, `url.*.insteadOf`, `http.proxy`, ...), so every file under `$HOME` that git reads by default;
+- files in the system temp dir;
+- `workspace.json` / `meta.json` only by escaping (they are outside the worktree), but the push treats them as
+  writable anyway.
+It cannot change the runner's environment or memory (the runner starts before the child), the task's runner directory
+(outside the worktree and temp: refused), the git installation, or the pinned Stack's hooks.
+
+**Every input of the push and who decides it.**
+
+| Input | Decided by | Why the worker cannot steer it |
+|---|---|---|
+| Destination URL | the start request's `repo` URL, held in the runner's memory | name-only starts not pushed; workspace.json and the clone's origin must only *agree* (else held) |
+| Transport | `protocol.allow=never`, https only, `github.com` URLs only | ssh/ext/file refused by git and by `push_url_problem` |
+| Credential | the git installation's own osxkeychain helper, absolute path | global/system config not read; `credential.helper=` clears any other |
+| Proxy, askpass, ssh command | not set (env built from nothing); `core.askPass`/`core.sshCommand` forced to `/usr/bin/false` | the worker's global config is not read |
+| Config read by git | an empty global file in a fresh 0700 dir, no system file, the router's bare repository's own config, `-c` overrides | `GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_GLOBAL`, `HOME`/`XDG_CONFIG_HOME` replaced |
+| Hooks | `core.hooksPath=/dev/null`, `--no-verify` | |
+| What is pushed | `head.commit` from the stop gate's record, bound to `head.tree`, equal to the branch tip | replacement objects off; replace refs and grafts refused; the remote checks ids |
+| Branch | the start's branch (meta), not protected, not the remote's default (asked of the remote) | |
+| git binary | absolute path on the runner's PATH | the runner's environment is fixed before the child exists |
+
+**What remains, stated plainly.**
+- The reads in the clone itself (its `refs/replace`, the branch tip, `git rev-parse --absolute-git-dir`, `git status`
+  in the worktree) still load the clone's `.git/config`. It is checked against the allowlist first, and those calls carry
+  the `-c` overrides above, but git has no command-line way to disable `include.path` or a filter driver. A process
+  still running after the process-group check that rewrites that file between check and read could make those local
+  reads run a program. That process has escaped the Stack (it outlived the task), so it is goal 1: no capability
+  beyond what it has. These reads send nothing anywhere.
+- The objects are the clone's (alternates). A forged loose object cannot make the remote accept a ref to content that
+  does not hash to the tested commit.
+- `prepare()` and `settle()` (clone, fetch, worktree, the unpushed-work check) are not outward steps of the push and
+  still use the ordinary environment: they read the user's global config, and a confined worker's `git config --global`
+  can make them run its programs or fetch from elsewhere. Those programs run as the owner, which the worker already is
+  (goal 1). A redirected fetch can make settle *hold* work, never push it.
+- Hosts that do not authenticate through osxkeychain (none today) get no credential, so the push fails and the work is
+  held. Adding a helper is a code change, never configuration a worker can reach.
+- An escaped worker can read the runner's memory where the OS allows a same-user debugger, or push the work itself.
+  The OS sandbox (Router #138) is what closes those.
 
 ## What it lacks (stage 1)
 
