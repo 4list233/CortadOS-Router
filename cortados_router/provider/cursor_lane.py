@@ -1,0 +1,167 @@
+"""Stateless Cursor adapter. No PATH lookup, API credentials, or vendor tool execution."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+
+from .child_env import backend_env
+from .vendor_sandbox import LaneError, LaneOutput, SandboxSpec
+
+MAX_PROMPT_BYTES = 600_000  # Contract: leave room for env below macOS's 1 MiB ARG_MAX.
+
+
+class CursorAdapter:
+    lane = "cursor"
+    provider = "cursor-cli"
+    max_prompt_bytes = MAX_PROMPT_BYTES
+
+    def __init__(self, binary: str | None, home: str | None = None, inventory_path=None):
+        self.configured = binary
+        self.binary = os.path.realpath(binary) if binary and os.path.isabs(binary) else None
+        self.home = Path(home or os.path.expanduser("~"))
+        self.inventory_path = Path(inventory_path) if inventory_path else (
+            Path(__file__).resolve().parents[2] / "tables/inventory/cursor.txt")
+        self.settings_keys = ()
+
+    def preflight(self):
+        if (not self.configured or not os.path.isabs(self.configured)
+                or not self.binary or not os.path.isfile(self.binary)
+                or not os.access(self.binary, os.X_OK)):
+            raise LaneError("binary-missing")
+        self.env()
+        cursor = self.home / ".cursor"
+        try:
+            mcp = cursor / "mcp.json"
+            if mcp.exists():
+                data = json.loads(mcp.read_text())
+                if not isinstance(data, dict) or data.get("mcpServers") or data.get("servers"):
+                    raise LaneError("settings-refused")
+                # Unknown configuration cannot establish that there are no servers.
+                if set(data) - {"mcpServers", "servers"}:
+                    raise LaneError("settings-refused")
+            config = cursor / "cli-config.json"
+            if config.exists():
+                data = json.loads(config.read_text())
+                if not isinstance(data, dict):
+                    raise LaneError("settings-refused")
+                self.settings_keys = tuple(sorted(data))  # names only, never values
+        except (OSError, ValueError):
+            raise LaneError("settings-refused") from None
+
+    def env(self):
+        state = Path(os.environ.get("CORTADOS_HOME", str(self.home / ".cortados")))
+        values = {}
+        try:
+            file = state / "env"
+            if file.exists():
+                for line in file.read_text().splitlines():
+                    if "=" in line and not line.lstrip().startswith("#"):
+                        key, value = line.strip().split("=", 1)
+                        values[key] = value.strip().strip('"')
+        except (OSError, UnicodeError):
+            raise LaneError("forbidden-env") from None
+        if {"CURSOR_API_KEY", "CURSOR_API_ENDPOINT"} & values.keys():
+            raise LaneError("forbidden-env")
+        return backend_env("cursor", extra={"HOME": str(self.home)},
+                           environ={**os.environ, **values})
+
+    def sandbox_spec(self):
+        if not self.binary:
+            raise LaneError("binary-missing")
+        h = str(self.home)
+        return SandboxSpec(
+            binary=self.binary,
+            exec_subpaths=(os.path.dirname(self.binary),),
+            exec_literals=("/usr/bin/env", "/bin/bash", "/bin/realpath",
+                           "/usr/bin/dirname", "/usr/bin/basename", "/usr/bin/security"),
+            read_literals=tuple(h + s for s in ("/.local", "/.local/bin", "/.local/share"))
+            + ((self.configured,) if self.configured else ()),
+            read_subpaths=tuple(h + s for s in ("/.cursor", "/.local/share/cursor-agent",
+                                               "/Library/Keychains", "/Library/Caches")),
+            write_subpaths=(h + "/.cursor", h + "/Library/Caches"), loopback=False)
+
+    def models(self):
+        try:
+            return frozenset(line.split(" - ", 1)[0].strip()
+                             for line in self.inventory_path.read_text().splitlines()
+                             if " - " in line and not line.lstrip().startswith("#"))
+        except (OSError, UnicodeError):
+            return frozenset()
+
+    def argv(self, prompt, model, timeout_s):
+        if model not in self.models():
+            raise LaneError("model-unavailable")
+        if len(prompt.encode("utf-8")) > self.max_prompt_bytes:
+            raise LaneError("too-large")
+        if not self.binary:
+            raise LaneError("binary-missing")
+        # Always fixed non-option first byte, even for adversarial leading-dash prompts.
+        return [self.binary, "-p", "--output-format", "json", "--mode", "ask", "--trust",
+                "--sandbox", "disabled", "--model", model, "\nHarness conversation:\n" + prompt]
+
+    def refusal_patterns(self):
+        # Only the keychain wording was observed; all other login patterns provisional.
+        return ((re.compile(r"login keychain is locked", re.I), "not-signed-in"),
+                (re.compile(r"\bnot logged in\b|Please log in|Authentication required|"
+                            r"run [`'\" ]*agent login", re.I), "not-signed-in"))
+
+    def parse_output(self, stdout, stderr, exit_code):
+        combined = stdout + "\n" + stderr
+        for pattern, kind in self.refusal_patterns():
+            if pattern.search(combined):
+                raise LaneError(kind)
+        # Provisional classifiers, constrained to conventional refusal wording.
+        if re.search(r"rate[ -]limit|quota (?:exceeded|exhausted)|too many requests", combined, re.I):
+            raise LaneError("rate-limited")
+        if re.search(r"model[^\n]{0,120}(?:not available|unknown)|unknown model", combined, re.I):
+            raise LaneError("model-unavailable")
+        if exit_code:
+            raise LaneError("vendor-error")
+        try:
+            data = json.loads(stdout)
+        except (ValueError, TypeError):
+            raise LaneError("bad-output") from None
+        if not isinstance(data, dict):
+            raise LaneError("bad-output")
+        if data.get("is_error") or data.get("subtype") != "success":
+            raise LaneError("vendor-error")
+        if (data.get("type") != "result" or data.get("is_error") is not False
+                or not isinstance(data.get("result"), str)):
+            raise LaneError("bad-output")
+        usage = data.get("usage", {})
+        if not isinstance(usage, dict):
+            raise LaneError("bad-output")
+        tokens = {}
+        for src, dest in (("inputTokens", "input_tokens"), ("outputTokens", "output_tokens")):
+            value = usage.get(src, 0)
+            if type(value) is not int or value < 0:
+                raise LaneError("bad-output")
+            tokens[dest] = value
+        ref = data.get("session_id")
+        if ref is not None and not isinstance(ref, str):
+            raise LaneError("bad-output")
+        return LaneOutput(data["result"], tokens, ref)
+
+    def cleanup(self, workdir, output):
+        # Hash derivation unproven: never infer chat ownership from timestamps or diffs.
+        notes = ["cursor chat kept"]
+        if (not isinstance(workdir, str) or not os.path.isabs(workdir)
+                or os.path.normpath(workdir) != workdir):
+            return notes
+        slug = workdir.lstrip("/").replace("/", "-")
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", slug):
+            return notes
+        parent = self.home / ".cursor" / "projects"
+        target = parent / slug
+        try:
+            # Reject symlinks at every mutable home-relative parent, not just the leaf.
+            if any(p.is_symlink() for p in (self.home, self.home / ".cursor", parent, target)):
+                return notes + ["cursor project kept"]
+            if target.is_dir() and target.parent == parent:
+                shutil.rmtree(target)
+        except OSError:
+            notes.append("cursor project cleanup failed")
+        return notes

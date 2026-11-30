@@ -83,7 +83,7 @@ class BackendEnvTests(unittest.TestCase):
 
     def test_unknown_backend_is_refused(self):
         with self.assertRaises(ValueError):
-            child_env.backend_env("cursor")
+            child_env.backend_env("unknown-vendor")
 
     def test_the_lists_hold_no_vendor_secret_family(self):
         # The allowlist must never grow a key/token family by accident: the only vendor-prefixed entries are the
