@@ -1110,6 +1110,75 @@ def choose_pinned(core, body: dict[str, Any], model: str, *, client: str, conver
             **({"codex_home": bound["codex_login"]} if min_left_pct is not None and bound else {})}
 
 
+# Claude Code's side queries (#162). Its auto-mode safety classifier asks "may this Bash call run?" with a tool-less
+# Messages request that names a bare Claude model (claude-sonnet-5 by default, CLAUDE_CODE_AUTO_MODE_MODEL or a
+# server-configured one otherwise; querySource auto_mode, max_tokens 64, stop_sequences ["</block>"]). The model name is
+# the only part of it the wire shows. Routed by S1 like any one-shot, these calls landed on whatever lane was cheapest:
+# the API credit lane (whose every call the API rejected from 2026-11-27 19:30 ET, so Claude Code reported "claude-sonnet-5
+# is temporarily unavailable" and refused Bash for as long as S1 kept choosing it), a Codex model or even a local one
+# judging a Claude safety prompt. So a tool-less request naming a bare Claude model is served as a subscription pin on
+# that model (choose_pinned: accounts, capacity, fit and the routes row as any sub/ pin), never S1, the API lane, Codex
+# or a local model; when that model cannot take it, the next of SIDE_QUERY_FALLBACKS. The fallbacks are Claude models of
+# at least the classifier's default tier, because the verdict decides whether a command runs unattended: never Haiku,
+# never a non-Claude model. When none can take it the request is refused with the first model's reason (Claude Code
+# retries and reports it), never routed elsewhere.
+SIDE_QUERY_FALLBACKS = ("claude-sonnet-5", "claude-opus-5-5")
+
+
+def side_query_model(body: dict[str, Any]) -> str | None:
+    """The Claude model a side query names (side-query rule above), as the tables' id, or None: a request with tools,
+    a model that is not a bare `claude-…` id (`cortados`, `cortados@…`, `sub/…`, `api/…`, an alias such as `opus`), or
+    none at all. `claude-opus-5-5[1m]` names claude-opus-5-5 (normalize_model drops the window suffix)."""
+    if body.get("tools"):
+        return None
+    raw = body.get("model")
+    if not isinstance(raw, str) or not pin_name_ok(raw):
+        return None
+    m = raw.strip().casefold()
+    if m.endswith("]") and "[" in m:
+        m = m[:m.rindex("[")].strip()
+    if not m.startswith("claude-"):
+        return None
+    return normalize_model(m) or None
+
+
+def choose_side_query(core, body: dict[str, Any], model: str, *, client: str, conversation_id: str,
+                      claude_bin: str = "claude", codex_bin: str = "codex", min_left_pct: float | None = None,
+                      codex_home: str | None = None, excluded: Callable[[str], bool] = lambda name: False
+                      ) -> dict[str, Any]:
+    """Route a side query (side-query rule above): `model` pinned on the Claude subscription lane, else each of
+    SIDE_QUERY_FALLBACKS in turn. A model the client excluded (x-cortados-exclude-model) is skipped, so a review's
+    guarantee holds here too. The answer is the first route that resolves, or the first refusal (its flags kept, so the
+    client gets its 400/413/429/503) when none does."""
+    served = {m for p, m in pinnable_models(core) if p in CLAUDE_PROVIDERS}
+    order = [m for m in dict.fromkeys((model,) + SIDE_QUERY_FALLBACKS)]
+    first_error: dict[str, Any] | None = None
+    for m in order:
+        if m not in served:
+            why = f"side query: {shown_pin(m)} is not a Claude model this endpoint serves"
+        elif excluded(m):
+            why = f"side query: {shown_pin(m)} is the excluded model (x-cortados-exclude-model)"
+        else:
+            r = choose_pinned(core, body, m, client=client, conversation_id=conversation_id, claude_bin=claude_bin,
+                              codex_bin=codex_bin, min_left_pct=min_left_pct, codex_home=codex_home)
+            if not r.get("error"):
+                if m != model:
+                    logger.warning("side query naming %s served on %s: %s", shown_pin(model), m,
+                                   (first_error or {}).get("error", "the named model is unavailable"))
+                return dict(r, side_query=model)
+            if first_error is None:
+                first_error = r
+            continue
+        if first_error is None:
+            first_error = {"router": execution_routing.ROUTER, "error": why}
+    logger.warning("side query naming %s refused: no Claude subscription model could take it", shown_pin(model))
+    out = dict(first_error or {"router": execution_routing.ROUTER, "error": "side query: no Claude model is served"})
+    # The client did not choose the model (Claude Code names its classifier's own), so an unserved name is not a
+    # client error (400, never retried) but an unavailable route (503): fit and quota refusals keep their own flags.
+    out.pop("client_error", None)
+    return out
+
+
 def _choose_local(core, body: dict[str, Any], node: dict[str, Any], entry: dict[str, Any], *, client: str,
                   conversation_id: str) -> dict[str, Any]:
     """The local-lane kind of a sub/ pin (choose_pinned's one branch for it): the node must answer /api/tags and list
@@ -1380,6 +1449,15 @@ def choose(core, body: dict[str, Any], *, client: str, conversation_id: str, cla
                     "error": f"internal: sub/{shown_pin(pinned)} resolved to the excluded model {shown_pin(r.get('model'))}; refused "
                              "(x-cortados-exclude-model)"}
         return r
+    named = side_query_model(body)
+    if named and not (route_pick is not None and route_pick.restricts):
+        sensitive = request_sensitivity(body, {}, local)
+        if sensitive is None:
+            return choose_side_query(core, body, named, client=client, conversation_id=conversation_id,
+                                     claude_bin=claude_bin, codex_bin=codex_bin, min_left_pct=min_left_pct,
+                                     codex_home=codex_home, excluded=hit)
+        # A sensitive transcript keeps the sensitive routing (it must not leave for a cloud classifier unasked).
+        logger.info("side query naming %s: sensitive (%s), routed as any request", shown_pin(named), sensitive)
     constraints: dict[str, Any] = {"allowed_routes": list(served_routes(core))}
     # #143: the API credit lane competes as a scored candidate for a request it may take (api_lane_pairs). Added before
     # the exclusions below, so x-cortados-exclude-model keeps a review off a model on this lane too.

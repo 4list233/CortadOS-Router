@@ -23,6 +23,7 @@ import json
 import logging
 import math
 import os
+import re
 import socket
 import ssl
 import struct
@@ -531,6 +532,19 @@ def _send_raw_error(handler: Any, code: int, content_type: str, payload: bytes) 
         pass
 
 
+_ERROR_TYPE = re.compile(r"[a-z_]{1,40}")
+
+
+def upstream_error_type(raw: bytes | None) -> str:
+    """The API error body's `error.type` (e.g. invalid_request_error, rate_limit_error) when it is a plain identifier,
+    else `unknown`: safe to log, unlike the message, which is the API's free text."""
+    try:
+        t = json.loads(raw or b"").get("error", {}).get("type")
+    except (ValueError, AttributeError, TypeError):
+        return "unknown"
+    return t if isinstance(t, str) and _ERROR_TYPE.fullmatch(t) else "unknown"
+
+
 def upstream_error_payload(code: int, payload: bytes) -> bytes:
     """The body relayed for an upstream HTTP error: a JSON object with its error message escaped and capped and every
     other field as the API sent it (safe_error_body); anything else (HTML from a proxy, a truncated body) becomes a
@@ -661,6 +675,10 @@ def serve(handler: Any, body: dict[str, Any], model: str, now: float, *, key: st
         # message escaped and capped, the other fields as sent (#117 review round 5).
         code, src = error
         raw_err = _read_error_body(src, end, clock, gate)
+        # On record (#162): the lane answered every call with an upstream rejection for days and the log said nothing
+        # but "reserved". Status and the API's error type only (a fixed vocabulary); never the message or the body.
+        logger.warning("anthropic-api lane: upstream rejected the request (HTTP %s, %s); settled at $0",
+                       code, upstream_error_type(raw_err))
         if raw_err is None:
             payload = json.dumps(error_json("api_error", "cortados: upstream rejected the request")).encode()
         else:
