@@ -110,6 +110,9 @@ def pick(base_price: dict[str, float | None], key: str | None, alloc: dict[str, 
     for p in pools:
         a = planned[p]
         price = base_price[p]
+        # A route without a published price (rare: the scored candidates carry the catalog's price) is weighed at
+        # $1/1M, said here because it is a default; prices under $0.10 are floored so one near-free model cannot
+        # take every conversation by division alone.
         w = 0.0 if a["gated"] else a["rate_eq_h"] / max(0.1, float(price) if price else 1.0)
         weights[p] = round(w, 6)
     live = [(p, w) for p, w in weights.items() if w > 0]
