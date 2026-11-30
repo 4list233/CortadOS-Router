@@ -24,6 +24,29 @@ class AgyVendorLane(unittest.TestCase):
         self.a = AgyAdapter(str(self.binary), home=self.home, inventory_path=self.inventory,
                             cortados_home=self.home / "state")
 
+    def test_malformed_swarm_fails_closed_even_after_prepare(self):
+        from unittest.mock import patch
+        p = self.home / ".gemini/config/config.json"
+        p.parent.mkdir(parents=True)
+        for data in ([], {"plugins": []}, {"plugins": {"swarm": None}}):
+            p.write_text(json.dumps(data))
+            with patch("cortados_router.agy_isolation.prepare"):
+                with self.assertRaises(LaneError) as caught:
+                    self.a.preflight(workdir=self.home)
+            self.assertEqual(caught.exception.kind, "settings-refused")
+
+    def test_unsafe_files_and_binary(self):
+        p = self.home / ".gemini/config/projects/default-cli-project.json"
+        p.parent.mkdir(parents=True)
+        p.symlink_to(self.inventory)
+        with self.assertRaises(LaneError) as caught:
+            self.a.preflight(workdir=self.home)
+        self.assertEqual(caught.exception.kind, "settings-refused")
+        self.a.binary = str(self.binary.parent / "(agy)")
+        with self.assertRaises(LaneError) as caught:
+            self.a.preflight(workdir=self.home)
+        self.assertEqual(caught.exception.kind, "binary-missing")
+
     def test_preflight_and_spec(self):
         self.a.preflight(workdir=self.home)
         s = self.a.sandbox_spec()

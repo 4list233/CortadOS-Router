@@ -44,6 +44,19 @@ class DriverTests(unittest.TestCase):
     def complete(self, **kwargs):
         return vendor_lane.complete(self.body, self.adapter, "model", timeout_s=60, runner=self.runner, **kwargs)
 
+    def test_adapter_and_runner_exceptions_are_private_lane_errors(self):
+        for name in ("preflight", "models", "sandbox_spec", "env", "argv", "parse_output", "refusal_patterns", "runner"):
+            with self.subTest(name=name):
+                method = self.runner if name == "runner" else getattr(self.adapter, name)
+                method.side_effect = RuntimeError("PRIVATE prompt /path")
+                with self.assertLogs(vendor_lane.logger, level="WARNING") as logs:
+                    with self.assertRaises(LaneError) as caught:
+                        self.complete()
+                self.assertEqual(caught.exception.kind, "vendor-error")
+                self.assertNotIn("PRIVATE", str(logs.output))
+                self.assertIn("RuntimeError", str(logs.output))
+                method.side_effect = None
+
     def test_factory_passes_binary_and_restricts_models(self):
         module = types.ModuleType("cortados_router.provider.cursor_lane")
         module.CursorAdapter = Mock(return_value=self.adapter)

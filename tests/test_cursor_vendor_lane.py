@@ -35,6 +35,20 @@ class CursorTests(unittest.TestCase):
             callable(*args)
         self.assertEqual(cm.exception.kind, kind)
 
+    def test_unsafe_binary_and_files(self):
+        for binary in (str(self.binary.parent / "(agent)"), str(self.binary.parent / "../agent")):
+            self.assert_kind("binary-missing", CursorAdapter(binary, str(self.home)).preflight)
+        config = self.home / ".cursor/cli-config.json"
+        config.symlink_to(self.inventory)
+        self.assert_kind("settings-refused", self.adapter.preflight)
+        config.unlink()
+        config.write_text(" " * (2 ** 20 + 1))
+        self.assert_kind("settings-refused", self.adapter.preflight)
+        config.write_text("{}")
+        mcp = self.home / ".cursor/mcp.json"
+        mcp.write_text('{"mcpServers":[]}')
+        self.assert_kind("settings-refused", self.adapter.preflight)
+
     def test_preflight_binary(self):
         self.adapter.preflight()
         self.assertEqual(self.adapter.binary, str(self.binary))
