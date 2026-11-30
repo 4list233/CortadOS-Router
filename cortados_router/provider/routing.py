@@ -1513,7 +1513,8 @@ def choose(core, body: dict[str, Any], *, client: str, conversation_id: str, cla
     `avoid_model` (the AVOID_MODEL_HEADER, a comma list; #95): the SOFT form of `exclude_model`, sent by a child task
     started with review_of / exclude_models. The listed models are left out while another route clears the band (its
     index reaches the required one); when none does, the best route with them is taken and the routes row records
-    `exclude_relaxed` (core.log_exclude_relaxed): never a refusal. A sub/ pin naming one is refused. A model this
+    `exclude_relaxed` (core.log_exclude_relaxed): never a refusal. A sub/ pin naming one is refused, a vendor pin
+    (`sub/cursor:<id>`, `sub/agy:<id>`) whose lane would serve one the same way. A model this
     endpoint does not serve is passed over (it cannot be routed to). Applied to S1 routing and the cost moves
     (auto_local, the API credit lane); the sensitive rule and a local route pick keep only the strict exclusion
     (privacy over review independence)."""
@@ -1559,9 +1560,18 @@ def choose(core, body: dict[str, Any], *, client: str, conversation_id: str, cla
         # here, shown only through log_safe, so it never reaches a provider log line or error raw.
         return {"router": execution_routing.ROUTER, "client_error": True,
                 "error": f"sub/{shown_pin(pinned)} is not a model name this endpoint could serve"}
+    def avoided_pin_refusal(name: str) -> dict[str, Any]:
+        # #95: a review pinned to the model that built the work is the one route the avoidance exists to prevent;
+        # a pin is the client's explicit choice, so it is refused rather than relaxed. One wording for every pin kind.
+        return {"router": execution_routing.ROUTER, "client_error": True,
+                "error": f"sub/{shown_pin(name)} is a model this review must avoid ({AVOID_MODEL_HEADER}: it "
+                         "built the work under review); pin another model or use cortados"}
     if pinned and vendor_pin(pinned) is not None:
+        # The lane serves exactly vendor_pin()[1] (choose_vendor_pin's `model`), so both review checks compare that.
         if hit(vendor_pin(pinned)[1]):
             return {"client_error": True, "error": "vendor pin is the excluded model"}
+        if hit_avoided(vendor_pin(pinned)[1]):
+            return avoided_pin_refusal(pinned)
         return choose_vendor_pin(core, body, pinned, client=client, conversation_id=conversation_id)
     if pinned:
         # A friendly or undated name becomes its one pin name here, before the exclusion check, so that check sees the
@@ -1580,11 +1590,7 @@ def choose(core, body: dict[str, Any], *, client: str, conversation_id: str, cla
             return {"router": execution_routing.ROUTER, "client_error": True,
                     "error": f"sub/{shown_pin(pinned)} is the excluded model (x-cortados-exclude-model); pin another model or use cortados"}
         if hit_avoided(pinned):
-            # #95: a review pinned to the model that built the work is the one route the avoidance exists to prevent;
-            # a pin is the client's explicit choice, so it is refused rather than relaxed.
-            return {"router": execution_routing.ROUTER, "client_error": True,
-                    "error": f"sub/{shown_pin(pinned)} is a model this review must avoid ({AVOID_MODEL_HEADER}: it "
-                             "built the work under review); pin another model or use cortados"}
+            return avoided_pin_refusal(pinned)
         r = choose_pinned(core, body, pinned, client=client, conversation_id=conversation_id, claude_bin=claude_bin,
                           codex_bin=codex_bin, min_left_pct=min_left_pct, codex_home=codex_home)
         if not r.get("error") and hit_any(r.get("model")):

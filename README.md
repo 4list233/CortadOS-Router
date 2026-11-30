@@ -345,7 +345,7 @@ Legacy `WANGCAI_*` names still work and log a deprecation warning.
 |---|---|---|
 | `x-cortados-reveal` | request | ask for the real routed model + the lane's % remaining in the response's `model` field, instead of `cortados` |
 | `x-cortados-exclude-model` | request | comma list (≤8) of model ids this conversation must not route or pin to (independent reviews) |
-| `x-cortados-avoid-model` | request | the soft form (#95, sent by `start_task(review_of / exclude_models)` children): comma list (≤8) left out while another route clears the band, else taken and recorded as `exclude_relaxed`; a `sub/` pin on one is refused |
+| `x-cortados-avoid-model` | request | the soft form (#95, sent by `start_task(review_of / exclude_models)` children): comma list (≤8) left out while another route clears the band, else taken and recorded as `exclude_relaxed`; a `sub/` pin on one is refused, and so is a vendor pin (`sub/cursor:<id>`, `sub/agy:<id>`) whose lane would serve one |
 | `x-cortados-run-id` | request | tag this request as part of a client-tracked run (`[A-Za-z0-9_-]{8,64}`), so later requests and `GET /v1/cortados/runs/<id>` can learn what it actually ran on |
 | `GET /v1/cortados/runs/<id>` | — | returns `{run_id, model, label, provider, models, builder_models}` for a tagged run (404 unknown id, 400 invalid); advisory, since any token holder can write to a run id |
 
@@ -1182,7 +1182,8 @@ builder's own model is weaker, so it is avoided when another capable route exist
 - Refused, nothing started: an `orchestrator` pin naming an avoided model (also friendly names: `GPT 6.1` for
   `gpt-6.1-sol`), `review_of` naming a task this host has no record of, a task that ran on another host (start the
   review there, or pass `exclude_models`), an unreadable record, `chrome: true` (login mode is not routed). The
-  provider refuses a `sub/` pin on an avoided model too. A remote start needs the host capability `review_of`.
+  provider refuses a `sub/` pin on an avoided model too, and a vendor pin (`sub/cursor:<id>`, `sub/agy:<id>`) whose
+  lane would serve one. A remote start needs the host capability `review_of`.
 - Not covered: `route_task` calls the child makes, a local route pick and the sensitive rule keep only the strict
   `x-cortados-exclude-model` (privacy wins over review independence).
 
