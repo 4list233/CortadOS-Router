@@ -751,6 +751,45 @@ def api_pace(now: float | None = None) -> dict[str, Any] | None:
         return {"error": type(exc).__name__}
 
 
+def scarcity_v2_cfg(t: dict[str, Any] | None = None) -> dict[str, Any]:
+    """selection.scarcity_v2 (table v24; docs/SCARCITY-V2.md, #147): {} when the table has none."""
+    t = table() if t is None else t
+    cfg = (t.get("selection") or {}).get("scarcity_v2")
+    return cfg if isinstance(cfg, dict) else {}
+
+
+def _other_login_lanes(reading: dict[str, Any]) -> set[str]:
+    """Claude account lanes whose cached reading was sampled from another login than the configured account (the
+    rule of _reading_for_other_login). A broken accounts config marks every Claude lane."""
+    lanes = (reading.get("lanes") or {})
+    try:
+        accts = _vendor_accounts("claude", "claude", "claude-cli")
+    except AccountsConfigError:
+        return {k for k in lanes if _base_lane(k) == "claude"}
+    by_lane = {a["lane"]: a for a in accts}
+    return {k for k, v in lanes.items() if k in by_lane and isinstance(v, dict) and _reading_for_other_login(v, by_lane[k])}
+
+
+def standard_usage_pools(now: float | None = None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Scarcity v2 step 1: every pool's standardized usage (standard_usage.pools_from_reading) from the cached reading
+    and the measured inputs of CORTADOS_HOME. Cache-only: never opens a vendor CLI (scarcity.current refresh=False)."""
+    from cortados_router import standard_usage as su
+    sc = _scarcity_module()
+    now = time.time() if now is None else now
+    reading = sc.current(refresh=False)
+    cfg = scarcity_v2_cfg()
+    ucs = sc.unit_costs() or {}
+    prices = su.prices_from_scores(model_scores())
+    got = su.inputs(STATE, reading, prices, ucs, cfg, now)
+    d = got["demand"]
+    pools = su.pools_from_reading(reading, now, unit_costs=ucs, cfg=cfg, owner_pct_h=got["owner_pct_h"],
+                                  owner_band_eq_h=d["owner_band_eq_h"], forced_eq_h=d["forced_eq_h"],
+                                  absorbing_eq_h=d["absorbing_eq_h"],
+                                  freshness=lambda lane, v: sc.reading_freshness(lane, v, now=now),
+                                  other_login=_other_login_lanes(reading))
+    return pools, got
+
+
 def _min_headroom_pct(lane: dict[str, Any], pool: str) -> float | None:
     """The model is as scarce as the tightest window it draws on: the lane's general windows AND its own pool (e.g.
     Fable), so the MIN headroom across both, not general alone (and not the pacing-tightest window)."""
@@ -1931,6 +1970,16 @@ if __name__ == "__main__":
         print(json.dumps({"decision": d, "route": r}, indent=1)); print(footer(r, d))
     elif cmd == "table":
         t = table(); print("table v", t.get("version"), "ok" if not _table_error else _table_error)
+    elif cmd == "standard":
+        # Scarcity v2 (#147): each pool's standardized usage from the cached reading (cache-only; run it on a COPIED
+        # CORTADOS_HOME, never the live one, per AGENTS.md).
+        from cortados_router import standard_usage as _su
+        _pools, _got = standard_usage_pools()
+        print("\n".join(_su.table_lines(_pools)))
+        _d = _got["demand"]
+        print(f"demand (last {_d['hours']:g} h, $-eq/h): flexible {_d['flex_eq_h']:g}, owner's routed sessions "
+              f"{_d['owner_band_eq_h']:g}, forced {_d['forced_eq_h']}; {_d['rows']} rows, {_d['unpriced']} unpriced"
+              + (f"; errors {_got['errors']}" if _got["errors"] else ""))
     else:
         for x in recent(20):
             print(f"{time.strftime('%m-%d %H:%M', time.localtime(x['ts']))} {x['platform'] or '':8s} {x['band']:3s} {str(x['lane']):11s} {str(x['model'])[:26]:26s} sub={x['subagents']} D={x['D']} {'-' if x['engine_ms'] is None else x['engine_ms']}ms {'DEGRADED ' if x['degraded'] else ''}| {x['request']}")

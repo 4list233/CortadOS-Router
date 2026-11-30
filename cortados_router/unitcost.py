@@ -111,19 +111,32 @@ def learn(days: int = 14) -> dict:
             cols = {r[1] for r in c.execute("PRAGMA table_info(usage)")}
             if cols:         # an empty table_info means no `usage` table yet: also no data
                 lane_col = "lane" if "lane" in cols else "NULL"
-                rows = c.execute(f"SELECT ts, runtime, model, input_tokens+output_tokens+cache_read_tokens+cache_write_tokens, {lane_col} FROM usage WHERE ts > ?",
+                rows = c.execute(f"SELECT ts, runtime, model, input_tokens+output_tokens+cache_read_tokens+cache_write_tokens, {lane_col}, "
+                                 "input_tokens, output_tokens, cache_read_tokens, cache_write_tokens FROM usage WHERE ts > ?",
                                  (since,)).fetchall()
         finally:
             c.close()
+    # Scarcity v2 step 1 (#147): the same intervals also learn each pool's size in $-eq per 1 % (standard_usage: API
+    # list-price dollars of the weighted tokens), next to tokens_per_pct, which stays as it was. Unpriced models add
+    # nothing to the $-eq sum (counted in eq_unpriced_rows), so eq_per_pct is a lower bound like tokens_per_pct.
+    from cortados_router import standard_usage
+    prices = standard_usage.load_prices()
     tokens: dict[str, list[tuple[float, int]]] = defaultdict(list)
-    for ts, rt, model, tok, lane in rows:
+    eqs: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    unpriced: dict[str, int] = defaultdict(int)
+    for ts, rt, model, tok, lane, i, o, cr, cw in rows:
         p = pool_of(rt, model, lane)
         if p and tok:
             tokens[p].append((ts, int(tok)))
+            e = standard_usage.eq_usd(prices.get(str(model or "")), standard_usage.weighted_tokens(i, o, cr, cw))
+            if e is None:
+                unpriced[p] += 1
+            else:
+                eqs[p].append((ts, e))
     out = {}
     for p, pts in series.items():
         pts.sort()
-        num = den = 0.0
+        num = den = eq = 0.0
         n = 0
         for (t0, u0), (t1, u1) in zip(pts, pts[1:]):
             d = u1 - u0
@@ -133,11 +146,14 @@ def learn(days: int = 14) -> dict:
             if tok <= 0:
                 continue
             num += tok; den += d; n += 1                    # weighted by Δ%: Σtokens / Σ%
+            eq += sum(e for ts, e in eqs.get(p, []) if t0 < ts <= t1)
         latest = pts[-1][1] if pts else None
         if den > 0:
             tpp = num / den
             out[p] = {"tokens_per_pct": round(tpp), "capacity_tokens": round(100 * tpp), "remaining_tokens": round((100 - latest) * tpp) if latest is not None else None,
-                      "latest_used_pct": latest, "intervals": n, "pct_covered": round(den, 1), "confidence": "rough" if den >= 5 else "weak", "lower_bound": True}
+                      "latest_used_pct": latest, "intervals": n, "pct_covered": round(den, 1), "confidence": "rough" if den >= 5 else "weak", "lower_bound": True,
+                      # scarcity v2 (#147): $-eq per 1 % over the same intervals; a lower bound for the same reason
+                      "eq_per_pct": round(eq / den, 3) if eq > 0 else None, "eq_unpriced_rows": unpriced.get(p, 0)}
             # never "good": provider-only ledger, so tokens_per_pct undercounts (see the module caveat)
         else:
             out[p] = {"tokens_per_pct": None, "intervals": 0, "confidence": "none", "latest_used_pct": latest}
