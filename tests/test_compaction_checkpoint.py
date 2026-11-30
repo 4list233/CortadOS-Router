@@ -779,6 +779,35 @@ class Round3RegressionTests(unittest.TestCase):
 
 
 class MalformedCheckpointTests(unittest.TestCase):
+    def test_invalid_breaker_marker_stays_tripped(self):
+        for payload in ("{broken", "[" * 2000 + "0" + "]" * 2000,
+                        "[]", "42", "null", '"text"', "true"):
+            with self.subTest(payload=payload[:40]), tempfile.TemporaryDirectory() as d:
+                marker = os.path.join(d, "breaker.json")
+                with open(marker, "w") as fh:
+                    fh.write(payload)
+                # A held breaker must not consult status or clear its marker, even if corrupt.
+                rc, out, err = CliTests.run_cli(
+                    self, "check", "--status-file", os.path.join(d, "missing"),
+                    "--breaker-file", marker)
+                self.assertEqual(rc, 0)
+                self.assertIn("escalate breaker tripped (marker unreadable:", out)
+                self.assertEqual(err, "")
+                self.assertEqual(_read(marker), payload)
+                with self.assertRaises(checkpoint.StatusError):
+                    checkpoint._parse_json(payload, "breaker marker", require_object=True)
+
+    def test_non_object_status_fails_closed(self):
+        with tempfile.TemporaryDirectory() as d:
+            status = os.path.join(d, "status.json")
+            with open(status, "w") as fh:
+                fh.write("[]")
+            rc, out, err = CliTests.run_cli(self, "check", "--status-file", status)
+            self.assertEqual(rc, 2)
+            self.assertEqual(out, "")
+            self.assertIn("status JSON is not an object", err)
+
+
     def test_malformed_status_history_and_restart_fail_closed(self):
         for kind, option, label in (("status", "--status-file", "status"),
                                     ("history", "--history-file", "history"),
