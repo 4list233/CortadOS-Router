@@ -47,6 +47,7 @@ BASE_ENV = frozenset({
 BASE_PREFIXES = ("LC_",)
 # What each backend needs beyond BASE_ENV, inherited when set. One reason per entry:
 BACKEND_ENV = {
+    "cursor": frozenset(),           # Cursor needs only the shared launcher/Keychain environment.
     "codex": frozenset({
         "CODEX_HOME",               # the home whose auth.json / config.toml the child runs on; codex_isolation.child_env
                                     # always passes the resolved absolute home as an extra, so the inherited one never wins

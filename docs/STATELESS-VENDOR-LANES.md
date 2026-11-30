@@ -247,7 +247,45 @@ Modules (all stdlib; tests use fakes only, never a real vendor CLI, never `sandb
 
 ## Design
 
-See "Build contract" above; details are filled in by each worker.
+See "Build contract" above.
+
+### Sandbox runner
+
+`vendor_sandbox.build_profile` generates the per-lane Seatbelt boundary; every interpolated path is absolute,
+normalized and quoted, with profile metacharacters refused. Only outbound TCP 443, mDNSResponder and optional
+loopback survive the network deny. Exec is limited to the configured binary and explicit launcher helpers; home
+reads and writes are limited to that lane's allowlists. The empty 0700 workspace has both /var and /private/var
+spellings when applicable. The 0600 profile lives in a different private temporary directory.
+
+`run` starts a new process session, reads both pipes concurrently under a combined byte cap, and checks refusal
+patterns across chunk boundaries. Refusals/output overflow kill the entire process group immediately; the wall-clock
+deadline sends TERM, waits two seconds, then sends KILL even if the leader exited. It removes both temporary
+directories on every exit (cleanup failures become fixed-word notes). No shell is involved. Tests execute only fake
+vendors through a fake sandbox wrapper; they do not establish live Seatbelt effectiveness.
+
+### Cursor lane
+
+`CursorAdapter` resolves a configured absolute launcher symlink, never searches PATH, and grants exec only to that
+version directory and the six launcher/Keychain helpers. Its child environment uses `child_env`'s allowlist with no
+Cursor-specific variables. Router env-file API-key/endpoint settings refuse the lane. MCP servers and malformed
+CLI configuration refuse preflight; other CLI configuration key names are recorded without values.
+
+Every fresh invocation uses `--mode ask` (read-only) and `--sandbox disabled`: Cursor's own Seatbelt sandbox cannot
+nest (observed “Sandbox mode is enabled but not available on this system”). The lane never runs tools on behalf of
+the client; the outer Seatbelt profile restricts exec and home access, and the client's harness owns tool execution.
+The prompt has a fixed newline-led header, so leading dashes cannot become flags. Inventory ids are required.
+Loopback is off; flip it only if a separately authorized live check demonstrates a need.
+
+Only the locked-login-Keychain refusal is observed. Other login, quota/rate-limit and model-unavailable wording
+classifiers are conservative, provisional patterns pending live evidence. Success parsing follows the observed
+single JSON result object and maps inputTokens/outputTokens to the shared LaneOutput fields.
+
+Cleanup removes only the exact workspace slug directly under `~/.cursor/projects`, refusing symlink parents/leaves.
+Read-only names-only investigation examined 338 existing project names: md5, sha1 and sha256 first-32-hex candidates
+of decoded workspace paths, realpaths and /private/var variants yielded zero chat-name matches. Slugs are lossy
+(hyphens cannot be unambiguously decoded), so no chat derivation is proven. **Owner-visible leftover:** saved Cursor
+chats are retained, with the fixed note `cursor chat kept`. No listing diffs, timestamp heuristics or chat deletion
+are used; the owner may be using Cursor concurrently.
 
 ## Owner setup steps
 
