@@ -154,6 +154,47 @@ class VendorRoutingTests(VendorRoutingBase):
         result = self.choose(dict(self.body, model="sub/cursor:test-model"), exclude_model="test-model")
         self.assertTrue(result["client_error"])
 
+    def _vendor_pin_avoided(self, pin, avoid):
+        """A vendor pin on an avoided model (#95) is refused as a `sub/` pin on one is: a client error with the same
+        wording, before the lane's adapter is asked (the pin is the client's explicit choice; never relaxed)."""
+        adapter = Mock()
+        adapter.models.return_value = frozenset({"test-model"})
+        with patch("cortados_router.provider.vendor_lane.adapter_for", return_value=adapter) as adapter_for, \
+                patch.object(core, "decide", side_effect=AssertionError("pin scored")):
+            result = self.choose(dict(self.body, model=pin), avoid_model=avoid)
+        self.assertTrue(result.get("client_error"), result)
+        self.assertEqual(result["error"], f"{pin} is a model this review must avoid ({routing.AVOID_MODEL_HEADER}: "
+                                          "it built the work under review); pin another model or use cortados")
+        self.assertNotIn("provider", result)
+        self.assertNotIn(routing.EXCLUDE_RELAXED_KEY, result)
+        adapter_for.assert_not_called()
+
+    def test_cursor_pin_on_an_avoided_model_is_refused(self):
+        # Spelled as the plain model id, as the vendor-qualified pin, and alongside another avoided model: all
+        # normalise to the model the cursor lane would serve.
+        for avoid in ("test-model", "sub/cursor:test-model", "Test-Model", "claude-opus-5-5,test-model"):
+            with self.subTest(avoid=avoid):
+                self._vendor_pin_avoided("sub/cursor:test-model", avoid)
+
+    def test_agy_pin_on_an_avoided_model_is_refused(self):
+        for avoid in ("test-model", "sub/agy:test-model"):
+            with self.subTest(avoid=avoid):
+                self._vendor_pin_avoided("sub/agy:test-model", avoid)
+
+    def test_vendor_pin_not_avoided_is_still_served(self):
+        adapter = Mock()
+        adapter.models.return_value = frozenset({"test-model"})
+        with patch("cortados_router.provider.vendor_lane.adapter_for", return_value=adapter), \
+                patch.object(core, "decide", side_effect=AssertionError("pin scored")):
+            for pin, provider in (("sub/cursor:test-model", "cursor-cli"), ("sub/agy:test-model", "agy-cli")):
+                with self.subTest(pin=pin):
+                    result = self.choose(dict(self.body, model=pin), avoid_model="claude-opus-5-5,other-model")
+                    self.assertNotIn("error", result, result)
+                    self.assertEqual(result["provider"], provider)
+                    self.assertEqual(result["model"], "test-model")
+                    self.assertTrue(result["pinned"])
+                    self.assertNotIn(routing.EXCLUDE_RELAXED_KEY, result)
+
 
 class VendorEndpointBase(EndpointHarness):
     HEADERS = {"x-claude-code-session-id": "vendor-test"}
