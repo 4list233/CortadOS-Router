@@ -24,6 +24,8 @@ after editing it. HTTPS uses each client's normal certificate verification.
 
 **As a model provider (the main path).** The router exposes a single model named `cortados` over an HTTP endpoint. Point any coding tool at it; each new conversation is scored once and routed to a model, which it keeps for its follow-up turns, while a standalone tool-less request is routed on its own. The chosen model's text comes back, and its tool calls run in the client (a tool bridge). Claude Code talks to it on `/v1/messages`, Codex on `/v1/responses`. A client can instead pin a model (`sub/<model>`, `api/<model>`; see the table below) and skip S1 entirely. See `docs/PROVIDER-PLAN.md`.
 
+At startup the provider raises its soft `RLIMIT_NOFILE` toward 65536 without exceeding the hard limit or lowering an already higher soft limit (#146). This prevents the Air's 2026-11-24 exhaustion at 256 open files from recurring under concurrent CLI bridges. It logs before/after limits once; failures warn and leave the provider running. Platforms without `resource` (Windows) skip the adjustment.
+
 Claude Code's WebSearch (a request whose only tool is the `web_search_*` server tool) is answered by a separate one-shot `claude -p` whose only tool is WebSearch, on a small Claude model; if that lane fails the model is told the search did not run. This is the one exception to "the headless CLI never runs a tool itself" (`cortados_router/provider/search_lane.py`, `docs/PROVIDER-PLAN.md` "Web search lane").
 
 Two more pieces build on the provider, both delegating work rather than routing a whole session:
