@@ -8,9 +8,13 @@ from pathlib import Path
 PROVIDERS = {"cursor": "cursor-cli", "antigravity": "agy-cli"}
 PIN_PREFIXES = {"cursor": "cursor", "agy": "antigravity"}
 
+# One deadline per turn (R2 finding 7): a turn, its corrective retry included, ends within timeout_s plus one cleanup
+# command (vendor_lane.CLEANUP_TIMEOUT_S), which keeps it under Claude Code's ~600 s client timeout.
+MIN_TIMEOUT_S, MAX_TIMEOUT_S, DEFAULT_TIMEOUT_S = 30, 540, 300
+
 
 def _off(why):
-    return {"auto": False, "pins": False, "why": why, "timeout_s": 600}
+    return {"auto": False, "pins": False, "why": why, "timeout_s": DEFAULT_TIMEOUT_S}
 
 
 def load() -> dict:
@@ -33,8 +37,8 @@ def load() -> dict:
             continue
         if (not isinstance(cfg, dict) or set(cfg) - {"auto", "pins", "binary", "timeout_s", "models"}
                 or any(type(cfg.get(k, False)) is not bool for k in ("auto", "pins"))
-                or type(cfg.get("timeout_s", 600)) is not int
-                or not 30 <= cfg.get("timeout_s", 600) <= 1800
+                or type(cfg.get("timeout_s", DEFAULT_TIMEOUT_S)) is not int
+                or not MIN_TIMEOUT_S <= cfg.get("timeout_s", DEFAULT_TIMEOUT_S) <= MAX_TIMEOUT_S
                 or ("models" in cfg and (not isinstance(cfg["models"], list)
                     or any(not isinstance(m, str) or not m or not m.isprintable() for m in cfg["models"])))):
             result[lane] = _off("lane-invalid")
@@ -48,7 +52,7 @@ def load() -> dict:
                 result[lane] = _off("binary-invalid")
                 continue
         result[lane] = dict(cfg, auto=cfg.get("auto", False), pins=cfg.get("pins", False),
-                            timeout_s=cfg.get("timeout_s", 600),
+                            timeout_s=cfg.get("timeout_s", DEFAULT_TIMEOUT_S),
                             why="enabled" if cfg.get("auto") or cfg.get("pins") else "switches-off")
     return result
 

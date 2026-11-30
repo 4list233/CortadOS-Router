@@ -210,6 +210,63 @@ also blocks agy's self-update (it cannot replace `~/.local/bin/agy`).
   inventory still gives no available models; an unsafe one refuses.
 - Independent acceptance/review belongs to the orchestrator, not this builder.
 
+## Fix round 2 (deep review R2, 2026-11-30)
+
+- **Refusals never read the model's answer (finding 1).** Which stream carries agy's `Authentication required`
+  banner and cursor's locked-Keychain error was not recorded by the spikes, so the runner applies refusal patterns
+  to stderr always, and to stdout only while stdout's first non-blank byte is not `{` (before a JSON result begins;
+  once it is `{`, stdout is never scanned). `parse_output` uses the same rule (`vendor_sandbox.refusal_text`).
+  Rate-limit / model-unavailable wording is read only on a FAILED turn (non-zero exit, `is_error`, a non-success
+  `subtype`/`status`), and only from stderr (with a non-zero exit) or the result's own `subtype`/`status`/`error`
+  fields, never from `result` / `response`. A reply that talks about "Authentication required", "429 Too Many
+  Requests" or "unknown model" is a reply.
+- **The per-user temp root is closed (finding 2).** The runner sets `TMPDIR` (and `TMP`/`TEMP` when the env has
+  them) to `<workdir>/tmp`. The profile denies `file-read*` and `file-write*` on the realpath of the per-user temp
+  root (`/private/var/folders/<xx>/<hash>`, the parent of `T`: T, C and 0, both `/var` spellings) and on
+  `/tmp`, `/private/tmp`, then allows again only the turn's workdir and the per-user cache dir `C` (deny first,
+  then the more specific allow, which wins). The old blanket `/private/var/folders` write allow is gone. The
+  provider's Claude bridge scratch dirs (`$TMPDIR/cortados-bridge-*`, whose `mcp.json` holds a bridge token) sit in
+  `T` and are no longer readable. [BOUNDED] `C` stays allowed (read and write): macOS frameworks (Security,
+  CFNetwork) cache per-user state there and the previous, live-verified profile allowed it; it holds no provider
+  secret. **The narrowed profile is not yet live-verified**: the orchestrator runs the free live checks
+  (`status` / `models` of both CLIs) under it before any lane is enabled.
+- **Loopback (finding 2c), residual risk.** Seatbelt cannot restrict loopback to the port agy binds itself. After
+  the loopback allow, the agy profile denies outbound loopback to the known local services: S1 8431, the provider
+  8432, Ollama 11434, the local gate 11435 (`local_gate.DEFAULT_PORT`, or `CORTADOS_LOCAL_GATE_PORT` when set in the
+  provider's env). A service on any other loopback port (a provider started with `--port`, a developer server) stays
+  reachable from agy's sandbox.
+- **Runner cost (finding 4).** Patterns are searched over a rolling tail of each stream (the previous
+  `SCAN_WINDOW` = 4096 bytes plus the new chunk); every refusal pattern must fit in that window. The full buffer is
+  kept only for the result: 3.9 MB of output is scanned in linear time.
+- **Uncarried text (finding 5).** `render_prompt` refuses NUL and lone surrogates in any string of the request
+  (`unsupported`); the driver's size check never raises a raw `UnicodeError`. The server treats any exception of
+  the vendor relay as `vendor-error` (automatic: re-routed; pin: error) and drops the just-created session.
+- **Pin status by kind (finding 6).** A pin's permanent failures answer **400** (`client_error`, fixed words): the
+  pins switch off, and the kinds `binary-missing`, `settings-refused`, `forbidden-env`, `sandbox-unavailable`,
+  `unsupported`, `too-large`. Transient kinds (`timeout`, `not-signed-in`, `rate-limited`, `vendor-error`,
+  `exec-failed`, `bad-output`, `model-unavailable`) stay **503**. (`vendor_sandbox.TRANSIENT_KINDS`.)
+- **One deadline per turn (finding 7).** `timeout_s` (30–540, default 300) bounds the whole turn: the corrective
+  retry gets only what is left, and is skipped (`bad-output`) with under 30 s left. Each run's cleanup command
+  (agy `conversations clean`) adds at most 30 s, so a turn ends within `timeout_s + 30` ≤ 570 s, under Claude
+  Code's ~600 s client timeout (a client that gave up would retry the whole turn).
+- **Cleanup after failures (finding 8).** A runner failure carries its `workdir`, so cursor's
+  `~/.cursor/projects/<slug>` cleanup still runs. When agy answered but its output was refused, its conversation id
+  is taken ONLY from a top-level `conversation_id` of stdout parsed as one JSON object (never model text, never a
+  search of the raw output), with the same strict lowercase-UUID check.
+- **Reaped automatic conversations (finding 3).** A continuation of an automatic (unpinned) vendor conversation
+  whose lane's `auto` switch is now off, or whose configuration no longer loads, is not rebuilt on that lane: it is
+  opened afresh through the router with vendor and local lanes excluded and its whole history as the seed (as the
+  vendor failure re-route does). A pin keeps its error.
+- **Office board (finding 9).** Vendor turns appear on the Office board like local and API relay turns.
+- **Re-route scope (finding 10).** The re-route after an automatic vendor failure sets `NO_LOCAL_KEY`, which also
+  removes the API credit lane (`routing.prefer_api_credit` is skipped under it): the retry offers CLI cloud lanes
+  only. A re-route that still returns a vendor session drops it before answering 503.
+- **Explicit isolation assumption (finding 11).** Both profiles may exec `/usr/bin/security`; cursor's also
+  `/bin/bash` and `/usr/bin/env` (its launcher is a bash script) and agy's `/bin/sh`. The lanes rely on cursor
+  `--mode ask` and agy `--mode plan` never running a shell. If a vendor did run one inside the sandbox, that shell
+  could read Keychain items whose ACL trusts `/usr/bin/security`, and open outbound TCP 443 (e.g. bash `/dev/tcp`)
+  to any host. The Seatbelt profile does not prevent either; it is a stated assumption, not a guarantee.
+
 ## Build contract (the interfaces the workers code against)
 
 Modules (all stdlib; tests use fakes only, never a real vendor CLI, never `sandbox-exec` for real in the unit suite):
@@ -336,7 +393,7 @@ The provider reads `~/.config/cortados/vendor-lanes.json` on each decision/turn
 (`CORTADOS_VENDOR_LANES_CONFIG` overrides the path). Both lanes default **off**.
 The only top-level keys are `cursor` and `antigravity`; each lane accepts
 `auto` and `pins` (booleans, default false), `binary` (absolute path, required when enabled),
-`timeout_s` (integer 30–1800, default 600), and optional `models` (an allowlist subset of the
+`timeout_s` (integer 30–540, default 300; one deadline per turn, see "Fix round 2"), and optional `models` (an allowlist subset of the
 adapter's inventory). Unknown keys, invalid types, unreadable/malformed files and relative/missing
 enabled binaries fail closed. `vendor_lanes_config.state()` exposes only auto/pins/fixed-word why,
 not paths. No service restart is needed to change these switches. Scarcity's `--agy-bin` /
@@ -354,8 +411,8 @@ fit gate still refuses it even with auto enabled. Lifting that ceiling requires 
 
 `sub/cursor:<exact model id>` and `sub/agy:<exact model id>` require the corresponding
 `pins` switch. They bypass S1 admission (the client's choice), not isolation/preflight,
-inventory validation or the hard turn deadline. Disabled pins return 503 naming the switch;
-unknown models return the normal client error. A failed pinned turn returns 503 with a fixed
+inventory validation or the hard turn deadline. Disabled pins return 400 naming the switch;
+unknown models return the normal client error. A failed pinned turn returns 503 (transient kinds) or 400 (permanent kinds, "Fix round 2") with a fixed
 kind and never falls back. Both lanes currently serve **/v1/messages only**; /v1/responses
 does not offer these lanes (as with local/API relays). No routing tables or inventory are changed
 by enabling a switch.
@@ -374,7 +431,7 @@ For saved-chat cleanup, execute `cleanup_argv(output)` (when not None) through t
 with its own hard timeout and preflight. It targets only a validated conversation UUID with
 `conversations clean --yes <id>`; never use listing differences or edit summary database rows.
 `cleanup()` itself is non-destructive and reports retained chat plus any multi-turn signal.
-Usage keeps only input/output tokens. Authentication notices trigger immediate runner refusal;
+Usage keeps only input/output tokens. Authentication notices on stderr, or on a stdout that is not a JSON result, trigger immediate runner refusal;
 quota classification is provisional. See AGY-LANE.md's 1.5.20 section for the read-only survey.
 
 ## Owner setup steps
@@ -388,8 +445,8 @@ Create the config explicitly, initially with auto false, for example:
 
 ```json
 {
-  "cursor": {"auto": false, "pins": true, "binary": "/absolute/path/to/cursor-agent", "timeout_s": 600},
-  "antigravity": {"auto": false, "pins": false, "binary": "/absolute/path/to/agy", "timeout_s": 600}
+  "cursor": {"auto": false, "pins": true, "binary": "/absolute/path/to/cursor-agent", "timeout_s": 300},
+  "antigravity": {"auto": false, "pins": false, "binary": "/absolute/path/to/agy", "timeout_s": 300}
 }
 ```
 

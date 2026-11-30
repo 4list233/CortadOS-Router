@@ -2991,10 +2991,23 @@ class Handler(BaseHTTPRequestHandler):
             return m[4:].strip() or "claude-opus-5-5"
         return None
 
+    @staticmethod
+    def _vendor_lane_retired(old) -> bool:
+        """`old` (a live session or a ReapedConversation) is bound AUTOMATICALLY to a vendor lane whose auto switch is
+        now off, or whose configuration no longer loads (R2 finding 3). A pin is never retired here."""
+        route = getattr(old, "route", None) or {}
+        lane = next((k for k, p in routing.vendor_lanes_config.PROVIDERS.items() if p == route.get("provider")), None)
+        if lane is None or route.get("pinned"):
+            return False
+        try:
+            return not routing.vendor_lanes_config.load()[lane]["auto"]
+        except Exception:                               # an unreadable switch file is "off" (fails closed)
+            return True
+
     def _serve_vendor_lane(self, session, turn, body, *, created, one_shot, wire, findable=False):
         """Buffer one isolated turn before writing any bytes; an automatic failure may safely re-route."""
         from cortados_router.provider import vendor_lane, vendor_lanes_config
-        from cortados_router.provider.vendor_sandbox import LaneError
+        from cortados_router.provider.vendor_sandbox import LaneError, pin_client_error
         reg = self.server.registry
         route = session.route or {}
         if wire is not ANTHROPIC:
@@ -3024,19 +3037,34 @@ class Handler(BaseHTTPRequestHandler):
                     logger.warning("vendor lane: admission unavailable")
                 if ok is not True:
                     why = "unsupported"
+            office_key = self._office_turn_start(session, one_shot=one_shot)   # R2 finding 9, as the local relay
             try:
                 if why:
                     raise LaneError(why)
                 adapter = vendor_lane.adapter_for(lane, cfg)
                 message = vendor_lane.complete(body, adapter, session.model, timeout_s=cfg["timeout_s"])
-            except (ImportError, LaneError) as exc:
-                kind = exc.kind if isinstance(exc, LaneError) else "exec-failed"
+            except Exception as exc:
+                # R2 finding 5: ANY failure of the relay is a lane failure (an unexpected exception is vendor-error,
+                # its type logged only); nothing was written, so an automatic turn re-routes, a pin errors.
+                if isinstance(exc, LaneError):
+                    kind = exc.kind
+                elif isinstance(exc, ImportError):
+                    kind = "exec-failed"
+                else:
+                    kind = "vendor-error"
+                    logger.warning("vendor lane %s: relay failed: %s", lane, type(exc).__name__)
                 logger.info("vendor lane %s: %s", lane, kind)
+                self._office_turn_end(session, office_key, {"error": kind})
                 if created or not route.get("pinned"):
                     reg.drop(session)
                 if not route.get("pinned"):
                     return kind
-                self._error(503, "overloaded_error", f"cortados: vendor lane {lane}: {kind}", wire)
+                if pin_client_error(kind):
+                    # R2 finding 6: permanent for this pin (switch, binary, settings, sandbox, the request's content).
+                    self._error(400, "invalid_request_error", f"cortados: vendor lane {lane}: {kind}", wire,
+                                reason="the vendor pin cannot be served as configured")
+                else:
+                    self._error(503, "overloaded_error", f"cortados: vendor lane {lane}: {kind}", wire)
                 return None
             blocks, stop, usage = message["content"], message["stop_reason"], message["usage"]
             if created:
@@ -3070,10 +3098,12 @@ class Handler(BaseHTTPRequestHandler):
                 del session.history[n:]
                 session.awaiting_tool_result = awaiting
                 session.last_reply = previous_reply
+                self._office_turn_end(session, office_key, {"error": "incomplete"})
                 if created:
                     reg.drop(session)
                 return None
             session.last_used = time.time()
+            self._office_turn_end(session, office_key, {"turn": (blocks, "vendor", None)})
             if route.get("route_id") and not session.route_logged and reg.executed:
                 try:
                     reg.executed(route)
@@ -4018,6 +4048,21 @@ class Handler(BaseHTTPRequestHandler):
             return self._serve_replay(rp, turn, body, wire, pick)
         except LostSession as exc:
             return self._error(409, "invalid_request_error", str(exc), wire)
+        open_body, reopen_seed = body, None
+        if rebuild is not None and self._vendor_lane_retired(rebuild.session):
+            # R2 finding 3: an automatic vendor conversation whose lane is now off (or its configuration invalid) is
+            # never rebuilt on that lane (that would 503 forever): it is opened afresh through the router, vendor and
+            # local lanes excluded, with its whole history as the seed. A pin keeps its error (Registry._new).
+            try:
+                reopen_seed = anthropic_wire.rebuild_transcript(wire.history_messages(body))
+            except (wire.WireError, RecursionError) as exc:
+                return self._error(400, "invalid_request_error", f"cortados: the history cannot be replayed: {exc}",
+                                   wire, reason="the request does not parse on this wire")
+            logger.info("conversation %s: its vendor lane is off; opened again through the router",
+                        str(rebuild.session.id)[:8])
+            open_body = dict(body, _no_vendor_lanes=True, _vendor_lane_error="settings-refused",
+                             **{routing.NO_LOCAL_KEY: True})
+            rebuild = None
         if rebuild is not None:
             session = self._rebuild(rebuild, turn, body, wire, scope, pick)
             if session is None:
@@ -4040,13 +4085,15 @@ class Handler(BaseHTTPRequestHandler):
                         "history; opened as its own conversation from that history, the conversation is untouched",
                         str(fork_of.id)[:8], _pick_label(pick) or "none",
                         (fork_of.route or {}).get(ASKED_WINDOW_KEY) or "none")
+        if reopen_seed is not None:
+            seed = reopen_seed
         created = session is None                       # this request opens the conversation (or is a one-shot)
         # A conversation opened from a Fork is published with its inherited history (Registry.new(seed=...)), so an
         # identical request can find and join it before this one takes its turn lock (review round 4, P2): this
         # request then gets the same stale checks as a continuation, never the seed-less turn after the joiner's.
         findable = seed is not None
         if session is None:
-            session = self._open_conversation(turn, body, wire, one_shot=one_shot, floor=floor, scope=scope,
+            session = self._open_conversation(turn, open_body, wire, one_shot=one_shot, floor=floor, scope=scope,
                                               pick=pick, seed=seed)
             fork_hold.close()                           # published (or refused): an identical request may look again
             if session is None:
@@ -4058,7 +4105,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             # Nothing was written. Retire the vendor binding and open a backend with the client's full transcript.
             # A continuation refused admission must not be routed from its harmless opening text back to any
-            # automatic local/vendor lane; this retry offers only the cloud execution lanes, once.
+            # automatic local/vendor lane; this retry offers only the cloud execution lanes, once. NO_LOCAL_KEY also
+            # removes the API credit lane (routing.prefer_api_credit is skipped under it): the retry is CLI lanes only.
             retry_body = dict(body, _no_vendor_lanes=True, _vendor_lane_error=kind,
                               **{routing.NO_LOCAL_KEY: True})
             retry_seed = anthropic_wire.rebuild_transcript(wire.history_messages(body)) if turn.history else seed
@@ -4068,6 +4116,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             created, findable = True, retry_seed is not None
             if isinstance(session, VendorSession):
+                self.server.registry.drop(session)      # never served: it must not stay registered (R2 finding 10)
                 return self._error(503, "overloaded_error", "cortados: vendor reroute unavailable", wire)
         if isinstance(session, ApiSession):             # the API credit lane: relayed to the API, never a CLI turn
             if not created and self._api_continuation_refused(session, body, wire):

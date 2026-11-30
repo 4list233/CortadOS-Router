@@ -1350,14 +1350,19 @@ def choose_vendor_pin(core, body, name, *, client, conversation_id):
         return {"client_error": True, "error": "vendor lanes serve Messages only"}
     cfg = vendor_lanes_config.load()[lane]
     if not cfg["pins"]:
-        return {"error": f"vendor lane {lane}: pins switch off"}
+        # Permanent until the owner turns the switch on: a client error, not a retryable 503 (R2 finding 6).
+        return {"client_error": True, "error": f"vendor lane {lane}: pins switch off"}
     from cortados_router.provider import vendor_lane
-    from cortados_router.provider.vendor_sandbox import LaneError
+    from cortados_router.provider.vendor_sandbox import LaneError, pin_client_error
     try:
         adapter = vendor_lane.adapter_for(lane, cfg)
         if not pin_name_ok(model) or model not in adapter.models():
             return {"client_error": True, "error": "vendor pin model-unavailable"}
-    except (LaneError, ImportError):
+    except LaneError as exc:
+        if pin_client_error(exc.kind):
+            return {"client_error": True, "error": f"vendor lane {lane}: {exc.kind}"}
+        return {"error": "vendor pin model-unavailable"}
+    except ImportError:
         return {"error": "vendor pin model-unavailable"}
     provider = vendor_lanes_config.PROVIDERS[lane]
     chosen = {"lane": lane, "provider": provider, "model": model, "account": None,
