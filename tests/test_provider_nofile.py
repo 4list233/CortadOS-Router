@@ -55,6 +55,64 @@ class NoFileLimitTests(unittest.TestCase):
                 self.assertEqual(len(logs.output), 1)
                 self.assertIn("continuing with existing limits", logs.output[0])
 
+    def test_high_target_rejected_then_cap_succeeds(self):
+        for error in (ValueError("EINVAL"), OSError("EINVAL")):
+            with self.subTest(error=error):
+                resource = self.resource(hard=-1)
+                apply = resource.setrlimit.side_effect
+                def set_limit(which, value):
+                    if value[0] == 65536:
+                        raise error
+                    apply(which, value)
+                resource.setrlimit.side_effect = set_limit
+                with mock.patch.object(server, "resource", resource), mock.patch.object(
+                        server.os, "sysconf", return_value=10240), self.assertLogs(
+                            server.__name__, "INFO") as logs:
+                    server.raise_nofile_limit()
+                self.assertEqual(resource.setrlimit.call_args_list,
+                                 [mock.call(8, (65536, -1)), mock.call(8, (10240, -1))])
+                self.assertEqual(resource.getrlimit(8), (10240, -1))
+                self.assertIn("applied=10240 using", logs.output[0])
+
+    def test_darwin_sysconf_soft_limit_uses_open_max(self):
+        for cap in (256, -1):
+            with self.subTest(cap=cap):
+                resource = self.resource(hard=12000)
+                apply = resource.setrlimit.side_effect
+                def set_limit(which, value):
+                    if value[0] == 12000:
+                        raise ValueError("EINVAL")
+                    apply(which, value)
+                resource.setrlimit.side_effect = set_limit
+                with mock.patch.object(server, "resource", resource), mock.patch.object(
+                        server.os, "sysconf", return_value=cap), mock.patch.object(
+                            server.sys, "platform", "darwin"):
+                    server.raise_nofile_limit()
+                self.assertEqual(resource.getrlimit(8), (10240, 12000))
+
+    def test_both_attempts_fail_unchanged(self):
+        resource = self.resource(hard=-1)
+        resource.setrlimit.side_effect = OSError("denied")
+        with mock.patch.object(server, "resource", resource), mock.patch.object(
+                server.os, "sysconf", return_value=10240), self.assertLogs(
+                    server.__name__, "WARNING") as logs:
+            server.raise_nofile_limit()
+        self.assertEqual(resource.setrlimit.call_count, 2)
+        self.assertEqual(resource.getrlimit(8), (256, -1))
+        self.assertIn("continuing with existing limits", logs.output[0])
+
+    def test_retry_never_lowers_soft_or_repeats_target(self):
+        for cap in (128, 256, 65536, 100000):
+            with self.subTest(cap=cap):
+                resource = self.resource()
+                resource.setrlimit.side_effect = ValueError("rejected")
+                with mock.patch.object(server, "resource", resource), mock.patch.object(
+                        server.os, "sysconf", return_value=cap), mock.patch.object(\
+                            server.sys, "platform", "linux"), self.assertLogs(
+                            server.__name__, "WARNING"):
+                    server.raise_nofile_limit()
+                self.assertEqual(resource.setrlimit.call_count, 1)
+
     def test_get_failure_warns_without_crashing(self):
         resource = self.resource()
         resource.getrlimit.side_effect = OSError("unavailable")

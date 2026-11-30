@@ -4857,7 +4857,27 @@ def raise_nofile_limit() -> None:
         soft, hard = before
         target = 65536 if hard == resource.RLIM_INFINITY else min(hard, 65536)
         if soft != resource.RLIM_INFINITY and soft < target:
-            resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+            try:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+            except (OSError, ValueError) as first_error:
+                # Darwin may advertise infinity but enforce OPEN_MAX; retry once.
+                try:
+                    cap = os.sysconf("SC_OPEN_MAX")
+                except (OSError, ValueError, AttributeError):
+                    cap = -1
+                reason = "SC_OPEN_MAX"
+                if sys.platform == "darwin":
+                    # sysconf may return the inherited soft limit, not the kernel cap.
+                    cap = min(cap, 10240) if cap > soft else 10240
+                    reason = "macOS OPEN_MAX / SC_OPEN_MAX"
+                elif cap <= 0:
+                    raise first_error
+                retry = min(target, cap)  # target already respects the hard limit.
+                if retry <= soft or retry >= target:
+                    raise first_error
+                resource.setrlimit(resource.RLIMIT_NOFILE, (retry, hard))
+                log.info("RLIMIT_NOFILE applied=%s using %s after target=%s failed: %s",
+                         retry, reason, target, first_error)
         after = resource.getrlimit(resource.RLIMIT_NOFILE)
     except (OSError, ValueError) as exc:
         log.warning("Unable to raise RLIMIT_NOFILE (before=%s); continuing with existing limits: %s",
