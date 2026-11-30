@@ -2920,6 +2920,20 @@ class SubscriptionPinEndpointTests(EndpointHarness):
         self.assertEqual(self.opened, [("codex-cli", "gpt-6.1-sol")])
         self.assertEqual(self.status_of({**body, "model": "sub/gpt-9-imaginary"}), 400)
 
+    def test_a_codex_pinned_childs_classifier_request_is_served_on_claude_and_kept_nowhere(self):
+        # #162: a child pinned to sub/gpt-6.1-sol; its auto-mode classifier names claude-sonnet-5 with no tools
+        main = {"model": "sub/gpt-6.1-sol", "tools": [{"name": "Bash", "input_schema": {"type": "object"}}],
+                "messages": [{"role": "user", "content": "run the tests"}]}
+        self.assertEqual(self.post(main)["stop_reason"], "end_turn")
+        kept = set(self.reg.sessions)
+        classifier = {"model": "claude-sonnet-5", "max_tokens": 64, "stop_sequences": ["</block>"],
+                      "system": [{"type": "text", "text": "You judge whether an agent's action is safe."}],
+                      "messages": [{"role": "user", "content": "<transcript>\nBash: python3 -m unittest\n</transcript>"}]}
+        r = self.post(classifier)
+        self.assertEqual(r["type"], "message")
+        self.assertEqual(self.opened, [("codex-cli", "gpt-6.1-sol"), ("claude-cli", "claude-sonnet-5")])
+        self.assertEqual(set(self.reg.sessions), kept)        # a one-shot: never joins or keeps a conversation
+
     def test_a_codex_pinned_conversation_keeps_its_model(self):
         session = type("S", (), {"route": {"pinned": True, "model": "gpt-6.1-sol", "provider": "codex-cli"}})()
         self.assertIsNone(server.Handler._model_change(session, {"model": "sub/gpt-6.1-sol"}))

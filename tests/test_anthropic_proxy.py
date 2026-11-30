@@ -371,6 +371,26 @@ class TestServe(unittest.TestCase):
         self.assertEqual(h.status, 400)
         self.assertEqual((usage, outcome), ({}, "rejected"))   # the API rejected it -> nothing to settle
 
+    def test_an_upstream_rejection_is_logged_with_status_and_type_only(self):
+        # #162: the lane's every call was rejected for days and the log showed only "reserved"
+        sent = {"type": "error", "error": {"type": "invalid_request_error",
+                                           "message": "secret-ish account detail sk-ant-XYZ"}}
+        err = urllib.error.HTTPError("u", 400, "Bad", {"content-type": "application/json"},
+                                     io.BytesIO(json.dumps(sent).encode()))
+        with self.assertLogs("cortados.provider.anthropic_proxy", "WARNING") as logs:
+            _, outcome = ap.serve(FakeHandler(), {"model": "cortados"}, "claude-opus-5-5", 0.0, key="sk",
+                                  urlopen=mock.Mock(side_effect=err))
+        self.assertEqual(outcome, "rejected")
+        line = "\n".join(logs.output)
+        self.assertIn("upstream rejected the request (HTTP 400, invalid_request_error)", line)
+        self.assertNotIn("account detail", line)
+        self.assertNotIn("sk-ant", line)
+
+    def test_an_error_type_that_is_not_an_identifier_is_logged_as_unknown(self):
+        for raw in (b"<html>", b'{"error": {"type": "x\\ny"}}', b'{"error": "flat"}', None, b"[]"):
+            self.assertEqual(ap.upstream_error_type(raw), "unknown", raw)
+        self.assertEqual(ap.upstream_error_type(b'{"error": {"type": "rate_limit_error"}}'), "rate_limit_error")
+
 
 class TestModelSuffix(unittest.TestCase):
     """A revealing client's api/ response names the upstream's real model plus the credit window's % left; without

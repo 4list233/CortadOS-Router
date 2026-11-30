@@ -8,6 +8,7 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from cortados_router import core
 from cortados_router.provider import routing
@@ -1048,6 +1049,151 @@ class ExcludeModelTests(unittest.TestCase):
         self.assertTrue(r["client_error"])
         self.assertIn("excluded model", r["error"])
         self.assertEqual(self.seen, {})
+
+
+class SideQueryTests(unittest.TestCase):
+    """#162: Claude Code's auto-mode safety classifier sends a tool-less request naming a bare Claude model
+    (claude-sonnet-5). S1-routed like any one-shot it landed on the API credit lane (rejected upstream for days), a
+    Codex model or a local one, and Claude Code refused Bash with "claude-sonnet-5 is temporarily unavailable". It is
+    served as a subscription pin on the named Claude model, with Claude fallbacks, and never asks S1."""
+
+    def setUp(self):
+        self._keep = (core.STATE, core.lane_health, core.decide, core._vendor_accounts)
+        core.STATE = Path(tempfile.mkdtemp(prefix="cortados-provider-side-query-"))   # never the live router.db
+        core.lane_health = lambda: {}
+        routing.execution_routing._scores.clear()
+        self.scored = []
+
+        def s1(text, ctx=None):
+            self.scored.append(text)
+            return scored(EASY)(text, ctx)
+        core.decide = s1
+
+    def tearDown(self):
+        core.STATE, core.lane_health, core.decide, core._vendor_accounts = self._keep
+
+    @staticmethod
+    def classifier(model="claude-sonnet-5", **extra):
+        """The request shape of Claude Code 2.1.332's classifier stage 1 (querySource auto_mode)."""
+        return {"model": model, "max_tokens": 64, "temperature": 1, "stop_sequences": ["</block>"], "stream": True,
+                "system": [{"type": "text", "text": "You judge whether an agent's action is safe."}],
+                "messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "<transcript>\n"}, {"type": "text", "text": "Bash: python3 -m unittest"},
+                    {"type": "text", "text": "</transcript>\n"}]}], **extra}
+
+    def choose(self, body, **kw):
+        return routing.choose(core, body, client="claude-cli", conversation_id="conv", claude_bin="python3",
+                              codex_bin="python3", **kw)
+
+    def test_the_classifier_request_runs_on_the_named_claude_model_without_s1_or_the_api_lane(self):
+        lanes = mock.Mock(return_value=[(routing.API_PROVIDER, "claude-sonnet-5")])
+        with mock.patch.object(routing, "api_lane_pairs", lanes):
+            r = self.choose(self.classifier())
+        self.assertNotIn("error", r)
+        self.assertEqual((r["provider"], r["model"], r["band"], r["pinned"], r["side_query"]),
+                         ("claude-cli", "claude-sonnet-5", "pin", True, "claude-sonnet-5"))
+        self.assertEqual(self.scored, [])                      # S1 never asked
+        lanes.assert_not_called()                             # the API credit lane is never offered
+        with sqlite3.connect(core.STATE / "router.db") as db:
+            row = db.execute("SELECT engine, provider, model FROM routes WHERE turn_id=?", (r["route_id"],)).fetchone()
+        self.assertEqual(row, ("pin", "claude-cli", "claude-sonnet-5"))   # on record as any pin
+
+    def test_the_same_request_naming_cortados_is_still_routed_by_s1(self):
+        # the contrast that reproduces #162's path: without a named model the one-shot is S1-routed and the API
+        # credit lane competes for it
+        lanes = mock.Mock(return_value=[])
+        with mock.patch.object(routing, "api_lane_pairs", lanes):
+            r = self.choose(self.classifier(model="cortados"))
+        self.assertNotIn("side_query", r)
+        self.assertEqual(len(self.scored), 1)
+        lanes.assert_called_once()
+
+    def test_side_query_model_reads_only_a_bare_claude_id_on_a_toolless_request(self):
+        self.assertEqual(routing.side_query_model({"model": "claude-sonnet-5"}), "claude-sonnet-5")
+        self.assertEqual(routing.side_query_model({"model": " Claude-Opus-5-5[1m] "}), "claude-opus-5-5")
+        self.assertEqual(routing.side_query_model({"model": "claude-haiku-4-5-20251001"}), "claude-haiku-4-5-20251001")
+        for m in ("cortados", "cortados@R2", "sub/claude-sonnet-5", "api/claude-sonnet-5", "opus", "gpt-6.1-sol",
+                  "", None, 5, "claude-\nx"):
+            self.assertIsNone(routing.side_query_model({"model": m}), m)
+        self.assertIsNone(routing.side_query_model({"model": "claude-sonnet-5", "tools": [{"name": "Read"}]}))
+
+    def test_a_session_naming_a_claude_model_is_unchanged(self):
+        # with tools it is a conversation, not a side query: routed as before
+        r = self.choose(self.classifier(tools=[{"name": "Read", "input_schema": {"type": "object"}}]))
+        self.assertNotIn("side_query", r)
+        self.assertEqual(len(self.scored), 1)
+
+    def test_a_codex_pinned_childs_classifier_goes_to_claude(self):
+        # the issue's case: the child's main loop is sub/gpt-6.1-sol; its classifier names claude-sonnet-5
+        main = routing.choose(core, {"model": "sub/gpt-6.1-sol", "tools": [{"name": "Bash"}],
+                                     "messages": [{"role": "user", "content": "review"}]},
+                              client="claude-cli", conversation_id="main", claude_bin="python3", codex_bin="python3")
+        self.assertEqual(main["provider"], "codex-cli")
+        r = self.choose(self.classifier())
+        self.assertEqual((r["provider"], r["model"]), ("claude-cli", "claude-sonnet-5"))
+
+    def test_an_unserved_classifier_model_falls_back_to_sonnet(self):
+        r = self.choose(self.classifier(model="claude-sonnet-4-5"))
+        self.assertEqual((r["provider"], r["model"], r["side_query"]), ("claude-cli", "claude-sonnet-5", "claude-sonnet-4-5"))
+        self.assertEqual(self.scored, [])
+
+    def test_a_named_haiku_model_never_serves_the_classifier(self):
+        # fix round 1 (#162 review, P2): Haiku is served in the table, so a request naming it tried Haiku first. The
+        # minimum tier holds for the named model too: it starts at claude-sonnet-5.
+        served = {m for p, m in routing.pinnable_models(core) if p in routing.CLAUDE_PROVIDERS}
+        self.assertIn("claude-haiku-4-5-20251001", served)        # the precondition the finding relied on
+        pinned = mock.Mock(wraps=routing.choose_pinned)
+        with mock.patch.object(routing, "choose_pinned", pinned):
+            for name in ("claude-haiku-4-5-20251001", "claude-haiku-4-5", "Claude-Haiku-4-5-20251001[1m]"):
+                r = self.choose(self.classifier(model=name))
+                self.assertEqual((r["provider"], r["model"]), ("claude-cli", "claude-sonnet-5"), name)
+        self.assertNotIn("haiku", " ".join(c.args[2] for c in pinned.call_args_list))   # Haiku never even tried
+        self.assertEqual(self.scored, [])
+        # with Sonnet excluded it goes to Opus, never back to Haiku
+        r = self.choose(self.classifier(model="claude-haiku-4-5-20251001"), exclude_model="claude-sonnet-5")
+        self.assertEqual(r["model"], "claude-opus-5-5")
+        self.assertTrue(routing.side_query_below_tier("claude-haiku-4-5-20251001"))
+        self.assertFalse(routing.side_query_below_tier("claude-sonnet-5"))
+
+    def test_an_excluded_model_is_skipped_for_the_next_fallback(self):
+        r = self.choose(self.classifier(), exclude_model="claude-sonnet-5")
+        self.assertEqual((r["provider"], r["model"]), ("claude-cli", "claude-opus-5-5"))
+
+    def test_a_spent_account_moves_to_the_other_account_and_then_refuses_without_s1(self):
+        core._vendor_accounts = lambda *a: [
+            {"lane": "claude", "provider": "claude-cli", "account": "a", "reserve": False, "config_dir": "/x/a"},
+            {"lane": "claude#b", "provider": "claude-cli#b", "account": "b", "reserve": False, "config_dir": "/x/b"}]
+        core.lane_health = lambda: {"claude": {"ok": False, "why": "spent", "pools": {}, "config_dir": "/x/a"},
+                                    "claude#b": {"ok": True, "scarcity": 0.2, "pools": {}, "config_dir": "/x/b"}}
+        self.assertEqual(self.choose(self.classifier())["provider"], "claude-cli#b")
+        core.lane_health = lambda: {lane: {"ok": False, "why": "spent", "pools": {}, "config_dir": d}
+                                    for lane, d in (("claude", "/x/a"), ("claude#b", "/x/b"))}
+        with mock.patch.object(routing, "api_lane_pairs", mock.Mock(side_effect=AssertionError("no API lane"))):
+            r = self.choose(self.classifier())
+        self.assertIn("error", r)
+        self.assertIn("sub/claude-sonnet-5", r["error"])          # the first model's own reason
+        self.assertFalse(r.get("client_error"))                   # a 503 Claude Code retries, not a 400
+        self.assertEqual(self.scored, [])
+
+    def test_an_unserved_name_with_no_fallback_left_is_not_a_client_error(self):
+        r = self.choose(self.classifier(model="claude-imaginary-9"),
+                        exclude_model="claude-sonnet-5,claude-opus-5-5")
+        self.assertIn("error", r)
+        self.assertFalse(r.get("client_error"))
+        self.assertEqual(self.scored, [])
+
+    def test_a_sensitive_request_keeps_the_sensitive_routing(self):
+        with mock.patch.object(routing, "choose_side_query",
+                               mock.Mock(side_effect=AssertionError("a sensitive transcript left for a cloud pin"))):
+            self.choose(self.classifier(), local="sensitive")
+            with mock.patch.object(routing, "request_sensitivity", lambda body, r, local: "keyword"):
+                self.choose(self.classifier())
+
+    def test_a_restricting_route_pick_keeps_its_models(self):
+        pick = mock.Mock(restricts=True, local=False, star=False, models=("claude-opus-5-5",), window=None,
+                         label="cortados@:claude-opus-5-5")
+        with mock.patch.object(routing, "choose_side_query", mock.Mock(side_effect=AssertionError("pick ignored"))):
+            self.choose(self.classifier(), route_pick=pick)
 
 
 if __name__ == "__main__":
