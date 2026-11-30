@@ -466,3 +466,74 @@ def materialize(plan: dict, task_dir: str, task_id: str, title, task_text: str) 
     # CSTACK_APPROVAL_KEY_FILE is not set: approval minting is #135. Without it the deny-outward hook refuses every
     # outward category that needs a token (D-02); grants without a token still pass.
     return env
+
+
+# --- a worker's acceptance verdict, read after the task ends (#161 part 2: the router pushes on PASS) ------------------
+
+ACCEPTANCE_FILE = "acceptance.json"     # <task dir>/cstack/state/acceptance.json, written by the Stack's stop gate
+ACCEPTANCE_MAX_BYTES = 256 * 1024       # the stop gate records each step's command and exit, never its output
+VERDICTS = ("PASS", "FAIL", "BLOCKED")
+# The only role whose branch the router pushes: a worker cannot push itself (policy/outward.json grants push to
+# integrator/executor only; the worker's safety-net home hard-stops `git push`), so its handback is the router's push.
+# Every other role is left exactly as it was (an integrator pushes under its own grant).
+PUSH_ROLES = ("worker",)
+# The stop gate writes acceptance.json in one go (write_text: truncate and write), which sets its mtime and ctime to
+# the same instant. A ctime further than this from the mtime means the file's times or inode were changed after it was
+# written (`touch -t`, utime, chmod, a rename into place): the write time is then unknown, so it is not a verdict.
+ACCEPTANCE_TIME_SKEW_NS = 1_000_000_000
+
+
+def acceptance_path(task_dir: str) -> str:
+    return os.path.join(task_dir, STACK_DIR, "state", ACCEPTANCE_FILE)
+
+
+def read_acceptance(task_dir: str) -> tuple:
+    """(verdict, written_ns, reason_code) for the task's stop-gate record.
+
+    verdict is "PASS", "FAIL" or "BLOCKED" when the record is trustworthy, else None with reason_code saying why:
+    `acceptance_missing`, `acceptance_not_regular` (a symlink, directory, FIFO, a file with another link, another
+    owner, or a state dir that is not this user's own directory: never followed), `acceptance_malformed` (not a JSON
+    object of at most ACCEPTANCE_MAX_BYTES whose `result` is a string), `acceptance_touched` (its ctime and mtime differ
+    by more than ACCEPTANCE_TIME_SKEW_NS), `acceptance_not_pass` (any other result).
+    written_ns is when the verdict was written: the earlier of the file's mtime and ctime, read from the open
+    descriptor (fstat, no race with a rename). No user call can set a ctime, and a file whose mtime was moved (into
+    the future, to cover a later commit) has a ctime that disagrees, so it is refused (docs/STACK.md "Outward
+    effects")."""
+    state = os.path.join(task_dir, STACK_DIR, "state")
+    try:
+        st = os.lstat(state)
+    except FileNotFoundError:
+        return None, None, "acceptance_missing"
+    except OSError:
+        return None, None, "acceptance_not_regular"
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        return None, None, "acceptance_not_regular"
+    try:
+        fd = os.open(os.path.join(state, ACCEPTANCE_FILE), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None, None, "acceptance_missing"
+    except OSError:                                 # ELOOP: a symlink; anything else unreadable is not a verdict
+        return None, None, "acceptance_not_regular"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.getuid():
+            return None, None, "acceptance_not_regular"
+        if st.st_size > ACCEPTANCE_MAX_BYTES:
+            return None, None, "acceptance_malformed"
+        raw = os.read(fd, ACCEPTANCE_MAX_BYTES + 1)
+    except OSError:
+        return None, None, "acceptance_not_regular"
+    finally:
+        os.close(fd)
+    try:
+        rec = json.loads(raw.decode("utf-8")) if len(raw) <= ACCEPTANCE_MAX_BYTES else None
+    except (UnicodeDecodeError, ValueError):
+        rec = None
+    if not isinstance(rec, dict) or not isinstance(rec.get("result"), str):
+        return None, None, "acceptance_malformed"
+    if abs(st.st_ctime_ns - st.st_mtime_ns) > ACCEPTANCE_TIME_SKEW_NS:
+        return None, None, "acceptance_touched"
+    result = rec["result"]
+    if result not in VERDICTS:
+        return None, None, "acceptance_not_pass"
+    return result, min(st.st_mtime_ns, st.st_ctime_ns), None

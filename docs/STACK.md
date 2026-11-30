@@ -176,19 +176,75 @@ has a hard-stop rule `cstack-outward-git/git-push` ("Workers do not push; hand b
 any task-file field about outward effects, and the router may not set `CSTACK_ALLOWED_OUTWARD` itself (bundle env
 allowlist, step 5). So `start_task` has no `allowed_outward` field: it would look like a grant and grant nothing.
 
-To get a worker's branch to the remote, either (a) the router pushes the task's own branch after the task ends, when
-its `cstack/state/acceptance.json` says `PASS` (no Stack change; the Stack's design, "hand back to the integrator";
-the workspace settling already knows the branch), or (b) a cortados-stack change adds a narrow task-file grant, e.g.
-`"push_own_branch": {"remote": "origin", "branch": "<task branch>"}`, honoured only for role `worker` by `deny_outward`
-(exactly one `git push <remote> <branch>:<branch>` or `HEAD:<branch>`, never force, never a protected branch, after
-`push_problems` is empty) AND by a matching exception in the `no-outward` safety-net rulebook, with the task file
-already protected from the agent (CORE-02). (a) is the smaller and keeps the Stack's role model.
+### The router pushes a worker's branch on PASS (#161 part 2, orchestrator decision 2026-11-29)
+
+Of the two ways to get a worker's branch to the remote, (a) the router pushes it after the task ends, or (b) a
+cortados-stack change adds a narrow task-file push grant, the orchestrator chose (a) on 2026-11-29: no Stack change, and
+the Stack's own design ("hand back to the integrator"). Code: `stack.read_acceptance`, `workspaces.push_task_branch`,
+`child_tasks._stack_push` (called by the runner's `_settle_workspace` before `workspaces.settle`). Tests:
+`tests/test_stack_push.py`.
+
+Only for a task started with a profile whose role is `worker` (`stack.PUSH_ROLES`) and a `repo` workspace. Every other
+task, with or without the Stack, settles exactly as before and has no `stack_push` field. After the child exits, the
+runner pushes only when ALL of these hold. Any one that fails means no push, the folder is held (settle finds unpushed
+work) and the reason is recorded:
+
+1. `<task dir>/cstack/state/acceptance.json` is the stop gate's trustworthy record: the state dir is this user's own
+   directory and not a symlink, and the file is a regular file opened without following symlinks, with one link, of
+   this user, at most 256 KiB, a JSON object whose `result` is exactly `PASS`. `FAIL`, `BLOCKED`, missing, malformed,
+   symlinked or hard-linked records do not push.
+2. The task's process group is gone (the same probe settle uses), so nothing of the task can commit during or after.
+3. The branch is the one the task was started on (`meta.json`'s workspace branch, `task/<task_id>` when none was
+   named), is not protected (`main`, `master`, `trunk`, `develop`, `development`, `production`, `prod`, `release`,
+   `stable`, `gh-pages`, compared case-insensitively) and is not the clone's default branch (`origin/HEAD`).
+4. The clone's own `.git/config` holds only keys from an allowlist (what clone, `protect_clone` and `worktree add`
+   write, plus `user.name`/`user.email`). Reason: the agent shares that file and could add a key that runs a program or
+   captures credentials when the router pushes (`credential.helper`, `core.sshCommand`, `core.fsmonitor`,
+   `url.*.insteadOf`, `remote.*.pushurl`, `include.path`, ...).
+5. **Nothing moved after PASS.** The Stack records no commit in `acceptance.json` (stop_gate.py writes `result`, `ts`
+   and the steps), so the router compares file times. The stop gate writes the file in one go, so its mtime and ctime
+   agree. A record whose ctime and mtime differ by more than 1 s was touched afterwards (`touch -t`, utime, chmod, a
+   rename into place) and does not push (`acceptance_touched`). The PASS time is the earlier of the two. Then:
+   - the worktree's admin `HEAD` (`<clone>/.git/worktrees/<id>/HEAD`, found from the worktree's `.git` file and
+     checked to name the worktree back) is exactly `ref: refs/heads/<branch>`, in a file whose **ctime** is earlier
+     than PASS. A checkout to another branch and back rewrites it;
+   - the branch's ref file (the loose `refs/heads/<branch>`, else `packed-refs`) has a **ctime** earlier than PASS,
+     and `git rev-parse` agrees on the commit it names. Every commit, reset, rebase, `update-ref` or `pack-refs`
+     replaces or rewrites that file;
+   - the worktree is clean (no tracked change, no untracked file), so the pushed commit is what the files show.
+   ctime is the evidence because no user call can set it. mtimes, commit dates and reflog dates can all be set
+   (`touch`, `GIT_COMMITTER_DATE`, `core.logAllRefUpdates=false`). A branch kept only in `packed-refs` whose file
+   another task rewrote after PASS is skipped too: conservative, the folder is held.
+6. The push: `git -c core.hooksPath=/dev/null push --porcelain --no-verify --no-follow-tags --recurse-submodules=no
+   <recorded clone URL> <commit>:refs/heads/<branch>`, run from the clone (not the worktree, whose `.git` file the agent
+   could repoint), with the same environment as every other workspace git call (`workspaces._git`:
+   `GIT_TERMINAL_PROMPT=0`, the host's own credentials). Exactly one ref, at the commit checked in step 5, never forced
+   (a remote that moved rejects it: `failed:rejected`), no tags, no submodules.
+
+Then settle runs as usual: pushed and clean → `archive/`, else `held/`.
+
+**Recorded** as `stack_push` (`pushed`, `skipped:<code>` or `failed:<code>`), `stack_push_detail` (why, at most 400
+characters) and `stack_push_sha` in the workspace record (`workspace.json`, `index.jsonl`, `task_status`'s
+`workspace`, with `stack_push` also at the top level of `task_status`), in the `finished` event of `child-tasks.jsonl`
+and in the run export's `workspace`. Codes: `skipped:` `acceptance_missing`, `acceptance_not_regular`,
+`acceptance_malformed`, `acceptance_touched`, `acceptance_not_pass`, `acceptance_fail`, `acceptance_blocked`,
+`writers_running`, `branch_mismatch`, `protected_branch`, `git_config`, `git_state`, `head_moved_after_pass`,
+`dirty_worktree`, `no_repository`; `failed:` `rejected`, `timeout`, `git`, `error`.
+
+**Remote hosts**: the host's runner settles and pushes, so nothing travels. A start whose role is `worker` with a
+`repo` needs the host capability `stack-push`. A host without it is refused before anything is sent, because it would
+hold every such worker's branch unpushed.
+
+**Known limits.** A process that left the task's process group (e.g. `setsid`) and then both commits and rewrites or
+`touch`es `acceptance.json` can make a later commit look tested. The same process could write a PASS outright, so this
+is the trust boundary the Stack's hooks keep (acceptance.json is a trust path no tool call may write), not something
+file times can prove. A tree that was dirty when the gate ran and was restored to HEAD before the push is not
+detected: the gate's record names no tree.
 
 ## What it lacks (stage 1)
 
-- A worker's push of its own branch (see "Outward effects").
 - Overlay auto-detection for `repo` workspaces: the worktree exists only once the runner prepares it, after the start
   has resolved; pass `overlay` explicitly.
-- Stack follow-ups: the router still has to read `.cstack/state/acceptance.json` after a worker ends, spawn verifiers,
+- Stack follow-ups: the router reads `acceptance.json` after a worker ends only to push on PASS (above); it still has to spawn verifiers,
   map `tiers` to models, run `waste_guards`, mint approval tokens (#135) and run the agent in a sandbox (cstack README,
   Router contract 7-9).

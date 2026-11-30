@@ -352,6 +352,9 @@ STACK_CAPABILITY = "stack"
 # a task whose stop gate is BLOCKED on every Stop, so it is refused before anything is sent.
 STACK_ARGS = ("profile", "playbook", "role", "overlay") + stack.TASK_FIELDS
 STACK_TASK_CAPABILITY = "stack-task-file"
+# stack-push (#161 part 2): the host's runner pushes a Stack worker's own branch after a PASS (_stack_push). Required of a
+# start whose role is in stack.PUSH_ROLES with a repo: an older host would hold every such worker's branch unpushed.
+STACK_PUSH_CAPABILITY = "stack-push"
 # review_of (#95): the host takes a start's `review_of` / `exclude_models`, resolves review_of's builder models from its
 # own task record and sends them as x-cortados-avoid-model on the child's requests. Required only of a start that names
 # either: an older host would ignore both and route the review freely.
@@ -2143,6 +2146,8 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
         _require_capabilities(root, target, need=((STACK_CAPABILITY,) if stack_req else ())
                               + ((STACK_TASK_CAPABILITY,) if stack_req and any(stack_req.get(k) for k in
                                                                                stack.TASK_FIELDS) else ())
+                              + ((STACK_PUSH_CAPABILITY,) if stack_req and repo
+                                 and stack_req.get("role") in stack.PUSH_ROLES else ())
                               + ((REVIEW_CAPABILITY,) if reviewing else ()))
         # The remote-start INTENT (review r1, P1): the id is chosen here and the stub (flagged start_unconfirmed) and
         # the parent's child record are written BEFORE the request is sent. The host starts the task under exactly
@@ -3138,7 +3143,10 @@ def status(task_id, red=None, provider_url="", token="", deadline=None) -> dict:
         out.update(lane=meta["lane"], model=meta.get("model"))
     ws = _workspace_record(d, task_id)
     if isinstance(ws, dict):
-        out["workspace"] = {k: ws.get(k) for k in ("kind", "state", "path", "repo", "branch", "reason", "reason_code", "held_paths", "recovery_refs", "error") if ws.get(k) is not None}
+        out["workspace"] = {k: ws.get(k) for k in ("kind", "state", "path", "repo", "branch", "reason", "reason_code", "held_paths", "recovery_refs", "error",
+                                              "stack_push", "stack_push_detail", "stack_push_sha") if ws.get(k) is not None}
+        if ws.get("stack_push"):
+            out["stack_push"] = ws["stack_push"]    # #161 part 2: the router's push of a Stack worker's branch
     elif meta.get("workspace"):
         out["workspace"] = {**meta["workspace"], "state": "preparing" if state == "running" else "not created"}
     if state == "running" and os.path.exists(os.path.join(d, QUEUED_MARKER)):
@@ -4362,6 +4370,41 @@ def _child_group_alive(d: str):
     return _probe_group(rec["pgid"]) == "alive"
 
 
+def _stack_push(d: str, ws: dict):
+    """#161 part 2 (docs/STACK.md "Outward effects"): for a task run under the CortadOS Stack in a role that cannot push
+    (stack.PUSH_ROLES: worker), push its own branch when the Stack's stop gate recorded PASS and nothing moved since
+    (workspaces.push_task_branch), so settle() then archives it. Returns the `stack_push*` fields to add to the
+    workspace record, or None for every other task (no Stack, another role: settling is exactly what it was).
+    Never raises: a push that cannot be judged is skipped and the folder is held."""
+    try:
+        meta = _read_json(os.path.join(d, "meta.json")) or {}
+    except RecordError:
+        return None
+    rec = meta.get("stack") if isinstance(meta, dict) else None
+    if not isinstance(rec, dict) or rec.get("role") not in stack.PUSH_ROLES:
+        return None
+    if ws.get("stack_push") == "pushed":
+        return None                                         # a retried settle: the push already happened
+    try:
+        verdict, written_ns, why = stack.read_acceptance(d)
+        if verdict is None:
+            return workspaces.push_result("skipped:" + why, "the stop gate's record is not a trustworthy PASS")
+        if verdict != "PASS":
+            return workspaces.push_result("skipped:acceptance_" + verdict.lower(),
+                                           f"the stop gate recorded {verdict}; nothing is pushed")
+        # Only the branch the task was started on: the start's own record, not the workspace record alone.
+        # A start that named no branch got task/<task id> (workspaces.prepare); its meta records the request (None).
+        started = meta.get("workspace") if isinstance(meta.get("workspace"), dict) else {}
+        started_on = started.get("branch") or (workspaces.TASK_BRANCH_PREFIX + str(meta.get("task_id"))
+                                               if started.get("kind") == "repo" else None)
+        if not isinstance(started_on, str) or started_on != ws.get("branch"):
+            return workspaces.push_result("skipped:branch_mismatch",
+                                           "the workspace's branch is not the one the task was started on")
+        return workspaces.push_task_branch(ws, written_ns, writers_alive=lambda: _child_group_alive(d))
+    except Exception as exc:                                # never lose the settle over the push: skip and hold
+        return workspaces.push_result("failed:error", f"{type(exc).__name__}: {exc}")
+
+
 def _settle_workspace(d: str):
     """Move the task's workspace out of active/ (workspaces.settle) once the child is over, and record it in the
     host's index.jsonl. Idempotent: a folder already settled (or a task with none) is left alone. Returns the
@@ -4374,6 +4417,10 @@ def _settle_workspace(d: str):
     if ws.get("state") != "active":
         return ws
     try:
+        push = _stack_push(d, ws)
+        if push is not None:
+            ws = {**ws, **push}
+            _write_json(os.path.join(d, WORKSPACE_FILE), ws)    # the push happened: record it before the move
         ws = workspaces.settle(ws, root, writers_alive=lambda: _child_group_alive(d))
         _write_json(os.path.join(d, WORKSPACE_FILE), ws)
         workspaces.update_index(root, {**ws, "settled_from": "runner" if ws.get("state") != "active" else None})
@@ -4838,7 +4885,8 @@ def build_export_record(d: str, meta: dict, res: dict, red: "Redactor", router_r
         "started_at": started, "ended_at": ended,
         "elapsed_s": round(ended - started, 1) if isinstance(started, (int, float)) and isinstance(ended, (int, float)) else None,
         "cwd": _home_relative(meta.get("cwd")),
-        "workspace": ({**{k: ws.get(k) for k in ("kind", "state", "repo", "branch", "reason_code") if ws.get(k) is not None},
+        "workspace": ({**{k: ws.get(k) for k in ("kind", "state", "repo", "branch", "reason_code", "stack_push")
+                          if ws.get(k) is not None},
                        # how many recovery refs the settle kept in the clone (workspaces.preserve_recovery_refs): a
                        # number only, never their names
                        **({"recovery_refs": ws["recovery_refs"]} if type(ws.get("recovery_refs")) is int else {})}
@@ -5888,6 +5936,7 @@ def _run(d: str, lock_fd=None) -> int:
         "finished", **(spec.get("event") or {}), status=final, exit_code=result["exit_code"],
         timed_out=bool(result.get("timed_out")),
         workspace_state=ws.get("state") if isinstance(ws, dict) else None,
+        **({"stack_push": ws["stack_push"]} if isinstance(ws, dict) and isinstance(ws.get("stack_push"), str) else {}),
         duration_s=round(result["ended_at"] - started, 1) if isinstance(started, (int, float)) else None)
     _write_json(os.path.join(d, "result.json"), result)
     # The run export (#91): only now, with the logs redacted and result.json final, and still under the task lock (so
@@ -5989,7 +6038,7 @@ def serve_remote(stdin=None, stdout=None) -> int:
                         acceptance_paths=args.get("acceptance_paths"))
         elif op == "capabilities":
             out = {"capabilities": list(REMOTE_CAPABILITIES) + [STACK_CAPABILITY, STACK_TASK_CAPABILITY,
-                                                                REVIEW_CAPABILITY]}
+                                                                STACK_PUSH_CAPABILITY, REVIEW_CAPABILITY]}
         elif op == "steer" and _absent_here(args):
             tid = args["task_id"]
             return reply(False, f"no such task {tid}", {"absent": True, "task_id": tid})
