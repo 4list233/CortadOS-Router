@@ -249,6 +249,33 @@ Modules (all stdlib; tests use fakes only, never a real vendor CLI, never `sandb
 
 See "Build contract" above; details are filled in by each worker.
 
+### Text tool bridge
+
+`text_tools.py` renders lane instructions, the labelled client system prompt, compact JSON tool
+catalog entries, labelled conversation turns, tool-choice rules, and reply-format instructions with
+an example. Each payload is enclosed by a deterministic per-render marker: start with
+`===CORTADOS_DATA===` and append `=` until it occurs nowhere in any payload. Metadata (including
+ids and names) lives inside the fence too. Conversation blocks are compact JSON; tool results
+flatten text blocks with newlines and include the call id and `is_error`. Thinking and
+redacted thinking are dropped (including whole thinking-only turns). Images, documents,
+search/server blocks, non-text tool-result content, and tools with a set type other than
+`custom` are refused. No content is truncated; the driver owns byte limits.
+
+Replies contain exactly `{"text":"…","tool_calls":[{"name":"…","input":{}}]}`.
+One enclosing bare or `json` code fence and surrounding whitespace are accepted; other outside
+text, duplicate keys, nonstandard JSON constants, extra/missing keys, wrong types, over 16 calls,
+unknown tools, missing required inputs and mismatched simple top-level property types are refused.
+Nested schemas are not validated. Text is emitted only if nonblank; at least text or calls is
+required. Calls get fresh `toolu_` plus 24 lowercase hex ids. `auto` permits calls, `any` requires
+at least one, `tool` requires calls to that named tool only, and `none` forbids calls.
+
+The driver may retry once with `corrective_prompt`: the unchanged original prompt followed by a
+short fixed reason and the format rules. It never contains the failed reply. Another parse failure
+is for the driver to re-route as `bad-output`. `Unsupported` is a retryable `LaneError` of kind
+`unsupported`; parse errors expose only fixed reason words. `to_responses_items` translates text
+to assistant output-text messages and calls to function-call items, keeping the call id and using
+compact JSON arguments; Responses request rendering remains the server's responsibility.
+
 ## Owner setup steps
 
 Not final. Finding 1 has to be decided first. Raw facts so far: a `cortados-lane` user, a root-owned copy of each CLI
