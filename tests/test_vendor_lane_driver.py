@@ -135,8 +135,9 @@ class DriverTests(unittest.TestCase):
 
     def test_cleanup_when_reply_parser_crashes(self):
         self.bridge.parse_reply.side_effect = RuntimeError("fake")
-        with self.assertRaises(RuntimeError):
+        with self.assertRaises(LaneError) as caught:
             self.complete()
+        self.assertEqual(caught.exception.kind, "vendor-error")
         self.adapter.cleanup.assert_called_once()
 
     def test_cleanup_error_never_hides_success(self):

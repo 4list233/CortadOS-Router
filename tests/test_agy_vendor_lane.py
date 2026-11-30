@@ -47,6 +47,19 @@ class AgyVendorLane(unittest.TestCase):
             self.a.preflight(workdir=self.home)
         self.assertEqual(caught.exception.kind, "binary-missing")
 
+    def test_env_and_inventory_reads_are_bounded(self):
+        from cortados_router import agy_isolation as iso
+        self.a.cortados_home.mkdir()
+        env = self.a.cortados_home / "env"
+        env.symlink_to(self.home / "missing")
+        with self.assertRaises(LaneError) as caught:
+            self.a.env()
+        self.assertEqual(caught.exception.kind, "settings-refused")
+        self.inventory.write_text(" " * (iso.SETTINGS_MAX_BYTES + 1))
+        with self.assertRaises(LaneError) as caught:
+            self.a.models()
+        self.assertEqual(caught.exception.kind, "settings-refused")
+
     def test_preflight_and_spec(self):
         self.a.preflight(workdir=self.home)
         s = self.a.sandbox_spec()

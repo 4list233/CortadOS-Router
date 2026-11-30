@@ -57,6 +57,32 @@ class SettingsAllowlist(unittest.TestCase):
             self.assertRegex(str(cm.exception), why)
         return str(cm.exception)
 
+    def test_1520_files_fail_closed(self):
+        marker = self.home / ".gemini/config/.migrated"
+        project = self.home / ".gemini/config/projects/default-cli-project.json"
+        project.parent.mkdir()
+        for path in (marker, project):
+            for raw in (b"x" * (iso.SETTINGS_MAX_BYTES + 1), b"\xff"):
+                with self.subTest(file=path.name, case="bytes"):
+                    path.write_bytes(raw)
+                    with self.assertRaises(iso.SettingsRefused):
+                        self.check()
+                    path.unlink()
+            path.symlink_to(self.home / "missing")
+            with self.assertRaises(iso.SettingsRefused):
+                self.check()
+            path.unlink()
+            with mock.patch("os.open", side_effect=PermissionError("private")):
+                with self.assertRaises(iso.SettingsRefused):
+                    self.check()
+        marker.write_text("")
+        for value in ([], {"projectResources": []}, {"id": 3}, {"name": None}):
+            project.write_text(json.dumps(value))
+            with self.assertRaises(iso.SettingsRefused):
+                self.check()
+        project.write_text('{"id":"default","name":"default","projectResources":{}}')
+        self.check()
+
     def test_the_real_install_passes(self):
         self.check()
         self.assertEqual(self.mcp.stat().st_size, 0)

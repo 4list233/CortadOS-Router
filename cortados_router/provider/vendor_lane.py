@@ -49,18 +49,28 @@ def _cleanup(adapter, result, output, runner, timeout_s):
             logger.info("vendor cleanup: notes")
     except Exception:
         logger.warning("vendor cleanup: failed")
-    cleanup_argv = getattr(adapter, "cleanup_argv", None)
-    if cleanup_argv is not None and output is not None:
-        try:
+    try:
+        cleanup_argv = getattr(adapter, "cleanup_argv", None)
+        if cleanup_argv is not None and output is not None:
             argv = cleanup_argv(output)
             if argv:
                 runner(argv, spec=adapter.sandbox_spec(), env=adapter.env(),
                        timeout_s=min(timeout_s, 30), refusal_patterns=adapter.refusal_patterns())
-        except Exception:
-            logger.warning("vendor cleanup: failed")
+    except Exception:
+        logger.warning("vendor cleanup: failed")
 
 
 def complete(body, adapter, model, *, timeout_s, runner=None) -> dict:
+    try:
+        return _complete(body, adapter, model, timeout_s=timeout_s, runner=runner)
+    except LaneError:
+        raise
+    except Exception as exc:
+        logger.warning("%s", type(exc).__name__)
+        raise LaneError("vendor-error") from None
+
+
+def _complete(body, adapter, model, *, timeout_s, runner=None) -> dict:
     """Return an Anthropic message. Exactly one corrective retry, each run cleaned independently."""
     from cortados_router.provider import text_tools
     runner = runner if runner is not None else vendor_sandbox.run

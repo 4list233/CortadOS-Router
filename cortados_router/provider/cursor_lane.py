@@ -8,7 +8,15 @@ import re
 import shutil
 
 from .child_env import backend_env
-from .vendor_sandbox import LaneError, LaneOutput, SandboxSpec
+from .vendor_sandbox import LaneError, LaneOutput, SandboxSpec, _path
+from cortados_router import agy_isolation as iso
+
+
+def _read(path):
+    try:
+        return iso._read(path, "cursor file")
+    except iso.SettingsRefused:
+        raise LaneError("settings-refused") from None
 
 MAX_PROMPT_BYTES = 600_000  # Contract: leave room for env below macOS's 1 MiB ARG_MAX.
 
@@ -27,6 +35,12 @@ class CursorAdapter:
         self.settings_keys = ()
 
     def preflight(self):
+        try:
+            _path(self.configured)
+            _path(self.binary)
+            _path(os.path.dirname(self.binary))
+        except (ValueError, TypeError, OSError):
+            raise LaneError("binary-missing") from None
         if (not self.configured or not os.path.isabs(self.configured)
                 or not self.binary or not os.path.isfile(self.binary)
                 or not os.access(self.binary, os.X_OK)):
@@ -35,16 +49,19 @@ class CursorAdapter:
         cursor = self.home / ".cursor"
         try:
             mcp = cursor / "mcp.json"
-            if mcp.exists():
-                data = json.loads(mcp.read_text())
+            exists, text = _read(mcp)
+            if exists:
+                data = json.loads(text)
                 if not isinstance(data, dict) or data.get("mcpServers") or data.get("servers"):
                     raise LaneError("settings-refused")
                 # Unknown configuration cannot establish that there are no servers.
-                if set(data) - {"mcpServers", "servers"}:
+                if (set(data) - {"mcpServers", "servers"}
+                        or any(not isinstance(value, dict) for value in data.values())):
                     raise LaneError("settings-refused")
             config = cursor / "cli-config.json"
-            if config.exists():
-                data = json.loads(config.read_text())
+            exists, text = _read(config)
+            if exists:
+                data = json.loads(text)
                 if not isinstance(data, dict):
                     raise LaneError("settings-refused")
                 self.settings_keys = tuple(sorted(data))  # names only, never values
@@ -56,12 +73,13 @@ class CursorAdapter:
         values = {}
         try:
             file = state / "env"
-            if file.exists():
-                for line in file.read_text().splitlines():
+            exists, text = _read(file)
+            if exists:
+                for line in text.splitlines():
                     if "=" in line and not line.lstrip().startswith("#"):
                         key, value = line.strip().split("=", 1)
                         values[key] = value.strip().strip('"')
-        except (OSError, UnicodeError):
+        except (OSError, UnicodeError, LaneError):
             raise LaneError("forbidden-env") from None
         if {"CURSOR_API_KEY", "CURSOR_API_ENDPOINT"} & values.keys():
             raise LaneError("forbidden-env")
@@ -85,11 +103,12 @@ class CursorAdapter:
 
     def models(self):
         try:
+            _, text = _read(self.inventory_path)
             return frozenset(line.split(" - ", 1)[0].strip()
-                             for line in self.inventory_path.read_text().splitlines()
+                             for line in text.splitlines()
                              if " - " in line and not line.lstrip().startswith("#"))
         except (OSError, UnicodeError):
-            return frozenset()
+            raise LaneError("settings-refused") from None
 
     def argv(self, prompt, model, timeout_s):
         if model not in self.models():
