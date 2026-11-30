@@ -1765,6 +1765,32 @@ def log_sensitive_cloud(turn_id: str, record: dict[str, Any]) -> bool:
         raise_final=False)
 
 
+ROUTE_NOTE_MAX = 400        # one hard-rule line the provider adds after routing (a move between lanes): fixed text
+
+
+def log_route_note(turn_id: str, rule: str) -> bool:
+    """Append one rule line to a routes row's hard_rules after it was written (the provider moved the conversation to
+    this route from another lane, e.g. off the API credit lane while its key is held off). Only printable text up to
+    ROUTE_NOTE_MAX; the rest of the row is untouched (an UPDATE, never log_route's INSERT OR REPLACE, which would drop
+    the columns written after it). Never raises sqlite3.Error (#99). False when not written or no such row."""
+    if not isinstance(rule, str) or not rule or len(rule) > ROUTE_NOTE_MAX or not rule.isprintable():
+        return False
+    matched = [0]
+
+    def write(c: sqlite3.Connection) -> None:
+        row = c.execute("SELECT hard_rules FROM routes WHERE turn_id=?", (turn_id,)).fetchone()
+        if row is None:
+            return
+        try:
+            rules = json.loads(row[0]) if row[0] else []
+        except ValueError:
+            rules = []
+        rules = (rules if isinstance(rules, list) else []) + [rule]
+        matched[0] = c.execute("UPDATE routes SET hard_rules=? WHERE turn_id=?",
+                               (json.dumps(rules), turn_id)).rowcount
+    return _write_routes("log_route_note", write, raise_final=False) and matched[0] > 0
+
+
 def log_tokens(turn_id: str, usage: dict[str, Any], office_session: str | None = None, *,
                office_origin: str | None = None, office_run: str | None = None, office_via: str | None = None) -> bool:
     """Add one backend turn's tokens to its route's row (Messages-shaped usage: input_tokens excludes the cache reads

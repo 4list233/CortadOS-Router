@@ -542,6 +542,157 @@ class ScoredConversationTests(RoutedConversationTests):
         self.assertEqual(len(FakeAPI.seen), 2)
 
 
+class RejectedKeyMoveTests(LaneHarness):
+    """Fix round 1 of fix-air-worker-auth: a conversation already on the API credit lane whose continuation meets an
+    HTTP 401 for the credit key gets a retryable 503 and the key is held off; the client's retry is then served on
+    another lane, routed afresh from the history it carries (not the continuation gate's terminal 400)."""
+
+    def setUp(self):
+        super().setUp()
+        self.routed: list = []
+        self.offered: list = []
+        self.notes: list = []
+        self.write_config(config(20))
+
+        def router(body, client, **kw):
+            rid = f"r{len(self.routed) + 1}"
+            # What routing would offer the API lane for this request right now (api_lane_pairs is [] while it is off).
+            self.offered.append(routing.api_lane_pairs(None, body, [("claude-cli", "claude-opus-5-5")], local=None))
+            if api_credits.key_problem() is None:
+                self.routed.append((rid, routing.API_PROVIDER))
+                return {"router": "test", "provider": routing.API_PROVIDER, "model": "claude-sonnet-5",
+                        "route_id": rid, "band": "R2", "bind_reason": routing.API_SCORED_REASON,
+                        "route": {"chosen": {"lane": routing.API_PROVIDER, "provider": routing.API_PROVIDER,
+                                             "model": "claude-sonnet-5"}}}
+            self.routed.append((rid, "claude-cli"))
+            return {"provider": "claude-cli", "model": "claude-test-model", "band": "R2", "route_id": rid}
+        self.reg.router = router
+        self.reg.local_recheck = lambda body, route: (True, "no outward effect (blast_radius 0, band R2)")
+        self.reg.route_note = lambda rid, rule: self.notes.append((rid, rule)) or True
+
+    def opener(self, text="hi"):
+        return {"model": "cortados", "max_tokens": 200, "tools": self.TOOLS,
+                "messages": [{"role": "user", "content": text}]}
+
+    def follow(self, first, content, text="more"):
+        return {**first, "messages": first["messages"] + [{"role": "assistant", "content": content},
+                                                          {"role": "user", "content": text}]}
+
+    def test_a_rejected_key_moves_an_established_conversation_to_another_lane(self):
+        first = self.opener()
+        got = self.post(first)
+        (old,) = self.reg.sessions.values()
+        self.assertIsInstance(old, server.ApiSession)
+        second = self.follow(first, got["content"])
+        FakeAPI.status = 401
+        code, msg = self.error_of(second)
+        self.assertEqual(code, 503)                                # retryable, about the lane
+        self.assertIn("credit lane's key", msg)
+        self.assertEqual(len(FakeAPI.seen), 2)                     # the opening and the 401 turn
+        self.assertIsNotNone(api_credits.key_rejection())          # held off
+        self.assertEqual(list(self.reg.sessions.values()), [old])  # the binding is still there for the retry
+        self.assertEqual(self.ledger_totals()[1], 0)               # the 401 turn's reservation was released
+        # The client's retry: served on another lane from the history it carries, never sent to the API.
+        retry = self.post(second)
+        text = retry["content"][0]["text"]
+        self.assertTrue(text.startswith("echo: [cortados relay]"), text)   # the fake CLI got the history as a seed
+        self.assertIn("answer 1", text)
+        self.assertTrue(text.endswith("more"), text)
+        self.assertEqual(len(FakeAPI.seen), 2)
+        self.assertEqual(self.routed, [("r1", routing.API_PROVIDER), ("r2", "claude-cli")])
+        self.assertEqual(self.offered[1], [])                      # the lane was not offered for the move
+        (new,) = self.reg.sessions.values()
+        self.assertNotIsInstance(new, server.ApiSession)
+        self.assertEqual(new.route["route_id"], "r2")
+        self.assertEqual(len(self.notes), 1)
+        rid, rule = self.notes[0]
+        self.assertEqual(rid, "r2")
+        self.assertIn("moved off anthropic-api", rule)
+        self.assertIn("r1", rule)
+        self.assertNotIn(KEY, rule)
+        # It continues on its new lane, without another routing decision.
+        third = self.post(self.follow(second, retry["content"], "again"))
+        self.assertEqual(third["content"], [{"type": "text", "text": "echo: again"}])
+        self.assertEqual(len(self.routed), 2)
+        self.assertEqual(len(FakeAPI.seen), 2)
+        spent, reserved = self.ledger_totals()
+        self.assertEqual(reserved, 0)
+        self.assertAlmostEqual(spent, (1000 * 2.0 + 100 * 10.0) / 1e6, places=6)   # only the opening was billed
+
+    def test_a_new_conversation_during_the_hold_is_never_offered_the_api_lane(self):
+        FakeAPI.status = 401
+        self.assertEqual(self.error_of(self.opener())[0], 503)    # an opening on the lane meets the 401
+        got = self.post(self.opener("another"))
+        self.assertEqual(got["content"], [{"type": "text", "text": "echo: another"}])
+        self.assertEqual(self.offered[1], [])
+        self.assertEqual(self.routed[1], ("r2", "claude-cli"))
+        self.assertEqual(len(FakeAPI.seen), 1)
+        self.assertEqual(self.notes, [])                           # a plain new conversation is no move
+
+    def test_other_upstream_errors_keep_the_conversation_on_the_lane(self):
+        first = self.opener()
+        got = self.post(first)
+        (old,) = self.reg.sessions.values()
+        second = self.follow(first, got["content"])
+        FakeAPI.status = 529
+        self.assertEqual(self.error_of(second)[0], 529)
+        self.assertIsNone(api_credits.key_rejection())
+        FakeAPI.status = 200
+        self.assertEqual(self.post(second)["content"][0]["text"], "answer 3")   # retried on the API, same binding
+        self.assertEqual(list(self.reg.sessions.values()), [old])
+        self.assertEqual(len(self.routed), 1)
+        self.assertEqual(self.notes, [])
+
+    def test_a_move_the_new_route_refuses_keeps_the_binding_for_a_later_retry(self):
+        first = self.opener()
+        got = self.post(first)
+        (old,) = self.reg.sessions.values()
+        second = self.follow(first, got["content"])
+        FakeAPI.status = 401
+        self.assertEqual(self.error_of(second)[0], 503)
+        inner = self.reg.router
+        self.reg.router = lambda body, client, **kw: {"router": "test", "error": "no route is available"}
+        self.assertEqual(self.error_of(second)[0], 503)            # retryable, and the binding stays
+        self.assertEqual(list(self.reg.sessions.values()), [old])
+        self.reg.router = inner
+        self.assertTrue(self.post(second)["content"][0]["text"].startswith("echo: [cortados relay]"))
+        self.assertNotIn(old, self.reg.sessions.values())
+        self.assertEqual(len(FakeAPI.seen), 2)
+
+
+class RouteNoteTests(unittest.TestCase):
+    """core.log_route_note on a throwaway router.db: one rule line appended to hard_rules, nothing else changed."""
+
+    def setUp(self):
+        from cortados_router import core
+        self.core = core
+        self._state = core.STATE
+        core.STATE = Path(tempfile.mkdtemp(prefix="cortados-route-note-"))
+        self.addCleanup(setattr, core, "STATE", self._state)
+        r = {"band": "R2", "chosen": {"lane": "claude", "provider": "claude-cli", "model": "claude-test-model"},
+             "subagents": 0, "verifier": False, "hard_rules": ["an earlier rule"]}
+        self.assertTrue(core.log_route("r-moved", {"session_id": "conv-1", "request": "hi"},
+                                       {"engine": "s1", "engine_ms": 1, "degraded": False}, r))
+        self.assertTrue(core.log_route_pick("r-moved", "R2"))
+
+    def rows(self):
+        import sqlite3
+        with sqlite3.connect(self.core.STATE / "router.db") as db:
+            return db.execute("SELECT hard_rules, route_pick FROM routes WHERE turn_id='r-moved'").fetchone()
+
+    def test_appended_and_the_rest_of_the_row_kept(self):
+        self.assertTrue(self.core.log_route_note("r-moved", "moved off anthropic-api"))
+        rules, pick = self.rows()
+        self.assertEqual(json.loads(rules), ["an earlier rule", "moved off anthropic-api"])
+        self.assertEqual(pick, "R2")
+
+    def test_refused_for_no_row_or_bad_text(self):
+        self.assertFalse(self.core.log_route_note("r-none", "moved"))
+        self.assertFalse(self.core.log_route_note("r-moved", "two\nlines"))
+        self.assertFalse(self.core.log_route_note("r-moved", "x" * 401))
+        self.assertEqual(json.loads(self.rows()[0]), ["an earlier rule"])
+
+
 class FakeCore:
     def __init__(self):
         self.logged: list = []
