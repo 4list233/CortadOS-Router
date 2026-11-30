@@ -230,7 +230,7 @@ class ProtocolTests(IsolatedChildEnvironment):
         self.assertIn("unknown argument 'model'", text)
         self.assertIn("nothing was run", text)
         self.assertIn("orchestrator", text)
-        self.assertIn("Valid arguments: allowed_tools, branch,", text)
+        self.assertIn("Valid arguments: acceptance, acceptance_paths, allowed_tools, branch,", text)
 
     def test_every_tool_refuses_an_unknown_argument_and_names_it(self):
         tools = m.handle({"jsonrpc": "2.0", "id": 6, "method": "tools/list"}, self.CFG)["result"]["tools"]

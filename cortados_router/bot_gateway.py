@@ -58,9 +58,11 @@ EXPOSED = ("start_task", "wait_task", "task_status", "list_tasks", "cancel_task"
 # profile/playbook/role/overlay (#133): a bot naming a Stack profile gets a Stack-governed child, or child_tasks's own
 # refusal; dropping them would start the same task ungoverned (review of #133 stage 1, finding 1).
 # review_of/exclude_models (#95): dropping them would route a bot's review freely, onto its builder's model too.
+# acceptance/owned_paths/acceptance_paths (#161): the Stack task file's fields; dropped, a bot's Stack worker would be
+# BLOCKED at every Stop and could write anywhere in its project.
 START_PASSTHROUGH = ("cwd", "repo", "branch", "host", "title", "orchestrator", "permission_mode", "chrome",
                      "connectors", "allowed_tools", "profile", "playbook", "role", "overlay", "review_of",
-                     "exclude_models")
+                     "exclude_models", "acceptance", "owned_paths", "acceptance_paths")
 # --- owner-approval rule (owner decision #86) -------------------------------------------------------------------------
 # The gateway sees a task before it starts and never again (the child runs on the execution host through the provider),
 # so the rule is enforced at the only point it can be: the prompt every child gets, and the one structured channel an

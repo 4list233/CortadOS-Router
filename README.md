@@ -828,7 +828,9 @@ older checkout that does not confirm it adds a warning to the result; `docs/LOCA
   `task/<task_id>` from the default branch, so parallel tasks never share a checkout. No repo and no cwd: a plain
   folder there. `cwd`: an existing directory ON THE HOST (not managed; a path that exists only on the requesting machine
   is refused saying so). The runner prepares the workspace before spawning (a clone can take minutes; start_task
-  answers at once; a failed clone fails the task with the reason) and, when the child ends, moves the folder to
+  answers at once; a failed clone fails the task with the reason) and, when the child ends (for a CortadOS Stack
+  `worker`, after pushing its own branch when the Stack's stop gate recorded `PASS` for the commit the branch is still at:
+  docs/STACK.md "Outward effects", #161; `stack_push` in `task_status`), moves the folder to
   `archive/` (every commit on a remote and nothing uncommitted or untracked, or no repository; "every commit" includes
   the worktree-private refs a deletion would remove with it: `refs/worktree/*`, `refs/bisect/*`, `refs/rewritten/*` and
   a stopped operation's `MERGE_HEAD`/`CHERRY_PICK_HEAD`/`REVERT_HEAD`/`REBASE_HEAD`/`BISECT_HEAD`, each reachable

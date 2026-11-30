@@ -261,6 +261,47 @@ class StackUnitTests(unittest.TestCase):
         env = {"PATH": "/bin", "CSTACK_ROLE": "w", "PACK_HOME": "/p", "CC_SAFETY_NET_HOME": "/c", "PACKAGE": "keep"}
         self.assertEqual(stack.strip_env(env), {"PATH": "/bin", "PACKAGE": "keep"})
 
+    def test_request_task_fields_are_validated(self):
+        """#161: acceptance / owned_paths / acceptance_paths, the Stack task file's fields."""
+        r = stack.request(**ACCEPT)
+        self.assertEqual([r[k] for k in stack.TASK_FIELDS], [None, None, None])
+        r = stack.request(**ACCEPT, acceptance="make test && make lint", owned_paths=["src/**", "docs/A.md"],
+                          acceptance_paths=["tests/exam/**"])
+        self.assertEqual(r["acceptance"], ["make test && make lint"])     # one string: one command, unchanged
+        self.assertEqual((r["owned_paths"], r["acceptance_paths"]), (["src/**", "docs/A.md"], ["tests/exam/**"]))
+        self.assertEqual(stack.request(**ACCEPT, acceptance=["a", "b | tee x 2>&1"])["acceptance"],
+                         ["a", "b | tee x 2>&1"])
+        # a compound command is fine as one string or a one-element list, refused as a joined LIST element
+        self.assertEqual(stack.request(**ACCEPT, acceptance=["a || b"])["acceptance"], ["a || b"])
+        for bad, msg in ((["a", "b || true"], "LIST element"), (["a", "b; c"], "LIST element"),
+                         (["a", "b & c"], "LIST element"), (["a", "b # note"], "LIST element"),
+                         ("", "not empty"), ([], "not empty"), (["a", " "], "blank"), ("a\nb", "one line"),
+                         (5, "string"), ({"command": "a"}, "string"), (["x"] * 17, "more than 16"),
+                         ("x" * 4001, "longer than 4000")):
+            with self.assertRaisesRegex(stack.StackError, msg, msg=repr(bad)[:40]):
+                stack.request(**ACCEPT, acceptance=bad)
+        for name in ("owned_paths", "acceptance_paths"):
+            for bad, msg in (([], "non-empty list"), ("src/**", "non-empty list"), (["/abs/x"], "repo-relative"),
+                             (["~/x"], "repo-relative"), (["C:\\x"], "repo-relative"), (["a\\b"], "backslash"),
+                             (["a/../b"], "'..'"), ([""], "non-empty strings"), ([3], "non-empty strings"),
+                             (["a\nb"], "control"), (["x" * 513], "512"), (["a"] * 65, "more than 64")):
+                with self.assertRaisesRegex(stack.StackError, msg, msg=f"{name} {repr(bad)[:40]}"):
+                    stack.request(**ACCEPT, **{name: bad})
+        with self.assertRaisesRegex(stack.StackError, "acceptance, owned_paths go into the CortadOS Stack task file"):
+            stack.request(acceptance="true", owned_paths=["a"])
+
+    def test_task_file_carries_the_fields_and_is_unchanged_without_them(self):
+        plain = stack.task_contents("t1", "goal", "title", stack.request(**ACCEPT))
+        self.assertEqual(plain, {"id": "t1", "goal": "goal", "title": "title"})     # exactly as before #161
+        self.assertEqual(stack.task_contents("t1", "goal", None, {}), {"id": "t1", "goal": "goal"})
+        full = stack.task_contents("t1", "goal", "title", stack.request(
+            **ACCEPT, acceptance=["python3 -m unittest", "git diff --check"], owned_paths=["src/**"],
+            acceptance_paths=["tests/exam/**"]))
+        # the stop gate reads acceptance.command (cstack/hooks/stop_gate.py acceptance_commands)
+        self.assertEqual(full["acceptance"], {"command": "python3 -m unittest && git diff --check"})
+        self.assertEqual((full["owned_paths"], full["acceptance_paths"]), (["src/**"], ["tests/exam/**"]))
+        self.assertNotIn("allowed_outward", full)
+
     def test_settings_content_without_extra_hooks_is_unchanged(self):
         kw = dict(provider_url="http://127.0.0.1:9", token="tok-test-000000001", gate=False, steer_dir="/tmp/x")
         plain = session.settings_content(**kw)
@@ -409,6 +450,56 @@ class StackTaskTests(StackTaskBase):
         self.assertEqual(row["stack"]["bundle_sha256"], rec["bundle_sha256"])
         finished = [e for e in self.events() if e.get("task_id") == tid and e.get("event") == "finished"]
         self.assertEqual(finished[0]["stack"]["profile"], "infra-strict")
+
+    def test_task_file_fields_reach_the_task_file_and_the_record(self):
+        """#161: acceptance / owned_paths / acceptance_paths are written into cstack/task.json and recorded in meta.json
+        and task_status; events, list rows and the run export do not repeat them."""
+        self.configure(mode="enforce")
+        fields = {"acceptance": ["python3 -B -m unittest discover -s tests -t .", "git diff --check origin/main"],
+                  "owned_paths": ["cortados_router/stack.py", "tests/**"], "acceptance_paths": ["tests/exam/**"]}
+        _, out = self.call("start_task", task="build it", cwd=self.work, title="t", **ACCEPT, **fields)
+        tid = out["task_id"]
+        task = _load(os.path.join(ct.task_path(tid), stack.STACK_DIR, "task.json"))
+        self.assertEqual(task["acceptance"], {"command": " && ".join(fields["acceptance"])})
+        self.assertEqual((task["owned_paths"], task["acceptance_paths"]),
+                         (fields["owned_paths"], fields["acceptance_paths"]))
+        self.assertEqual(sorted(task), ["acceptance", "acceptance_paths", "goal", "id", "owned_paths", "title"])
+        for k, v in fields.items():
+            self.assertEqual(out["stack"][k], v, k)
+        meta = _load(os.path.join(ct.task_path(tid), "meta.json"))
+        self.assertEqual(meta["stack"], out["stack"])
+        _, w = self.call("wait_task", task_id=tid, timeout_s=30)
+        self.assertEqual(w["stack"]["acceptance"], fields["acceptance"])
+        row = self.export_row(tid)
+        started = [e for e in self.events() if e.get("task_id") == tid and e.get("event") == "started"][0]
+        for rec in (row["stack"], started["stack"]):
+            self.assertFalse([k for k in stack.TASK_FIELDS if k in rec], rec)
+            self.assertEqual(rec["pack_digest"], out["stack"]["pack_digest"])
+
+    def test_without_task_fields_the_task_file_is_as_before(self):
+        self.configure()
+        _, out = self.call("start_task", task="build it", cwd=self.work, title="t", **ACCEPT)
+        task = _load(os.path.join(ct.task_path(out["task_id"]), stack.STACK_DIR, "task.json"))
+        self.assertEqual(sorted(task), ["goal", "id", "title"])
+        self.assertFalse([k for k in stack.TASK_FIELDS if k in out["stack"]])
+
+    def test_invalid_task_fields_are_refused_and_nothing_starts(self):
+        self.configure()
+        before = sorted(os.listdir(ct.tasks_dir())) if os.path.isdir(ct.tasks_dir()) else []
+        for kw, msg in (({"acceptance": ["a", "b || true"]}, "LIST element"),
+                        ({"owned_paths": ["../x"]}, "'..'"), ({"acceptance_paths": "/abs"}, "non-empty list")):
+            self.assertIn(msg, self.refused(**ACCEPT, **kw))
+        # without a profile the fields have no task file to go into
+        self.assertIn("need profile, playbook and role", self.refused(acceptance="true"))
+        after = sorted(os.listdir(ct.tasks_dir())) if os.path.isdir(ct.tasks_dir()) else []
+        self.assertEqual([x for x in after if x.startswith("t2")], [x for x in before if x.startswith("t2")])
+
+    def test_a_credential_in_the_acceptance_command_is_refused(self):
+        self.configure()
+        tok = "tok-test-000000001"
+        text = self.refused(**ACCEPT, acceptance=f"curl -H 'x: {tok}' localhost")
+        self.assertIn("acceptance contains a provider credential", text)
+        self.assertNotIn(tok, text)
 
     def test_log_mode_passes_through_and_the_hook_only_logs(self):
         self.configure(mode="log")
@@ -563,6 +654,40 @@ class StackRemoteTests(StackTaskBase):
         self.assertNotIn(tok, text)
         self.assertNotIn("start", sent)
 
+    def test_the_task_file_fields_reach_the_hosts_task_file(self):
+        self._air()
+        self.configure(home_dir=self.air_home)
+        fields = {"acceptance": "make check", "owned_paths": ["src/**"], "acceptance_paths": ["exam/**"]}
+        r, out = self.call("start_task", task="remote stack", **ACCEPT, **fields)
+        self.assertFalse(r.get("isError"), r)
+        self.assertEqual(out["stack"]["acceptance"], ["make check"])
+        tid = out["task_id"]
+        task = _load(os.path.join(self.air_home, "tasks", tid, stack.STACK_DIR, "task.json"))
+        self.assertEqual((task["acceptance"], task["owned_paths"], task["acceptance_paths"]),
+                         ({"command": "make check"}, ["src/**"], ["exam/**"]))
+        _, w = self.call("wait_task", task_id=tid, timeout_s=30)
+        self.assertEqual(w["stack"]["owned_paths"], ["src/**"])
+
+    def test_a_host_without_the_task_file_capability_refuses_task_fields_before_sending(self):
+        sent = []
+
+        def host(argv, stdin, timeout):
+            req = json.loads(stdin)
+            sent.append(req["op"])
+            if req["op"] == "capabilities":     # a host with the Stack but before #161
+                return 0, json.dumps({"v": ct.exec_hosts.PROTOCOL, "ok": True, "result": {
+                    "capabilities": list(ct.REMOTE_CAPABILITIES) + [ct.STACK_CAPABILITY]}}).encode(), b""
+            return 0, json.dumps({"v": ct.exec_hosts.PROTOCOL, "ok": True, "result": {
+                "task_id": req["args"]["task_id"], "state": "running", "depth": 1,
+                "stack": {"pack_digest": "sha256:" + "0" * 64}}}).encode(), b""
+        self._air(transport=host, caps=False)
+        text = self.refused(**ACCEPT, acceptance="true", cwd=None)
+        self.assertIn("lacks " + ct.STACK_TASK_CAPABILITY, text)
+        self.assertEqual(sent, ["capabilities"])
+        r, _ = self.call("start_task", task="no task fields", **ACCEPT)   # the Stack alone still starts there
+        self.assertFalse(r.get("isError"), r)
+        self.assertEqual(sent, ["capabilities", "start"])
+
     def test_a_remote_refusal_settles_the_start_failed(self):
         self._air()
         self.configure(home_dir=self.air_home)
@@ -606,6 +731,35 @@ class StackRealResolveTests(unittest.TestCase):
         self.assertEqual((env["CSTACK_PROFILE"], env["CSTACK_PLAYBOOK"], env["CSTACK_ROLE"]),
                          ("infra-strict", "feature", "worker"))
 
+    def _stop_gate(self, name, **fields):
+        """Resolve an infra-strict worker (profile commands all `true`), write its task file with `fields` and run the
+        real stop-gate hook as Claude Code would at Stop. Returns (exit code, acceptance.json)."""
+        work, d = os.path.join(self.tmp, name + "-work"), os.path.join(self.tmp, name + "-task")
+        os.mkdir(work)
+        os.mkdir(d, 0o700)
+        overlay = os.path.join(self.tmp, name + "-overlay.json")
+        Path(overlay).write_text(json.dumps({
+            "cstack_overlay": 1, "project": "router-test", "profile": "infra-strict",
+            "commands": {"lint": "true", "typecheck": "true", "full_suite": "true"}, "banned_apis": ["eval"]}))
+        plan = stack.prepare(self.cfg, stack.request("infra-strict", "feature", "worker", overlay, **fields), "here")
+        env = {**stack.strip_env(dict(os.environ)),
+               **stack.materialize(plan, d, "t20261129000000-00000000", "t", "x"), "CLAUDE_PROJECT_DIR": work}
+        cmd = [h["command"] for e in stack.hook_events(plan["bundle"])["Stop"] for h in e["hooks"]
+               if "stop_gate" in h["command"]][0]
+        p = subprocess.run(cmd, shell=True, cwd=work, env=env, capture_output=True, text=True, timeout=120,
+                           input=json.dumps({"hook_event_name": "Stop", "cwd": work}))
+        return p.returncode, _load(os.path.join(env["CSTACK_STATE_DIR"], "acceptance.json"))
+
+    def test_the_real_stop_gate_runs_the_task_files_acceptance(self):
+        """#161: without `acceptance` the real stop gate is BLOCKED on the step `task`; with it, it runs it."""
+        code, acc = self._stop_gate("none")
+        self.assertEqual((code, acc["result"], acc.get("unset")), (2, "BLOCKED", "task"))
+        code, acc = self._stop_gate("pass", acceptance=["true", "python3 -c 'print(1)'"], owned_paths=["src/**"])
+        self.assertEqual((code, acc["result"]), (0, "PASS"), acc)
+        self.assertEqual(acc["steps"][0], {"step": "task", "command": "true && python3 -c 'print(1)'", "exit": 0})
+        code, acc = self._stop_gate("fail", acceptance="false")
+        self.assertEqual((code, acc["result"], acc["steps"][0]["exit"]), (2, "FAIL", 1))
+
     def _push_main(self, cfg, name):
         """Resolve an infra-strict worker with `cfg`, materialize it and run its real deny-outward hook on a push to
         main, with the env the router gives the child. Returns (completed process, child env)."""
@@ -636,13 +790,17 @@ class StackRealResolveTests(unittest.TestCase):
                          ("infra-strict", "feature", "worker"))
 
     @unittest.skipUnless(os.environ.get("CORTADOS_TEST_CSTACK_NODE"), "set CORTADOS_TEST_CSTACK_NODE to a Node >= 22")
-    def test_log_mode_allows_and_logs_the_would_block(self):
-        # Needs a pinned commit with the Stack's log mode (log-only-mode, 4febf1a or later); older ones enforce.
-        p, env = self._push_main({**self.cfg, "mode": "log"}, "log")
-        self.assertEqual((env["CSTACK_MODE"], env["PACK_MODE"]), ("log", "log"))
-        self.assertEqual(p.returncode, 0, p.stderr)
-        with open(os.path.join(env["CSTACK_STATE_DIR"], "would-block.jsonl")) as f:
-            self.assertIn("git push origin x:main", f.read())
+    def test_shadow_trial_refuses_log_mode_and_logs_each_refusal(self):
+        # The Stack's D-26 (pinned 03397f4 or later; #165 option A): the trial ENFORCES and every refusal appends a
+        # redacted line to $CSTACK_STATE_DIR/refusals.jsonl; its resolver refuses CSTACK_MODE=log (dev override only).
+        with self.assertRaisesRegex(stack.StackError, "CSTACK_MODE=log is refused"):
+            self._push_main({**self.cfg, "mode": "log"}, "log")
+        p, env = self._push_main(self.cfg, "trial")
+        self.assertEqual(p.returncode, 2, p.stderr)
+        with open(os.path.join(env["CSTACK_STATE_DIR"], "refusals.jsonl")) as f:
+            line = json.loads(f.readline())
+        self.assertEqual((line["decision"], line["tool"]), ("blocked", "Bash"))
+        self.assertNotIn("x:main", line["summary"])                # redacted by construction: program and arg count
 
 
 if __name__ == "__main__":

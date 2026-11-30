@@ -347,6 +347,14 @@ REMOTE_CAPABILITIES = ("depth", "delegate", "start_id", "cancel_tombstone", "sta
 # CortadOS Stack checkout. Advertised by every current host but REQUIRED only of a start that names a profile (a host
 # without it refuses that start before anything is sent), so hosts without the Stack keep taking every other start.
 STACK_CAPABILITY = "stack"
+# The Stack request's fields a remote start sends (the host validates them again with stack.request). The task-file
+# fields (#161) need the host capability STACK_TASK_CAPABILITY: a host on an older checkout would drop them and start
+# a task whose stop gate is BLOCKED on every Stop, so it is refused before anything is sent.
+STACK_ARGS = ("profile", "playbook", "role", "overlay") + stack.TASK_FIELDS
+STACK_TASK_CAPABILITY = "stack-task-file"
+# stack-push (#161 part 2): the host's runner pushes a Stack worker's own branch after a PASS (_stack_push). Required of a
+# start whose role is in stack.PUSH_ROLES with a repo: an older host would hold every such worker's branch unpushed.
+STACK_PUSH_CAPABILITY = "stack-push"
 # review_of (#95): the host takes a start's `review_of` / `exclude_models`, resolves review_of's builder models from its
 # own task record and sends them as x-cortados-avoid-model on the child's requests. Required only of a start that names
 # either: an older host would ignore both and route the review freely.
@@ -1968,17 +1976,18 @@ def _start(progress, task, cwd=None, orchestrator="cortados", permission_mode=No
            provider_url="", token_file=None, chrome=False, red=None, connectors=None, client=None,
            title=None, session_tag=None, repo=None, branch=None, host=None, parent_task_id=None, local=None,
            origin=None, delegate=False, depth=None, task_id=None, profile=None, playbook=None, role=None,
-           overlay=None, exclude_models=None, review_of=None) -> dict:
+           overlay=None, exclude_models=None, review_of=None, acceptance=None, owned_paths=None,
+           acceptance_paths=None) -> dict:
     """Nesting (docs/NESTED-TASKS.md), then _start_task. `exclude_models` (model ids) / `review_of` (a task id whose
     builder models the host resolves, review_builders): the child's requests carry x-cortados-avoid-model (#95).
-    `profile` / `playbook` / `role` [+ `overlay`]: run the child
-    under the CortadOS Stack (docs/STACK.md; all three or none, never inherited from a parent task). `task_id` is sent only by a requesting execution host
+    `profile` / `playbook` / `role` [+ `overlay`, and the task file's `acceptance` / `owned_paths` / `acceptance_paths`,
+    #161]: run the child under the CortadOS Stack (docs/STACK.md; all three or none, never inherited from a parent task). `task_id` is sent only by a requesting execution host
     (--remote): its remote-start intent, so the start is idempotent on that id. `delegate` (only from depth 0) makes the new task a
     sub-orchestrator; `depth` is sent only by a requesting execution host (--remote). Inside a sub-orchestrator the
     parent, the default host ('here': the sub-orchestrator's own) and the origin (the parent's, so the task stays in
     the main session's tree) are set here, and the whole start runs under its children guard."""
     try:
-        stack_req = stack.request(profile, playbook, role, overlay)
+        stack_req = stack.request(profile, playbook, role, overlay, acceptance, owned_paths, acceptance_paths)
     except stack.StackError as exc:
         raise TaskError(f"start_task refused: {exc}") from None
     review = {"exclude_models": model_ids(exclude_models)}
@@ -2135,6 +2144,10 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
         # Every remote start needs a host on the current protocol (fix round 4): asked BEFORE anything is recorded or
         # sent (cached per host, _require_capabilities), so an older host refuses with nothing launched.
         _require_capabilities(root, target, need=((STACK_CAPABILITY,) if stack_req else ())
+                              + ((STACK_TASK_CAPABILITY,) if stack_req and any(stack_req.get(k) for k in
+                                                                               stack.TASK_FIELDS) else ())
+                              + ((STACK_PUSH_CAPABILITY,) if stack_req and repo
+                                 and stack_req.get("role") in stack.PUSH_ROLES else ())
                               + ((REVIEW_CAPABILITY,) if reviewing else ()))
         # The remote-start INTENT (review r1, P1): the id is chosen here and the stub (flagged start_unconfirmed) and
         # the parent's child record are written BEFORE the request is sent. The host starts the task under exactly
@@ -2153,8 +2166,7 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
                 **({"exclude_models": review["exclude_models"]} if review["exclude_models"] else {}),
                 **({"review_of": review["review_of"]} if review.get("review_of") else {}),
                 # the HOST resolves these with its own stack.json and pinned checkout (#133); never this machine's
-                **({k: stack_req[k] for k in ("profile", "playbook", "role", "overlay") if stack_req[k] is not None}
-                   if stack_req else {})}
+                **({k: stack_req[k] for k in STACK_ARGS if stack_req.get(k) is not None} if stack_req else {})}
         stub_origin = clean_origin(origin)
         if stub_origin["origin_session"] is None and parent_id:
             stub_origin = {**stub_origin, **parent_origin(root, parent_id)}   # as the host does (_start, local branch)
@@ -2857,10 +2869,11 @@ def _event_fields(meta: dict) -> dict:
 
 def stack_summary(rec) -> dict | None:
     """A task's CortadOS Stack record for events, list rows and the run export: everything but the overlay's path
-    (its sha256 stays), so no host path leaves meta.json and task_status."""
+    (its sha256 stays), so no host path leaves meta.json and task_status, and without the task-file fields (#161: the
+    acceptance commands and path lists stay in meta.json and task_status; every event and export row would repeat them)."""
     if not isinstance(rec, dict):
         return None
-    return {k: v for k, v in rec.items() if k != "overlay"}
+    return {k: v for k, v in rec.items() if k != "overlay" and k not in stack.TASK_FIELDS}
 
 
 def parent_origin(root: str, parent_id) -> dict:
@@ -3130,7 +3143,10 @@ def status(task_id, red=None, provider_url="", token="", deadline=None) -> dict:
         out.update(lane=meta["lane"], model=meta.get("model"))
     ws = _workspace_record(d, task_id)
     if isinstance(ws, dict):
-        out["workspace"] = {k: ws.get(k) for k in ("kind", "state", "path", "repo", "branch", "reason", "reason_code", "held_paths", "recovery_refs", "error") if ws.get(k) is not None}
+        out["workspace"] = {k: ws.get(k) for k in ("kind", "state", "path", "repo", "branch", "reason", "reason_code", "held_paths", "recovery_refs", "error",
+                                              "stack_push", "stack_push_detail", "stack_push_sha") if ws.get(k) is not None}
+        if ws.get("stack_push"):
+            out["stack_push"] = ws["stack_push"]    # #161 part 2: the router's push of a Stack worker's branch
     elif meta.get("workspace"):
         out["workspace"] = {**meta["workspace"], "state": "preparing" if state == "running" else "not created"}
     if state == "running" and os.path.exists(os.path.join(d, QUEUED_MARKER)):
@@ -4354,9 +4370,49 @@ def _child_group_alive(d: str):
     return _probe_group(rec["pgid"]) == "alive"
 
 
-def _settle_workspace(d: str):
+def _stack_push(d: str, ws: dict, push_url=None):
+    """#161 part 2 (docs/STACK.md "Outward effects"): for a task run under the CortadOS Stack in a role that cannot push
+    (stack.PUSH_ROLES: worker), push its own branch at exactly the commit the Stack's stop gate recorded PASS for
+    (workspaces.push_task_branch), so settle() then archives it. Returns the `stack_push*` fields to add to the
+    workspace record, or None for every other task (no Stack, another role: settling is exactly what it was).
+    Never raises: a push that cannot be judged is skipped and the folder is held."""
+    try:
+        meta = _read_json(os.path.join(d, "meta.json")) or {}
+    except RecordError:
+        return None
+    rec = meta.get("stack") if isinstance(meta, dict) else None
+    if not isinstance(rec, dict) or rec.get("role") not in stack.PUSH_ROLES:
+        return None
+    if ws.get("stack_push") == "pushed":
+        return None                                         # a retried settle: the push already happened
+    try:
+        verdict, record, why = stack.read_acceptance(d)
+        if verdict is None:
+            return workspaces.push_result("skipped:" + why, "the stop gate's record is not a trustworthy PASS")
+        if verdict != "PASS":
+            return workspaces.push_result("skipped:acceptance_" + verdict.lower(),
+                                           f"the stop gate recorded {verdict}; nothing is pushed")
+        # Only the branch the task was started on: the start's own record, not the workspace record alone.
+        # A start that named no branch got task/<task id> (workspaces.prepare); its meta records the request (None).
+        started = meta.get("workspace") if isinstance(meta.get("workspace"), dict) else {}
+        started_on = started.get("branch") or (workspaces.TASK_BRANCH_PREFIX + str(meta.get("task_id"))
+                                               if started.get("kind") == "repo" else None)
+        if not isinstance(started_on, str) or started_on != ws.get("branch"):
+            return workspaces.push_result("skipped:branch_mismatch",
+                                           "the workspace's branch is not the one the task was started on")
+        # The push is bound to the commit the stop gate tested (`head`, cortados-stack acceptance-head); a record
+        # without one (an older pinned Stack) pushes nothing: skipped:stack_too_old.
+        # The URL is the runner's own, decided before the child existed (_prepare_run); never workspace.json's.
+        return workspaces.push_task_branch(ws, record.get("head"), writers_alive=lambda: _child_group_alive(d),
+                                           push_url=push_url, scratch_dir=d)
+    except Exception as exc:                                # never lose the settle over the push: skip and hold
+        return workspaces.push_result("failed:error", f"{type(exc).__name__}: {exc}")
+
+
+def _settle_workspace(d: str, push_url=None):
     """Move the task's workspace out of active/ (workspaces.settle) once the child is over, and record it in the
-    host's index.jsonl. Idempotent: a folder already settled (or a task with none) is left alone. Returns the
+    host's index.jsonl. `push_url`: the Stack push's URL as this runner decided it at start (_prepare_run); a settle
+    without it (recovery by another process) pushes nothing (`skipped:url_unverified`) and holds the work. Idempotent: a folder already settled (or a task with none) is left alone. Returns the
     workspace record, or None when the task has no managed workspace. Never raises: the task's result stands."""
     ws = _read_json(os.path.join(d, WORKSPACE_FILE))
     spec = _read_json(os.path.join(d, "cmd.json")) or {}
@@ -4366,6 +4422,10 @@ def _settle_workspace(d: str):
     if ws.get("state") != "active":
         return ws
     try:
+        push = _stack_push(d, ws, push_url)
+        if push is not None:
+            ws = {**ws, **push}
+            _write_json(os.path.join(d, WORKSPACE_FILE), ws)    # the push happened: record it before the move
         ws = workspaces.settle(ws, root, writers_alive=lambda: _child_group_alive(d))
         _write_json(os.path.join(d, WORKSPACE_FILE), ws)
         workspaces.update_index(root, {**ws, "settled_from": "runner" if ws.get("state") != "active" else None})
@@ -4508,10 +4568,11 @@ def _start_redactor(red, env=None) -> "Redactor":
 def _stack_fields(stack_req) -> dict:
     """The Stack request's caller strings, for _refuse_credentials: the overlay path is stored in meta.json's Stack
     record and sent to the execution host, so a credential in it is refused like one in cwd (review of #133 stage 1,
-    finding 2). It stays out of events, list rows and the export (_stack_public) as before."""
+    finding 2). It stays out of events, list rows and the export (_stack_public) as before. The task-file fields
+    (#161) too: the child runs the acceptance command and the paths are stored, so a credential in one is refused."""
     if not stack_req:
         return {}
-    return {k: stack_req[k] for k in ("profile", "playbook", "role", "overlay") if stack_req.get(k) is not None}
+    return {k: stack_req[k] for k in STACK_ARGS if stack_req.get(k) is not None}
 
 
 def _refuse_credentials(red: "Redactor", fields: dict) -> None:
@@ -4829,7 +4890,8 @@ def build_export_record(d: str, meta: dict, res: dict, red: "Redactor", router_r
         "started_at": started, "ended_at": ended,
         "elapsed_s": round(ended - started, 1) if isinstance(started, (int, float)) and isinstance(ended, (int, float)) else None,
         "cwd": _home_relative(meta.get("cwd")),
-        "workspace": ({**{k: ws.get(k) for k in ("kind", "state", "repo", "branch", "reason_code") if ws.get(k) is not None},
+        "workspace": ({**{k: ws.get(k) for k in ("kind", "state", "repo", "branch", "reason_code", "stack_push")
+                          if ws.get(k) is not None},
                        # how many recovery refs the settle kept in the clone (workspaces.preserve_recovery_refs): a
                        # number only, never their names
                        **({"recovery_refs": ws["recovery_refs"]} if type(ws.get("recovery_refs")) is int else {})}
@@ -5668,10 +5730,14 @@ def _acquire_chrome_lock(d: str, path: str, flag: dict):
 def _prepare_run(d: str, spec: dict) -> None:
     """Before the spawn, on the execution host: create the workspace (clone/fetch/worktree or plain folder) and
     point the spec and meta at it; then, for a chrome child, the fail-closed project settings check the start could
-    not make while the folder did not exist. Raises WorkspaceError / TaskError: the task fails without a spawn."""
+    not make while the folder did not exist. Raises WorkspaceError / TaskError: the task fails without a spawn.
+    Returns the URL a Stack push may use (workspaces.trusted_push_url), decided here before the child exists and kept
+    by the runner in memory only (#161 review round 3: every file of the task is writable by the worker), or None."""
     ws_spec, root = spec.get("workspace"), spec.get("workspace_root")
+    push_url = None
     if ws_spec:
         ws = workspaces.prepare(ws_spec, root)
+        push_url = workspaces.trusted_push_url(ws_spec, ws)
         _write_json(os.path.join(d, WORKSPACE_FILE), ws)
         ev = spec.get("event") or {}
         workspaces.update_index(root, {**ws, **({"client": ev["client"]} if ev.get("client") else {})})
@@ -5683,6 +5749,7 @@ def _prepare_run(d: str, spec: dict) -> None:
         _write_json(os.path.join(d, "meta.json"), meta)
     if spec.get("chrome"):
         check_login_settings(spec["cwd"])
+    return push_url
 
 
 STEER_POLL_S = 1.0          # how often the runner looks for notes the child's hook marked delivered
@@ -5724,12 +5791,13 @@ def _run(d: str, lock_fd=None) -> int:
         meta["runner_pid"] = os.getpid()
         _write_json(os.path.join(d, "meta.json"), meta)
     chrome_fd = None
+    push_url = None                             # the Stack push's URL, set by _prepare_run before the spawn
     try:
         if spec.get("env_file"):
             _load_runner_env(spec)              # a routed launchd runner: launchd gave it no env of the task's
         if flag["pre"] or os.path.exists(os.path.join(d, "cancelled")):
             raise _CancelledBeforeSpawn()       # checked before any clone: a cancelled task costs no fetch
-        _prepare_run(d, spec)
+        push_url = _prepare_run(d, spec)
         if spec.get("chrome_lock"):
             chrome_fd = _acquire_chrome_lock(d, spec["chrome_lock"], flag)
         with open(os.path.join(d, "prompt.txt"), "rb") as stdin, \
@@ -5862,7 +5930,7 @@ def _run(d: str, lock_fd=None) -> int:
         _children_report(d, result)
     # The child is over: its workspace leaves active/ (archive/ when pushed or no repository, else held/) before the
     # result is published, so a caller that sees the final state also sees where the folder went.
-    ws = _settle_workspace(d)
+    ws = _settle_workspace(d, push_url)
     if ws is not None:
         result["workspace"] = ws
     # Free text of the result redacted on disk with the launch credentials too: a late export only knows the
@@ -5879,6 +5947,7 @@ def _run(d: str, lock_fd=None) -> int:
         "finished", **(spec.get("event") or {}), status=final, exit_code=result["exit_code"],
         timed_out=bool(result.get("timed_out")),
         workspace_state=ws.get("state") if isinstance(ws, dict) else None,
+        **({"stack_push": ws["stack_push"]} if isinstance(ws, dict) and isinstance(ws.get("stack_push"), str) else {}),
         duration_s=round(result["ended_at"] - started, 1) if isinstance(started, (int, float)) else None)
     _write_json(os.path.join(d, "result.json"), result)
     # The run export (#91): only now, with the logs redacted and result.json final, and still under the task lock (so
@@ -5975,9 +6044,12 @@ def serve_remote(stdin=None, stdout=None) -> int:
                         local=args.get("local"), origin=args.get("origin"), delegate=args.get("delegate", False),
                         depth=args.get("depth"), task_id=args.get("task_id"), profile=args.get("profile"),
                         playbook=args.get("playbook"), role=args.get("role"), overlay=args.get("overlay"),
-                        exclude_models=args.get("exclude_models"), review_of=args.get("review_of"))
+                        exclude_models=args.get("exclude_models"), review_of=args.get("review_of"),
+                        acceptance=args.get("acceptance"), owned_paths=args.get("owned_paths"),
+                        acceptance_paths=args.get("acceptance_paths"))
         elif op == "capabilities":
-            out = {"capabilities": list(REMOTE_CAPABILITIES) + [STACK_CAPABILITY, REVIEW_CAPABILITY]}
+            out = {"capabilities": list(REMOTE_CAPABILITIES) + [STACK_CAPABILITY, STACK_TASK_CAPABILITY,
+                                                                STACK_PUSH_CAPABILITY, REVIEW_CAPABILITY]}
         elif op == "steer" and _absent_here(args):
             tid = args["task_id"]
             return reply(False, f"no such task {tid}", {"absent": True, "task_id": tid})
