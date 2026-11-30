@@ -178,3 +178,39 @@ class CursorTests(unittest.TestCase):
         (self.home / ".cursor" / "projects").symlink_to(external)
         self.adapter.cleanup("/tmp/owned", None)
         self.assertTrue(target.exists())
+
+
+# ---- Review R2 (fix round 2) ----
+MENTIONS = ("Authentication required. 429 Too Many Requests: unknown model behind the rate-limit middleware; "
+            "quota exceeded; Please log in; not logged in; model x not available; run agent login")
+
+
+class CursorR2Tests(unittest.TestCase):
+    def setUp(self):
+        self.adapter = CursorAdapter("/x")
+
+    def result(self, **updates):
+        obj = dict(type="result", subtype="success", is_error=False, result=MENTIONS,
+                   session_id="ref", usage={"inputTokens": 4, "outputTokens": 2})
+        obj.update(updates)
+        return json.dumps(obj)
+
+    def kind(self, *args):
+        with self.assertRaises(LaneError) as cm:
+            self.adapter.parse_output(*args)
+        return cm.exception.kind
+
+    def test_finding1_answer_mentioning_failures_is_success(self):
+        self.assertEqual(self.adapter.parse_output(self.result(), "", 0).text, MENTIONS)
+
+    def test_finding1_failed_turn_never_classified_from_result(self):
+        self.assertEqual(self.kind(self.result(is_error=True, subtype="error"), "", 0), "vendor-error")
+        self.assertEqual(self.kind(self.result(is_error=True, subtype="error"), "", 1), "vendor-error")
+
+    def test_finding1_classified_from_stderr_or_error_fields(self):
+        self.assertEqual(self.kind("", "Error: 429 Too Many Requests", 1), "rate-limited")
+        self.assertEqual(self.kind(self.result(is_error=True, subtype="error", result="",
+                                               error="rate limit exceeded"), "", 1), "rate-limited")
+        self.assertEqual(self.kind("", "unknown model foo", 1), "model-unavailable")
+        self.assertEqual(self.kind("", "Error: Not logged in", 1), "not-signed-in")
+        self.assertEqual(self.kind("Error: Your macOS login keychain is locked.", "", 1), "not-signed-in")

@@ -13,7 +13,7 @@ from tests.test_provider import EndpointHarness
 from cortados_router.provider import routing
 
 
-class VendorConfigTests(unittest.TestCase):
+class VendorConfigBase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -26,6 +26,8 @@ class VendorConfigTests(unittest.TestCase):
         from cortados_router.provider import vendor_lanes_config
         return vendor_lanes_config
 
+
+class VendorConfigTests(VendorConfigBase):
     def test_profile_invalid_binary_off(self):
         for binary in ('/fake/(bin)', '/fake/"bin', '/fake/\\bin', '/fake/../bin', '//fake/bin'):
             self.path.write_text(json.dumps({"cursor": {"auto": True, "binary": binary}}))
@@ -50,13 +52,13 @@ class VendorConfigTests(unittest.TestCase):
 
     def test_schema_boundaries(self):
         for cfg in [{"auto": 1}, {"pins": "yes"}, {"timeout_s": True}, {"timeout_s": 29},
-                    {"timeout_s": 1801}, {"models": "model"}, {"models": [1]},
+                    {"timeout_s": 541}, {"models": "model"}, {"models": [1]},
                     {"pins": True}, {"auto": True, "binary": None}]:
             with self.subTest(cfg=cfg):
                 self.path.write_text(json.dumps({"cursor": cfg}))
                 self.assertFalse(self.config().state()["cursor"]["auto"])
                 self.assertFalse(self.config().state()["cursor"]["pins"])
-        for timeout in (30, 1800):
+        for timeout in (30, 540):
             self.path.write_text(json.dumps({"cursor": {"pins": True, "binary": "/fake", "timeout_s": timeout}}))
             self.assertTrue(self.config().state()["cursor"]["pins"])
 
@@ -73,7 +75,7 @@ class VendorConfigTests(unittest.TestCase):
         self.assertFalse(self.config().state()["cursor"]["auto"])
 
 
-class VendorRoutingTests(unittest.TestCase):
+class VendorRoutingBase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -94,6 +96,8 @@ class VendorRoutingTests(unittest.TestCase):
         return routing.choose(core, body or self.body, client="test", conversation_id="test",
                               claude_bin="python3", codex_bin="python3", **kw)
 
+
+class VendorRoutingTests(VendorRoutingBase):
     def test_served_enabled(self):
         providers = {p for p, _ in routing.served_routes(core)}
         self.assertIn("cursor-cli", providers)
@@ -151,7 +155,7 @@ class VendorRoutingTests(unittest.TestCase):
         self.assertTrue(result["client_error"])
 
 
-class VendorEndpointTests(EndpointHarness):
+class VendorEndpointBase(EndpointHarness):
     HEADERS = {"x-claude-code-session-id": "vendor-test"}
 
     def setUp(self):
@@ -185,6 +189,8 @@ class VendorEndpointTests(EndpointHarness):
         return {"provider": "cursor-cli", "model": "test-model", "band": "R1", "route_id": "vendor",
                 "pinned": body.get("model", "").startswith("sub/")}
 
+
+class VendorEndpointTests(VendorEndpointBase):
     def test_disabled_vendor_binding_starts_nothing(self):
         self.path.write_text("{}")
         self.assertEqual(self.status_of(self.body), 503)
@@ -237,3 +243,110 @@ class VendorEndpointTests(EndpointHarness):
                      {"role": "user", "content": "again"}])
         self.assertEqual(self.post(later)["content"], self.reply["content"])
         self.assertEqual(self.complete.call_count, 2)
+
+
+# ---- Review R2 (fix round 2) ----
+from cortados_router.provider import server as provider_server
+from cortados_router.provider.vendor_sandbox import LaneError
+
+
+class VendorConfigR2Tests(VendorConfigBase):
+    def test_finding7_timeout_range_and_default(self):
+        c = self.config()
+        for timeout, ok in ((29, False), (30, True), (540, True), (541, False), (1800, False)):
+            with self.subTest(timeout=timeout):
+                self.path.write_text(json.dumps({"cursor": {"pins": True, "binary": "/fake", "timeout_s": timeout}}))
+                self.assertEqual(c.load()["cursor"]["pins"], ok)
+        self.path.write_text(json.dumps({"cursor": {"pins": True, "binary": "/fake"}}))
+        self.assertEqual(c.load()["cursor"]["timeout_s"], 300)
+        self.path.write_text("{}")
+        self.assertEqual(c.load()["cursor"]["timeout_s"], 300)
+
+
+class VendorRoutingR2Tests(VendorRoutingBase):
+    def test_finding6_permanent_pin_refusals_are_client_errors(self):
+        self.path.write_text("{}")
+        result = self.choose(dict(self.body, model="sub/cursor:test-model"))
+        self.assertTrue(result.get("client_error"), result)
+        self.assertIn("pins switch off", result["error"])
+        self.path.write_text(json.dumps({"cursor": {"pins": True, "binary": "/fake/bin"}}))
+        with patch("cortados_router.provider.vendor_lane.adapter_for", side_effect=LaneError("settings-refused")):
+            result = self.choose(dict(self.body, model="sub/cursor:test-model"))
+        self.assertTrue(result.get("client_error"), result)
+
+
+class VendorEndpointR2Tests(VendorEndpointBase):
+    def vendor_sessions(self):
+        return [x for x in self.reg.sessions.values() if isinstance(x, provider_server.VendorSession)]
+
+    def test_finding3_reaped_auto_conversation_reroutes_when_switch_off(self):
+        body = dict(self.body, model="cortados", tools=[{"name": "Read", "input_schema": {"type": "object"}}])
+        self.post(body)
+        self.assertEqual(self.complete.call_count, 1)
+        self.reg.reap(-1)
+        self.assertEqual(self.reg.sessions, {})
+        self.path.write_text("{}")
+        later = dict(body, messages=body["messages"] + [{"role": "assistant", "content": self.reply["content"]},
+                     {"role": "user", "content": "again"}])
+        reply = self.post(later)
+        self.assertEqual(reply["type"], "message")
+        self.assertEqual(self.complete.call_count, 1)
+        self.assertEqual(len(self.calls), 2)
+        self.assertTrue(self.calls[-1]["_no_vendor_lanes"])
+        self.assertEqual(self.vendor_sessions(), [])
+
+    def test_finding3_reaped_pin_keeps_the_error(self):
+        body = dict(self.body, tools=[{"name": "Read", "input_schema": {"type": "object"}}])
+        self.post(body)
+        self.reg.reap(-1)
+        self.path.write_text("{}")
+        later = dict(body, messages=body["messages"] + [
+            {"role": "assistant", "content": self.reply["content"]}, {"role": "user", "content": "again"}])
+        self.assertIn(self.status_of(later), (400, 503))
+        self.assertFalse(any(c.get("_no_vendor_lanes") for c in self.calls))
+        self.assertEqual(self.complete.call_count, 1)
+
+    def test_finding5_unexpected_relay_exception_pinned_answers_503_and_drops(self):
+        self.complete.side_effect = RuntimeError("private")
+        self.assertEqual(self.status_of(self.body), 503)
+        self.assertEqual(self.vendor_sessions(), [])
+
+    def test_finding5_unexpected_relay_exception_auto_reroutes(self):
+        self.complete.side_effect = RuntimeError("private")
+        reply = self.post(dict(self.body, model="cortados"))
+        self.assertEqual(reply["type"], "message")
+        self.assertEqual(self.calls[-1]["_vendor_lane_error"], "vendor-error")
+        self.assertEqual(self.vendor_sessions(), [])
+
+    def test_finding6_permanent_pin_failure_is_a_client_error(self):
+        for kind in ("binary-missing", "settings-refused", "forbidden-env", "sandbox-unavailable"):
+            with self.subTest(kind=kind):
+                self.complete.side_effect = LaneError(kind)
+                self.assertEqual(self.status_of(self.body), 400)
+        for kind in ("timeout", "not-signed-in", "rate-limited", "vendor-error", "exec-failed"):
+            with self.subTest(kind=kind):
+                self.complete.side_effect = LaneError(kind)
+                self.assertEqual(self.status_of(self.body), 503)
+
+    def test_finding9_vendor_turn_on_the_office_board(self):
+        with patch.object(provider_server.Handler, "_office_turn_start", autospec=True,
+                          return_value="r:key") as start, \
+                patch.object(provider_server.Handler, "_office_turn_end", autospec=True) as end:
+            self.post(self.body)
+            self.complete.side_effect = LaneError("timeout")
+            self.status_of(self.body)
+        self.assertEqual(start.call_count, 2)
+        outcomes = [c.args[3] for c in end.call_args_list]
+        self.assertEqual(outcomes[0]["turn"][0], self.reply["content"])
+        self.assertEqual(outcomes[1], {"error": "timeout"})
+
+    def test_finding10_reroute_back_to_a_vendor_is_dropped(self):
+        self.router = lambda body, client, **kw: (self.calls.append(dict(body)) or
+                                                  {"provider": "cursor-cli", "model": "test-model", "band": "R1",
+                                                   "route_id": "vendor"})
+        self.reg.router = self.router
+        self.complete.side_effect = LaneError("timeout")
+        tools = [{"name": "Read", "input_schema": {"type": "object"}}]
+        self.assertEqual(self.status_of(dict(self.body, model="cortados", tools=tools)), 503)
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.vendor_sessions(), [])
