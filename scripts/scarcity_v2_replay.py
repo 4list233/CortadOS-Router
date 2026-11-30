@@ -264,34 +264,28 @@ class Sim:
         if not self.recent:
             flex, forced = a.prior_flex, collections.Counter({"codex": a.prior_forced_codex})
         pools = [p for p in POOLS if p != "anthropic-api" or self.api_on()]
-        f, cap, H = {}, {}, {}
+        f, H, owner_of = {}, {}, {}
         for p in pools:
             hl = max(0.25, self.hours_left(p) - 1.0)                  # never plan the last hour before a reset (floor.py)
             H[p] = hl
             used = self.st[p]["used"]
-            owner = a.owner_rate * hl if p == "claude" else 0.0
-            f[p] = used + owner + forced[p] * hl / self.k[p]
-            # owner reserve: routed work may bring a pool to 95 % less half the owner's own forecast use (§6)
-            cap[p] = 100.0 if p == "anthropic-api" else max(0.0, 95.0 - 0.5 * owner)
+            owner_of[p] = a.owner_rate * hl if p == "claude" else 0.0
+            f[p] = used + owner_of[p] + forced[p] * hl / self.k[p]
 
-        # spend-down pools (budgets.json "spend_down": the API grant never refills) pace to their stop line first
+        # The controller itself (#147 step 2): cortados_router/scarcity_v2.allocate, the module the router runs, not a
+        # copy. Spend-down pools (budgets.json "spend_down": the API grant never refills) pace to their stop line first;
+        # the rest are water-filled to one level L under the owner reserve (cap 95 − 0.5 × the owner's forecast).
+        from cortados_router import scarcity_v2 as sv2
         sd = [p for p in pools if p in SPEND_DOWN and a.spend_down]
-        rate = {p: self.k[p] * max(0.0, cap[p] - f[p]) / H[p] for p in sd}
+        al = sv2.allocate([{"pool": p, "sub": "all", "K": self.k[p], "H": H[p], "baseline_pct": f[p],
+                            "owner_pct": owner_of[p], "spend_down": p in SPEND_DOWN,
+                            "K_source": "grant" if p in SPEND_DOWN else "prior"} for p in pools],
+                          flex, {"spend_down": a.spend_down})
+        L = al["L"]
+        rate = {p: al["pools"][p]["rate_eq_h"] for p in pools}
+        cap = {p: al["pools"][p]["cap"] for p in pools}
         rest = [p for p in pools if p not in sd]
-        flex_rest = max(0.0, flex - sum(rate.values()))
-
-        def absorb(L):
-            return sum(self.k[p] * max(0.0, min(L, cap[p]) - f[p]) / H[p] for p in rest)
-        lo, hi = 0.0, 100.0
-        if absorb(hi) <= flex_rest:
-            L = hi
-        else:
-            for _ in range(60):
-                mid = (lo + hi) / 2
-                lo, hi = (mid, hi) if absorb(mid) < flex_rest else (lo, mid)
-            L = (lo + hi) / 2
-        rate.update({p: self.k[p] * max(0.0, min(L, cap[p]) - f[p]) / H[p] for p in rest})
-        end = {p: max(f[p], min(L, cap[p])) for p in rest}
+        end = {p: al["pools"][p]["F"] for p in rest}
         # a spend-down pool's forecast end: what it is actually absorbing (last 24 h, real models) carried to its end
         got = collections.Counter()
         for x in self.recent:

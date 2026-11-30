@@ -790,6 +790,58 @@ def standard_usage_pools(now: float | None = None) -> tuple[list[dict[str, Any]]
     return pools, got
 
 
+def _scarcity_v2_pick(cands: list[dict[str, Any]], key: str | None, qualifies: Callable[[dict[str, Any]], bool],
+                      cfg: dict[str, Any]) -> dict[str, Any]:
+    """Scarcity v2 step 2: the controller's pick among the routes that cleared every rule (`qualifies`: available,
+    index >= the target, the host's admission check). Each pool is represented by its base model, the cheapest
+    qualifying route on it (price, then the stronger). {"alloc": summary, "pick": {pool, weights, why} | None,
+    "route": the route | None}; {"error": <exception name>} when the controller could not run (never raises)."""
+    from cortados_router import scarcity_v2 as sv2
+    try:
+        pools, got = standard_usage_pools()
+        alloc = sv2.allocate(pools, got["demand"]["flex_eq_h"], cfg)
+        base: dict[str, dict[str, Any]] = {}
+        for c in cands:
+            if not qualifies(c):
+                continue
+            cur = base.get(c["lane"])
+            price = c.get("price") if c.get("price") is not None else float("inf")
+            if cur is None or (price, -c["index"]) < (cur.get("price") if cur.get("price") is not None else float("inf"),
+                                                      -cur["index"]):
+                base[c["lane"]] = c
+        pk = sv2.pick({lane: c.get("price") for lane, c in base.items()}, key, alloc, split_pick)
+        out = {"alloc": sv2.summary(alloc), "pick": pk, "route": base[pk["pool"]] if pk else None}
+        if got.get("errors"):
+            out["input_errors"] = list(got["errors"])
+        return out
+    except Exception as exc:                       # shadow never breaks routing; the flag-on path says so in a rule
+        return {"error": type(exc).__name__}
+
+
+def _scarcity_v2_record(v2: dict[str, Any], chosen: dict[str, Any] | None) -> dict[str, Any]:
+    """The shadow record resolve returns as `scarcity_v2` (and log_route writes to v2_pick / v2_shadow): metadata only.
+      pick   {"lane", "model"} the controller would route to, None when it has none (no planned pool qualifies);
+      today  {"lane", "model"} actually chosen; agree: same pool (lane);
+      alloc  L, flexible demand, each pool's [rate $-eq/h, cap %, forecast end %], excluded pools and why;
+      why    the weights in words; error: the controller could not run (exception name only)."""
+    rec: dict[str, Any] = {}
+    if v2.get("error"):
+        rec["error"] = v2["error"]
+    route = v2.get("route")
+    rec["pick"] = {"lane": route["lane"], "model": route["model"]} if route else None
+    rec["today"] = {"lane": chosen["lane"], "model": chosen["model"]} if chosen else None
+    rec["agree"] = bool(route and chosen and route["lane"] == chosen["lane"])
+    if v2.get("alloc") is not None:
+        rec["alloc"] = v2["alloc"]
+    if v2.get("pick"):
+        rec["why"] = v2["pick"]["why"]
+    if v2.get("input_errors"):
+        rec["input_errors"] = v2["input_errors"]
+    if v2.get("admission"):
+        rec["admission"] = v2["admission"]
+    return rec
+
+
 def _min_headroom_pct(lane: dict[str, Any], pool: str) -> float | None:
     """The model is as scarce as the tightest window it draws on: the lane's general windows AND its own pool (e.g.
     Fable), so the MIN headroom across both, not general alone (and not the pacing-tightest window)."""
@@ -1341,6 +1393,7 @@ def resolve(decision: dict[str, Any], unit_kind: str = "interactive", history_ch
         for c in spared_reserves(cands, ok_of):
             ch_of[id(c)] = {**ch_of[id(c)], "ok": False, "why": f"reserve account; a non-reserve account has {c['model']} with room"}
 
+    v2 = None                                  # scarcity v2's shadow pick (scored path only)
     if scored:
         sel = t["selection"]
         tie = sel.get("lane_tiebreak", [])
@@ -1515,6 +1568,16 @@ def resolve(decision: dict[str, Any], unit_kind: str = "interactive", history_ch
         # lose quota at its reset, the underused pools with a qualifying route share the work in proportion to the quota
         # each would lose, picked by the conversation key (deterministic), instead of the largest credit taking all.
         us = sel.get("underuse_split") or {}
+        # Scarcity v2 shadow (#147 step 2, docs/SCARCITY-V2.md §3; table v24 selection.scarcity_v2.shadow): the
+        # controller's pick among the qualifying routes (available, index >= the target) is computed and returned as
+        # `scarcity_v2` for the routes row. It never changes cands, the rules or the choice, and it never calls the
+        # host's admission check (hold_ok): a shadow must not touch the host, so its pick may name a route the
+        # client's quota floor would refuse (the record says `admission: not checked`).
+        v2cfg = scarcity_v2_cfg(t)
+        v2 = None
+        if v2cfg.get("shadow") is True:
+            v2 = _scarcity_v2_pick(cands, split_key, lambda c: ok_of(c) and c["index"] >= target, v2cfg)
+            v2["admission"] = "not checked"
         split = None
         if split_key and us.get("enabled"):
             qualifies = lambda c: ok_of(c) and c["index"] >= target and admits(c)
@@ -1640,6 +1703,9 @@ def resolve(decision: dict[str, Any], unit_kind: str = "interactive", history_ch
         n = sp.get("min", 0)
     if ans.get("needs_clarification"):
         rules.append("needs clarification → live mode would park and ask Forest before spending a lane")
+    extra = {}
+    if v2 is not None:
+        extra["scarcity_v2"] = _scarcity_v2_record(v2, chosen)
     return {"band": band, "label": row.get("label"), "D": D, "features": {f: v[f] for f in FEATURES} if v else None,
             "orchestrator": row.get("orchestrator"), "chosen": chosen, "runner_up": usable[1] if len(usable) > 1 else None,
             "skipped": skipped, "subagents": n, "verifier": bool(sp.get("verifier")) and n > 0, "hard_rules": rules,
@@ -1649,7 +1715,8 @@ def resolve(decision: dict[str, Any], unit_kind: str = "interactive", history_ch
             "required_index": req, "turn_tokens": need, "input_fit": input_fit, "fit_blocked": bool(cands) and not fitting,
             "alternatives": [{k: c.get(k) for k in ("lane", "model", "index", "cost", "weight", "expected_loss_pct")}
                              for c in usable[1:6]] if scored else None,
-            "chosen_window": (ch_of[id(chosen)].get("tightest") if chosen else None), "chosen_pool": (ch_of[id(chosen)].get("pool") if chosen else None)}
+            "chosen_window": (ch_of[id(chosen)].get("tightest") if chosen else None), "chosen_pool": (ch_of[id(chosen)].get("pool") if chosen else None),
+            **extra}
 
 
 # ------------------------------------------------------------------ log
@@ -1683,8 +1750,13 @@ TOKEN_COLUMNS = (("tok_input", "INTEGER"), ("tok_output", "INTEGER"), ("tok_cach
 # The route pick that restricted the conversation's models (provider/routing.Pick.label: `R3:*`,
 # `R3:claude-opus-5-5+gpt-6.1-sol`, `any:<ids>`; band names and table ids only), NULL for a window-only pick (that is
 # band_window) and for no pick. Never cut: a cut label could name another pick (docs/ORCHESTRATOR-ROUTE-PICKER.md §6).
+# Scarcity v2 shadow (#147 step 2): v2_pick is "<lane>/<model>" the controller would have chosen for this route (NULL
+# when it had no pick or did not run, and on every row from before it); v2_shadow is its record as JSON
+# (_scarcity_v2_record: today's pick, agree, the water level and each pool's rate / cap / forecast end; metadata only,
+# never request text). scripts/scarcity_v2_shadow_report.py reads them from a COPY of router.db.
 EXTRA_COLUMNS = TOKEN_COLUMNS + (("sensitive_cloud", "TEXT"), ("workload", "TEXT"), ("band_window", "TEXT"),
-                                 ("route_pick", "TEXT"))
+                                 ("route_pick", "TEXT"), ("v2_pick", "TEXT"), ("v2_shadow", "TEXT"))
+V2_SHADOW_MAX = 4000        # a v2_shadow record longer than this is cut to its pick, today and agree (pools dropped)
 
 
 def _db() -> sqlite3.Connection:
@@ -1767,7 +1839,23 @@ def log_route(turn_id: str, meta: dict[str, Any], decision: dict[str, Any], r: d
             c.execute('UPDATE routes SET workload=? WHERE turn_id=?', (str(meta["workload"])[:32], turn_id))
         if meta.get("band_window"):
             c.execute('UPDATE routes SET band_window=? WHERE turn_id=?', (str(meta["band_window"])[:8], turn_id))
+        if shadow is not None:
+            c.execute('UPDATE routes SET v2_pick=?, v2_shadow=? WHERE turn_id=?', (*shadow, turn_id))
+    shadow = _v2_columns(r.get("scarcity_v2"))
     return _write_routes("log_route", write, raise_final=False)
+
+
+def _v2_columns(rec: Any) -> tuple[str | None, str] | None:
+    """(v2_pick, v2_shadow) of a resolve result's `scarcity_v2` record, None when it has none."""
+    if not isinstance(rec, dict):
+        return None
+    p = rec.get("pick") if isinstance(rec.get("pick"), dict) else None
+    pick = f"{p.get('lane')}/{p.get('model')}" if p else None
+    text = json.dumps(rec, sort_keys=True, separators=(",", ":"), default=str)
+    if len(text) > V2_SHADOW_MAX:
+        text = json.dumps({k: rec.get(k) for k in ("pick", "today", "agree", "error")}, sort_keys=True,
+                          separators=(",", ":"), default=str)
+    return pick, text
 
 
 ROUTE_PICK_MAX = 600        # 8 ids of up to 64 characters, their `+` and a window: longer is not a label
