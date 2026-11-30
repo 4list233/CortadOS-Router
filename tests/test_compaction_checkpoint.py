@@ -779,6 +779,32 @@ class Round3RegressionTests(unittest.TestCase):
 
 
 class MalformedCheckpointTests(unittest.TestCase):
+    def test_invalid_utf8_checkpoint_files_fail_closed(self):
+        for kind, option in (("breaker", "--breaker-file"), ("status", "--status-file"),
+                             ("history", "--history-file"), ("restart", "--restart-log")):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as d:
+                status = os.path.join(d, "status.json")
+                with open(status, "w", encoding="utf-8") as fh:
+                    json.dump({"context_window": {"total_input_tokens": 1000}}, fh)
+                bad = status if kind == "status" else os.path.join(d, kind)
+                payload = b"\xff\xfe"
+                with open(bad, "wb") as fh:
+                    fh.write(payload)
+                args = ["check", "--status-file", status]
+                if kind != "status":
+                    args += [option, bad]
+                rc, out, err = CliTests.run_cli(self, *args)
+                if kind == "breaker":
+                    self.assertEqual(rc, 0)
+                    self.assertIn("escalate breaker tripped (marker unreadable:", out)
+                    self.assertEqual(err, "")
+                else:
+                    self.assertEqual(rc, 2)
+                    self.assertEqual(out, "")
+                    self.assertIn("error:", err)
+                with open(bad, "rb") as fh:
+                    self.assertEqual(fh.read(), payload)
+
     def test_invalid_breaker_marker_stays_tripped(self):
         for payload in ("{broken", "[" * 2000 + "0" + "]" * 2000,
                         "[]", "42", "null", '"text"', "true"):
