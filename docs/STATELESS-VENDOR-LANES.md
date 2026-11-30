@@ -129,9 +129,9 @@ output to a file, then `launchctl bootout`. The provider itself runs in that sam
   `--api-key`/`-e --endpoint` (never pass), `-f/--force`/`--yolo`/`--approve-mcps`/`--auto-review`/`-w` (never pass),
   subcommands `mcp`, `plugin`, `worker`, `persist`, `login`/`logout`, `update`, `create-chat`, `ls`/`resume`
   (never pass). cursor-agent is a bash script (`#!/usr/bin/env bash`, uses `realpath`, `dirname`, `basename`) that
-  execs `<version dir>/node`. Its model list (2026-11-30) no longer has the ids `tables/routing-table.json` names for
-  the cursor lane's R2/R3 candidates (`claude-opus-5-thinking-high`, …): it has `claude-sonnet-5-*`,
-  `claude-opus-4-7-*`, `gpt-5.6-terra-*`, `gpt-5.6-luna-*`, `claude-haiku-5-5-*`, `gpt-5.4-*`, … (inventory refresh needed).
+  execs `<version dir>/node`. Its model list (2026-11-30, 274 ids; corrected: an earlier note here read a truncated
+  capture) still has every id `tables/routing-table.json` names for the cursor lane (`claude-opus-5-thinking-high`,
+  `claude-sonnet-5-thinking-high`, `cursor-grok-4.6-medium-fast`, `gpt-5.6-sol-high`, `gpt-5.6-terra-medium`).
 - agy `1.5.20` **is signed in** when run from the gui domain: `agy models` lists 27 ids (machine ids, tab-separated,
   e.g. `gemini-4-neon-high\tGemini 4 Neon (High)`, `claude-opus-5-5-high`, `gpt-oss-120b-medium`; 1.5.16 printed
   display names in columns). The spike's "not signed in" was the Background session.
@@ -452,16 +452,45 @@ Create the config explicitly, initially with auto false, for example:
 
 Use an inventory-listed exact model with a Messages client and the qualified sub/ spelling above
 for an owner-approved live pin check. Only then consider enabling auto; agy still has the zero-ceiling
-containment and Cursor's obsolete table model ids need a separately reviewed inventory/table update.
+containment (owner decision to lift). Cursor's table ids are all live as of 2026-11-30.
 No setup step is performed automatically by this build.
 
 ## Band proposal
 
 Not yet written.
 
-## Status of the build (2026-11-29)
+## Status of the build (2026-11-30)
 
-The sub-orchestrator task could not start worker or review tasks: `start_task` needs a permission approval that its
-headless session cannot give, and it was denied. Spike items (a) were done in part, read-only, as recorded above.
-Items (b) text tool bridge, (c) lane backends and (d) routing were not built, because the owner's rule needs each build
-reviewed by a separate task.
+Built on `stateless-vendor-lanes` by sub-orchestrator t20261130065156-82abd1f1 with worker tasks (each a separate task,
+Stack profile built-to-last / feature / worker): W2 text tool bridge t20261130070047-d0a1688e, W3 sandbox runner + Cursor
+adapter t20261130070121-e301560a, W4 agy adapter + 1.5.20 isolation t20261130070150-8d02964d, W5 routing/switches/pins/
+server wiring/driver t20261130070317-e6b35143, fix round 1 t20261130090957-e03b8384, fix round 2 t20261130094011-cef61413;
+reviews by separate tasks: R1 t20261130085948-1cf9bf2e (REQUEST_CHANGES, 2 majors → fix 1), R2 t20261130091025-1173ae84
+(deep; REQUEST_CHANGES, 3 majors + minors → fix 2), R3 final (see the hand-back). Every worker's own Stack stop gate
+recorded BLOCKED only on pre-existing tracker drift (`scripts/tracker_check.py`) and on
+`tests.test_stack…test_no_profile_start_is_unchanged_and_never_reads_the_config`, which fails only inside a Stack child
+(inherited `CSTACK_*`) and identically on the base; the orchestrator pushed and integrated the branches itself and ran the
+full suite outside a Stack child.
+
+Live checks on the Air (gui session, 2026-11-30): one "reply ok" turn per lane succeeded inside the first Seatbelt profile
+(above); fix round 2's narrowed profile (temp root denied except the workdir, TMPDIR in the workdir, local service ports
+denied) was checked with FREE commands only through the real `vendor_sandbox.run` + adapters: cursor `status` (logged in),
+`models`; agy `--version` (1.5.20), `models`. No model turn has run under the narrowed profile yet (first owner pin check).
+The agy adapter's preflight refuses on the owner's machine today: `agy swarm is on` (owner step 2 below).
+
+Owner steps left (none is done by this build):
+1. Turn the lanes on in `~/.config/cortados/vendor-lanes.json` (absent = both off), pins first:
+   `{"cursor": {"auto": false, "pins": true, "binary": "<home>/.local/bin/cursor-agent", "timeout_s": 300},
+     "antigravity": {"auto": false, "pins": true, "binary": "<home>/.local/bin/agy", "timeout_s": 300}}`;
+   no restart needed (read per turn). Merge this branch to main and restart the provider first (outside this build).
+2. agy: set `plugins.swarm.enabled` to `false` in `~/.gemini/config/config.json` (else every agy turn is refused
+   `settings-refused`, "agy swarm is on"). agy's login is reachable from the gui session (models listed, ok turn ran); no
+   sign-in was needed on 2026-11-30 — if it ever prints "Authentication required", sign in by running `agy` once in a
+   terminal.
+3. Live pin check from a Claude Code client on the provider: `--model sub/cursor:gpt-5.4-nano-none` and
+   `sub/agy:gemini-3.8-flash-low`, a plain question and one tool-using turn (the narrowed profile's first model turns).
+4. Then, if wanted, `"auto": true` for cursor (low-blast-radius turns only). agy auto stays refused while
+   `tables/budgets.json` `ceiling_tokens.antigravity` is 0 (lifting it is an owner decision, docs/AGY-LANE.md).
+5. Saved vendor chats: agy's are deleted per turn by id (`conversations clean --yes <uuid>`); cursor's
+   `~/.cursor/chats/<hash>` are kept (the name could not be derived from the workspace; only the turn's
+   `~/.cursor/projects/<slug>` is removed) — clean them by hand if they pile up.
