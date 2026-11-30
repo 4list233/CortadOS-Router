@@ -235,14 +235,41 @@ def _within(deadline, cap: float) -> float:
     return min(cap, left)
 
 
+# GitHub's `owner/name` shorthand (as `gh` takes it): exactly one slash, no scheme, no colon, not a path (a path starts
+# with '/', '.' or '~'). Agents pass it (2026-11-29: a sub-orchestrator's `4list233/CortadOS-Router` was compared
+# literally with the clone's origin URL and refused); it means https://github.com/owner/name.git.
+GITHUB_SHORTHAND_RE = re.compile(r"([A-Za-z0-9][A-Za-z0-9-]{0,38})/([A-Za-z0-9][A-Za-z0-9._-]{0,63}?)(?:\.git)?")
+# The forms of one GitHub repository's URL, compared by (owner, name), case-insensitively as GitHub does.
+_GITHUB_URL_RE = re.compile(r"(?:https://(?:[^@/]+@)?github\.com/|ssh://git@github\.com(?::22)?/|git@github\.com:)"
+                            r"([A-Za-z0-9-]+)/([A-Za-z0-9._-]+?)(?:\.git)?/?", re.I)
+
+
+def _github_key(url: str):
+    m = _GITHUB_URL_RE.fullmatch(url or "")
+    return (m.group(1).lower(), m.group(2).lower()) if m else None
+
+
+def same_remote(have: str, url: str) -> bool:
+    """Whether a clone whose origin is `have` serves a task that asked for `url`: the same string up to a trailing '/'
+    or '.git', or the same GitHub repository in another of its URL forms (https, ssh, scp-like)."""
+    if have == url or have == url.rstrip("/") or have + ".git" == url or have == url + ".git":
+        return True
+    key = _github_key(have)
+    return key is not None and key == _github_key(url)
+
+
 def parse_repo(repo):
     """(url, name) for a `repo` argument: a clone URL/path (anything with '://', 'git@...' or a '/' in it) gives both;
-    a bare name gives (None, name) and must already be cloned under repos/."""
+    GitHub's `owner/name` shorthand gives https://github.com/owner/name.git; a bare name gives (None, name) and must
+    already be cloned under repos/."""
     if not isinstance(repo, str) or not repo.strip():
         raise WorkspaceError("repo must be a clone URL (https://..., git@host:owner/name.git) or the name of an existing clone")
     repo = repo.strip()
     if any(c.isspace() for c in repo) or repo.startswith("-"):
         raise WorkspaceError(f"repo {repo!r} is not a clone URL or a clone name")
+    short = GITHUB_SHORTHAND_RE.fullmatch(repo)
+    if short:
+        repo = f"https://github.com/{short.group(1)}/{short.group(2)}.git"
     is_url = "://" in repo or repo.startswith("git@") or "/" in repo or ":" in repo
     last = repo.rstrip("/").rsplit("/", 1)[-1].rsplit(":", 1)[-1] if is_url else repo
     name = last[:-4] if last.endswith(".git") else last
@@ -336,7 +363,7 @@ def _prepare_repo_locked(rec, tid, path, repo_dir, name, url, branch, root):
     else:
         if url:
             have = _git(["remote", "get-url", "origin"], cwd=repo_dir).strip()
-            if have != url and have != url.rstrip("/") and have + ".git" != url and have != url + ".git":
+            if not same_remote(have, url):
                 raise WorkspaceError(f"repos/{name} is a clone of {have}, not {url}; use that URL or another name")
         protect_clone(repo_dir)     # before the fetch: a fetch can start an auto-gc
         # Point the registry back at any of this clone's worktrees that moved without a repair, so the branch listing

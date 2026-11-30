@@ -46,9 +46,12 @@ from __future__ import annotations
 
 import calendar
 import fcntl
+import hashlib
 import json
 import math
 import os
+import threading
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -392,7 +395,53 @@ def key_problem() -> str | None:
         return f"no API key ({KEY_ENV} is not set in the provider's environment)"
     if (os.environ.get(KEY_ENV + "_2") or "").strip():
         return f"a second credit key ({KEY_ENV}_2) is set; the grants file covers one organisation: remove it"
-    return None
+    return key_rejection()
+
+
+# The API answered 401 to the credit key (2026-11-29: a depth-2 worker's every turn was routed here, got the API's 401
+# relayed as its own, and ended "Invalid API key"; the provider had accepted the worker's token). A rejected key turns the
+# lane off for KEY_REJECTED_HOLD_S, in this provider process, by the key's sha256 (never the key): key_problem names it,
+# so state() is off and routing stops offering the lane; afterwards one turn may try the key again. A provider restarted
+# with another key starts clean. Monotonic time: independent of the `now` callers pass to state().
+KEY_REJECTED_HOLD_S = 900.0
+_rejected: dict[str, tuple[float, int]] = {}
+_rejected_lock = threading.Lock()
+
+
+def key_fingerprint(key: str) -> str:
+    """The first 8 hex of the key's sha256: what logs and reasons may name (never the key)."""
+    return hashlib.sha256((key or "").encode()).hexdigest()[:8]
+
+
+def mark_key_rejected(key: str, status: int, *, clock: Callable[[], float] = time.monotonic) -> None:
+    if not key:
+        return
+    with _rejected_lock:
+        _rejected[hashlib.sha256(key.encode()).hexdigest()] = (clock(), int(status))
+
+
+def key_rejection(key: str | None = None, *, clock: Callable[[], float] = time.monotonic) -> str | None:
+    """Why the credit key (default: the configured one) is held off after the API rejected it, or None."""
+    key = api_key() if key is None else key
+    if not key:
+        return None
+    h = hashlib.sha256(key.encode()).hexdigest()
+    with _rejected_lock:
+        hit = _rejected.get(h)
+        if hit is None:
+            return None
+        age = clock() - hit[0]
+        if age >= KEY_REJECTED_HOLD_S:
+            del _rejected[h]
+            return None
+    return (f"the API rejected the credit key {h[:8]} (HTTP {hit[1]}) {age:.0f} s ago; the lane stays off for "
+            f"{(KEY_REJECTED_HOLD_S - age) / 60:.0f} more minutes (the owner replaces {KEY_ENV} and restarts the "
+            "provider, or the key is tried again then)")
+
+
+def clear_key_rejections() -> None:
+    with _rejected_lock:
+        _rejected.clear()
 
 
 def configured_orgs() -> list[tuple[str, str]]:

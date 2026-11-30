@@ -661,6 +661,19 @@ def serve(handler: Any, body: dict[str, Any], model: str, now: float, *, key: st
         # message escaped and capped, the other fields as sent (#117 review round 5).
         code, src = error
         raw_err = _read_error_body(src, end, clock, gate)
+        if code == 401:
+            # The API refused the provider's OWN credit key. Relayed as-is, the client takes it for its credential
+            # (Claude Code: "Invalid API key", and its retries come straight back here: task t20261129215923-7052189a,
+            # whose provider token the endpoint had accepted). The lane is held off (api_credits.mark_key_rejected, so
+            # routing stops offering it) and the client gets a retryable 503 naming the lane, not the API's body.
+            from cortados_router import api_credits
+            api_credits.mark_key_rejected(key, code)
+            logger.warning("anthropic-api lane: the API rejected the credit key %s (HTTP 401); lane off for %.0f s",
+                           api_credits.key_fingerprint(key), api_credits.KEY_REJECTED_HOLD_S)
+            _send_error(handler, 503, "overloaded_error",
+                        "cortados: the API rejected the anthropic-api credit lane's key (HTTP 401; the provider's own "
+                        "credential, not this client's). The lane is off for now; a routed retry goes to another lane")
+            return {}, "rejected"
         if raw_err is None:
             payload = json.dumps(error_json("api_error", "cortados: upstream rejected the request")).encode()
         else:
