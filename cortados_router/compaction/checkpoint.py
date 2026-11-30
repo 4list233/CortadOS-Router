@@ -306,7 +306,7 @@ def cmd_check(args) -> int:
             with open(args.breaker_file, encoding="utf-8") as fh:
                 held = _parse_json(fh.read(), "breaker marker", require_object=True)
             why = held.get("reason", "?")
-        except (OSError, StatusError) as exc:  # unreadable marker: still tripped, and say why
+        except (OSError, StatusError, UnicodeDecodeError) as exc:  # unreadable marker: still tripped, and say why
             why = "marker unreadable: %s" % exc
         print("escalate breaker tripped (%s); run `checkpoint ack --breaker-file %s` after the owner decides"
               % (why, args.breaker_file))
@@ -317,7 +317,8 @@ def cmd_check(args) -> int:
         level, reason = classify(pol, pct, used, window, _read_history(args.history_file), args.model or "",
                                  args.idle_seconds, args.cache_ttl_class or "", args.fresh,
                                  read_restarts(args.restart_log), args.now)
-    except StatusError as exc:
+    except (StatusError, UnicodeDecodeError) as exc:
+        # Invalid UTF-8 in status, history or restart state is corrupt input too: never report ok.
         print("error: %s" % exc, file=sys.stderr)
         return 2
     if level == "escalate" and args.breaker_file:
