@@ -194,6 +194,22 @@ so network is "outbound TCP 443 + DNS + loopback" (vendor endpoints are not pinn
 (the cursor lane does not get `~/.gemini` and vice versa) and writes the binary's own install dir nowhere, which
 also blocks agy's self-update (it cannot replace `~/.local/bin/agy`).
 
+## Fix round 1 hardening (2026-11-30)
+
+- Binary configuration and adapter preflight reuse the Seatbelt path validator: invalid
+  configuration disables the lane; invalid executable paths (including Cursor's resolved
+  version directory) refuse with `binary-missing`.
+- Vendor settings, env and inventory reads reuse agy isolation's bounded regular-file
+  reader (1 MiB existing settings cap). Symlink files/parents are refused; macOS's
+  system aliases `/var`, `/tmp`, `/etc` remain usable. Files are opened no-follow,
+  nonblocking, and the read itself is capped, not only the size stat.
+- Swarm is schema-checked again at the lane boundary. Unexpected adapter/runner
+  exceptions become `vendor-error`; warnings expose the exception type only.
+- [BOUNDED] Reuse the existing settings reader/cap rather than introduce another
+  policy: inventories and env files are small configuration inputs too. A missing
+  inventory still gives no available models; an unsafe one refuses.
+- Independent acceptance/review belongs to the orchestrator, not this builder.
+
 ## Build contract (the interfaces the workers code against)
 
 Modules (all stdlib; tests use fakes only, never a real vendor CLI, never `sandbox-exec` for real in the unit suite):

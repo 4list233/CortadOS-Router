@@ -35,6 +35,43 @@ class CursorTests(unittest.TestCase):
             callable(*args)
         self.assertEqual(cm.exception.kind, kind)
 
+    def test_unsafe_binary_and_files(self):
+        for binary in (str(self.binary.parent / "(agent)"), str(self.binary.parent / "../agent")):
+            self.assert_kind("binary-missing", CursorAdapter(binary, str(self.home)).preflight)
+        config = self.home / ".cursor/cli-config.json"
+        config.symlink_to(self.inventory)
+        self.assert_kind("settings-refused", self.adapter.preflight)
+        config.unlink()
+        config.write_text(" " * (2 ** 20 + 1))
+        self.assert_kind("settings-refused", self.adapter.preflight)
+        config.write_text("{}")
+        mcp = self.home / ".cursor/mcp.json"
+        mcp.write_text('{"mcpServers":[]}')
+        self.assert_kind("settings-refused", self.adapter.preflight)
+
+    def test_realpath_version_directory_is_validated(self):
+        unsafe = self.home / "(version)"
+        unsafe.mkdir()
+        binary = unsafe / "agent"
+        binary.write_text("")
+        binary.chmod(0o700)
+        self.link.unlink()
+        self.link.symlink_to(binary)
+        self.assert_kind("binary-missing", CursorAdapter(str(self.link), str(self.home)).preflight)
+
+    def test_file_reads_refuse_unreadable_and_nested_symlinks(self):
+        from cortados_router import agy_isolation as iso
+        config = self.home / ".cursor/cli-config.json"
+        config.write_text("{}")
+        with patch("os.open", side_effect=PermissionError("private")):
+            self.assert_kind("settings-refused", self.adapter.preflight)
+        config.unlink()
+        self.inventory.write_text(" " * (iso.SETTINGS_MAX_BYTES + 1))
+        self.assert_kind("settings-refused", self.adapter.models)
+        env = self.state / "env"
+        env.symlink_to(self.home / "missing")
+        self.assert_kind("forbidden-env", self.adapter.env)
+
     def test_preflight_binary(self):
         self.adapter.preflight()
         self.assertEqual(self.adapter.binary, str(self.binary))

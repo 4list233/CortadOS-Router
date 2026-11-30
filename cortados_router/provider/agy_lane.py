@@ -12,7 +12,7 @@ import tempfile
 from pathlib import Path
 
 from cortados_router import agy_isolation as iso
-from cortados_router.provider.vendor_sandbox import LaneError, SandboxSpec, RunResult, LaneOutput
+from cortados_router.provider.vendor_sandbox import LaneError, SandboxSpec, RunResult, LaneOutput, _path
 
 
 class AgyAdapter:
@@ -31,16 +31,16 @@ class AgyAdapter:
     def _env_file(self):
         p = self.cortados_home / "env"
         try:
-            if not p.exists():
+            exists, text = iso._read(p, "vendor env")
+            if not exists:
                 return {}
-            text = p.read_text()
             names = iso.dotenv_names(text)
             bad = [n for n in names if iso.forbidden(n.upper())]
             if bad:
                 raise LaneError("forbidden-env")
             # Only harmless allowlisted values are inherited from the process, not this shared vendor file.
             return {}
-        except (OSError, ValueError):
+        except (OSError, ValueError, iso.SettingsRefused):
             raise LaneError("settings-refused") from None
 
     def preflight(self, workdir=None):
@@ -50,19 +50,28 @@ class AgyAdapter:
             iso.prepare(self.binary, environ, self._env_file(),
                         workdir=workdir or os.path.realpath(tempfile.gettempdir()))
             p = self.home / iso.CONFIG_RELPATH
-            if p.exists() and json.loads(p.read_text()).get("plugins", {}).get("swarm", {}).get("enabled") is True:
-                raise LaneError("settings-refused", "agy swarm is on")
+            exists, text = iso._read(p, "agy config")
+            if exists:
+                data = json.loads(text)
+                iso._check_schema(data, iso.CONFIG_SCHEMA, "agy config")
+                plugins = data.get("plugins", {})
+                swarm = plugins.get("swarm", {})
+                if swarm.get("enabled") is True:
+                    raise LaneError("settings-refused", "agy swarm is on")
         except iso.AgyLaneError as exc:
             kind = exc.kind if exc.kind in ("binary-missing", "forbidden-env") else "settings-refused"
             raise LaneError(kind) from None
-        except (OSError, ValueError):
+        except (OSError, ValueError, iso.SettingsRefused):
             raise LaneError("settings-refused") from None
 
     def sandbox_spec(self):
         h = self.home
         try:
+            _path(self.binary)
             binary = iso.resolve_binary(self.binary)
-        except iso.AgyLaneError:
+            _path(binary)
+            _path(os.path.realpath(binary))
+        except (iso.AgyLaneError, ValueError, OSError, TypeError):
             raise LaneError("binary-missing") from None
         for root in (h / ".gemini", h / "Library/Caches"):
             if Path(os.path.realpath(binary)).is_relative_to(Path(os.path.realpath(root))):
@@ -141,9 +150,9 @@ class AgyAdapter:
 
     def models(self):
         try:
-            text = self.inventory_path.read_text()
-        except (OSError, ValueError):
-            return frozenset()
+            _, text = iso._read(self.inventory_path, "agy inventory")
+        except (OSError, ValueError, iso.SettingsRefused):
+            raise LaneError("settings-refused") from None
         ids = set()
         for line in text.splitlines():
             parts = line.strip().split()

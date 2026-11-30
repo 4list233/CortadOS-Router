@@ -26,6 +26,11 @@ class VendorConfigTests(unittest.TestCase):
         from cortados_router.provider import vendor_lanes_config
         return vendor_lanes_config
 
+    def test_profile_invalid_binary_off(self):
+        for binary in ('/fake/(bin)', '/fake/"bin', '/fake/\\bin', '/fake/../bin', '//fake/bin'):
+            self.path.write_text(json.dumps({"cursor": {"auto": True, "binary": binary}}))
+            self.assertEqual(self.config().load()["cursor"]["why"], "binary-invalid")
+
     def test_missing_off(self):
         self.assertFalse(self.config().state()["cursor"]["auto"])
 

@@ -40,11 +40,13 @@ def load() -> dict:
             result[lane] = _off("lane-invalid")
             continue
         binary = cfg.get("binary")
-        if ((cfg.get("auto") or cfg.get("pins") or binary is not None)
-                and (not isinstance(binary, str) or not os.path.isabs(binary)
-                     or any(c in binary for c in ('\x00', '\n', '\r')))):
-            result[lane] = _off("binary-invalid")
-            continue
+        if cfg.get("auto") or cfg.get("pins") or binary is not None:
+            from .vendor_sandbox import _path
+            try:
+                _path(binary)
+            except ValueError:
+                result[lane] = _off("binary-invalid")
+                continue
         result[lane] = dict(cfg, auto=cfg.get("auto", False), pins=cfg.get("pins", False),
                             timeout_s=cfg.get("timeout_s", 600),
                             why="enabled" if cfg.get("auto") or cfg.get("pins") else "switches-off")
