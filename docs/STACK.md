@@ -202,10 +202,16 @@ work) and the reason is recorded:
    `origin/HEAD`: the worker can delete or repoint it, and it goes stale. When the remote's default cannot be
    established (git fails, times out, or reports no symbolic HEAD) the push is refused, `skipped:default_branch_unknown`,
    and the folder is held.
-4. The clone's own `.git/config` holds only keys from an allowlist (what clone, `protect_clone` and `worktree add`
-   write, plus `user.name`/`user.email`). Reason: the agent shares that file and could add a key that runs a program or
-   captures credentials when the router pushes (`credential.helper`, `core.sshCommand`, `core.fsmonitor`,
-   `url.*.insteadOf`, `remote.*.pushurl`, `include.path`, ...).
+4. **No git process of the push path runs in the clone or the worktree** (#161 review round 5). Reason: a concurrent
+   confined worker on the same clone can change its `.git/config` at any moment (`git config filter.x.clean <program>`,
+   `core.fsmonitor`, `include.path`, ...), after any check, so any git call there could run a program it chose;
+   rechecking only narrows the race. Every git call runs in the router's own bare repository (step 6); what the push
+   needs from the clone is read by the router as files: `refs/replace/`, `packed-refs`, `info/grafts`, the branch's ref
+   and the config, each opened without following a symlink. The clone's config is still checked against an allowlist
+   (what clone, `protect_clone` and `worktree add` write, plus `user.name`/`user.email`; else `git_config`) as defence
+   in depth: a key outside it says someone tampered with the clone. It is not load-bearing: nothing applies that config.
+   The router reads the file itself and hands the bytes to `git config --file - --no-includes --list -z` in its own
+   bare repository, which parses them as data.
 5. **PASS is bound to an immutable commit** (#161 review round 1). The stop gate of a Stack with the
    `acceptance-head` change (cortados-stack branch `acceptance-head`; the host's pinned commit must include it) records
 
@@ -220,16 +226,24 @@ work) and the reason is recorded:
      the task's own branch (else `branch_mismatch`);
    - every git call of the push path runs in the isolated environment of step 6 (nothing inherited, replacement
      objects and hooks off);
-   - the clone holds no `refs/replace/*` and no `info/grafts` (`replace_refs`). Reason: with `refs/replace/<candidate>`
+   - the clone holds no `refs/replace/*` and no `info/grafts` (`replace_refs`), read from the file system: any entry
+     under `refs/replace/` (lstat, nothing followed), any `packed-refs` line naming `refs/replace/...`, or an
+     `info/grafts` entry of any kind; a symlinked or irregular `packed-refs` is refused too. Reason: with `refs/replace/<candidate>`
      naming another commit, a worker could be tested on the replacement's tree while `rev-parse` still answers the
      candidate's id, and the push would send the candidate, never tested;
    - the clone's `.git`, its `worktrees` dir, the task's admin dir and the worktree are real directories, with no
      symlink anywhere below the workspace root; the worktree is registered and its HEAD is `ref: refs/heads/<branch>`;
-   - `head.commit` is a commit in the clone, `git rev-parse <commit>^{tree}` is `head.tree` (else `tree_mismatch`),
-     and `git rev-parse --verify refs/heads/<branch>` is exactly `head.commit` (else `head_moved_after_pass`: a commit,
-     reset or rebase after the gate). The router reads no ref file itself; git's answer with replacement off is the
-     proof, not a file time;
-   - the worktree is clean now too (an extra refusal; settle would hold it anyway);
+   - `head.commit` is a commit (`git cat-file -t`) and `git rev-parse <commit>^{tree}` is `head.tree` (else
+     `tree_mismatch`), both in the router's bare repository with replacement off; and `refs/heads/<branch>` is exactly
+     `head.commit` (else `head_moved_after_pass`: a commit, reset or rebase after the gate). The branch tip is read
+     without git (`workspaces._branch_tip`): the loose ref file when one exists (every directory from `.git/refs` down a
+     real directory, the file regular and exactly one object id), else the single `packed-refs` line naming it; a
+     symlinked component, a symbolic or malformed ref or two packed lines is `git_state`. The commit id is the proof,
+     not a file time;
+   - the worktree's current files are **not** read and do not affect what is pushed: only `head.commit` is pushed,
+     from the router's bare repository. The stop gate's own `head.clean: true` is required (above). A worktree dirtied
+     after PASS still has the tested commit pushed, and settle then holds the folder for the uncommitted files (the
+     earlier extra `git status` check ran git in the worktree, so it is gone, #161 review round 5);
    - the push URL is the runner's own (#161 review rounds 3 and 4). The runner decides it in `_prepare_run`, before
      the child is spawned (`workspaces.trusted_push_url`), and keeps it in memory only: `workspace.json`, `meta.json`
      and the clone's config are all writable by a process of the same user. It is the start request's own clone URL
@@ -264,13 +278,16 @@ work) and the reason is recorded:
      sandbox's HOME. A host without that helper gets none: the push fails to authenticate (`failed:git`) and is held,
      never authenticated by an inherited helper. Checked on the Pro: `git credential fill` in the sandbox returns the
      github.com credential, and a `--dry-run` push of this branch through the sandbox authenticates;
-   - the object and push commands run in a **bare repository the router makes inside that directory** (`git init
-     --bare --template=`), whose config is the router's own and which borrows the clone's objects through
-     `objects/info/alternates` (`-c core.alternateRefsCommand=/usr/bin/true`, so git does not run `for-each-ref`
-     inside the clone and read its config). Objects are named by their ids; the remote rejects a pack that does not
-     hold the commit the refspec names. Only the reads that need the clone itself (its `refs/replace`, the branch tip,
-     the worktree's git dir and `git status`) run there, in the same environment, with the clone's config on the
-     allowlist (step 4);
+   - **every** git command of the push path runs in a **bare repository the router makes inside that directory**
+     (`git init --bare --template=`, the one call run with no repository), with `GIT_DIR` set to it: whose config is the
+     router's own and which borrows the clone's objects through `objects/info/alternates`. The calls carry
+     `-c core.alternateRefsCommand=/usr/bin/true -c core.alternateRefsPrefixes=` (git does not run `for-each-ref` inside
+     the clone and read its config) and `-c core.commitGraph=false -c pack.useBitmaps=false -c core.multiPackIndex=false`
+     (auxiliary files a worker could plant beside the objects, e.g. a commit-graph that records each commit's tree, are
+     not consulted). Objects are named by their ids and re-hashed by the remote: a rewritten object file cannot land
+     under the tested id. `_PushSandbox.run` refuses any other working directory. The git calls, in order:
+     `init --bare` (no repository), `config --file - --no-includes --list -z` (the clone's config bytes on stdin, as
+     data), `ls-remote --symref <url> HEAD`, `cat-file -t <commit>`, `rev-parse --verify <commit>^{tree}`, `push`;
    - the command: `git push --porcelain --no-verify --no-follow-tags --recurse-submodules=no <the runner's push URL>
      <head.commit>:refs/heads/<branch>`. Exactly one ref, at exactly the tested commit, never forced (a remote that
      moved rejects it: `failed:rejected`), no tags, no submodules.
@@ -339,19 +356,18 @@ It cannot change the runner's environment or memory (the runner starts before th
 | Transport | `protocol.allow=never`, https only, `github.com` URLs only | ssh/ext/file refused by git and by `push_url_problem` |
 | Credential | the git installation's own osxkeychain helper, absolute path | global/system config not read; `credential.helper=` clears any other |
 | Proxy, askpass, ssh command | not set (env built from nothing); `core.askPass`/`core.sshCommand` forced to `/usr/bin/false` | the worker's global config is not read |
-| Config read by git | an empty global file in a fresh 0700 dir, no system file, the router's bare repository's own config, `-c` overrides | `GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_GLOBAL`, `HOME`/`XDG_CONFIG_HOME` replaced |
+| Config read by git | an empty global file in a fresh 0700 dir, no system file, the router's bare repository's own config, `-c` overrides | `GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_GLOBAL`, `HOME`/`XDG_CONFIG_HOME` replaced; no git call runs in the clone or the worktree, so their config is never applied |
 | Hooks | `core.hooksPath=/dev/null`, `--no-verify` | |
 | What is pushed | `head.commit` from the stop gate's record, bound to `head.tree`, equal to the branch tip | replacement objects off; replace refs and grafts refused; the remote checks ids |
 | Branch | the start's branch (meta), not protected, not the remote's default (asked of the remote) | |
 | git binary | absolute path on the runner's PATH | the runner's environment is fixed before the child exists |
 
 **What remains, stated plainly.**
-- The reads in the clone itself (its `refs/replace`, the branch tip, `git rev-parse --absolute-git-dir`, `git status`
-  in the worktree) still load the clone's `.git/config`. It is checked against the allowlist first, and those calls carry
-  the `-c` overrides above, but git has no command-line way to disable `include.path` or a filter driver. A process
-  still running after the process-group check that rewrites that file between check and read could make those local
-  reads run a program. That process has escaped the Stack (it outlived the task), so it is goal 1: no capability
-  beyond what it has. These reads send nothing anywhere.
+- No git process of the push path loads the clone's or the worktree's config (#161 review round 5): a concurrent
+  worker on the same clone (another task, still confined) may rewrite `.git/config` at any moment, and nothing the push
+  runs applies it. The clone's refs, `packed-refs`, `info/grafts` and config are read by the router as files; a
+  change after a read can only make the push refuse (the branch tip is read last, just before the push), or, for the
+  config, change nothing.
 - The objects are the clone's (alternates). A forged loose object cannot make the remote accept a ref to content that
   does not hash to the tested commit.
 - `prepare()` and `settle()` (clone, fetch, worktree, the unpushed-work check) are not outward steps of the push and

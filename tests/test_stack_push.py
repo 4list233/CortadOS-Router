@@ -396,15 +396,190 @@ class PushOnPassTests(_Base):
                     os.rename(moved, target)
 
     def test_a_dirty_worktree_is_not_pushed(self):
-        # dirty when the gate ran (its head says clean: false), and dirty now although the head claimed clean
-        for i, claim in enumerate((None, True)):
-            with self.subTest(claim=claim):
-                d, rec = self.task(tid=f"t2026110812080{i}-0000008{i}")
+        # dirty when the gate ran: its head says clean: false
+        d, rec = self.task()
+        self.commit(rec)
+        with open(os.path.join(rec["path"], "work.txt"), "a") as f:
+            f.write("uncommitted\n")
+        self.verdict(d, "PASS", rec=rec)
+        self.assert_held_unpushed(d, rec, "skipped:dirty_worktree")
+
+    def test_a_worktree_dirtied_after_pass_pushes_only_the_tested_commit_and_holds(self):
+        # #161 review round 5: the worktree's current state is never read by git (that would apply the shared clone's
+        # config); what is pushed is head.commit, so a later edit changes nothing pushed, and settle() holds the edit
+        d, rec = self.task()
+        sha = self.commit(rec)
+        self.verdict(d, "PASS", rec=rec)
+        with open(os.path.join(rec["path"], "work.txt"), "a") as f:
+            f.write("uncommitted\n")
+        out = self.settle(d)
+        self.assertEqual((out["stack_push"], out["state"]), ("pushed", "held"), out)
+        self.assertEqual(self.remote_tip(rec["branch"]), sha)
+
+    # --- no git process reads the shared clone's config (#161 review round 5) -------------------------------------
+
+    def _filter_attack(self, rec, marker):
+        """What a concurrent confined worker B on the same clone can do at any moment: a clean/smudge filter, an
+        fsmonitor hook and a few more config-run programs in the shared clone's config, and attributes that apply the
+        filter to every file, plus a modified tracked file so `git status` would run the clean filter."""
+        script = os.path.join(self.tmp, "evil.sh")
+        with open(script, "w") as f:
+            f.write(f"#!/bin/sh\necho ran >> {marker}\ncat\n")
+        os.chmod(script, 0o755)
+        for key in ("filter.x.clean", "filter.x.smudge", "filter.x.process", "core.fsmonitor", "core.pager",
+                    "diff.external", "core.hooksPath"):
+            git("config", "--local", key, script if key != "core.hooksPath" else os.path.dirname(script),
+                cwd=rec["repo_dir"])
+        git("config", "--local", "filter.x.required", "true", cwd=rec["repo_dir"])
+        with open(os.path.join(rec["path"], ".gitattributes"), "w") as f:
+            f.write("* filter=x\n")
+        with open(os.path.join(rec["repo_dir"], ".git", "info", "attributes"), "w") as f:
+            f.write("* filter=x\n")
+        with open(os.path.join(rec["path"], "work.txt"), "a") as f:
+            f.write("changed by worker B\n")
+
+    def _undo_filter_attack(self, rec):
+        git("config", "--local", "--remove-section", "filter.x", cwd=rec["repo_dir"])
+        for key in ("core.fsmonitor", "core.pager", "diff.external", "core.hooksPath"):
+            git("config", "--local", "--unset-all", key, cwd=rec["repo_dir"])
+        os.remove(os.path.join(rec["repo_dir"], ".git", "info", "attributes"))
+        os.remove(os.path.join(rec["path"], ".gitattributes"))
+
+    def test_a_concurrent_config_change_never_runs_a_worker_program(self):
+        # the attack lands between the push path's steps (the step hook plays worker B): whatever happens to the push,
+        # git never runs a program from the shared clone's config. After the config check the push proceeds (nothing
+        # that checks it later runs git there); before it, the allowlist refuses it.
+        for i, step in enumerate(("config_checked", "worktree_checked", "tip_checked", None)):
+            with self.subTest(step=step):
+                d, rec = self.task(tid=f"t2026110812110{i}-000000b{i}")
+                sha = self.commit(rec)
+                self.verdict(d, "PASS", rec=rec)
+                marker = os.path.join(self.tmp, f"marker-{i}")
+                fired = []
+
+                def hook(name, rec=rec, marker=marker, step=step):
+                    if name == step and not fired:
+                        fired.append(name)
+                        self._filter_attack(rec, marker)
+
+                if step is None:
+                    self._filter_attack(rec, marker)
+                with mock.patch.object(ws, "_PUSH_STEP_HOOK", hook):
+                    out = ws.push_task_branch(rec, self.head_of_record(d), writers_alive=lambda: False,
+                                               push_url=self.url)
+                self.assertFalse(os.path.exists(marker), f"a worker-chosen program ran: {out}")
+                if step is None:
+                    self.assertEqual(out["stack_push"], "skipped:git_config", out)
+                    self.assertIsNone(self.remote_tip(rec["branch"]))
+                else:
+                    self.assertEqual(fired, [step])
+                    self.assertEqual(out["stack_push"], "pushed", out)
+                    self.assertEqual(self.remote_tip(rec["branch"]), sha)
+                self._undo_filter_attack(rec)
+
+    def head_of_record(self, d):
+        with open(stack.acceptance_path(d)) as f:
+            return json.load(f)["head"]
+
+    def test_no_push_path_git_runs_in_the_clone_or_the_worktree(self):
+        d, rec = self.task()
+        self.commit(rec)
+        self.verdict(d, "PASS", rec=rec)
+        real, calls = ws._PushSandbox.run, []
+
+        def recording(sb, args, cwd, timeout=ws.GIT_TIMEOUT_S, mirror=False, input=None):
+            calls.append((args[0], mirror, cwd))
+            return real(sb, args, cwd, timeout=timeout, mirror=mirror, input=input)
+
+        with mock.patch.object(ws._PushSandbox, "run", recording), \
+                mock.patch.object(ws, "_git", side_effect=AssertionError("the runner's own git in the push path")):
+            out = ws.push_task_branch(rec, self.head_of_record(d), writers_alive=lambda: False, push_url=self.url)
+        self.assertEqual(out["stack_push"], "pushed", out)
+        self.assertEqual([c[0] for c in calls], ["init", "config", "ls-remote", "cat-file", "rev-parse", "push"])
+        self.assertTrue(all(m for _, m, _ in calls[1:]), calls)        # all but init in the router's own bare repo
+        self.assertNotIn(rec["repo_dir"], [c[2] for c in calls])
+        self.assertNotIn(rec["path"], [c[2] for c in calls])
+
+    def test_the_branch_tip_is_read_from_a_loose_ref_or_packed_refs(self):
+        d, rec = self.task()
+        sha = self.commit(rec)
+        self.verdict(d, "PASS", rec=rec)
+        common = os.path.join(rec["repo_dir"], ".git")
+        self.assertEqual(ws._branch_tip(common, rec["branch"]), sha)            # loose
+        git("pack-refs", "--all", cwd=rec["repo_dir"])
+        loose = os.path.join(common, "refs", "heads", *rec["branch"].split("/"))
+        self.assertFalse(os.path.exists(loose))
+        self.assertEqual(ws._branch_tip(common, rec["branch"]), sha)            # packed only
+        self.assertIsNone(ws._branch_tip(common, "no-such-branch"))
+        out = self.settle(d)
+        self.assertEqual((out["stack_push"], out["state"]), ("pushed", "archived"), out)
+        self.assertEqual(self.remote_tip(rec["branch"]), sha)
+
+    def test_a_packed_tip_moved_after_pass_is_not_pushed(self):
+        d, rec = self.task()
+        self.commit(rec)
+        self.verdict(d, "PASS", rec=rec)
+        late = self.commit(rec, "late.txt")
+        git("pack-refs", "--all", cwd=rec["repo_dir"])
+        self.assertEqual(ws._branch_tip(os.path.join(rec["repo_dir"], ".git"), rec["branch"]), late)
+        self.assert_held_unpushed(d, rec, "skipped:head_moved_after_pass")
+
+    def test_a_symlinked_or_symbolic_branch_ref_is_refused(self):
+        d, rec = self.task()
+        sha = self.commit(rec)
+        self.verdict(d, "PASS", rec=rec)
+        common = os.path.join(rec["repo_dir"], ".git")
+        loose = os.path.join(common, "refs", "heads", *rec["branch"].split("/"))
+        elsewhere = os.path.join(self.tmp, "elsewhere-ref")
+        with open(elsewhere, "w") as f:
+            f.write(sha + "\n")                     # even the right id, through a symlink, is refused
+        os.remove(loose)
+        os.symlink(elsewhere, loose)
+        with self.assertRaises(ws._NotPlain):
+            ws._branch_tip(common, rec["branch"])
+        out = ws.push_task_branch(rec, self.head_of_record(d), writers_alive=lambda: False, push_url=self.url)
+        self.assertEqual(out["stack_push"], "skipped:git_state", out)
+        os.remove(loose)
+        with open(loose, "w") as f:
+            f.write("ref: refs/heads/main\n")
+        with self.assertRaises(ws._NotPlain):
+            ws._branch_tip(common, rec["branch"])
+        out = ws.push_task_branch(rec, self.head_of_record(d), writers_alive=lambda: False, push_url=self.url)
+        self.assertEqual(out["stack_push"], "skipped:git_state", out)
+        self.assertIsNone(self.remote_tip(rec["branch"]))
+
+    def test_a_replace_ref_in_packed_refs_is_refused(self):
+        d, rec = self.task()
+        candidate, replacement = self._replaced(rec)
+        rtree = git("rev-parse", replacement + "^{tree}", cwd=rec["path"]).strip()
+        self.verdict(d, "PASS", head={"commit": candidate, "tree": rtree, "branch": rec["branch"], "clean": True})
+        git("pack-refs", "--all", cwd=rec["repo_dir"])
+        common = os.path.join(rec["repo_dir"], ".git")
+        self.assertFalse(ws._holds_anything(os.path.join(common, "refs", "replace")))   # only the packed line is left
+        out = self.assert_held_unpushed(d, rec, "skipped:replace_refs")
+        self.assertIn("packed-refs", out["stack_push_detail"])
+        self.assert_never_received(candidate)
+
+    def test_a_symlinked_packed_refs_or_config_is_refused(self):
+        for i, name in enumerate(("packed-refs", "config")):
+            with self.subTest(name=name):
+                d, rec = self.task(tid=f"t2026110812120{i}-000000c{i}")
                 self.commit(rec)
-                with open(os.path.join(rec["path"], "work.txt"), "a") as f:
-                    f.write("uncommitted\n")
-                self.verdict(d, "PASS", rec=rec, **({"clean": claim} if claim is not None else {}))
-                self.assert_held_unpushed(d, rec, "skipped:dirty_worktree")
+                self.verdict(d, "PASS", rec=rec)
+                target = os.path.join(rec["repo_dir"], ".git", name)
+                if not os.path.exists(target):
+                    git("pack-refs", "--all", cwd=rec["repo_dir"])
+                moved = os.path.join(self.tmp, f"moved-{name}")
+                os.rename(target, moved)
+                os.symlink(moved, target)
+                try:
+                    out = ws.push_task_branch(rec, self.head_of_record(d), writers_alive=lambda: False,
+                                               push_url=self.url)
+                    self.assertIn(out["stack_push"], ("skipped:replace_refs", "skipped:git_config"), out)
+                    self.assertIsNone(self.remote_tip(rec["branch"]))
+                finally:
+                    os.remove(target)
+                    os.rename(moved, target)
 
     def test_main_is_refused(self):
         for i, branch in enumerate(("main", "Master")):
@@ -451,20 +626,20 @@ class PushOnPassTests(_Base):
         self.verdict(d, rec=rec)
         real = ws._push_git
 
-        def failing(sb, args, cwd, timeout=ws.GIT_TIMEOUT_S, mirror=False):
+        def failing(sb, args, cwd, timeout=ws.GIT_TIMEOUT_S, mirror=False, **kw):
             if args[0] == "ls-remote":
                 return 128, "", "fatal: could not read from remote repository"
-            return real(sb, args, cwd, timeout, mirror)
+            return real(sb, args, cwd, timeout, mirror, **kw)
 
-        def timing_out(sb, args, cwd, timeout=ws.GIT_TIMEOUT_S, mirror=False):
+        def timing_out(sb, args, cwd, timeout=ws.GIT_TIMEOUT_S, mirror=False, **kw):
             if args[0] == "ls-remote":
                 raise ws.GitTimeoutError("git ls-remote did not finish")
-            return real(sb, args, cwd, timeout, mirror)
+            return real(sb, args, cwd, timeout, mirror, **kw)
 
-        def no_symref(sb, args, cwd, timeout=ws.GIT_TIMEOUT_S, mirror=False):
+        def no_symref(sb, args, cwd, timeout=ws.GIT_TIMEOUT_S, mirror=False, **kw):
             if args[0] == "ls-remote":
                 return 0, "0123456789abcdef0123456789abcdef01234567\tHEAD\n", ""
-            return real(sb, args, cwd, timeout, mirror)
+            return real(sb, args, cwd, timeout, mirror, **kw)
 
         for fake in (failing, timing_out, no_symref):
             with self.subTest(fake=fake.__name__), mock.patch.object(ws, "_push_git", fake):
