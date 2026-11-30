@@ -168,6 +168,38 @@ class TestServe(unittest.TestCase):
                                   urlopen=mock.Mock(side_effect=err))
         self.assertEqual((usage, outcome), ({}, "rejected"))   # the API rejected it; a failed relay does not bill it
 
+    def test_a_rejected_credit_key_is_not_relayed_as_the_clients_401(self):
+        # 2026-11-29 (task t20261129215923-7052189a): the API's 401 for the provider's credit key reached Claude Code
+        # as-is and read as its own "Invalid API key". Now: a retryable 503 naming the lane, the key held off.
+        from cortados_router import api_credits
+        api_credits.clear_key_rejections()
+        self.addCleanup(api_credits.clear_key_rejections)
+        body = b'{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}'
+        err = urllib.error.HTTPError("u", 401, "Unauthorized", {"content-type": "application/json"}, io.BytesIO(body))
+        h = FakeHandler()
+        usage, outcome = ap.serve(h, {"model": "cortados"}, "claude-opus-5-5", 0.0, key="sk-rejected",
+                                  urlopen=mock.Mock(side_effect=err))
+        self.assertEqual((usage, outcome), ({}, "rejected"))              # nothing billed
+        self.assertEqual(h.status, 503)
+        sent = json.loads(h.wfile.buf.getvalue())
+        self.assertEqual(sent["error"]["type"], "overloaded_error")
+        self.assertIn("credit lane's key", sent["error"]["message"])
+        self.assertNotIn("x-api-key", sent["error"]["message"])
+        self.assertNotIn("sk-rejected", h.wfile.buf.getvalue().decode())
+        self.assertIn("HTTP 401", api_credits.key_rejection("sk-rejected"))
+        self.assertIsNone(api_credits.key_rejection("sk-another-key"))
+
+    def test_other_api_errors_do_not_hold_the_key(self):
+        from cortados_router import api_credits
+        api_credits.clear_key_rejections()
+        self.addCleanup(api_credits.clear_key_rejections)
+        for code in (400, 403, 429, 529):
+            err = urllib.error.HTTPError("u", code, "x", {"content-type": "application/json"}, io.BytesIO(b'{"error":"x"}'))
+            h = FakeHandler()
+            ap.serve(h, {"model": "cortados"}, "claude-opus-5-5", 0.0, key="sk", urlopen=mock.Mock(side_effect=err))
+            self.assertEqual(h.status, code)                                # relayed as before
+        self.assertIsNone(api_credits.key_rejection("sk"))
+
     def test_stream_upstream_read_fault_after_message_stop_stays_completed(self):
         # all SSE events (incl. message_stop) arrive, THEN the upstream read raises -> the parsed terminal state is
         # kept, so the turn settles as completed with its real usage, not the conservative full reservation.

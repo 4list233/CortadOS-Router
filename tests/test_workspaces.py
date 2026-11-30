@@ -87,6 +87,28 @@ class ParseTests(unittest.TestCase):
             with self.assertRaises(ws.WorkspaceError, msg=bad):
                 ws.parse_repo(bad)
 
+    def test_github_shorthand(self):
+        # 2026-11-29: a sub-orchestrator passed `4list233/CortadOS-Router` (gh's owner/name form); it means GitHub.
+        gh = ("https://github.com/4list233/CortadOS-Router.git", "CortadOS-Router")
+        self.assertEqual(ws.parse_repo("4list233/CortadOS-Router"), gh)
+        self.assertEqual(ws.parse_repo("4list233/CortadOS-Router.git"), gh)
+        # paths stay paths; more than one slash is not the shorthand
+        self.assertEqual(ws.parse_repo("./x/demo"), ("./x/demo", "demo"))
+        self.assertEqual(ws.parse_repo("~/x/demo"), ("~/x/demo", "demo"))
+        self.assertEqual(ws.parse_repo("a/b/demo"), ("a/b/demo", "demo"))
+        with self.assertRaises(ws.WorkspaceError):
+            ws.parse_repo("owner/.hidden")
+
+    def test_same_remote(self):
+        url = "https://github.com/4list233/CortadOS-Router.git"
+        for have in (url, url[:-4], url[:-4] + "/", "git@github.com:4list233/CortadOS-Router.git",
+                     "ssh://git@github.com/4list233/CortadOS-Router", "https://github.com/4list233/cortados-router.git"):
+            self.assertTrue(ws.same_remote(have, url), have)
+        for have in ("https://github.com/4list233/Other.git", "https://github.com/other/CortadOS-Router.git",
+                     "https://github.com.evil.example/4list233/CortadOS-Router.git", "/x/CortadOS-Router.git"):
+            self.assertFalse(ws.same_remote(have, url), have)
+        self.assertFalse(ws.same_remote("/x/demo.git", "/y/demo.git"))
+
     def test_check_branch(self):
         for ok in ("main", "feature/x-1", "task/t20261108120000-0000000a", "v1.2"):
             self.assertEqual(ws.check_branch(ok), ok)
@@ -202,6 +224,26 @@ class PrepareTests(_Base):
         with self.assertRaises(ws.WorkspaceError) as cm:
             self.prepare(TID2, repo="/elsewhere/demo.git")
         self.assertIn("is a clone of", str(cm.exception))
+
+    def test_github_shorthand_uses_an_existing_clone_of_that_repo(self):
+        # The 2026-11-29 refusal: repos/demo is a clone of https://github.com/owner/demo.git and the task named it
+        # `owner/demo`. The clone's origin is faked to read as that GitHub URL; every other git call is real (fetches
+        # go to the local origin, no network).
+        self.prepare(repo=self.origin)
+        real = ws._git
+
+        def fake_git(args, *a, **kw):
+            if list(args[:3]) == ["remote", "get-url", "origin"]:
+                return "https://github.com/owner/demo.git\n"
+            return real(args, *a, **kw)
+
+        with mock.patch.object(ws, "_git", fake_git):
+            rec = self.prepare(TID2, repo="owner/demo", branch="feature")
+            self.assertEqual((rec["kind"], rec["branch"], rec["url"]),
+                             ("repo", "feature", "https://github.com/owner/demo.git"))
+            with self.assertRaises(ws.WorkspaceError) as cm:
+                self.prepare("t20261108120200-0000000c", repo="someone-else/demo")
+            self.assertIn("is a clone of", str(cm.exception))
 
 
 class SettleTests(_Base):

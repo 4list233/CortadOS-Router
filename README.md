@@ -596,7 +596,11 @@ execution, advisor, MCP toolsets), URL / Files API / PDF sources, unreadable or 
 `thread`, and any request carrying `fallbacks` (every server-side attempt is billed, each with its own model, `max_tokens`
 and speed; non-retryable 400 on a pin, and a routed request carrying it is never moved to the lane). **Fails closed:** a missing or invalid grants file, an unreadable, corrupt or unwritable ledger, a ledger that no
 longer holds a counting grant's days, and a second key (`CORTADOS_ANTHROPIC_API_KEY_2`, the old multi-org slots) all
-turn the lane off. `python3 -m cortados_router.api_credits status` prints the state (metadata only).
+turn the lane off. So does the API rejecting the key: an HTTP 401 for the credit key is never relayed (the client
+would take it for its own credential: Claude Code's "Invalid API key", 2026-11-29); the client gets a retryable 503
+naming the lane, and the lane is off for 15 minutes in that provider process (`api_credits.KEY_REJECTED_HOLD_S`, by the
+key's sha256), so a routed retry goes to another lane; the reason names the key's 8-hex fingerprint only.
+`python3 -m cortados_router.api_credits status` prints the state (metadata only).
 
 **Where it is used.** An `api/<model>` pin, as before; as a paced scored candidate (below, table v22); and, only while
 `selection.api_pacing` is off (table v21 behaviour), while a counting grant expires within `prefer_within_days`
