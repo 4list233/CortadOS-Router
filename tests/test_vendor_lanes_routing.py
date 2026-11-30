@@ -180,6 +180,11 @@ class VendorEndpointTests(EndpointHarness):
         return {"provider": "cursor-cli", "model": "test-model", "band": "R1", "route_id": "vendor",
                 "pinned": body.get("model", "").startswith("sub/")}
 
+    def test_disabled_vendor_binding_starts_nothing(self):
+        self.path.write_text("{}")
+        self.assertEqual(self.status_of(self.body), 503)
+        self.complete.assert_not_called()
+
     def test_pin_nonstream(self):
         reply = self.post(self.body)
         self.assertEqual(reply["type"], "message")

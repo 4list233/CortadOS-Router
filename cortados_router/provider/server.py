@@ -1183,7 +1183,10 @@ class Registry:
         if factory is None and route and provider == routing.API_PROVIDER and not route.get("local"):
             factory = ApiSession                    # the API credit lane: relayed per turn, no backend process
         if factory is None and provider in routing.vendor_lanes_config.PROVIDERS.values():
-            factory = VendorSession
+            lane = next(k for k, p in routing.vendor_lanes_config.PROVIDERS.items() if p == provider)
+            cfg = routing.vendor_lanes_config.load()[lane]
+            if cfg["pins" if route.get("pinned") else "auto"]:
+                factory = VendorSession
         if factory is None:
             raise UnservedProvider(f"routed to provider {provider!r}, which this endpoint has no backend for "
                                    f"(served: {', '.join(sorted(self._factories))})")
