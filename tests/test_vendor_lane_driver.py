@@ -172,3 +172,70 @@ class IntegratedBridgeTests(unittest.TestCase):
         blocks, stop = text_tools.parse_reply('{"text":"ok","tool_calls":[]}', [], None)
         self.assertEqual(stop, "end_turn")
         self.assertEqual(blocks, [{"type": "text", "text": "ok"}])
+
+
+# ---- Review R2 (fix round 2) ----
+class DriverR2Tests(unittest.TestCase):
+    def setUp(self):
+        from cortados_router.provider import text_tools
+        self.tt = text_tools
+        self.adapter = Mock()
+        self.adapter.max_prompt_bytes = 10_000
+        self.adapter.models.return_value = frozenset({"model"})
+        self.output = types.SimpleNamespace(text='{"text":"ok","tool_calls":[]}',
+                                            usage={"input_tokens": 1, "output_tokens": 1})
+        self.adapter.parse_output.return_value = self.output
+        self.adapter.cleanup_argv.return_value = None
+        self.body = {"messages": [{"role": "user", "content": "hi"}]}
+        self.now = [1000.0]
+        self.clock = types.SimpleNamespace(monotonic=lambda: self.now[0])
+
+    def complete(self, runner, timeout_s=100):
+        with patch.object(vendor_lane, "time", self.clock, create=True):
+            return vendor_lane.complete(self.body, self.adapter, "model", timeout_s=timeout_s, runner=runner)
+
+    def test_finding5_size_check_on_unencodable_prompt_is_unsupported(self):
+        with patch.object(self.tt, "render_prompt", return_value="a\ud800"):
+            with self.assertRaises(LaneError) as cm:
+                self.complete(Mock())
+        self.assertEqual(cm.exception.kind, "unsupported")
+
+    def test_finding7_retry_gets_only_the_remaining_time(self):
+        def run(argv, **kw):
+            self.now[0] += 40
+            return RunResult("out", "", 0, 40, "/fake/work")
+        runner = Mock(side_effect=run)
+        bad = types.SimpleNamespace(text="not json", usage={})
+        self.adapter.parse_output.side_effect = [bad, self.output]
+        self.complete(runner)
+        first, second = (c.kwargs["timeout_s"] for c in runner.call_args_list)
+        self.assertEqual(first, 100)
+        self.assertLessEqual(second, 60)
+        self.assertLessEqual(self.adapter.argv.call_args_list[1].args[2], 60)
+
+    def test_finding7_retry_skipped_when_under_30s_left(self):
+        def run(argv, **kw):
+            self.now[0] += 80
+            return RunResult("out", "", 0, 80, "/fake/work")
+        runner = Mock(side_effect=run)
+        self.output.text = "not json"
+        with self.assertRaises(LaneError) as cm:
+            self.complete(runner)
+        self.assertEqual(cm.exception.kind, "bad-output")
+        self.assertEqual(runner.call_count, 1)
+
+    def test_finding8_failed_run_still_cleaned(self):
+        err = LaneError("timeout")
+        err.workdir = "/fake/work"
+        with self.assertRaises(LaneError):
+            self.complete(Mock(side_effect=err))
+        self.adapter.cleanup.assert_called_once_with("/fake/work", None)
+
+    def test_finding8_failed_parse_cleans_from_stdout(self):
+        self.adapter.parse_output.side_effect = LaneError("vendor-error")
+        self.adapter.cleanup_argv.return_value = ["/fake/bin", "clean"]
+        runner = Mock(return_value=RunResult('{"conversation_id":"x"}', "", 1, 1, "/fake/work"))
+        with self.assertRaises(LaneError):
+            self.complete(runner)
+        self.adapter.cleanup_argv.assert_called_once_with(None, stdout='{"conversation_id":"x"}')
+        self.assertEqual(runner.call_count, 2)

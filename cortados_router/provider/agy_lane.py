@@ -12,7 +12,17 @@ import tempfile
 from pathlib import Path
 
 from cortados_router import agy_isolation as iso
-from cortados_router.provider.vendor_sandbox import LaneError, SandboxSpec, RunResult, LaneOutput, _path
+from cortados_router.provider.vendor_sandbox import (LaneError, SandboxSpec, RunResult, LaneOutput, _path,
+                                                     error_fields as _error_fields, refusal_text)
+
+
+def _json_object(stdout):
+    """stdout parsed as exactly one JSON value; a dict, or None."""
+    try:
+        data = json.loads(stdout)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 class AgyAdapter:
@@ -105,16 +115,18 @@ class AgyAdapter:
 
     def parse_output(self, stdout, stderr, exit_code):
         self._multiple_turns = False
+        # Never classify from the model's answer (R2 finding 1): the sign-in banner from stderr or a non-JSON stdout
+        # (which stream agy prints it on is not recorded); quota wording only on a failed turn, from stderr or the
+        # result's own `status` / `error` fields, never `response`.
+        evidence = refusal_text(stdout, stderr)
         for pattern, kind in self.refusal_patterns():
-            if pattern.search(stderr) or pattern.search(stdout):
+            if pattern.search(evidence):
                 raise LaneError(kind)
-        # Provisional vendor wording, deliberately checked only on failure below.
-        try:
-            data = json.loads(stdout)
-        except (ValueError, TypeError):
-            data = None
+        data = _json_object(stdout)
         if exit_code or isinstance(data, dict) and data.get("status") != "SUCCESS":
-            if re.search(r"quota|rate.?limit|too many requests", stdout + "\n" + stderr, re.I):
+            fields = _error_fields(data, ("status", "error")) if isinstance(data, dict) else ""
+            # Provisional vendor wording.
+            if re.search(r"quota|rate.?limit|too many requests", (stderr if exit_code else "") + "\n" + fields, re.I):
                 raise LaneError("rate-limited")
             raise LaneError("vendor-error")
         if not isinstance(data, dict) or not isinstance(data.get("response"), str):
@@ -134,8 +146,15 @@ class AgyAdapter:
         self._multiple_turns = turns > 1
         return LaneOutput(data["response"], usage, ref)
 
-    def cleanup_argv(self, output):
-        ref = output.vendor_ref if output else None
+    def cleanup_argv(self, output, stdout=None):
+        """The saved conversation's clean command, or None. The id comes from the parsed output, or (a turn whose
+        output was refused after agy answered, R2 finding 8) ONLY from a top-level `conversation_id` of stdout parsed
+        as one JSON object: never from model text, never a search over the raw output."""
+        if output is not None:
+            ref = output.vendor_ref
+        else:
+            data = _json_object(stdout) if isinstance(stdout, str) else None
+            ref = data.get("conversation_id") if isinstance(data, dict) else None
         if not isinstance(ref, str) or not re.fullmatch(
                 r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", ref):
             return None

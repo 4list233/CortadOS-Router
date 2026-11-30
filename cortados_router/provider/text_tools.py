@@ -112,10 +112,31 @@ def _text(content, *, thinking=False):
     return "\n".join(texts)
 
 
+_UNCARRIED = re.compile("[\0\ud800-\udfff]")
+
+
+def _check_strings(value, depth=0):
+    """Refuse NUL and lone surrogates in any string of the request (keys too, R2 finding 5): a vendor CLI's argv cannot
+    carry NUL, and a surrogate cannot be encoded as UTF-8. JSON would only escape NUL, so the request is checked."""
+    if depth > 64:
+        raise Unsupported("invalid request")
+    if isinstance(value, str):
+        if _UNCARRIED.search(value):
+            raise Unsupported("invalid text")
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            _check_strings(key, depth + 1)
+            _check_strings(item, depth + 1)
+    elif isinstance(value, list):
+        for item in value:
+            _check_strings(item, depth + 1)
+
+
 def render_prompt(body):
     """Render the complete Anthropic conversation without truncation."""
     if not isinstance(body, dict):
         raise Unsupported("invalid request")
+    _check_strings({k: body.get(k) for k in ("system", "tools", "tool_choice", "messages")})
     catalog = _tools(body.get("tools", []))
     kind, name = _choice(body.get("tool_choice"), catalog)
     system = _text(body.get("system", ""), thinking=True)

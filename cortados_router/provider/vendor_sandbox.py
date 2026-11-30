@@ -34,6 +34,17 @@ LANE_ERROR_KINDS: dict[str, bool] = {
 }
 
 
+# Kinds that may pass with time (R2 finding 6). Every other kind is permanent for a PINNED request (configuration,
+# binary, sandbox, the request's own content): answered as a client error (400), never a retryable 503.
+TRANSIENT_KINDS = frozenset({"timeout", "not-signed-in", "rate-limited", "vendor-error", "exec-failed",
+                             "bad-output", "model-unavailable"})
+
+
+def pin_client_error(kind: str) -> bool:
+    """A pinned turn failing with this kind is the client's (or the owner's configuration's) to fix: 400."""
+    return kind not in TRANSIENT_KINDS
+
+
 class LaneError(Exception):
     """A vendor lane could not serve this turn. `kind` is one of LANE_ERROR_KINDS; `retryable` says the turn may be
     re-routed to another lane. The message is fixed words only (never vendor output, prompt text or paths that may be
@@ -84,14 +95,69 @@ def _path(path):
     return '"' + path + '"'
 
 
-def build_profile(spec, *, workdir, home):
+# Local services on this machine a loopback-enabled lane must never reach (R2 finding 2c): S1 (8431), the provider
+# (8432), Ollama (11434) and the local gate (local_gate.DEFAULT_PORT 11435, or CORTADOS_LOCAL_GATE_PORT). Seatbelt
+# cannot restrict loopback to the port the vendor binds itself, so these are denied explicitly AFTER the allow.
+LOCAL_SERVICE_PORTS = (8431, 8432, 11434, 11435)
+
+# Refusal patterns are searched over a rolling tail of each stream (R2 finding 4): every pattern must match within
+# this many bytes. The full buffer is kept only for the result.
+SCAN_WINDOW = 4096
+
+
+def _local_service_ports():
+    ports = list(LOCAL_SERVICE_PORTS)
+    raw = os.environ.get('CORTADOS_LOCAL_GATE_PORT', '')
+    if raw.isdigit() and 0 < int(raw) < 65536 and int(raw) not in ports:
+        ports.append(int(raw))
+    return ports
+
+
+def _spellings(path):
+    """A path under macOS's /var or /tmp alias, in both spellings (Seatbelt sees the resolved one)."""
+    if path.startswith(('/var/', '/tmp/')) or path in ('/var', '/tmp'):
+        return [path, '/private' + path]
+    if path.startswith(('/private/var/', '/private/tmp/')) or path in ('/private/var', '/private/tmp'):
+        return [path, path[len('/private'):]]
+    return [path]
+
+
+def user_temp_root():
+    """The per-user temp root (`/private/var/folders/<xx>/<hash>`, holding T, C and 0): the parent of the realpath of
+    the system temp dir when that is the per-user `T`, else that temp dir itself."""
+    temp = os.path.realpath(tempfile.gettempdir())
+    return os.path.dirname(temp) if os.path.basename(temp) == 'T' else temp
+
+
+def refusal_text(stdout, stderr):
+    """What refusal patterns may read (R2 finding 1): stderr always, stdout only when it is not a JSON result (its
+    first non-blank character is not `{`), so the model's own answer is never taken for a vendor refusal."""
+    return stderr + '\n' + ('' if stdout.lstrip().startswith('{') else stdout)
+
+
+def error_fields(data, keys):
+    """A failed vendor result's own error fields as text (top-level strings, or the strings one level inside a dict),
+    never its `result` / `response`: the model's answer is not evidence of a vendor failure (R2 finding 1)."""
+    parts = []
+    for key in keys:
+        value = data.get(key)
+        if isinstance(value, str):
+            parts.append(value)
+        elif isinstance(value, dict):
+            parts += [v for v in value.values() if isinstance(v, str)]
+    return '\n'.join(parts)
+
+
+def build_profile(spec, *, workdir, home, user_temp=None):
     def filters(kind, paths):
         return ' '.join('(' + kind + ' ' + _path(p) + ')' for p in paths)
-    writes = [workdir]
-    if workdir.startswith(('/var/', '/tmp/')):
-        writes.append('/private' + workdir)
-    elif workdir.startswith(('/private/var/', '/private/tmp/')):
-        writes.append(workdir[len('/private'):])
+    user_temp = user_temp or user_temp_root()
+    workdirs = _spellings(workdir)
+    # The per-user temp root and /tmp hold other processes' scratch (the provider's bridge sessions keep their
+    # bridge-token mcp.json in $TMPDIR/cortados-bridge-*): denied for read and write, then only the turn's own
+    # workdir and the per-user cache dir C are allowed again (later, more specific allow wins).
+    temp_denied = _spellings(user_temp) + ['/private/tmp', '/tmp']
+    cache = _spellings(user_temp + '/C')
     lines = ['(version 1)', '(allow default)', '(deny network*)',
              '(allow network-outbound (remote tcp "*:443"))',
              '(allow network-outbound (literal "/private/var/run/mDNSResponder"))',
@@ -100,15 +166,16 @@ def build_profile(spec, *, workdir, home):
         lines += ['(allow network-bind (local ip "localhost:*"))',
                   '(allow network-inbound (local ip "localhost:*"))',
                   '(allow network-outbound (remote ip "localhost:*"))']
+        lines += ['(deny network-outbound (remote ip "localhost:%d"))' % port for port in _local_service_ports()]
     lines += ['(deny process-exec*)',
               '(allow process-exec* ' + filters('literal', (spec.binary,) + spec.exec_literals)
               + ' ' + filters('subpath', spec.exec_subpaths) + ')',
-              '(deny file-read* (subpath ' + _path(home) + '))',
+              '(deny file-read* ' + filters('subpath', [home] + temp_denied) + ')',
               '(allow file-read* ' + filters('literal', (home, spec.binary) + spec.read_literals)
-              + ' ' + filters('subpath', (workdir,) + spec.read_subpaths) + ')',
+              + ' ' + filters('subpath', tuple(workdirs) + spec.read_subpaths + tuple(cache)) + ')',
               '(deny file-write*)',
-              '(allow file-write* ' + filters('subpath', tuple(writes) + spec.write_subpaths
-                                             + ('/private/var/folders',))
+              '(deny file-write* ' + filters('subpath', temp_denied) + ')',
+              '(allow file-write* ' + filters('subpath', tuple(workdirs) + spec.write_subpaths + tuple(cache))
               + ' (literal "/dev/null") (literal "/dev/tty") (regex #"^/dev/ttys"))']
     return '\n'.join(lines) + '\n'
 
@@ -132,6 +199,8 @@ def run(argv, *, spec, env, timeout_s, refusal_patterns=(), stdin_text=None,
     total = 0
 
     killed = threading.Event()
+    # stdout's first non-blank byte: '{' means a JSON result began, which refusal patterns never read (finding 1).
+    stdout_json = [None]
 
     def kill(sig):
         if proc is not None and not killed.is_set():
@@ -153,12 +222,20 @@ def run(argv, *, spec, env, timeout_s, refusal_patterns=(), stdin_text=None,
                     total += len(chunk)
                     kind = 'bad-output' if total > max_output_bytes else None
                     if kind is None:
-                        buffers[index].extend(chunk)
-                        text = buffers[index].decode('utf-8', errors='replace')
-                        for pattern, category in refusal_patterns:
-                            if pattern.search(text):
-                                kind = category
-                                break
+                        buffer = buffers[index]
+                        start = max(0, len(buffer) - SCAN_WINDOW)
+                        buffer.extend(chunk)
+                        if index == 0 and stdout_json[0] is None:
+                            lead = chunk.lstrip()
+                            if lead:
+                                stdout_json[0] = lead[:1] == b'{'
+                        if refusal_patterns and (index == 1 or not stdout_json[0]):
+                            # A rolling tail (the previous SCAN_WINDOW bytes + this chunk), never the whole buffer.
+                            text = bytes(buffer[start:]).decode('utf-8', errors='replace')
+                            for pattern, category in refusal_patterns:
+                                if pattern.search(text):
+                                    kind = category
+                                    break
                     if kind:
                         if not failure:
                             failure.append(kind)
@@ -177,6 +254,13 @@ def run(argv, *, spec, env, timeout_s, refusal_patterns=(), stdin_text=None,
         root = tmp_root or os.path.realpath(tempfile.gettempdir())
         workdir = tempfile.mkdtemp(prefix='cortados-vendor-', dir=root)
         os.chmod(workdir, 0o700)
+        # The vendor's temp files stay inside the turn's workdir (finding 2): the profile denies the per-user temp root.
+        scratch = os.path.join(workdir, 'tmp')
+        os.mkdir(scratch, 0o700)
+        env = dict(env, TMPDIR=scratch)
+        for name in ('TMP', 'TEMP'):
+            if name in env:
+                env[name] = scratch
         profile_dir = tempfile.mkdtemp(prefix='cortados-profile-', dir=root)
         profile = os.path.join(profile_dir, 'profile.sb')
         content = build_profile(spec, workdir=workdir, home=env.get('HOME', os.path.expanduser('~')))

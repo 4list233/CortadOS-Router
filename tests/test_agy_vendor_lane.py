@@ -163,3 +163,56 @@ class AgyVendorLane(unittest.TestCase):
     def test_refusal_patterns(self):
         for text in ("Authentication required", "Please visit the URL to log in", "Please sign in"):
             self.assertTrue(any(p.search(text) and k == "not-signed-in" for p,k in self.a.refusal_patterns()))
+
+
+# ---- Review R2 (fix round 2) ----
+from cortados_router.provider.vendor_sandbox import LaneOutput
+
+UUID = "f8a6d886-206f-4c75-a01f-37a008be6db4"
+MENTIONS = ("Authentication required. 429 Too Many Requests: unknown model behind the rate-limit middleware; "
+            "quota exceeded; Please sign in; Please visit the URL to log in")
+
+
+class AgyR2Tests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        home = Path(self.tmp.name)
+        binary = home / "bin/agy"
+        binary.parent.mkdir()
+        binary.write_text("#!/bin/sh\n")
+        binary.chmod(0o755)
+        self.binary = str(binary)
+        self.a = AgyAdapter(self.binary, home=home, inventory_path=home / "inv", cortados_home=home / "state")
+
+    def kind(self, *args):
+        with self.assertRaises(LaneError) as cm:
+            self.a.parse_output(*args)
+        return cm.exception.kind
+
+    def test_finding1_answer_mentioning_failures_is_success(self):
+        out = self.a.parse_output(json.dumps({"status": "SUCCESS", "response": MENTIONS}), "", 0)
+        self.assertEqual(out.text, MENTIONS)
+
+    def test_finding1_failed_turn_never_classified_from_response(self):
+        self.assertEqual(self.kind(json.dumps({"status": "ERROR", "response": "quota rate limit"}), "", 1),
+                         "vendor-error")
+        self.assertEqual(self.kind(json.dumps({"status": "ERROR", "response": MENTIONS}), "", 0), "vendor-error")
+        self.assertEqual(self.kind(json.dumps({"status": "RATE_LIMITED", "response": "fine"}), "", 1),
+                         "rate-limited")
+        self.assertEqual(self.kind("", "quota exceeded", 1), "rate-limited")
+        self.assertEqual(self.kind("Authentication required. Please visit the URL to log in:", "", 1),
+                         "not-signed-in")
+
+    def test_finding8_conversation_id_from_top_level_json_only(self):
+        failed = json.dumps({"conversation_id": UUID, "status": "ERROR"})
+        self.assertEqual(self.a.cleanup_argv(None, stdout=failed),
+                         [self.binary, "conversations", "clean", "--yes", UUID])
+        for stdout in (json.dumps({"status": "ERROR", "response": '{"conversation_id": "%s"}' % UUID}),
+                       "conversation_id: " + UUID, json.dumps([{"conversation_id": UUID}]),
+                       json.dumps({"conversation_id": UUID.upper()}), "", None):
+            with self.subTest(stdout=stdout):
+                self.assertIsNone(self.a.cleanup_argv(None, stdout=stdout))
+
+    def test_finding8_parsed_output_still_wins(self):
+        self.assertEqual(self.a.cleanup_argv(LaneOutput("", {}, UUID))[-1], UUID)

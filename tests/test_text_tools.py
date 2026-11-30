@@ -206,3 +206,20 @@ class TextToolsTests(unittest.TestCase):
                       '{"text":"x","tool_calls":[],"extra":0}']:
             with self.subTest(reply=reply), self.assertRaises(t.ReplyFormatError):
                 t.parse_reply(reply, TOOLS)
+
+
+# ---- Review R2 (fix round 2) ----
+class TextToolsR2Tests(unittest.TestCase):
+    def test_finding5_nul_and_surrogates_unsupported(self):
+        bodies = [
+            {"messages": [{"role": "user", "content": "a\0b"}]},
+            {"messages": [{"role": "user", "content": "a\ud800b"}]},
+            {"system": "x\0", "messages": [{"role": "user", "content": "hi"}]},
+            {"messages": [{"role": "user", "content": "hi"}],
+             "tools": [{"name": "T", "description": "d\udfff", "input_schema": {"type": "object"}}]},
+            {"messages": [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "i\0",
+                                                         "content": "r"}]}]},
+        ]
+        for body in bodies:
+            with self.subTest(body=repr(body)), self.assertRaises(t.Unsupported):
+                t.render_prompt(body)

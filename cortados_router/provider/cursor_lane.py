@@ -8,7 +8,7 @@ import re
 import shutil
 
 from .child_env import backend_env
-from .vendor_sandbox import LaneError, LaneOutput, SandboxSpec, _path
+from .vendor_sandbox import LaneError, LaneOutput, SandboxSpec, _path, error_fields as _error_fields, refusal_text
 from cortados_router import agy_isolation as iso
 
 
@@ -128,21 +128,28 @@ class CursorAdapter:
                             r"run [`'\" ]*agent login", re.I), "not-signed-in"))
 
     def parse_output(self, stdout, stderr, exit_code):
-        combined = stdout + "\n" + stderr
+        # Never classify from the model's answer (R2 finding 1): login wording from stderr or a non-JSON stdout only;
+        # rate-limit / model wording only on a failed turn, from stderr or the result's own error fields.
+        evidence = refusal_text(stdout, stderr)
         for pattern, kind in self.refusal_patterns():
-            if pattern.search(combined):
+            if pattern.search(evidence):
                 raise LaneError(kind)
-        # Provisional classifiers, constrained to conventional refusal wording.
-        if re.search(r"rate[ -]limit|quota (?:exceeded|exhausted)|too many requests", combined, re.I):
-            raise LaneError("rate-limited")
-        if re.search(r"model[^\n]{0,120}(?:not available|unknown)|unknown model", combined, re.I):
-            raise LaneError("model-unavailable")
-        if exit_code:
-            raise LaneError("vendor-error")
         try:
             data = json.loads(stdout)
         except (ValueError, TypeError):
-            raise LaneError("bad-output") from None
+            data = None
+        failed = bool(exit_code) or not isinstance(data, dict) or bool(
+            data.get("is_error") or data.get("subtype") != "success")
+        if failed and (exit_code or isinstance(data, dict)):
+            fields = _error_fields(data, ("subtype", "error", "status")) if isinstance(data, dict) else ""
+            reason = (stderr if exit_code else "") + "\n" + fields
+            # Provisional classifiers, constrained to conventional refusal wording.
+            if re.search(r"rate[ -]limit|quota (?:exceeded|exhausted)|too many requests", reason, re.I):
+                raise LaneError("rate-limited")
+            if re.search(r"model[^\n]{0,120}(?:not available|unknown)|unknown model", reason, re.I):
+                raise LaneError("model-unavailable")
+        if exit_code:
+            raise LaneError("vendor-error")
         if not isinstance(data, dict):
             raise LaneError("bad-output")
         if data.get("is_error") or data.get("subtype") != "success":
