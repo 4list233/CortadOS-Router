@@ -30,6 +30,12 @@ def _stack_record(role="worker"):
 class PushOnPassTests(_Base):
     """_settle_workspace -> _stack_push -> workspaces.push_task_branch, on a task dir written by hand."""
 
+    push_urls = None
+
+    def setUp(self):
+        super().setUp()
+        self.push_urls = {}
+
     def task(self, branch=None, role="worker", stack_rec=True, tid=TID):
         rec = self.prepare(tid=tid, repo=self.origin, branch=branch)
         d = os.path.join(self.tmp, "tasks", tid)
@@ -39,7 +45,13 @@ class PushOnPassTests(_Base):
         ct._write_json(os.path.join(d, "meta.json"), meta)
         ct._write_json(os.path.join(d, "cmd.json"), {"workspace_root": self.root})
         ct._write_json(os.path.join(d, ct.WORKSPACE_FILE), rec)
+        # what the runner decides before the spawn and keeps in memory (_prepare_run): the start request's URL
+        self.push_urls[d] = ws.trusted_push_url({"kind": "repo", "url": self.origin, "name": "demo"}, rec)
         return d, rec
+
+    def settle(self, d, push_url="recorded"):
+        """The runner's settle, with the push URL it recorded at start (or `push_url` given explicitly)."""
+        return ct._settle_workspace(d, self.push_urls.get(d) if push_url == "recorded" else push_url)
 
     def commit(self, rec, name="work.txt"):
         with open(os.path.join(rec["path"], name), "w") as f:
@@ -78,7 +90,7 @@ class PushOnPassTests(_Base):
         d, rec = self.task()
         sha = self.commit(rec)
         self.verdict(d, "PASS", rec=rec)
-        out = ct._settle_workspace(d)
+        out = self.settle(d)
         self.assertEqual(out["stack_push"], "pushed", out)
         with open(stack.acceptance_path(d)) as f:
             head = json.load(f)["head"]
@@ -97,12 +109,12 @@ class PushOnPassTests(_Base):
         d, rec = self.task(branch="worker-161")
         sha = self.commit(rec)
         self.verdict(d, rec=rec)
-        out = ct._settle_workspace(d)
+        out = self.settle(d)
         self.assertEqual((out["stack_push"], out["state"]), ("pushed", "archived"), out)
         self.assertEqual(self.remote_tip("worker-161"), sha)
 
     def assert_held_unpushed(self, d, rec, code):
-        out = ct._settle_workspace(d)
+        out = self.settle(d)
         self.assertEqual(out["stack_push"], code, out)
         self.assertEqual(out["state"], "held", out)
         self.assertIsNone(self.remote_tip(rec["branch"]))
@@ -203,7 +215,7 @@ class PushOnPassTests(_Base):
         self.verdict(d, "PASS", rec=rec)
         git("checkout", "-q", "-b", "elsewhere", cwd=rec["path"])
         git("checkout", "-q", rec["branch"], cwd=rec["path"])
-        out = ct._settle_workspace(d)
+        out = self.settle(d)
         self.assertEqual(out["stack_push"], "pushed", out)
         self.assertEqual(self.remote_tip(rec["branch"]), sha)
 
@@ -345,7 +357,7 @@ class PushOnPassTests(_Base):
             f.write(untested + "\n")
         os.rename(parent, parent + ".old")
         os.symlink(os.path.join(self.tmp, "fake-refs"), parent)
-        out = ct._settle_workspace(d)
+        out = self.settle(d)
         self.assertTrue(out["stack_push"].startswith("skipped:"), out)
         self.assertIsNone(self.remote_tip(rec["branch"]))
         self.assert_never_received(untested)
@@ -373,7 +385,7 @@ class PushOnPassTests(_Base):
                 os.symlink(moved, target)
                 try:
                     with open(stack.acceptance_path(d)) as f:
-                        out = ws.push_task_branch(rec, json.load(f)["head"])
+                        out = ws.push_task_branch(rec, json.load(f)["head"], push_url=self.origin)
                     self.assertEqual(out["stack_push"], "skipped:git_state", out)
                     self.assertIsNone(self.remote_tip(rec["branch"]))
                 finally:
@@ -396,7 +408,7 @@ class PushOnPassTests(_Base):
             with self.subTest(branch=branch):
                 rec = {"kind": "repo", "path": "/nonexistent", "repo_dir": "/nonexistent", "branch": branch,
                        "url": self.origin}
-                out = ws.push_task_branch(rec, None)
+                out = ws.push_task_branch(rec, None, push_url=self.origin)
                 self.assertEqual(out["stack_push"], "skipped:protected_branch", out)
 
     def _default_task(self, branch, tid=TID):
@@ -425,7 +437,7 @@ class PushOnPassTests(_Base):
                 branch = f"feature{i}"
                 d, rec, before = self._default_task(branch, tid=f"t2026110812040{i}-0000004{i}")
                 tamper(rec["repo_dir"])
-                out = ct._settle_workspace(d)
+                out = self.settle(d)
                 self.assertEqual(out["stack_push"], "skipped:protected_branch", out)
                 self.assertEqual(out["state"], "held", out)
                 self.assertEqual(self.remote_tip(branch), before)        # the real default never moved
@@ -453,7 +465,8 @@ class PushOnPassTests(_Base):
 
         for fake in (failing, timing_out, no_symref):
             with self.subTest(fake=fake.__name__), mock.patch.object(ws, "_push_git", fake):
-                out = ws.push_task_branch(rec, self.head_of(rec), writers_alive=lambda: False)
+                out = ws.push_task_branch(rec, self.head_of(rec), writers_alive=lambda: False,
+                                           push_url=self.origin)
                 self.assertEqual(out["stack_push"], "skipped:default_branch_unknown", out)
                 self.assertIsNone(self.remote_tip(rec["branch"]))
         with mock.patch.object(ws, "_push_git", failing):
@@ -465,7 +478,7 @@ class PushOnPassTests(_Base):
         self.verdict(d, rec=rec)
         os.rename(self.origin, self.origin + ".gone")
         try:
-            out = ct._settle_workspace(d)
+            out = self.settle(d)
         finally:
             os.rename(self.origin + ".gone", self.origin)
         self.assertEqual((out["stack_push"], out["state"]), ("skipped:default_branch_unknown", "held"), out)
@@ -476,7 +489,7 @@ class PushOnPassTests(_Base):
         d, rec = self.task(branch="worker-161")
         sha = self.commit(rec)
         self.verdict(d, rec=rec)
-        out = ct._settle_workspace(d)
+        out = self.settle(d)
         self.assertEqual((out["stack_push"], out["state"]), ("pushed", "archived"), out)
         self.assertEqual(self.remote_tip("worker-161"), sha)
 
@@ -503,11 +516,110 @@ class PushOnPassTests(_Base):
                 finally:
                     git("config", "--local", "--unset-all", key, cwd=rec["repo_dir"])
 
+    # --- push URL provenance (#161 review round 3) -----------------------------------------------------------------
+
+    def _attacker(self):
+        """A bare repository the worker would like the owner's push to reach."""
+        evil = os.path.join(self.tmp, "attacker", "demo.git")
+        os.makedirs(os.path.dirname(evil))
+        git("init", "-q", "--bare", evil)
+        git("symbolic-ref", "HEAD", "refs/heads/main", cwd=evil)
+        return evil
+
+    def assert_attacker_untouched(self, evil, sha):
+        self.assertEqual(git("for-each-ref", "--format=%(refname)", cwd=evil).split(), [])
+        p = subprocess.run(["git", "cat-file", "-e", sha], cwd=evil, capture_output=True)
+        self.assertNotEqual(p.returncode, 0, "the attacker's repository received the commit")
+
+    def test_a_rewritten_workspace_record_url_is_refused(self):
+        evil = self._attacker()
+        d, rec = self.task()
+        sha = self.commit(rec)
+        self.verdict(d, rec=rec)
+        tampered = {**ct._read_json(os.path.join(d, ct.WORKSPACE_FILE)), "url": evil}
+        ct._write_json(os.path.join(d, ct.WORKSPACE_FILE), tampered)
+        out = self.assert_held_unpushed(d, rec, "skipped:url_mismatch")
+        self.assertIn("workspace.json", out["stack_push_detail"])
+        self.assert_attacker_untouched(evil, sha)
+
+    def test_a_rewritten_clone_origin_url_is_refused(self):
+        evil = self._attacker()
+        for i, tamper in enumerate((lambda r: git("remote", "set-url", "origin", evil, cwd=r),
+                                    lambda r: git("config", "--local", "--add", "remote.origin.url", evil, cwd=r),
+                                    lambda r: git("config", "--local", "--unset-all", "remote.origin.url", cwd=r))):
+            with self.subTest(case=i):
+                d, rec = self.task(tid=f"t2026110812090{i}-0000009{i}")
+                sha = self.commit(rec)
+                self.verdict(d, rec=rec)
+                tamper(rec["repo_dir"])
+                try:
+                    out = self.assert_held_unpushed(d, rec, "skipped:url_mismatch")
+                    self.assertIn("remote.origin.url", out["stack_push_detail"])
+                finally:                        # the clone is shared by the subtests: put its origin back
+                    subprocess.run(["git", "config", "--local", "--unset-all", "remote.origin.url"],
+                                   cwd=rec["repo_dir"], capture_output=True)
+                    git("config", "--local", "remote.origin.url", self.origin, cwd=rec["repo_dir"])
+                self.assert_attacker_untouched(evil, sha)
+
+    def test_both_rewritten_consistently_is_still_refused(self):
+        # the worker rewrites every file it can reach; the runner's in-memory URL is the only source
+        evil = self._attacker()
+        d, rec = self.task()
+        sha = self.commit(rec)
+        self.verdict(d, rec=rec)
+        git("remote", "set-url", "origin", evil, cwd=rec["repo_dir"])
+        ct._write_json(os.path.join(d, ct.WORKSPACE_FILE), {**rec, "url": evil})
+        try:
+            self.assert_held_unpushed(d, rec, "skipped:url_mismatch")
+        finally:
+            git("remote", "set-url", "origin", self.origin, cwd=rec["repo_dir"])
+        self.assert_attacker_untouched(evil, sha)
+
+    def test_a_settle_without_the_runner_url_pushes_nothing(self):
+        # a recovered run (another process settles): it never knew the start's URL, so it never reads one from disk
+        d, rec = self.task()
+        self.commit(rec)
+        self.verdict(d, rec=rec)
+        out = ct._settle_workspace(d)
+        self.assertEqual((out["stack_push"], out["state"]), ("skipped:url_unverified", "held"), out)
+        self.assertIsNone(self.remote_tip(rec["branch"]))
+
+    def test_equivalent_url_spellings_still_push(self):
+        # prepare()'s own leniency: a trailing '/' or '.git' on one side is the same clone
+        d, rec = self.task()
+        sha = self.commit(rec)
+        self.verdict(d, rec=rec)
+        out = self.settle(d, push_url=self.origin + "/")
+        self.assertEqual(out["stack_push"], "pushed", out)
+        self.assertEqual(self.remote_tip(rec["branch"]), sha)
+
+    def test_a_global_insteadof_rule_is_refused(self):
+        # the global config (here GIT_CONFIG_GLOBAL) is a same-user file too: any rule that rewrites the URL refuses
+        evil = self._attacker()
+        for i, key in enumerate(("insteadOf", "pushInsteadOf")):
+            with self.subTest(key=key):
+                d, rec = self.task(tid=f"t2026110812100{i}-0000010{i}")
+                sha = self.commit(rec)
+                self.verdict(d, rec=rec)
+                gcfg = os.path.join(self.tmp, f"global-{i}.gitconfig")
+                git("config", "--file", gcfg, f"url.{evil}.{key}", self.origin)
+                with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": gcfg}):
+                    out = self.assert_held_unpushed(d, rec, "skipped:url_rewritten")
+                self.assertIn(key.lower(), out["stack_push_detail"])
+                self.assert_attacker_untouched(evil, sha)
+
+    def test_trusted_push_url_is_the_start_request(self):
+        rec = {"kind": "repo", "url": "/elsewhere"}
+        self.assertEqual(ws.trusted_push_url({"kind": "repo", "url": "https://x/y.git"}, rec), "https://x/y.git")
+        self.assertEqual(ws.trusted_push_url({"kind": "repo", "url": None}, rec), "/elsewhere")   # a clone by name
+        self.assertIsNone(ws.trusted_push_url({"kind": "folder"}, {"kind": "folder"}))
+        self.assertIsNone(ws.trusted_push_url({"kind": "repo", "url": None}, {"kind": "repo", "url": "-x"}))
+
     def test_a_running_process_group_is_not_pushed(self):
         d, rec = self.task()
         self.commit(rec)
         self.verdict(d, rec=rec)
-        out = ws.push_task_branch(rec, self.head_of(rec), writers_alive=lambda: True)
+        out = ws.push_task_branch(rec, self.head_of(rec), writers_alive=lambda: True, push_url=self.origin)
         self.assertEqual(out["stack_push"], "skipped:writers_running")
         self.assertIsNone(self.remote_tip(rec["branch"]))
 
@@ -524,7 +636,7 @@ class PushOnPassTests(_Base):
         git("push", "-q", "origin", "feature", cwd=other)
         before = self.remote_tip("feature")
         self.verdict(d, rec=rec)
-        out = ct._settle_workspace(d)
+        out = self.settle(d)
         self.assertEqual(out["stack_push"], "failed:rejected", out)
         self.assertEqual(out["state"], "held")
         self.assertEqual(self.remote_tip("feature"), before)
@@ -533,7 +645,7 @@ class PushOnPassTests(_Base):
         d, rec = self.task(stack_rec=False)
         self.commit(rec)
         self.verdict(d)                         # even a PASS file means nothing without a Stack record
-        out = ct._settle_workspace(d)
+        out = self.settle(d)
         self.assertNotIn("stack_push", out)
         self.assertEqual(out["state"], "held")
         self.assertIsNone(self.remote_tip(rec["branch"]))
@@ -542,7 +654,7 @@ class PushOnPassTests(_Base):
         d, rec = self.task(role="integrator")
         self.commit(rec)
         self.verdict(d, rec=rec)
-        out = ct._settle_workspace(d)
+        out = self.settle(d)
         self.assertNotIn("stack_push", out)
         self.assertEqual(out["state"], "held")
         self.assertIsNone(self.remote_tip(rec["branch"]))

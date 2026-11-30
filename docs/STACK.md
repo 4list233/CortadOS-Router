@@ -230,13 +230,23 @@ work) and the reason is recorded:
      and `git rev-parse --verify refs/heads/<branch>` is exactly `head.commit` (else `head_moved_after_pass`: a commit,
      reset or rebase after the gate). The router reads no ref file itself; git's answer with replacement off is the
      proof, not a file time;
-   - the worktree is clean now too (an extra refusal; settle would hold it anyway).
+   - the worktree is clean now too (an extra refusal; settle would hold it anyway);
+   - the push URL is the runner's own (#161 review round 3). The runner decides it in `_prepare_run`, before the child
+     is spawned (`workspaces.trusted_push_url`: the start request's clone URL, from the `repo` argument, which
+     `prepare()` already matched to the clone; for a start naming an existing clone by name, the clone's origin as
+     `prepare()` read it), and keeps it in memory only: `workspace.json`, `meta.json` and the clone's config are all
+     writable by a process of the same user, so a URL read from any of them could send the push, with the owner's
+     credentials, to a repository the worker chose. A settle without it (a run recovered by another process) pushes
+     nothing (`url_unverified`). `workspace.json`'s `url` and the clone's single `remote.origin.url` must each equal it
+     (trailing `/` and `.git` ignored, as `prepare()` does; else `url_mismatch`), and no `url.*.insteadOf` /
+     `pushInsteadOf` rule in any config scope git reads (local, global, system) may match it (`url_rewritten`); the
+     clone's own config may hold neither anyway (allowlist), nor `remote.*.pushurl`.
    The earlier design inferred "nothing changed since PASS" from file ctimes. The review showed two holes (replacement
    objects; a ref file's ctime does not prove its path stayed the same: a parent directory replaced or symlinked after
    PASS). The ctime inference is gone; only the `acceptance_touched` check on the record itself remains, as an extra
    refusal.
 6. The push: `git -c core.useReplaceRefs=false -c core.hooksPath=/dev/null push --porcelain --no-verify
-   --no-follow-tags --recurse-submodules=no <recorded clone URL> <head.commit>:refs/heads/<branch>`, run from the clone
+   --no-follow-tags --recurse-submodules=no <the runner's push URL> <head.commit>:refs/heads/<branch>`, run from the clone
    (not the worktree, whose `.git` file the agent could repoint), `GIT_NO_REPLACE_OBJECTS=1`, `GIT_TERMINAL_PROMPT=0`,
    the host's own credentials. Exactly one ref, at exactly the tested commit, never forced (a remote that moved rejects
    it: `failed:rejected`), no tags, no submodules.
@@ -249,7 +259,8 @@ characters) and `stack_push_sha` in the workspace record (`workspace.json`, `ind
 and in the run export's `workspace`. Codes: `skipped:` `acceptance_missing`, `acceptance_not_regular`,
 `acceptance_malformed`, `acceptance_touched`, `acceptance_not_pass`, `acceptance_fail`, `acceptance_blocked`,
 `stack_too_old`, `writers_running`, `branch_mismatch`, `protected_branch`, `git_config`, `git_state`, `replace_refs`,
-`tree_mismatch`, `head_moved_after_pass`, `dirty_worktree`, `no_repository`; `failed:` `rejected`, `timeout`, `git`, `error`.
+`tree_mismatch`, `head_moved_after_pass`, `dirty_worktree`, `no_repository`, `url_unverified`, `url_mismatch`,
+`url_rewritten`, `default_branch_unknown`; `failed:` `rejected`, `timeout`, `git`, `error`.
 
 **Remote hosts**: the host's runner settles and pushes, so nothing travels. A start whose role is `worker` with a
 `repo` needs the host capability `stack-push`. A host without it is refused before anything is sent, because it would
@@ -260,6 +271,13 @@ the stop gate's own is the Stack's trust boundary (acceptance.json is a trust pa
 that left the task's process group (e.g. `setsid`) could write a PASS with any `head` outright; file checks cannot tell
 that apart. The binding needs the host's pinned Stack to include `acceptance-head`: until it does, every worker is held
 with `stack_too_old` and nothing is pushed. `head.clean` is the gate's own reading at PASS time.
+The push URL is bound to the start, not to the files the worker can reach. What a same-user process outside the Stack's
+rules (one whose actions no hook sees) could still do: for a start that named a clone by name, a previous task that
+rewrote that shared clone's `remote.origin.url` decides the URL the next task records (a start with a URL is refused at
+prepare by the mismatch); it could also add an `insteadOf` rule or a credential helper to the user's global git config
+after the check and before the push (a race of milliseconds), or read the runner's memory where the OS allows a
+same-user debugger. Each is outside what file checks can prove; the Stack's sandbox (Router contract 7-9) is what
+closes them.
 
 ## What it lacks (stage 1)
 

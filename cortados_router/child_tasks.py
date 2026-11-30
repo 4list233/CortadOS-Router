@@ -4370,7 +4370,7 @@ def _child_group_alive(d: str):
     return _probe_group(rec["pgid"]) == "alive"
 
 
-def _stack_push(d: str, ws: dict):
+def _stack_push(d: str, ws: dict, push_url=None):
     """#161 part 2 (docs/STACK.md "Outward effects"): for a task run under the CortadOS Stack in a role that cannot push
     (stack.PUSH_ROLES: worker), push its own branch at exactly the commit the Stack's stop gate recorded PASS for
     (workspaces.push_task_branch), so settle() then archives it. Returns the `stack_push*` fields to add to the
@@ -4402,14 +4402,17 @@ def _stack_push(d: str, ws: dict):
                                            "the workspace's branch is not the one the task was started on")
         # The push is bound to the commit the stop gate tested (`head`, cortados-stack acceptance-head); a record
         # without one (an older pinned Stack) pushes nothing: skipped:stack_too_old.
-        return workspaces.push_task_branch(ws, record.get("head"), writers_alive=lambda: _child_group_alive(d))
+        # The URL is the runner's own, decided before the child existed (_prepare_run); never workspace.json's.
+        return workspaces.push_task_branch(ws, record.get("head"), writers_alive=lambda: _child_group_alive(d),
+                                           push_url=push_url)
     except Exception as exc:                                # never lose the settle over the push: skip and hold
         return workspaces.push_result("failed:error", f"{type(exc).__name__}: {exc}")
 
 
-def _settle_workspace(d: str):
+def _settle_workspace(d: str, push_url=None):
     """Move the task's workspace out of active/ (workspaces.settle) once the child is over, and record it in the
-    host's index.jsonl. Idempotent: a folder already settled (or a task with none) is left alone. Returns the
+    host's index.jsonl. `push_url`: the Stack push's URL as this runner decided it at start (_prepare_run); a settle
+    without it (recovery by another process) pushes nothing (`skipped:url_unverified`) and holds the work. Idempotent: a folder already settled (or a task with none) is left alone. Returns the
     workspace record, or None when the task has no managed workspace. Never raises: the task's result stands."""
     ws = _read_json(os.path.join(d, WORKSPACE_FILE))
     spec = _read_json(os.path.join(d, "cmd.json")) or {}
@@ -4419,7 +4422,7 @@ def _settle_workspace(d: str):
     if ws.get("state") != "active":
         return ws
     try:
-        push = _stack_push(d, ws)
+        push = _stack_push(d, ws, push_url)
         if push is not None:
             ws = {**ws, **push}
             _write_json(os.path.join(d, WORKSPACE_FILE), ws)    # the push happened: record it before the move
@@ -5727,10 +5730,14 @@ def _acquire_chrome_lock(d: str, path: str, flag: dict):
 def _prepare_run(d: str, spec: dict) -> None:
     """Before the spawn, on the execution host: create the workspace (clone/fetch/worktree or plain folder) and
     point the spec and meta at it; then, for a chrome child, the fail-closed project settings check the start could
-    not make while the folder did not exist. Raises WorkspaceError / TaskError: the task fails without a spawn."""
+    not make while the folder did not exist. Raises WorkspaceError / TaskError: the task fails without a spawn.
+    Returns the URL a Stack push may use (workspaces.trusted_push_url), decided here before the child exists and kept
+    by the runner in memory only (#161 review round 3: every file of the task is writable by the worker), or None."""
     ws_spec, root = spec.get("workspace"), spec.get("workspace_root")
+    push_url = None
     if ws_spec:
         ws = workspaces.prepare(ws_spec, root)
+        push_url = workspaces.trusted_push_url(ws_spec, ws)
         _write_json(os.path.join(d, WORKSPACE_FILE), ws)
         ev = spec.get("event") or {}
         workspaces.update_index(root, {**ws, **({"client": ev["client"]} if ev.get("client") else {})})
@@ -5742,6 +5749,7 @@ def _prepare_run(d: str, spec: dict) -> None:
         _write_json(os.path.join(d, "meta.json"), meta)
     if spec.get("chrome"):
         check_login_settings(spec["cwd"])
+    return push_url
 
 
 STEER_POLL_S = 1.0          # how often the runner looks for notes the child's hook marked delivered
@@ -5783,12 +5791,13 @@ def _run(d: str, lock_fd=None) -> int:
         meta["runner_pid"] = os.getpid()
         _write_json(os.path.join(d, "meta.json"), meta)
     chrome_fd = None
+    push_url = None                             # the Stack push's URL, set by _prepare_run before the spawn
     try:
         if spec.get("env_file"):
             _load_runner_env(spec)              # a routed launchd runner: launchd gave it no env of the task's
         if flag["pre"] or os.path.exists(os.path.join(d, "cancelled")):
             raise _CancelledBeforeSpawn()       # checked before any clone: a cancelled task costs no fetch
-        _prepare_run(d, spec)
+        push_url = _prepare_run(d, spec)
         if spec.get("chrome_lock"):
             chrome_fd = _acquire_chrome_lock(d, spec["chrome_lock"], flag)
         with open(os.path.join(d, "prompt.txt"), "rb") as stdin, \
@@ -5921,7 +5930,7 @@ def _run(d: str, lock_fd=None) -> int:
         _children_report(d, result)
     # The child is over: its workspace leaves active/ (archive/ when pushed or no repository, else held/) before the
     # result is published, so a caller that sees the final state also sees where the folder went.
-    ws = _settle_workspace(d)
+    ws = _settle_workspace(d, push_url)
     if ws is not None:
         result["workspace"] = ws
     # Free text of the result redacted on disk with the launch credentials too: a late export only knows the

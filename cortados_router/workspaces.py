@@ -2551,6 +2551,62 @@ def _push_git_ok(args, cwd) -> str:
     return out
 
 
+def normalize_clone_url(url) -> str:
+    """The form two clone URLs are compared in: surrounding space, trailing '/' and one trailing '.git' dropped, the
+    same leniency prepare() applies when it matches a start's URL to an existing clone. Not a canonicaliser of hosts or
+    schemes: anything else that differs is a different repository (fail closed)."""
+    if not isinstance(url, str):
+        return ""
+    url = url.strip().rstrip("/")
+    return url[:-4] if url.endswith(".git") else url
+
+
+def trusted_push_url(spec, rec):
+    """The URL the router may push a task's branch to, decided by the RUNNER before the child exists (#161 review
+    round 3): the start request's own clone URL (`spec["url"]`, from the `repo` argument; prepare() refused a clone
+    whose origin differs), or, for a start that named an existing clone by name, the clone's origin as prepare() read
+    it before the child was spawned. The runner keeps it in memory, never in a file the worker could rewrite
+    (workspace.json, meta.json and the clone's config are all writable by a process of the same user). None when
+    there is none (a folder task, or a record without a URL): the push is then skipped (`url_unverified`)."""
+    if not isinstance(spec, dict) or spec.get("kind") != "repo" or not isinstance(rec, dict):
+        return None
+    url = spec.get("url") or rec.get("url")
+    return url if isinstance(url, str) and url and not url.startswith("-") else None
+
+
+def _clone_origin_url(common: str):
+    """The clone's remote.origin.url read from its own config file (no includes), or None when it is missing or set
+    more than once (ambiguous: refused)."""
+    try:
+        out = _git(["config", "--file", os.path.join(common, "config"), "--no-includes", "-z", "--get-all",
+                    "remote.origin.url"])
+    except WorkspaceError:
+        return None
+    vals = [v for v in out.split("\0") if v]
+    return vals[0] if len(vals) == 1 else None
+
+
+def _url_rewrite_problem(url: str, cwd: str):
+    """Why git could send a push for `url` somewhere else, or None. `url.<base>.insteadOf` / `pushInsteadOf` rewrite
+    every URL starting with their value, from any config scope git reads (the clone's own config is already limited to
+    the allowlist; this covers the global and system files, which a same-user process can also edit). Any matching
+    rule refuses: the router pushes to the URL it recorded or not at all. Asked of git in the push path's own
+    environment and directory, so it sees exactly the configuration the push would."""
+    try:
+        code, out, err = _push_git(["config", "-z", "--get-regexp", r"^url\..*\.(insteadof|pushinsteadof)$"], cwd=cwd)
+    except WorkspaceError as exc:
+        return f"could not read git's URL rewrite rules: {exc}"
+    if code == 1 and not out:
+        return None                                     # no rule at all
+    if code != 0:
+        return f"could not read git's URL rewrite rules (git config exit {code}): {err.strip()[-300:]}"
+    for entry in out.split("\0"):
+        key, _, value = entry.partition("\n")
+        if key and value and url.startswith(value):
+            return f"git config rule {key.lower()!r} would rewrite the push URL"
+    return None
+
+
 def _remote_default_branch(url: str, cwd: str):
     """(name, None) of the branch the remote's HEAD names, asked of the remote at `url` (`git ls-remote --symref`,
     replacement and hooks off, the push path's environment, PUSH_TIMEOUT_S), or (None, why) when it cannot be
@@ -2630,10 +2686,15 @@ def _head_problem(head, branch: str):
     return None
 
 
-def push_task_branch(rec: dict, head, writers_alive=None) -> dict:
+def push_task_branch(rec: dict, head, writers_alive=None, push_url=None) -> dict:
     """Push exactly the commit the stop gate tested, to the task's own branch, at the URL the workspace was cloned
     from. `rec` is the active workspace record (prepare()'s), `head` the PASS record's `head` object
-    (stack.read_acceptance; None when the record has none). Returns {"stack_push": "pushed" | "skipped:<code>" |
+    (stack.read_acceptance; None when the record has none), `push_url` the URL the runner decided at start
+    (trusted_push_url, held in the runner's memory; None: `skipped:url_unverified`). The URL is never taken from `rec`
+    or the clone: `rec["url"]` and the clone's remote.origin.url must each equal it (normalize_clone_url, else
+    `skipped:url_mismatch`), and no insteadOf/pushInsteadOf rule in any config scope may match it (`url_rewritten`).
+    Reason (#161 review round 3): workspace.json and the clone's config are writable by the worker, and a URL read from
+    either would send the push, with the owner's credentials, to a repository the worker chose. Returns {"stack_push": "pushed" | "skipped:<code>" |
     "failed:<code>", "stack_push_detail": why, "stack_push_sha": the commit when known}. Never raises.
 
     The proof is the commit id, never a file time (#161 review): PASS names `head.commit` and its `head.tree`, and a
@@ -2652,9 +2713,13 @@ def push_task_branch(rec: dict, head, writers_alive=None) -> dict:
       - the worktree is clean now too (an extra refusal: settle would hold it anyway).
     Then `git push <url> <head.commit>:refs/heads/<branch>` from the clone (not the worktree, whose .git file the agent
     could repoint), replacement and hooks off, no force, no tags, no submodules."""
-    path, repo_dir, branch, url = rec.get("path"), rec.get("repo_dir"), rec.get("branch"), rec.get("url")
-    if rec.get("kind") != "repo" or not all(isinstance(v, str) and v for v in (path, repo_dir, branch, url)):
+    path, repo_dir, branch, rec_url = rec.get("path"), rec.get("repo_dir"), rec.get("branch"), rec.get("url")
+    if rec.get("kind") != "repo" or not all(isinstance(v, str) and v for v in (path, repo_dir, branch, rec_url)):
         return push_result("skipped:no_repository", "the task has no repository worktree")
+    if not isinstance(push_url, str) or not push_url:
+        return push_result("skipped:url_unverified", "no push URL recorded by this task's runner at start (a "
+                                                     "recovered or older run): nothing is pushed")
+    url = push_url
     try:
         check_branch(branch)
     except WorkspaceError as exc:
@@ -2681,6 +2746,17 @@ def push_task_branch(rec: dict, head, writers_alive=None) -> dict:
     problem = _config_problem(common)
     if problem:
         return push_result("skipped:git_config", problem, commit)
+    # Provenance (#161 review round 3): the recorded URL is the only source; the worker-writable copies must agree.
+    want = normalize_clone_url(url)
+    if normalize_clone_url(rec_url) != want:
+        return push_result("skipped:url_mismatch", "workspace.json's clone URL is not the one this task was started "
+                                                   "with", commit)
+    if normalize_clone_url(_clone_origin_url(common)) != want:
+        return push_result("skipped:url_mismatch", "the clone's remote.origin.url is not the one this task was "
+                                                   "started with (changed, missing or set twice)", commit)
+    problem = _url_rewrite_problem(url, repo_dir)
+    if problem:
+        return push_result("skipped:url_rewritten", problem, commit)
     if os.path.lexists(os.path.join(common, "info", "grafts")):
         return push_result("skipped:replace_refs", "the clone has an info/grafts file", commit)
     try:
