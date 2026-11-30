@@ -122,6 +122,28 @@ class Allocate(unittest.TestCase):
         got = {sv2.pick({"claude#b": 4.0, "codex": 4.0}, f"k{i}", a, split)["pool"] for i in range(200)}
         self.assertEqual(got, {"codex"})
 
+    def gated_alloc(self, flex, gated=("claude#b", "codex", "anthropic-api")):
+        r = audit_reading(self.now)
+        for lane in gated:
+            r["lanes"][lane]["windows"].append({"window": "5-hour session", "pool": "all", "used_pct": 97.0,
+                                                "reset_epoch": self.now + H})
+        return sv2.allocate(su.pools_from_reading(r, self.now, forced_eq_h={"codex": 3.0}), flex)
+
+    def test_every_qualifying_pool_gated_gives_no_pick(self):
+        # Review round 1 (#147): the fallback used to reinstate gated pools (`... or pools`) and pick one of them.
+        for flex in (9.0, 0.0):                                  # with demand (all weights 0 by the gate) and without
+            a = self.gated_alloc(flex)
+            for i in range(50):
+                got = sv2.pick({"claude#b": 4.0, "codex": 4.0}, f"k{i}", a, split)
+                self.assertIsNone(got["pool"])
+                self.assertIn("5-hour gate", got["why"])
+                self.assertEqual(set(got["weights"].values()), {0.0})
+
+    def test_all_zero_fallback_never_picks_a_gated_pool(self):
+        a = self.gated_alloc(0.0, gated=("codex",))               # codex has the most room, but it is gated
+        got = {sv2.pick({"claude#b": 4.0, "codex": 4.0}, f"k{i}", a, split)["pool"] for i in range(50)}
+        self.assertEqual(got, {"claude#b"})
+
     def test_excluded_pools_get_no_rate(self):
         pools = su.pools_from_reading(audit_reading(self.now), self.now, other_login={"claude#b"})
         a = sv2.allocate(pools, 9.0)
@@ -157,6 +179,7 @@ def table_with(**v2):
 
 
 INPUTS = {"demand": {"flex_eq_h": 9.0, "owner_band_eq_h": 0.0, "forced_eq_h": {"codex": 3.0}, "absorbing_eq_h": {},
+                     "flex_absorbing_eq_h": {},
                      "rows": 0, "unpriced": 0, "hours": 24.0},
           "owner_pct_h": {"claude": 0.39}, "errors": []}
 

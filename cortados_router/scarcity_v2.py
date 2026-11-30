@@ -16,8 +16,9 @@ Expiry pressure is the 1 / H_p in the rate: the same gap needs 6× the hourly ra
 pick(...) turns rates into one pool for one conversation: among the pools with a qualifying route, weight
 w_p = r_p / price(base model of p) (its rate in conversations of this kind per hour), drawn by core.split_pick on the
 conversation id (deterministic: the same id gets the same pool while the weights hold). A pool behind its 5-hour gate
-weighs 0 for that sample (owner item 8: gates only). Every weight 0: the pool with the most room under its cap
-(cap − F), a tie broken by the conversation hash, never by configured order.
+weighs 0 for that sample (owner item 8: gates only). Every weight 0: the open (ungated) pool with the most room under
+its cap (cap − F), a tie broken by the conversation hash, never by configured order. Every qualifying pool gated: no
+pick ({"pool": None, "why": ...}); the caller keeps today's ranking and says so in a rule.
 
 This module decides nothing on its own: core.resolve calls it in shadow (logged next to today's pick) and, only with
 selection.scarcity_v2.enabled, uses its pick as the ranking among routes that already cleared every hard rule.
@@ -124,7 +125,13 @@ def pick(base_price: dict[str, float | None], key: str | None, alloc: dict[str, 
         total = sum(w for _, w in live)
         return {"pool": got, "weights": weights, "why": "rates: " + ", ".join(
             f"{p} {100.0 * w / total:.0f}%" for p, w in live)}
-    open_ = [p for p in pools if not planned[p]["gated"]] or pools
+    open_ = [p for p in pools if not planned[p]["gated"]]
+    if not open_:
+        # Every qualifying pool is behind its 5-hour gate: the gate holds (owner item 8, review round 1 of #147 found
+        # the old `or pools` reinstating them). The controller has no pick; the caller keeps today's ranking, whose
+        # own availability rules still apply, and writes this reason into its rule.
+        return {"pool": None, "weights": weights,
+                "why": "every qualifying pool is behind its 5-hour gate (" + ", ".join(pools) + ")"}
     room = {p: planned[p]["cap"] - planned[p]["F"] for p in open_}
     best = max(room.values())
     tied = sorted(p for p, r in room.items() if abs(r - best) < 1e-9)

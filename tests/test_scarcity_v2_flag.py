@@ -150,6 +150,61 @@ class FlagOn(ShadowBase):
         self.assertEqual(dump(on["chosen"]), dump(off["chosen"]))
         self.assertEqual(set(on["scarcity_v2"]["alloc"]["excluded"].values()), {"stale reading"})
 
+    def test_every_qualifying_pool_gated_keeps_v21(self):
+        # Review round 1 (#147): with every qualifying pool behind its 5-hour gate the controller has no pick (it used
+        # to reinstate the gated pools); today's ranking stands and the rule says why.
+        for lane in ("claude", "claude#b", "codex", core.API_LANE):
+            core._sc_mod.lanes[lane]["windows"].append({"window": "5-hour session", "pool": "all", "used_pct": 97.0,
+                                                        "reset_epoch": self.now + 3600})
+        for i in range(20):
+            on = self.resolve(dec(), split_key=f"g{i}")
+            core.table = lambda: table_with(enabled=False, shadow=False)
+            off = self.resolve(dec(), split_key=f"g{i}")
+            core.table = lambda: self.T_ON
+            self.assertIsNone(on["scarcity_v2"]["pick"])
+            self.assertTrue(any(x.startswith("scarcity v2: every qualifying pool is behind its 5-hour gate")
+                                and x.endswith("; today's ranking stands") for x in on["hard_rules"]), on["hard_rules"])
+            self.assertEqual(dump(on["chosen"]), dump(off["chosen"]))
+
+    STICKY_ROUTES = (("anthropic-api", "claude-sonnet-5"), ("claude#b", "claude-sonnet-5"), ("codex", "gpt-5.6-luna"),
+                     ("claude#b", "claude-opus-5-5"), ("codex", "gpt-6.1-sol"))
+
+    def test_continuation_never_leaves_the_controllers_pool(self):
+        # Review round 1 (#147): a near-tie sticky route on another pool used to override the controller's pick.
+        overridden = stayed = 0
+        for i in range(60):
+            first = self.resolve(dec(), split_key=f"s{i}")
+            pick = first["scarcity_v2"]["pick"]
+            for lane, model in self.STICKY_ROUTES:
+                st = {"lane": lane, "model": model, "band": first["band"], "pinned": False}
+                r = self.resolve(dec(), split_key=f"s{i}", sticky=st)
+                self.assertEqual(r["chosen"]["lane"], pick["lane"], (lane, model, r["hard_rules"]))
+                if lane != pick["lane"]:
+                    overridden += f"session moves off {lane}/{model}: scarcity v2 picked {pick['lane']}" in r["hard_rules"]
+                elif any(x.startswith("sticky: session stays on") for x in r["hard_rules"]):
+                    stayed += 1
+                    self.assertEqual((r["chosen"]["lane"], r["chosen"]["model"]), (lane, model))
+        self.assertGreater(overridden, 0)
+        self.assertGreater(stayed, 0)                                    # stickiness still works inside the pool
+
+    def test_continuation_same_route_as_first_turn(self):
+        for i in range(30):
+            first = self.resolve(dec(), split_key=f"t{i}")
+            ch = first["chosen"]
+            st = {"lane": ch["lane"], "model": ch["model"], "band": first["band"], "pinned": False}
+            for _ in range(3):
+                r = self.resolve(dec(), split_key=f"t{i}", sticky=st)
+                self.assertEqual((r["chosen"]["lane"], r["chosen"]["model"]), (ch["lane"], ch["model"]))
+
+    def test_browser_pin_still_holds(self):
+        # the one exception kept (Forest 2026-09-24): a pinned browser/desktop session stays on its route
+        for i in range(20):
+            st = {"lane": core.API_LANE, "model": "claude-sonnet-5", "band": "R2", "pinned": True}
+            r = self.resolve(dec(), split_key=f"b{i}", sticky=st)
+            self.assertEqual((r["chosen"]["lane"], r["chosen"]["model"]), (core.API_LANE, "claude-sonnet-5"))
+            self.assertIn(f"sticky: session stays on {core.API_LANE}/claude-sonnet-5 (browser/desktop session pinned)",
+                          r["hard_rules"])
+
 
 if __name__ == "__main__":
     unittest.main()

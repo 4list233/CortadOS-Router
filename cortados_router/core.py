@@ -785,6 +785,7 @@ def standard_usage_pools(now: float | None = None) -> tuple[list[dict[str, Any]]
     pools = su.pools_from_reading(reading, now, unit_costs=ucs, cfg=cfg, owner_pct_h=got["owner_pct_h"],
                                   owner_band_eq_h=d["owner_band_eq_h"], forced_eq_h=d["forced_eq_h"],
                                   absorbing_eq_h=d["absorbing_eq_h"],
+                                  flex_absorbing_eq_h=d["flex_absorbing_eq_h"],
                                   freshness=lambda lane, v: sc.reading_freshness(lane, v, now=now),
                                   other_login=_other_login_lanes(reading))
     return pools, got
@@ -810,7 +811,7 @@ def _scarcity_v2_pick(cands: list[dict[str, Any]], key: str | None, qualifies: C
                                                       -cur["index"]):
                 base[c["lane"]] = c
         pk = sv2.pick({lane: c.get("price") for lane, c in base.items()}, key, alloc, split_pick)
-        out = {"alloc": sv2.summary(alloc), "pick": pk, "route": base[pk["pool"]] if pk else None}
+        out = {"alloc": sv2.summary(alloc), "pick": pk, "route": base[pk["pool"]] if pk and pk.get("pool") else None}
         if got.get("errors"):
             out["input_errors"] = list(got["errors"])
         return out
@@ -1602,7 +1603,8 @@ def resolve(decision: dict[str, Any], unit_kind: str = "interactive", history_ch
                              f"{al['L']:g}%, {al['flex']:g} $-eq/h flexible demand; {v2['pick']['why']})")
             else:
                 rules.append("scarcity v2: " + (f"controller failed ({v2['error']})" if v2.get("error")
-                                                else "no planned pool has a qualifying route") + "; today's ranking stands")
+                                                else (v2.get("pick") or {}).get("why")
+                                                or "no planned pool has a qualifying route") + "; today's ranking stands")
         split = None
         if split_key and us.get("enabled") and not v2_routed:
             qualifies = lambda c: ok_of(c) and c["index"] >= target and admits(c)
@@ -1653,6 +1655,15 @@ def resolve(decision: dict[str, Any], unit_kind: str = "interactive", history_ch
             # price class (≤ 2× its $/1M); otherwise the session steps back down to the cheapest qualifying model.
             best = next((c for c in cands if ok_of(c) and c["index"] >= target), None)
             same_class = not (best and best.get("price") and cur and cur.get("price")) or cur["price"] <= 2.0 * best["price"]
+            # Scarcity v2 routed this decision (#147 review round 1): the controller's pool wins over a near-tie. The
+            # session stays on its route only inside the pool the controller picked (the per-conversation hash already
+            # keeps a conversation on one pool while the weights hold), so stickiness can still keep it on a stronger
+            # model of that pool, never move it to another. A browser/desktop pin stays the one exception, as today
+            # (Forest 2026-09-24): that session's tools live on its route. The pin still needs every rule above.
+            in_v2_pool = not v2_routed or (cur is not None and cur["lane"] == cands[0]["lane"])
+            if v2_routed and cur and not in_v2_pool and not sticky.get("pinned"):
+                rules.append(f"session moves off {cur['lane']}/{cur['model']}: scarcity v2 picked {cands[0]['lane']}")
+                cur = None
             # stay only when it is a near-tie on cost (Forest 2026-09-24: scarcity and price move sessions; a browser/desktop pin is the one exception)
             if cur and ok_of(cur) and cur["index"] >= target and not band_rose and (sticky.get("pinned") or (near and same_class)):
                 cands.remove(cur); cands.insert(0, cur)

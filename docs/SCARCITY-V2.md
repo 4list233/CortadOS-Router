@@ -30,6 +30,17 @@ Where the build differs from the text below, and why:
   K. The owner's priors (12.5 / 11) count as confident.
 - **Demand is priced at the chosen model, not the base model** (the log does not keep the base model yet), and comes
   from the trailing 24 h only, with no same-hours-last-week blend yet.
+- **Every qualifying pool behind its 5-hour gate: no controller pick** (review round 1). The gate holds in the
+  all-weights-0 fallback too: that fallback takes the open pool with the most room, never a gated one. When none is
+  open, the controller picks nothing, today's ranking stands (its own availability rules still apply), and the rule
+  reads `scarcity v2: every qualifying pool is behind its 5-hour gate (…); today's ranking stands`.
+- **`projected_pct` adds only flexible routed work** (review round 1): `f` already holds the owner's routed sessions
+  (in `o`) and the forced work (`g`), so the projection is `f + flexible absorption × H / K`
+  (`demand_from_routes` returns `flex_absorbing_eq_h` per pool next to the total `absorbing_eq_h`).
+- **Stickiness with the flag on** (review round 1): when the controller routed the decision, a session stays on its
+  route only inside the pool the controller picked (the per-conversation hash already keeps one conversation on one
+  pool while the weights hold). A near-tie sticky route on another pool gives way (`session moves off …: scarcity v2
+  picked …`). A browser/desktop pin stays the one exception, as today.
 - **Not built in steps 1–3:**
   - K is not learned with the owner's heartbeat tokens;
   - pins are not routed by the controller (step 5);
@@ -514,12 +525,15 @@ The benchmark tier build is local compute and needs no drain budget.
   - Codex has no owner use;
   - S1 is never degraded beyond the logged rows.
 
-Reproduce (any directory holding the four copied files):
+Reproduce (fix round 1 of #147: every input named; the db opened read-only; paths in the live `~/.cortados` refused;
+the result written outside the copy's folder; a missing history degrades to the readings alone, noted in the result):
 ```
-python3 -B scripts/scarcity_v2_replay.py --repo . --data <copy> --policy before --out before.json
-python3 -B scripts/scarcity_v2_replay.py --repo . --data <copy> --policy v2 --out v2.json   # also v2-nodrain, v2-noburn
+A="--gap 1795212516 1795377471 --demand-from 1794890212"      # the §8 runs; the defaults now: no gap, 7 days before --start
+python3 -B scripts/scarcity_v2_replay.py --repo . --data <copy> --db <copy>/router-audit-143.db $A --policy before --out /tmp/r/before.json
+python3 -B scripts/scarcity_v2_replay.py --repo . --data <copy> --db <copy>/router-audit-143.db $A --policy v2 --out /tmp/r/v2.json   # also v2-nodrain, v2-noburn
+python3 -B scripts/scarcity_v2_replay.py --compare /tmp/r/before.json /tmp/r/v2.json   # per-pool shares, ends and the ±2/±3 checks
 ```
-Each run takes ~45 s.
+Each run takes ~30–45 s. The v2 policies pick with the router's own `scarcity_v2.pick` on the simulated allocation.
 
 ### 8.2 Standardized usage at each window end, and the API by 12-02
 

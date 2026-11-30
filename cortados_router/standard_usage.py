@@ -22,7 +22,9 @@ in one currency, $-eq (API list-price dollars), so pools of different vendors an
   g_p             forced demand forecast until the reset (%): work that may run only on this pool (degraded S1 traffic
                   and Codex pins: Codex).
   f_p             baseline forecast u + o + g: where the pool ends if the router sends it nothing more.
-  projected_pct   where it ends at what it is actually absorbing now (last 24 h of routed $-eq on it, plus o and g).
+  projected_pct   where it ends at what it is actually absorbing now: f plus the FLEXIBLE routed $-eq it took over the
+                  last 24 h (routed work that is not already in o or g: the owner's routed sessions and forced work are
+                  in f once, never counted again; #147 review round 1).
 
 Windows: every long window (week, month, the grant) enters only through H. A 5-hour window is a GATE, never a target
 (owner item 8): at >= 95 % used the pool takes no new conversation until it rolls.
@@ -144,6 +146,7 @@ def pools_from_reading(reading: dict[str, Any], now: float, *, unit_costs: dict[
                        cfg: dict[str, Any] | None = None, owner_pct_h: dict[str, float] | None = None,
                        owner_band_eq_h: float = 0.0, forced_eq_h: dict[str, float] | None = None,
                        absorbing_eq_h: dict[str, float] | None = None,
+                       flex_absorbing_eq_h: dict[str, float] | None = None,
                        freshness: Callable[[str, dict[str, Any]], tuple[bool, bool]] | None = None,
                        other_login: set[str] | frozenset[str] = frozenset()) -> list[dict[str, Any]]:
     """Every pool of a scarcity reading (scarcity.current()'s shape) as one standardized record, in lane order.
@@ -153,7 +156,9 @@ def pools_from_reading(reading: dict[str, Any], now: float, *, unit_costs: dict[
                      (every subscription pool that is not spend-down: Claude accounts and Codex, whose R3 models are
                      Opus 5.5 and Sol 6.1), in proportion to their K so each gets the same %;
     forced_eq_h      per pool id, $-eq per hour that may run only there (degraded traffic, Codex pins);
-    absorbing_eq_h   per pool id, $-eq per hour actually routed onto it over the last DEMAND_HOURS;
+    absorbing_eq_h   per pool id, $-eq per hour actually routed onto it over the last DEMAND_HOURS (all of it; shown);
+    flex_absorbing_eq_h  per pool id, the flexible part of that (demand_from_routes' split): the only part projected_pct
+                     adds to f, because the owner's routed sessions and the forced work are already in o and g;
     freshness        scarcity.reading_freshness (fresh, failed); None treats every reading as fresh (tests);
     other_login      lanes whose cached reading was sampled from a different login than the configured account."""
     cfg = cfg or {}
@@ -161,6 +166,7 @@ def pools_from_reading(reading: dict[str, Any], now: float, *, unit_costs: dict[
     owner_pct_h = owner_pct_h or {}
     forced_eq_h = forced_eq_h or {}
     absorbing_eq_h = absorbing_eq_h or {}
+    flex_absorbing_eq_h = flex_absorbing_eq_h or {}
     lanes = (reading or {}).get("lanes") or {}
     out: list[dict[str, Any]] = []
     for lane in sorted(lanes):
@@ -229,8 +235,10 @@ def pools_from_reading(reading: dict[str, Any], now: float, *, unit_costs: dict[
         g = max(0.0, float(forced_eq_h.get(r["pool"], 0.0))) * H / K
         f = r["used_pct"] + o + g
         got = max(0.0, float(absorbing_eq_h.get(r["pool"], 0.0)))
+        flex_got = max(0.0, float(flex_absorbing_eq_h.get(r["pool"], 0.0)))
         r.update(owner_pct=round(o, 2), forced_pct=round(g, 2), baseline_pct=round(f, 2),
-                 absorbing_eq_h=round(got, 3), projected_pct=round(min(100.0, f + got * H / K), 2))
+                 absorbing_eq_h=round(got, 3), flex_absorbing_eq_h=round(flex_got, 3),
+                 projected_pct=round(min(100.0, f + flex_got * H / K), 2))
     return out
 
 
@@ -299,6 +307,8 @@ def demand_from_routes(rows: list[dict[str, Any]], prices: dict[str, float], now
       owner_band_eq_h  the owner's routed orchestrator main loop (a band window set, not a child task);
       forced_eq_h      per pool, work only that pool may take: degraded traffic and pins on Codex;
       absorbing_eq_h   per pool, everything actually routed onto it;
+      flex_absorbing_eq_h  per pool, the flexible part of it (the rows counted in flex_eq_h): what projected_pct adds,
+                       since owner_band and forced are already in the baseline;
       rows / unpriced  counts (an unpriced model's tokens are left out and counted, never priced by a guess).
     Priced at the chosen model (the shadow log does not keep the base model of every call yet; §8.5 caveat)."""
     since = now - hours * 3600
@@ -306,6 +316,7 @@ def demand_from_routes(rows: list[dict[str, Any]], prices: dict[str, float], now
     flex = owner = 0.0
     forced: dict[str, float] = {}
     absorbing: dict[str, float] = {}
+    flex_abs: dict[str, float] = {}
     n = unpriced = 0
     for r in rows:
         ts = r.get("ts")
@@ -332,9 +343,11 @@ def demand_from_routes(rows: list[dict[str, Any]], prices: dict[str, float], now
             owner += e
         else:
             flex += e
+            flex_abs[lane] = flex_abs.get(lane, 0.0) + e
     return {"flex_eq_h": round(flex / span, 4), "owner_band_eq_h": round(owner / span, 4),
             "forced_eq_h": {k: round(v / span, 4) for k, v in forced.items()},
             "absorbing_eq_h": {k: round(v / span, 4) for k, v in absorbing.items()},
+            "flex_absorbing_eq_h": {k: round(v / span, 4) for k, v in flex_abs.items()},
             "rows": n, "unpriced": unpriced, "hours": hours}
 
 

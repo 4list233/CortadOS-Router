@@ -58,9 +58,45 @@ class Metric(unittest.TestCase):
         self.assertEqual(pools["claude#b:fable"]["K_source"], "derived")
 
     def test_projected_end_at_what_it_absorbs(self):
-        pools = self.by(su.pools_from_reading(audit_reading(self.now), self.now, absorbing_eq_h={"claude#b": 2.5}))
+        pools = self.by(su.pools_from_reading(audit_reading(self.now), self.now, absorbing_eq_h={"claude#b": 2.5},
+                                              flex_absorbing_eq_h={"claude#b": 2.5}))
         self.assertAlmostEqual(pools["claude#b"]["projected_pct"], 36 + 2.5 * 30 / 12.5, places=2)
         self.assertEqual(pools["codex"]["projected_pct"], 18.0)
+
+    def test_forced_and_owner_routed_work_is_not_counted_twice(self):
+        # Review round 1 (#147): baseline f already holds the forced forecast g and the owner's routed sessions o;
+        # projected_pct used to add ALL routed absorption on top, counting them again.
+        n = self.now
+        tok = {"tok_input": 2_400_000, "tok_output": 0, "tok_cache_read": 0, "tok_cache_write": 0}
+        forced_only = [dict(ts=n - H, lane="codex", model="gpt-6.1-sol", band="R2", degraded=1, engine="s1", **tok),
+                       dict(ts=n - 2 * H, lane="codex", model="gpt-6.1-sol", band="pin", degraded=0, engine="pin", **tok)]
+        d = su.demand_from_routes(forced_only, {"gpt-6.1-sol": 4.0}, n)
+        self.assertGreater(d["absorbing_eq_h"]["codex"], 0)
+        self.assertEqual(d["flex_absorbing_eq_h"], {})
+        pools = self.by(su.pools_from_reading(audit_reading(n), n, forced_eq_h=d["forced_eq_h"],
+                                              absorbing_eq_h=d["absorbing_eq_h"],
+                                              flex_absorbing_eq_h=d["flex_absorbing_eq_h"]))
+        codex = pools["codex"]
+        self.assertGreater(codex["forced_pct"], 0)
+        self.assertEqual(codex["projected_pct"], codex["baseline_pct"])          # forced work: in f once
+        # the owner's routed orchestrator loop: in o (spread by K), not again in the projection
+        owner = [dict(ts=n - H, lane="claude#b", model="claude-opus-5-5", band="R3", degraded=0, engine="s1",
+                      band_window="R3", office_run=None, **tok)]
+        d = su.demand_from_routes(owner, {"claude-opus-5-5": 8.0}, n)
+        self.assertEqual(d["flex_absorbing_eq_h"], {})
+        pools = self.by(su.pools_from_reading(audit_reading(n), n, owner_band_eq_h=d["owner_band_eq_h"],
+                                              absorbing_eq_h=d["absorbing_eq_h"],
+                                              flex_absorbing_eq_h=d["flex_absorbing_eq_h"]))
+        self.assertGreater(pools["claude#b"]["owner_pct"], 0)
+        self.assertEqual(pools["claude#b"]["projected_pct"], pools["claude#b"]["baseline_pct"])
+        # flexible work on top of forced work: only the flexible part is added
+        mixed = forced_only + [dict(ts=n - H, lane="codex", model="gpt-6.1-sol", band="R2", degraded=0, engine="s1", **tok)]
+        d = su.demand_from_routes(mixed, {"gpt-6.1-sol": 4.0}, n)
+        codex = self.by(su.pools_from_reading(audit_reading(n), n, forced_eq_h=d["forced_eq_h"],
+                                              absorbing_eq_h=d["absorbing_eq_h"],
+                                              flex_absorbing_eq_h=d["flex_absorbing_eq_h"]))["codex"]
+        self.assertAlmostEqual(codex["projected_pct"] - codex["baseline_pct"],
+                               d["flex_absorbing_eq_h"]["codex"] * codex["H"] / codex["K"], places=1)
 
     def test_owner_band_sessions_spread_over_the_subscription_pools_by_K(self):
         pools = self.by(su.pools_from_reading(audit_reading(self.now), self.now, owner_band_eq_h=3.6))
@@ -201,6 +237,9 @@ class MeasuredInputs(unittest.TestCase):
         self.assertAlmostEqual(d["owner_band_eq_h"], 4.0 / 24, places=4)
         self.assertAlmostEqual(d["forced_eq_h"]["codex"], (2.0 + 2.0) / 24, places=4)   # degraded + the Codex pin
         self.assertAlmostEqual(d["absorbing_eq_h"]["claude"], 6.0 / 24, places=4)
+        self.assertAlmostEqual(d["flex_absorbing_eq_h"]["claude"], 2.0 / 24, places=4)   # the pin; not the owner's loop
+        self.assertAlmostEqual(d["flex_absorbing_eq_h"]["claude#b"], 4.0 / 24, places=4)
+        self.assertNotIn("codex", d["flex_absorbing_eq_h"])                           # degraded + Codex pin: forced
         self.assertEqual((d["rows"], d["unpriced"]), (6, 1))
 
     def test_inputs_read_a_home_read_only_and_cache(self):
