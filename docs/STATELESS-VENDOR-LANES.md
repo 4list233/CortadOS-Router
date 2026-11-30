@@ -344,6 +344,23 @@ kind and never falls back. Both lanes currently serve **/v1/messages only**; /v1
 does not offer these lanes (as with local/API relays). No routing tables or inventory are changed
 by enabling a switch.
 
+### Antigravity lane
+
+`provider/agy_lane.py:AgyAdapter` reuses `agy_isolation.prepare`, mapping first-run pending
+to settings-refused, and separately refuses swarm. It serves only inventory machine ids excluding
+orchestrators. The 180,000 UTF-8-byte guard preserves the October containment. Print flag assignment
+keeps leading-dash prompts literal; optional compact JSON schema is not live-verified.
+The sandbox permits only agy's binary plus security/sh, reads Gemini/Keychain/cache state, writes
+Gemini/cache state, and allows loopback; the binary install directory is never writable.
+
+Driver integration: call `preflight(workdir=actual_fresh_workdir)` immediately before execution.
+For saved-chat cleanup, execute `cleanup_argv(output)` (when not None) through the SAME sandbox runner,
+with its own hard timeout and preflight. It targets only a validated conversation UUID with
+`conversations clean --yes <id>`; never use listing differences or edit summary database rows.
+`cleanup()` itself is non-destructive and reports retained chat plus any multi-turn signal.
+Usage keeps only input/output tokens. Authentication notices trigger immediate runner refusal;
+quota classification is provisional. See AGY-LANE.md's 1.5.20 section for the read-only survey.
+
 ## Owner setup steps
 
 Use the owner's GUI-session provider under the same macOS user (the 2026-11-30 probe resolves

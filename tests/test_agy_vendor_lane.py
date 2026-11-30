@@ -1,0 +1,129 @@
+"""Fake-only contract tests for the stateless agy adapter."""
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from cortados_router.provider.agy_lane import AgyAdapter
+from cortados_router.provider.vendor_sandbox import LaneError
+
+
+class AgyVendorLane(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name)
+        p = self.home / ".gemini/antigravity-cli/settings.json"
+        p.parent.mkdir(parents=True)
+        p.write_text('{"trustedWorkspaces":[]}')
+        self.binary = self.home / "bin/agy"
+        self.binary.parent.mkdir()
+        self.binary.write_text("#!/bin/sh\nexit 0\n")
+        self.binary.chmod(0o755)
+        self.inventory = self.home / "inventory"
+        self.inventory.write_text("gemini-pro\tGemini Pro\ngemini-pro-orchestrator-high\tOrchestrator\n")
+        self.a = AgyAdapter(str(self.binary), home=self.home, inventory_path=self.inventory,
+                            cortados_home=self.home / "state")
+
+    def test_preflight_and_spec(self):
+        self.a.preflight(workdir=self.home)
+        s = self.a.sandbox_spec()
+        self.assertNotIn(str(self.binary.parent), s.write_subpaths)
+        self.assertTrue(s.loopback)
+        self.assertEqual(s.exec_literals, ("/usr/bin/security", "/bin/sh"))
+        self.assertEqual(self.a.env()["HOME"], str(self.home))
+
+    def test_swarm_refused(self):
+        p = self.home / ".gemini/config/config.json"
+        p.parent.mkdir(parents=True)
+        p.write_text('{"plugins":{"swarm":{"enabled":true}}}')
+        with self.assertRaisesRegex(LaneError, "agy swarm is on"):
+            self.a.preflight(workdir=self.home)
+
+    def test_model_ids_exclude_orchestrators(self):
+        self.assertEqual(self.a.models(), frozenset({"gemini-pro"}))
+
+    def test_argv_is_one_turn_and_dash_prompt_is_value(self):
+        args = self.a.argv("--continue", "gemini-pro", 12, json_schema={"type":"object"})
+        self.assertEqual(args[:2], [str(self.binary), "--print=--continue"])
+        self.assertEqual(args[args.index("--mode")+1], "plan")
+        self.assertEqual(args[args.index("--json-schema")+1], '{"type":"object"}')
+        for flag in ("acp", "remote-control", "mic-serve", "mcp", "plugin", "plugins", "update", "install",
+                     "--dangerously-skip-permissions", "--remote-agent", "--conversation", "-r", "--resume",
+                     "--continue", "-c", "--project", "--new-project", "--prompt-interactive"):
+            self.assertNotIn(flag, args)
+
+    def test_prompt_byte_cap(self):
+        with self.assertRaises(LaneError) as cm:
+            self.a.argv("é"*90001, "gemini-pro", 1)
+        self.assertEqual(cm.exception.kind, "too-large")
+
+    def test_success(self):
+        out = self.a.parse_output(json.dumps({"status":"SUCCESS", "response":"ok", "num_turns":2,
+            "conversation_id":"f8a6d886-206f-4c75-a01f-37a008be6db4",
+            "usage":{"input_tokens":12,"output_tokens":3,"thinking_tokens":4}}), "", 0)
+        self.assertEqual(out.text, "ok")
+        self.assertEqual(out.usage, {"input_tokens":12,"output_tokens":3})
+        self.assertEqual(self.a.cleanup_argv(out), [str(self.binary), "conversations", "clean", "--yes", out.vendor_ref])
+        self.assertIn("agy multiple turns", self.a.cleanup("", out))
+
+    def test_bad_output_and_errors(self):
+        for stdout, stderr, code, kind in [
+            ("bad", "", 0, "bad-output"), ("{}", "", 0, "vendor-error"),
+            ('{"status":"SUCCESS","response":1}', "", 0, "bad-output"),
+            ("", "quota exceeded", 1, "rate-limited"),
+            ("", "Please sign in", 1, "not-signed-in"),
+            ("", "private secret", 1, "vendor-error")]:
+            with self.subTest(kind=kind), self.assertRaises(LaneError) as cm:
+                self.a.parse_output(stdout, stderr, code)
+            self.assertEqual(cm.exception.kind, kind)
+            self.assertNotIn("private secret", str(cm.exception))
+
+    def test_cleanup_refuses_untrusted_id(self):
+        from cortados_router.provider.vendor_sandbox import LaneOutput
+        self.assertIsNone(self.a.cleanup_argv(LaneOutput("", {}, "../other")))
+        self.assertEqual(self.a.cleanup("", None), ["agy conversation kept"])
+
+    def test_dotenv_and_shared_env_refused(self):
+        (self.home / ".env").write_text("GEMINI_API_KEY=secret")
+        with self.assertRaises(LaneError) as cm:
+            self.a.preflight(workdir=self.home)
+        self.assertEqual(cm.exception.kind, "forbidden-env")
+
+    def test_missing_settings_and_binary_map_fixed_errors(self):
+        (self.home / ".gemini/antigravity-cli/settings.json").unlink()
+        with self.assertRaises(LaneError) as cm:
+            self.a.preflight(workdir=self.home)
+        self.assertEqual(cm.exception.kind, "settings-refused")
+        self.a.binary = "agy"
+        with self.assertRaises(LaneError) as cm:
+            self.a.preflight(workdir=self.home)
+        self.assertEqual(cm.exception.kind, "binary-missing")
+
+    def test_shared_env_file_ban(self):
+        self.a.cortados_home.mkdir()
+        (self.a.cortados_home / "env").write_text("GOOGLE_API_KEY=private")
+        with self.assertRaises(LaneError) as cm:
+            self.a.preflight(workdir=self.home)
+        self.assertEqual(cm.exception.kind, "forbidden-env")
+
+    def test_writable_binary_install_refused(self):
+        p = self.home / ".gemini/agy"
+        p.write_text("#!/bin/sh\n")
+        p.chmod(0o755)
+        self.a.binary = str(p)
+        with self.assertRaises(LaneError):
+            self.a.sandbox_spec()
+
+    def test_old_inventory_format(self):
+        self.inventory.write_text("gemini-pro      Gemini Pro\n")
+        self.assertEqual(self.a.models(), frozenset({"gemini-pro"}))
+
+    def test_token_types_fail_closed(self):
+        for usage in ({"input_tokens": True}, {"output_tokens": -1}, []):
+            with self.subTest(usage=usage), self.assertRaises(LaneError) as cm:
+                self.a.parse_output(json.dumps({"status":"SUCCESS", "response":"ok", "usage":usage}), "", 0)
+            self.assertEqual(cm.exception.kind, "bad-output")
+
+    def test_refusal_patterns(self):
+        for text in ("Authentication required", "Please visit the URL to log in", "Please sign in"):
+            self.assertTrue(any(p.search(text) and k == "not-signed-in" for p,k in self.a.refusal_patterns()))

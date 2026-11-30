@@ -155,6 +155,31 @@ class SettingsAllowlist(unittest.TestCase):
         self.assertNotIn("private-name", msg)
 
 
+class Version120(unittest.TestCase):
+    setUp = SettingsAllowlist.setUp
+
+    def test_migration_marker_exactly_empty_regular_file(self):
+        p = self.home / ".gemini/config/.migrated"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"")
+        iso.check_settings(self.home)
+        p.write_bytes(b"x")
+        with self.assertRaises(iso.SettingsRefused):
+            iso.check_settings(self.home)
+
+    def test_default_project_allowlist(self):
+        p = self.home / ".gemini/config/projects/default-cli-project.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        good = {"id": "test", "name": "default", "projectResources": {}}
+        p.write_text(json.dumps(good))
+        iso.check_settings(self.home)
+        for extra in ({"tools": {}}, {"auth": {}}, {"billing": {}}, {"mcp": {}},
+                      {"unknown": True}, {"projectResources": {"resource": {}}}, {"id": 3}):
+            p.write_text(json.dumps({**good, **extra}))
+            with self.subTest(extra=extra), self.assertRaises(iso.SettingsRefused):
+                iso.check_settings(self.home)
+
+
 class SubscriptionProof(unittest.TestCase):
     # agy 1.5.16 (owner's screens, 2026-11-24): the tier is on the start-up banner's account line; the /usage box has
     # only "Account: <email>"
@@ -257,6 +282,14 @@ class OneLaunchPath(unittest.TestCase):
             self.assertNotIn(n, names)
         for n in names:
             self.assertTrue(iso.allowed(n) or n == "PATH" or n.startswith("__CF") or n.startswith("__PYVENV"), n)
+
+    def test_models_120_tab_columns_and_stderr_notice(self):
+        self.bin.write_text(FAKE_AGY.format(py=sys.executable, log=str(self.log))
+                           .replace("gemini-4-neon-high        ", "gemini-4-neon-high\\t")
+                           + '\nprint("Fetching available models...", file=sys.stderr)\n')
+        out = iso.run_models(str(self.bin), self.environ, {}, workdir=self.tmp / "models")
+        self.assertIn("gemini-4-neon-high\tGemini 4 Neon", out)
+        self.assertNotIn("Fetching available", out)
 
     def test_relative_binary_is_refused_and_never_searched_on_path(self):
         with mock.patch("subprocess.run", side_effect=AssertionError("must not run")):

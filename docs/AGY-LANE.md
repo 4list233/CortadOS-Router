@@ -5,6 +5,30 @@ Status after PR A (2026-11-24): the lane's **quota is read and shown**, honestly
 False and `core.resolve`'s fit gate refuses every agy route. The provider serves no agy backend
 (`provider/routing.py: SERVED_PROVIDERS` is still `claude-cli`, `codex-cli`).
 
+## 1.5.20 (2026-11-30)
+
+Read-only survey: `.gemini/config/.migrated` is a zero-byte regular file (not a symlink);
+`projects/default-cli-project.json` has only `id: str`, `name: str`, `projectResources: {}`.
+The guard accepts precisely these optional shapes; unknown project/resource keys refuse.
+Existing env, dotenv, settings and subscription-probe checks remain unchanged.
+
+`agy models` now emits machine-id TAB display-name lines; the existing inventory normalizer
+already accepts tabs and old space-padding. The adapter reads machine ids from `tables/inventory/agy.txt`
+and excludes `gemini-pro-orchestrator*`. Owner setup: switch swarm off; the served adapter
+refuses `plugins.swarm.enabled=true` with fixed words "agy swarm is on" (the quota probe still permits it).
+
+The stateless adapter maps first-run pending to `settings-refused`. It uses `--print=<prompt>`
+(Go-style string-flag assignment, including leading dashes), plan mode and a print timeout;
+optional compact `--json-schema` is supported but **untested live**. No model calls were made for this build.
+The runner must check dotenv against the actual per-turn workdir before launching, not only its parent.
+
+Names-only survey of the probe id found `conversations/<id>.db` and `brain/<id>`; no matching
+implicit entry. `agy conversations clean --help` confirms positional ids and `--yes`.
+`cleanup_argv(output)` returns exactly `[binary, conversations, clean, --yes, <validated UUID>]`.
+The driver must execute it through the same sandbox runner; the adapter does not delete files or
+edit conversation_summaries.db. Until cleanup succeeds it reports "agy conversation kept".
+`num_turns > 1` is noted as "agy multiple turns", not rejected. Quota-word matching is provisional.
+
 ## What PR A changed
 
 | Piece | Where | What |

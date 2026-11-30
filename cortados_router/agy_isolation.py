@@ -334,6 +334,15 @@ def check_settings(home: str | os.PathLike) -> None:
     exists, text = _read(home / CONFIG_RELPATH, CONFIG_RELPATH)
     if exists:
         _check_schema(_json(text, CONFIG_RELPATH), CONFIG_SCHEMA, CONFIG_RELPATH)
+    # 1.5.20: migration marker is exactly a zero-byte regular file; project resources were empty.
+    marker = home / ".gemini/config/.migrated"
+    if marker.exists() or marker.is_symlink():
+        if marker.is_symlink() or not marker.is_file() or marker.stat().st_size != 0:
+            raise SettingsRefused("agy migration marker refused")
+    project = ".gemini/config/projects/default-cli-project.json"
+    exists, text = _read(home / project, project)
+    if exists:
+        _check_schema(_json(text, project), {"id": str, "name": str, "projectResources": {}}, project)
     _check_mcp_config(home)
     _check_gemini_cli_settings(home)
 
