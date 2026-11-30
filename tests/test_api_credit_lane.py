@@ -125,6 +125,8 @@ class LaneHarness(EndpointHarness):
         self.addCleanup(backlog.stop)
         super().setUp()
         FakeAPI.reset()
+        api_credits.clear_key_rejections()
+        self.addCleanup(api_credits.clear_key_rejections)
         self.api = BurstServer(("127.0.0.1", 0), FakeAPI)
         threading.Thread(target=self.api.serve_forever, daemon=True).start()
         self.home = Path(tempfile.mkdtemp(prefix="cortados-api-credit-"))
@@ -225,6 +227,33 @@ class PinnedTurnTests(LaneHarness):
         FakeAPI.status = 500
         self.assertEqual(self.error_of(self.BODY)[0], 500)
         self.assertEqual(self.ledger_totals(), (0.0, 0))
+
+    def test_a_rejected_credit_key_turns_the_lane_off_instead_of_failing_the_client(self):
+        # 2026-11-29 (task t20261129215923-7052189a): every turn of a worker went to this lane, the API answered 401
+        # for the credit key, and the worker got that 401 as its own ("Invalid API key"), ten retries long.
+        FakeAPI.status = 401
+        code, msg = self.error_of(self.BODY)
+        self.assertEqual(code, 503)                                   # retryable, and about the lane, not the client
+        self.assertIn("credit lane's key", msg)
+        self.assertEqual(len(FakeAPI.seen), 1)
+        self.assertEqual(self.ledger_totals(), (0.0, 0))              # rejected: nothing billed
+        st = api_credits.state(time.time())
+        self.assertFalse(st["on"])
+        self.assertIn("rejected the credit key " + api_credits.key_fingerprint(KEY), st["reason"])
+        self.assertNotIn(KEY, json.dumps(st))
+        # routing no longer offers the lane, and the next turn is refused before anything is sent
+        served = [("claude-cli", "claude-opus-5-5")]
+        self.assertEqual(routing.api_lane_pairs(None, {"messages": [{"role": "user", "content": "hi"}]}, served,
+                                                local=None), [])
+        code, msg = self.error_of(self.BODY)
+        self.assertEqual(code, 503)
+        self.assertIn("lane is off", msg)
+        self.assertEqual(len(FakeAPI.seen), 1)
+        # after the hold the key is tried again
+        FakeAPI.status = 200
+        with mock.patch.object(api_credits, "KEY_REJECTED_HOLD_S", 0.0):
+            self.assertTrue(api_credits.state(time.time())["on"])
+            self.assertEqual(self.post(self.BODY)["content"][0]["text"], "answer 2")
 
     def test_concurrent_requests_never_pass_the_stop_line(self):
         # 16 requests at once, each reserving its upper bound (Sonnet: its bytes + allowance at $4/M, 2000 output at

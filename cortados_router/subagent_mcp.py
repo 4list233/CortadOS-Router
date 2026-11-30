@@ -159,7 +159,8 @@ CHILD_TOOLS = [
      "inputSchema": {"type": "object", "properties": {
          "task": {"type": "string", "description": "The complete, self-contained task prompt."},
          "repo": {"type": "string", "description": "Optional: a clone URL (https://github.com/owner/name.git, "
-                  "git@github.com:owner/name.git) or the name of a repository already cloned on the host. The host "
+                  "git@github.com:owner/name.git, or GitHub's owner/name), or the name of a repository already cloned "
+                  "on the host. The host "
                   "clones it to repos/<name> if needed, fetches, and gives the task a worktree in active/<task_id>."},
          "branch": {"type": "string", "description": "Optional, with repo: the branch to check out (created from the "
                     "default branch if it does not exist; refused if another task has it checked out). Omitted: a new "
