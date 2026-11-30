@@ -214,6 +214,15 @@ def select(core, *, prompt, session_id='', face='default', platform='', entrypoi
     # candidate was ever offered. A host that restricted the candidates (the provider's route pick) reads it to tell a
     # requirement no allowed model meets from allowed models that are all spent, and to name each refusal reason.
     # `decision`: S1's answer, so such a host can still ask its sensitive rule (E5) before a refusal is final.
+    # `gate_blocked` (scarcity v2, flag on, #147 review round 2): every qualifying pool is behind its 5-hour gate, so the
+    # refusal is retryable once the earliest gate rolls ({reset_epoch, lanes}); a host answers it as a rate limit.
+    gate = route.get('gate_blocked') if isinstance(route, dict) else None
+    if gate:
+        return {'router': ROUTER, 'error': 'every qualifying pool is at its 5-hour limit; retry after '
+                + (time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(gate['reset_epoch'])) if gate.get('reset_epoch')
+                   is not None else 'its window rolls (reset time unknown)') + ('. ' + '; '.join(failures) if failures else ''),
+                'gate_blocked': dict(gate), 'degraded': bool(decision.get('degraded')), 'last_route': route,
+                'failures': list(failures), 'decision': decision}
     return {'router': ROUTER, 'error': 'No authenticated, available model fits the assembled request and route constraints. '
             + '; '.join(failures), 'degraded': bool(decision.get('degraded')), 'last_route': route,
             'failures': list(failures), 'decision': decision}

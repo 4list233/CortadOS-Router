@@ -30,10 +30,25 @@ Where the build differs from the text below, and why:
   K. The owner's priors (12.5 / 11) count as confident.
 - **Demand is priced at the chosen model, not the base model** (the log does not keep the base model yet), and comes
   from the trailing 24 h only, with no same-hours-last-week blend yet.
-- **Every qualifying pool behind its 5-hour gate: no controller pick** (review round 1). The gate holds in the
-  all-weights-0 fallback too: that fallback takes the open pool with the most room, never a gated one. When none is
-  open, the controller picks nothing, today's ranking stands (its own availability rules still apply), and the rule
-  reads `scarcity v2: every qualifying pool is behind its 5-hour gate (…); today's ranking stands`.
+- **Every qualifying pool behind its 5-hour gate: no controller pick, and the gate still holds** (review rounds 1
+  and 2). The gate holds in the all-weights-0 fallback too: that fallback takes the open pool with the most room,
+  never a gated one. When none is open (flag on only):
+  - every route on a gated lane is taken out of today's ranking (`skipped`: `5-hour window at its limit (scarcity v2
+    gate) until …`), and today's ranking stands among the rest, lanes the controller does not plan (local, Cursor, a
+    lane without a reading) included. Rule: `scarcity v2: every qualifying pool is behind its 5-hour gate (…); today's
+    ranking stands among the routes not behind a 5-hour gate`.
+  - with no qualifying route left, the turn is **refused, retryably**. §2.3 says a gated pool "takes no new
+    conversation until it rolls" and nothing more about the case where every pool is gated, so the rule chosen in
+    review round 2 is to wait for the earliest roll: resolve returns no route and `gate_blocked` (`reset_epoch`: the
+    earliest gate reset, `lanes`), and the provider answers **HTTP 429** `rate_limit_error` with `Retry-After` set to
+    the seconds until that reset (left out when no reading carried it). Rule: `scarcity v2: every qualifying pool is
+    at its 5-hour limit; refused, retry after <UTC time>`. A route onto a gated pool is never taken silently.
+  - a gate whose own reset has passed gates nothing, and a lane whose reading is stale, failed, from another login or
+    carries an error has no known gate (standard_usage.gated_lanes): today's rules judge it.
+- **Routes are keyed by pool id** (review round 2): a qualifying route counts against the allocation's pool it draws
+  on (standard_usage.route_pool). The controller plans main pools only, so a sub-pool route (Fable on an account, its
+  Fable week a sub-pool, §2.3) counts against its account's main pool (`claude#b`), and routes on two unplanned pools
+  of one lane (Cursor's `cursor-models` and `other-models`) stay apart instead of being merged under the lane.
 - **`projected_pct` adds only flexible routed work** (review round 1): `f` already holds the owner's routed sessions
   (in `o`) and the forced work (`g`), so the projection is `f + flexible absorption × H / K`
   (`demand_from_routes` returns `flex_absorbing_eq_h` per pool next to the total `absorbing_eq_h`).

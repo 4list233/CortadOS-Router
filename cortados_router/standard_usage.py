@@ -100,6 +100,44 @@ def pool_key(lane: str, sub: str) -> str:
     return lane if sub == "all" else f"{lane}:{sub}"
 
 
+# The lane-level reasons pools_from_reading excludes a reading for: its figures (a 5-hour gate too) are not known now.
+UNTRUSTED_READING = ("last reading failed", "stale reading", "reading is for another login", "reading carries an error")
+
+
+def gated_lanes(pools: list[dict[str, Any]], now: float) -> dict[str, float | None]:
+    """{lane: its 5-hour window's reset epoch (None when the reading has none)} for every lane whose 5-hour window is
+    at or above FIVE_HOUR_GATE_PCT (owner item 8: it takes no new conversation until the window rolls). The gate is the
+    lane's (its general 5-hour window), so it holds for every pool of the lane. Left out: a lane whose reading is not
+    trusted (UNTRUSTED_READING: its gate is not known now, and today's availability rules judge that lane), and a gate
+    whose window has already rolled by its own reset time (it gates nothing any more)."""
+    out: dict[str, float | None] = {}
+    for r in pools:
+        g = r.get("gate") or {}
+        if not g.get("gated") or r.get("excluded") in UNTRUSTED_READING:
+            continue
+        if g.get("reset_epoch") is not None and float(g["reset_epoch"]) <= now:
+            continue
+        out[r["lane"]] = g.get("reset_epoch")
+    return out
+
+
+def route_pool(lane: str, sub: str | None, planned: Any) -> str:
+    """The pool id a ROUTE on `lane` drawing on sub-pool `sub` (a candidate's `pool`: fable, other-models; None or
+    "all" for the lane's general windows) counts against in the controller's allocation (`planned`: the allocation's
+    pool ids). Review round 2 of #147: routes are keyed by pool id, never by bare lane.
+      - its own pool (pool_key(lane, sub)) when the allocation plans it;
+      - else the lane's main pool (pool_key(lane, "all")) when planned: a sub-pool route also draws on its account's
+        general windows, and the Fable week never takes a share on its own (docs/SCARCITY-V2.md §2.3: Fable is a
+        model choice inside the account), so R4's Fable on claude#b is claude#b's;
+      - else its own pool id, which the allocation does not hold: the controller has no rate for it and pick() leaves
+        it out (a Cursor route on cursor:other-models stays apart from one on cursor:cursor-models, never merged)."""
+    own = pool_key(lane, sub or "all")
+    if own in planned:
+        return own
+    main = pool_key(lane, "all")
+    return main if main in planned else own
+
+
 def _unit_key(lane: str, sub: str) -> tuple[str, str]:
     """(this lane's own unit-cost key, the vendor's base key): claude#b:all and claude:all for account B (#132)."""
     base = f"{base_lane(lane)}:{sub}"
@@ -197,7 +235,9 @@ def pools_from_reading(reading: dict[str, Any], now: float, *, unit_costs: dict[
                                    "spend_down": base_lane(lane) in SPEND_DOWN_LANES and sub == "all"}
             if gate is not None:
                 rec["gate"] = {"window": gate.get("window"), "used_pct": float(gate["used_pct"]),
-                               "gated": float(gate["used_pct"]) >= FIVE_HOUR_GATE_PCT}
+                               "gated": float(gate["used_pct"]) >= FIVE_HOUR_GATE_PCT,
+                               "reset_epoch": (float(gate["reset_epoch"]) if gate.get("reset_epoch") is not None
+                                               else None)}
             if bw is None:
                 rec["excluded"] = excluded or "no long window with a reset"
                 out.append(rec)
