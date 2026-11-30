@@ -1137,6 +1137,24 @@ class SideQueryTests(unittest.TestCase):
         self.assertEqual((r["provider"], r["model"], r["side_query"]), ("claude-cli", "claude-sonnet-5", "claude-sonnet-4-5"))
         self.assertEqual(self.scored, [])
 
+    def test_a_named_haiku_model_never_serves_the_classifier(self):
+        # fix round 1 (#162 review, P2): Haiku is served in the table, so a request naming it tried Haiku first. The
+        # minimum tier holds for the named model too: it starts at claude-sonnet-5.
+        served = {m for p, m in routing.pinnable_models(core) if p in routing.CLAUDE_PROVIDERS}
+        self.assertIn("claude-haiku-4-5-20251001", served)        # the precondition the finding relied on
+        pinned = mock.Mock(wraps=routing.choose_pinned)
+        with mock.patch.object(routing, "choose_pinned", pinned):
+            for name in ("claude-haiku-4-5-20251001", "claude-haiku-4-5", "Claude-Haiku-4-5-20251001[1m]"):
+                r = self.choose(self.classifier(model=name))
+                self.assertEqual((r["provider"], r["model"]), ("claude-cli", "claude-sonnet-5"), name)
+        self.assertNotIn("haiku", " ".join(c.args[2] for c in pinned.call_args_list))   # Haiku never even tried
+        self.assertEqual(self.scored, [])
+        # with Sonnet excluded it goes to Opus, never back to Haiku
+        r = self.choose(self.classifier(model="claude-haiku-4-5-20251001"), exclude_model="claude-sonnet-5")
+        self.assertEqual(r["model"], "claude-opus-5-5")
+        self.assertTrue(routing.side_query_below_tier("claude-haiku-4-5-20251001"))
+        self.assertFalse(routing.side_query_below_tier("claude-sonnet-5"))
+
     def test_an_excluded_model_is_skipped_for_the_next_fallback(self):
         r = self.choose(self.classifier(), exclude_model="claude-sonnet-5")
         self.assertEqual((r["provider"], r["model"]), ("claude-cli", "claude-opus-5-5"))

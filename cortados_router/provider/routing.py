@@ -1122,7 +1122,21 @@ def choose_pinned(core, body: dict[str, Any], model: str, *, client: str, conver
 # at least the classifier's default tier, because the verdict decides whether a command runs unattended: never Haiku,
 # never a non-Claude model. When none can take it the request is refused with the first model's reason (Claude Code
 # retries and reports it), never routed elsewhere.
+# The detection is deliberately broad: it applies to EVERY tool-less request naming a bare Claude id, not only the
+# classifier's. The wire carries no field that tells the classifier apart (querySource stays in the client), and any
+# such request is one the client meant for that Claude model: serving it on that model on the subscription is what the
+# client asked for, while S1 could only move it to a model it did not name. A client that wants routing names `cortados`.
+# The minimum tier holds for the named model too (fix round 1 of #162): a named model of a family below the
+# classifier's default tier (SIDE_QUERY_BELOW_TIER: Haiku) is never tried, the request starts at the first fallback.
+# Reason: the verdict decides whether a command runs unattended, and the model name is all the wire shows, so a
+# request naming Haiku cannot be told apart from a classifier configured onto Haiku.
 SIDE_QUERY_FALLBACKS = ("claude-sonnet-5", "claude-opus-5-5")
+SIDE_QUERY_BELOW_TIER = ("haiku",)
+
+
+def side_query_below_tier(model: str) -> bool:
+    """True when `model` (a tables id) is of a Claude family below the side queries' minimum tier (rule above)."""
+    return any(part in SIDE_QUERY_BELOW_TIER for part in model.casefold().split("-"))
 
 
 def side_query_model(body: dict[str, Any]) -> str | None:
@@ -1147,11 +1161,12 @@ def choose_side_query(core, body: dict[str, Any], model: str, *, client: str, co
                       codex_home: str | None = None, excluded: Callable[[str], bool] = lambda name: False
                       ) -> dict[str, Any]:
     """Route a side query (side-query rule above): `model` pinned on the Claude subscription lane, else each of
-    SIDE_QUERY_FALLBACKS in turn. A model the client excluded (x-cortados-exclude-model) is skipped, so a review's
+    SIDE_QUERY_FALLBACKS in turn; a named model below the minimum tier (Haiku) is skipped. A model the client excluded (x-cortados-exclude-model) is skipped, so a review's
     guarantee holds here too. The answer is the first route that resolves, or the first refusal (its flags kept, so the
     client gets its 400/413/429/503) when none does."""
     served = {m for p, m in pinnable_models(core) if p in CLAUDE_PROVIDERS}
-    order = [m for m in dict.fromkeys((model,) + SIDE_QUERY_FALLBACKS)]
+    # A named model below the minimum tier is never tried (rule above): the request starts at the first fallback.
+    order = [m for m in dict.fromkeys((model,) + SIDE_QUERY_FALLBACKS) if not side_query_below_tier(m)]
     first_error: dict[str, Any] | None = None
     for m in order:
         if m not in served:
