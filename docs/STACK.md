@@ -197,7 +197,11 @@ work) and the reason is recorded:
 2. The task's process group is gone (the same probe settle uses), so nothing of the task can commit during or after.
 3. The branch is the one the task was started on (`meta.json`'s workspace branch, `task/<task_id>` when none was
    named), is not protected (`main`, `master`, `trunk`, `develop`, `development`, `production`, `prod`, `release`,
-   `stable`, `gh-pages`, compared case-insensitively) and is not the clone's default branch (`origin/HEAD`).
+   `stable`, `gh-pages`, compared case-insensitively) and is not the remote's default branch, asked of the remote
+   itself (`git ls-remote --symref <clone URL> HEAD`, hooks and replacement off, a timeout). Never the clone's cached
+   `origin/HEAD`: the worker can delete or repoint it, and it goes stale. When the remote's default cannot be
+   established (git fails, times out, or reports no symbolic HEAD) the push is refused, `skipped:default_branch_unknown`,
+   and the folder is held.
 4. The clone's own `.git/config` holds only keys from an allowlist (what clone, `protect_clone` and `worktree add`
    write, plus `user.name`/`user.email`). Reason: the agent shares that file and could add a key that runs a program or
    captures credentials when the router pushes (`credential.helper`, `core.sshCommand`, `core.fsmonitor`,

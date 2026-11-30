@@ -399,16 +399,86 @@ class PushOnPassTests(_Base):
                 out = ws.push_task_branch(rec, None)
                 self.assertEqual(out["stack_push"], "skipped:protected_branch", out)
 
-    def test_the_default_branch_is_refused_whatever_its_name(self):
-        # the clone itself has the default branch checked out when it is cloned, so a task reaches it only when the
-        # remote's default changed since: origin/HEAD is now the task's branch
-        d, rec = self.task(branch="feature")
-        git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/feature", cwd=rec["repo_dir"])
+    def _default_task(self, branch, tid=TID):
+        """A task on `branch` (a nonstandard name, on the remote) after the remote's default became `branch` (the clone
+        was made when it was main, so its cached origin/HEAD still says main: stale)."""
+        git("branch", branch, "feature", cwd=self.origin)
+        d, rec = self.task(branch=branch, tid=tid)
+        git("symbolic-ref", "HEAD", "refs/heads/" + branch, cwd=self.origin)
         self.commit(rec)
         self.verdict(d, rec=rec)
+        return d, rec, self.remote_tip(branch)
+
+    def test_the_default_branch_is_refused_whatever_its_name(self):
+        # #161 review round 2: the remote is asked, never the worker-writable cached origin/HEAD
+        cases = {
+            "stale": lambda repo: None,
+            "deleted": lambda repo: git("symbolic-ref", "--delete", "refs/remotes/origin/HEAD", cwd=repo),
+            "repointed": lambda repo: git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main",
+                                          cwd=repo),
+            "repointed elsewhere": lambda repo: git("symbolic-ref", "refs/remotes/origin/HEAD",
+                                                    "refs/remotes/origin/feature", cwd=repo),
+        }
+        for i, (name, tamper) in enumerate(cases.items()):
+            with self.subTest(origin_head=name):
+                git("symbolic-ref", "HEAD", "refs/heads/main", cwd=self.origin)
+                branch = f"feature{i}"
+                d, rec, before = self._default_task(branch, tid=f"t2026110812040{i}-0000004{i}")
+                tamper(rec["repo_dir"])
+                out = ct._settle_workspace(d)
+                self.assertEqual(out["stack_push"], "skipped:protected_branch", out)
+                self.assertEqual(out["state"], "held", out)
+                self.assertEqual(self.remote_tip(branch), before)        # the real default never moved
+
+    def test_an_unknown_remote_default_is_held(self):
+        d, rec = self.task()
+        self.commit(rec)
+        self.verdict(d, rec=rec)
+        real = ws._push_git
+
+        def failing(args, cwd, timeout=ws.GIT_TIMEOUT_S):
+            if args[0] == "ls-remote":
+                return 128, "", "fatal: could not read from remote repository"
+            return real(args, cwd, timeout)
+
+        def timing_out(args, cwd, timeout=ws.GIT_TIMEOUT_S):
+            if args[0] == "ls-remote":
+                raise ws.GitTimeoutError("git ls-remote did not finish")
+            return real(args, cwd, timeout)
+
+        def no_symref(args, cwd, timeout=ws.GIT_TIMEOUT_S):
+            if args[0] == "ls-remote":
+                return 0, "0123456789abcdef0123456789abcdef01234567\tHEAD\n", ""
+            return real(args, cwd, timeout)
+
+        for fake in (failing, timing_out, no_symref):
+            with self.subTest(fake=fake.__name__), mock.patch.object(ws, "_push_git", fake):
+                out = ws.push_task_branch(rec, self.head_of(rec), writers_alive=lambda: False)
+                self.assertEqual(out["stack_push"], "skipped:default_branch_unknown", out)
+                self.assertIsNone(self.remote_tip(rec["branch"]))
+        with mock.patch.object(ws, "_push_git", failing):
+            self.assert_held_unpushed(d, rec, "skipped:default_branch_unknown")
+
+    def test_an_unreachable_remote_is_held_as_default_unknown(self):
+        d, rec = self.task()
+        self.commit(rec)
+        self.verdict(d, rec=rec)
+        os.rename(self.origin, self.origin + ".gone")
+        try:
+            out = ct._settle_workspace(d)
+        finally:
+            os.rename(self.origin + ".gone", self.origin)
+        self.assertEqual((out["stack_push"], out["state"]), ("skipped:default_branch_unknown", "held"), out)
+        self.assertIsNone(self.remote_tip(rec["branch"]))
+
+    def test_a_nonstandard_default_does_not_block_other_branches(self):
+        git("symbolic-ref", "HEAD", "refs/heads/feature", cwd=self.origin)
+        d, rec = self.task(branch="worker-161")
+        sha = self.commit(rec)
+        self.verdict(d, rec=rec)
         out = ct._settle_workspace(d)
-        self.assertEqual(out["stack_push"], "skipped:protected_branch", out)
-        self.assertEqual(out["state"], "held")
+        self.assertEqual((out["stack_push"], out["state"]), ("pushed", "archived"), out)
+        self.assertEqual(self.remote_tip("worker-161"), sha)
 
     def test_a_branch_the_task_was_not_started_on_is_refused(self):
         d, rec = self.task()

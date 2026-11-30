@@ -2469,7 +2469,7 @@ def _cleanup_archive_locked(root: str, now=None, max_deletions=CLEANUP_MAX_DELET
 
 PUSH_TIMEOUT_S = FETCH_TIMEOUT_S
 # Never pushed to, whatever the task was started on, compared case-insensitively (macOS's usual file system folds case,
-# and so do people reading branch lists). The clone's default branch (origin/HEAD) is refused too. Pushing without
+# and so do people reading branch lists). The remote's default branch (asked of the remote) is refused too. Pushing without
 # force cannot rewrite these, but a worker's handback is a review branch, never a merge into a shared line.
 PROTECTED_BRANCHES = frozenset(("main", "master", "trunk", "develop", "development", "production", "prod", "release",
                                 "stable", "gh-pages", "head"))
@@ -2551,6 +2551,27 @@ def _push_git_ok(args, cwd) -> str:
     return out
 
 
+def _remote_default_branch(url: str, cwd: str):
+    """(name, None) of the branch the remote's HEAD names, asked of the remote at `url` (`git ls-remote --symref`,
+    replacement and hooks off, the push path's environment, PUSH_TIMEOUT_S), or (None, why) when it cannot be
+    established: git fails or times out, or the remote reports no symbolic HEAD (detached, empty, or a server that
+    does not advertise it). The caller refuses the push then; nothing falls back to the clone's cached origin/HEAD."""
+    try:
+        code, out, err = _push_git(["ls-remote", "--symref", url, "HEAD"], cwd=cwd, timeout=PUSH_TIMEOUT_S)
+    except WorkspaceError as exc:
+        return None, f"could not ask the remote for its default branch: {exc}"
+    if code != 0:
+        return None, f"could not ask the remote for its default branch (git ls-remote exit {code}): {err.strip()[-300:]}"
+    names = set()
+    for line in out.splitlines():
+        ref, sep, what = line.partition("\t")
+        if sep and what == "HEAD" and ref.startswith("ref: refs/heads/"):
+            names.add(ref[len("ref: refs/heads/"):])
+    if len(names) != 1 or not all(names):
+        return None, "the remote did not report exactly one default branch (no symbolic HEAD)"
+    return names.pop(), None
+
+
 def _real_below(base: str, path: str) -> bool:
     """`path` is a directory under `base` and no component below `base` is a symlink or not a directory (#161 review,
     finding 2: a parent swapped for a symlink must not be followed into another tree). `base` is the host's workspace
@@ -2620,7 +2641,8 @@ def push_task_branch(rec: dict, head, writers_alive=None) -> dict:
     one's failure is a skip: the folder stays and settle() holds it):
       - `head` is present (else `stack_too_old`), names a commit and a tree, `clean: true`, on the task's own branch;
       - the task's process group is gone (`writers_alive`, as for settle());
-      - the branch is not protected (PROTECTED_BRANCHES, or the clone's default branch);
+      - the branch is not protected (PROTECTED_BRANCHES), and the remote, asked directly (`ls-remote --symref`),
+        names a default branch that is not it (none established: `default_branch_unknown`);
       - the clone's config is on the allowlist above, and it holds no `refs/replace/*` and no `info/grafts`;
       - the clone's .git, its worktrees dir and the task's admin dir are real directories (no symlinked component),
         the worktree is registered (its .git file names that admin dir, which names it back) and its HEAD is exactly
@@ -2668,12 +2690,13 @@ def push_task_branch(rec: dict, head, writers_alive=None) -> dict:
     if replaced or _holds_anything(os.path.join(common, "refs", "replace")):
         return push_result("skipped:replace_refs", "the clone holds refs/replace/* (replacement objects): the tested "
                                                    "tree cannot be bound to the pushed commit", commit)
-    try:
-        code, default, _ = _push_git(["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], cwd=repo_dir)
-    except WorkspaceError as exc:
-        return push_result("skipped:git_state", f"could not read the clone's default branch: {exc}", commit)
-    default = default.strip()
-    if default.startswith("origin/") and default[len("origin/"):].casefold() == branch.casefold():
+    # The remote's default branch, asked of the remote itself, never the clone's cached refs/remotes/origin/HEAD:
+    # the worker can delete or repoint that ref, and it goes stale when the remote's default changes (#161 review
+    # round 2). Not established -> refused (fail closed).
+    default, why = _remote_default_branch(url, repo_dir)
+    if default is None:
+        return push_result("skipped:default_branch_unknown", why, commit)
+    if default.casefold() == branch.casefold():
         return push_result("skipped:protected_branch", f"branch {branch!r} is the repository's default branch", commit)
     admin = _gitfile_admin(path)
     if (admin is None or not _real_below(root, worktrees) or not _real_below(root, admin)
