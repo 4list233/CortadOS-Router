@@ -1632,6 +1632,11 @@ def resolve(decision: dict[str, Any], unit_kind: str = "interactive", history_ch
                 # local or Cursor, included). No qualifying route left: a retryable refusal (gate_blocked: the
                 # provider answers 429 with Retry-After at the earliest gate reset), never a route onto a gated pool.
                 gates = v2["gates"]
+                # Review round 3 of #147: the refusal's lanes and Retry-After come only from routes that qualify (the
+                # same predicate as the pick: available, index >= the target, admitted), taken before the gate marks
+                # them unavailable. A gated route below the target or refused by admission never shortens Retry-After
+                # or names a lane the request could not have used.
+                gated_q = [c for c in cands if c["lane"] in gates and ok_of(c) and c["index"] >= target and admits(c)]
                 for c in cands:
                     if c["lane"] in gates and ok_of(c):
                         at = gates[c["lane"]]
@@ -1641,9 +1646,9 @@ def resolve(decision: dict[str, Any], unit_kind: str = "interactive", history_ch
                     rules.append(f"scarcity v2: {pk2['why']}; today's ranking stands among the routes not behind a "
                                  "5-hour gate")
                 else:
-                    resets = [at for c in cands if c["lane"] in gates for at in [gates[c["lane"]]] if at is not None]
+                    resets = [gates[c["lane"]] for c in gated_q if gates[c["lane"]] is not None]
                     gate_blocked = {"reset_epoch": min(resets) if resets else None,
-                                    "lanes": sorted({c["lane"] for c in cands if c["lane"] in gates})}
+                                    "lanes": sorted({c["lane"] for c in gated_q})}
                     rules.append("scarcity v2: every qualifying pool is at its 5-hour limit; refused, retry after "
                                  + (_iso_utc(gate_blocked["reset_epoch"]) if resets else "its window rolls (reset time "
                                     "unknown)"))

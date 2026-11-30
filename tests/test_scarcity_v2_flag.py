@@ -173,6 +173,18 @@ class FlagOn(ShadowBase):
                                              "retry after ") for x in on["hard_rules"]), on["hard_rules"])
             self.assertTrue(all("5-hour window at its limit" in s["why"] for s in on["skipped"]), on["skipped"])
 
+    def test_refusal_names_only_qualifying_gated_routes(self):
+        # Review round 3 (#147): a gated route that does not qualify (here Codex, refused by the client's admission
+        # check) has the EARLIEST reset, yet neither shortens Retry-After nor appears among the refusal's lanes.
+        self.gate("claude", "claude#b", core.API_LANE, reset_h=2.0)
+        self.gate("codex", reset_h=0.25)
+        for i in range(20):
+            on = self.resolve(dec(), split_key=f"n{i}", hold_ok=lambda c: c["lane"] != "codex")
+            self.assertIsNone(on["chosen"])
+            gb = on["gate_blocked"]
+            self.assertAlmostEqual(gb["reset_epoch"], self.now + 7200, delta=1)
+            self.assertEqual(gb["lanes"], sorted(["claude", "claude#b", core.API_LANE]))
+
     def test_gated_pools_leave_todays_ranking_among_the_rest(self):
         # A lane the controller does not plan (here Codex: no reading at all, as for local or Cursor) is not behind a
         # gate: with every planned pool gated, today's ranking stands among the routes not behind one.
