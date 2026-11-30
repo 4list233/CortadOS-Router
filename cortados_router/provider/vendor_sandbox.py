@@ -76,13 +76,6 @@ class RunResult:
     notes: list[str] = field(default_factory=list)
 
 
-@dataclass
-class LaneOutput:
-    text: str
-    usage: dict
-    vendor_ref: str | None
-
-
 def _path(path):
     if (not isinstance(path, str) or not os.path.isabs(path)
             or os.path.normpath(path) != path or path.startswith('//')
