@@ -27,8 +27,20 @@ Policies
   v2-nodrain / v2-noburn  v2 without the drain queue / without burn-up, to separate the effects.
 
 Usage
-  scarcity_v2_replay.py --repo <checkout> --data <dir with router.db copy, scarcity.json, unit-cost.json,
-                        scarcity-history.jsonl> --policy before|v2|v2-nodrain|v2-noburn --out <result.json>
+  scarcity_v2_replay.py --repo <checkout> --db <copy of router.db> --data <dir with scarcity.json, unit-cost.json>
+                        [--history <scarcity-history.jsonl>] [--api-ledger <api-credit-ledger.json>]
+                        --policy before|v2|v2-nodrain|v2-noburn --out <result.json>
+  scarcity_v2_replay.py --compare <result.json> [<result.json> ...]     the per-pool table and the checks, no replay
+
+Inputs (fix round 1 of #147): every input is named explicitly and read only. --db is opened read-only (mode=ro: this is
+a separate process that never writes it). A missing --history (or a --data without scarcity-history.jsonl) degrades to
+"readings from scarcity.json only" (no burn rates before the first simulated samples) and the result says so in
+`notes`. --api-ledger (default <data>/api-credit-ledger.json when present) gives the grant's real spend for the actual
+7-day share: the API lane's routes rows carry no token counts. Any path inside the live ~/.cortados (or the live
+CORTADOS_HOME) is refused, and --out may not be inside the --data or --db folder (the copy is input only).
+
+The 2026-11-24 runs of §8 used `--gap 1795212516 1795377471 --demand-from 1794890212` on router-audit-143.db; the
+defaults now are no gap and the 7 days before --start.
 """
 from __future__ import annotations
 
@@ -43,10 +55,13 @@ import sqlite3
 import sys
 import tempfile
 import time
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from scarcity_v2_shadow_report import refuse_live  # noqa: E402  the one live-state guard of the scarcity v2 scripts
 
 WEEK = 7 * 86400.0
 TICK = 1200.0                      # the live sampler's ~20-minute interval
-DB_NAME = "router-audit-143.db"
 # blended $/1M (model-scores.generated.json; Haiku 4.5 has none there: $1/$5 blended 3:1 = $2)
 PRICE = {"claude-opus-5-5": 8.0, "claude-sonnet-5": 4.0, "claude-opus-5": 10.0, "claude-haiku-4-5-20251001": 2.0,
          "claude-fable-5-1": 20.0, "gpt-6.1-sol": 4.0, "gpt-5.6-luna": 0.45, "gpt-5.6-sol": 8.0, "gpt-6-astra": 20.0,
@@ -105,10 +120,12 @@ class Sim:
         self.grant_end = float(g["reset_epoch"])                       # the window ends where the grant stops counting
         self.grant_window_s = g["resets_in_h"] * 3600.0 / max(1e-6, 1.0 - g["elapsed_pct"] / 100.0)
         self.stop_usd = a.stop_usd
-        st["anthropic-api"] = {"used": 0.0, "spent": 0.0}
+        # the grant starts where the copied reading has it (a copy taken late in the grant has spent most of it)
+        spent0 = float(lanes["anthropic-api"].get("spent_usd") or 0.0) if a.start_spent is None else a.start_spent
+        st["anthropic-api"] = {"used": 100.0 * spent0 / self.stop_usd, "spent": spent0}
         self.st = st
         self.hist = collections.defaultdict(list)                     # (lane, window) -> [(ts, used)]
-        for line in open(os.path.join(a.data, "scarcity-history.jsonl")):
+        for line in (open(a.history) if a.history else ()):
             try:
                 r = json.loads(line)
             except Exception:
@@ -264,34 +281,28 @@ class Sim:
         if not self.recent:
             flex, forced = a.prior_flex, collections.Counter({"codex": a.prior_forced_codex})
         pools = [p for p in POOLS if p != "anthropic-api" or self.api_on()]
-        f, cap, H = {}, {}, {}
+        f, H, owner_of = {}, {}, {}
         for p in pools:
             hl = max(0.25, self.hours_left(p) - 1.0)                  # never plan the last hour before a reset (floor.py)
             H[p] = hl
             used = self.st[p]["used"]
-            owner = a.owner_rate * hl if p == "claude" else 0.0
-            f[p] = used + owner + forced[p] * hl / self.k[p]
-            # owner reserve: routed work may bring a pool to 95 % less half the owner's own forecast use (§6)
-            cap[p] = 100.0 if p == "anthropic-api" else max(0.0, 95.0 - 0.5 * owner)
+            owner_of[p] = a.owner_rate * hl if p == "claude" else 0.0
+            f[p] = used + owner_of[p] + forced[p] * hl / self.k[p]
 
-        # spend-down pools (budgets.json "spend_down": the API grant never refills) pace to their stop line first
+        # The controller itself (#147 step 2): cortados_router/scarcity_v2.allocate, the module the router runs, not a
+        # copy. Spend-down pools (budgets.json "spend_down": the API grant never refills) pace to their stop line first;
+        # the rest are water-filled to one level L under the owner reserve (cap 95 − 0.5 × the owner's forecast).
+        from cortados_router import scarcity_v2 as sv2
         sd = [p for p in pools if p in SPEND_DOWN and a.spend_down]
-        rate = {p: self.k[p] * max(0.0, cap[p] - f[p]) / H[p] for p in sd}
+        al = sv2.allocate([{"pool": p, "sub": "all", "K": self.k[p], "H": H[p], "baseline_pct": f[p],
+                            "owner_pct": owner_of[p], "spend_down": p in SPEND_DOWN,
+                            "K_source": "grant" if p in SPEND_DOWN else "prior"} for p in pools],
+                          flex, {"spend_down": a.spend_down})
+        L = al["L"]
+        rate = {p: al["pools"][p]["rate_eq_h"] for p in pools}
+        cap = {p: al["pools"][p]["cap"] for p in pools}
         rest = [p for p in pools if p not in sd]
-        flex_rest = max(0.0, flex - sum(rate.values()))
-
-        def absorb(L):
-            return sum(self.k[p] * max(0.0, min(L, cap[p]) - f[p]) / H[p] for p in rest)
-        lo, hi = 0.0, 100.0
-        if absorb(hi) <= flex_rest:
-            L = hi
-        else:
-            for _ in range(60):
-                mid = (lo + hi) / 2
-                lo, hi = (mid, hi) if absorb(mid) < flex_rest else (lo, mid)
-            L = (lo + hi) / 2
-        rate.update({p: self.k[p] * max(0.0, min(L, cap[p]) - f[p]) / H[p] for p in rest})
-        end = {p: max(f[p], min(L, cap[p])) for p in rest}
+        end = {p: al["pools"][p]["F"] for p in rest}
         # a spend-down pool's forecast end: what it is actually absorbing (last 24 h, real models) carried to its end
         got = collections.Counter()
         for x in self.recent:
@@ -330,7 +341,7 @@ class Sim:
                     continue                                  # never drain the account the owner is using (§6)
                 if hl <= horizon and hl > 1.0 and pj < line and self.st[p]["used"] < cap[p]:
                     drain[p] = min(a.drain_max_eq_h, self.k[p] * (min(line, cap[p]) - pj) / H[p])
-        self.ctrl = {"L": L, "rate": rate, "f": f, "cap": cap, "end": end, "burn": burn, "drain": drain, "flex": flex,
+        self.ctrl = {"alloc": al, "L": L, "rate": rate, "f": f, "cap": cap, "end": end, "burn": burn, "drain": drain, "flex": flex,
                      "fable_burn": fable_burn, "proj": proj}
         if int(self.now) % (6 * 3600) < TICK:
             self.trace.append({"t": time.strftime("%m-%d %H:%M", time.localtime(self.now)), "L": round(L, 1),
@@ -340,6 +351,29 @@ class Sim:
                                "burn": sorted(burn), "proj": {p: round(v, 1) for p, v in proj.items()},
                                "fable_burn": sorted(k for k, v in fable_burn.items() if v),
                                "drain": {p: round(v, 1) for p, v in drain.items()}})
+
+
+def check_paths(a):
+    """The live-state guard (the shadow report's refuse_live) on every input and the output, before setup() drops the
+    CORTADOS_* env; the output never goes into the copy's folders. Returns the reason to refuse, or None."""
+    paths = [a.data, a.db, a.out] + [x for x in (a.history, a.api_ledger) if x]
+    for x in paths:
+        why = refuse_live(Path(x))
+        if why:
+            return why
+    out = Path(a.out).resolve()
+    for d in {Path(a.data).resolve(), Path(a.db).resolve().parent}:
+        if d == out.parent or d in out.parents:
+            return f"--out {a.out} is inside the input folder {d}: the copy is read only, write the result elsewhere"
+    for x in [a.db, os.path.join(a.data, "scarcity.json"), os.path.join(a.data, "unit-cost.json")]:
+        if not os.path.isfile(x):
+            return f"no such file: {x}"
+    return None
+
+
+def open_db(path):
+    """The copied router.db, read-only (mode=ro is right here: a separate process that never writes it, #99)."""
+    return sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
 
 
 def setup(a):
@@ -368,17 +402,24 @@ def tier_of(c, ref, use_case):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--repo", required=True)
-    ap.add_argument("--data", required=True)
-    ap.add_argument("--policy", required=True, choices=("before", "v2", "v2-nodrain", "v2-noburn"))
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--compare", nargs="+", metavar="RESULT", help="print the per-pool table of these results; no replay")
+    ap.add_argument("--repo")
+    ap.add_argument("--data", help="folder with the copied scarcity.json and unit-cost.json")
+    ap.add_argument("--db", help="the copied router.db (opened read-only)")
+    ap.add_argument("--history", default=None,
+                    help="scarcity-history.jsonl; default <data>/scarcity-history.jsonl when present, else none (noted)")
+    ap.add_argument("--api-ledger", default=None,
+                    help="api-credit-ledger.json; default <data>/api-credit-ledger.json when present")
+    ap.add_argument("--policy", choices=("before", "v2", "v2-nodrain", "v2-noburn"))
+    ap.add_argument("--out")
     ap.add_argument("--start", type=float, default=None, help="epoch; default: the copied readings' fetch time")
     ap.add_argument("--end", type=float, default=None, help="epoch; default: the grant's last counting hour")
-    ap.add_argument("--demand-from", type=float, default=1794890212.0)
+    ap.add_argument("--demand-from", type=float, default=None, help="epoch; default: 7 days before --start")
     ap.add_argument("--k-claude", type=float, default=12.5, help="$-eq per 1 %% of a Claude Max 20x week")
     ap.add_argument("--k-codex", type=float, default=11.0, help="$-eq per 1 %% of the Codex week")
     ap.add_argument("--owner-rate", type=float, default=0.39, help="%% of account A's week per hour, owner sessions")
-    ap.add_argument("--stop-usd", type=float, default=190.0)
+    ap.add_argument("--stop-usd", type=float, default=None, help="default: the copied reading's stop_line_usd")
+    ap.add_argument("--start-spent", type=float, default=None, help="grant $ spent at --start; default: the reading's")
     ap.add_argument("--burn-line", type=float, default=85.0)
     ap.add_argument("--drain-line", type=float, default=90.0)
     ap.add_argument("--drain-horizon-h", type=float, default=48.0)
@@ -388,18 +429,50 @@ def main():
     ap.add_argument("--no-spend-down", dest="spend_down", action="store_false")
     ap.add_argument("--no-api-history", dest="api_history", action="store_false",
                     help="leave the grant's window out of the simulated history (the design doc's 2026-11-24 runs)")
-    ap.add_argument("--gap", type=float, nargs=2, default=(1795212516.0, 1795377471.0),
-                    help="epochs of a hole in the copied route log to fill from two days earlier; --gap 0 0 for none")
+    ap.add_argument("--gap", type=float, nargs=2, default=None,
+                    help="epochs of a hole in the copied route log to fill from two days earlier (default none)")
     ap.add_argument("--prior-flex", type=float, default=20.0)
     ap.add_argument("--prior-forced-codex", type=float, default=2.0)
     a = ap.parse_args()
+    if a.compare:
+        print(compare([json.load(open(x)) for x in a.compare]))
+        return 0
+    missing = [n for n in ("repo", "data", "db", "policy", "out") if not getattr(a, n)]
+    if missing:
+        ap.error("needs " + ", ".join("--" + n for n in missing) + " (or --compare)")
     if a.gap and not any(a.gap):
         a.gap = None
-    setup(a)
+    notes = []
+    if a.history is None:
+        d = os.path.join(a.data, "scarcity-history.jsonl")
+        a.history = d if os.path.isfile(d) else ""
+    if a.history and not os.path.isfile(a.history):
+        print(f"no such file: {a.history}", file=sys.stderr)
+        return 2
+    if not a.history:
+        notes.append("no scarcity-history.jsonl: readings from scarcity.json only (no burn rates before the first "
+                     "simulated samples)")
+    if a.api_ledger is None:
+        d = os.path.join(a.data, "api-credit-ledger.json")
+        a.api_ledger = d if os.path.isfile(d) else ""
+    why = check_paths(a)
+    if why:
+        print(f"refused: {why}", file=sys.stderr)
+        return 2
     src = json.load(open(os.path.join(a.data, "scarcity.json")))
     a.start = a.start or float(src["fetched_at"])
     g = src["lanes"]["anthropic-api"]["windows"][0]
     a.end = a.end or float(g["reset_epoch"])
+    if a.demand_from is None:
+        a.demand_from = a.start - WEEK
+    if a.stop_usd is None:
+        a.stop_usd = float(src["lanes"]["anthropic-api"].get("stop_line_usd") or 0) or None
+        if a.stop_usd is None:
+            print("the copied reading has no stop_line_usd for the grant: pass --stop-usd", file=sys.stderr)
+            return 2
+    for n in notes:
+        print("note: " + n, file=sys.stderr)
+    setup(a)
 
     real_time = time.time
     sim = Sim(a)
@@ -417,10 +490,13 @@ def main():
     ref = core.model_scores()["reference_index"]
     sim.sample()
 
-    con = sqlite3.connect(os.path.join(a.data, DB_NAME))
+    con = open_db(a.db)
     rows = con.execute("select turn_id, ts, band, degraded, lane, model, answers, tok_input, tok_output, "
-                       "tok_cache_read, tok_cache_write from routes where ts >= ? order by ts", (a.demand_from,)).fetchall()
+                       "tok_cache_read, tok_cache_write from routes where ts >= ? and ts < ? order by ts",
+                       (a.demand_from, a.demand_from + WEEK)).fetchall()
+    con.close()
     week1 = a.demand_from + WEEK
+    copied = list(rows)                                                # the week as logged, before any gap fill
     if a.gap:
         # The copied log has no rows at all from gap[0] to gap[1] (#143 audit). Fill it with the same hours two days
         # earlier, so the replayed week is not 27 % short; each copy is a distinct conversation (its own split key).
@@ -433,6 +509,7 @@ def main():
         if w:
             med.setdefault(r[2], []).append(w)
     med = {b: sorted(v)[len(v) // 2] for b, v in med.items()}
+    actual = actual_share(copied, med, a)
     stream = []
     for shift in (WEEK, 2 * WEEK):
         for r in rows:
@@ -447,7 +524,7 @@ def main():
         tid, _, band, degraded, lane, model, ans, *tok = r
         key = f"{tid}:{int(shift)}"
         w = weighted(*tok) or med.get(band, 0)
-        if lane == "local-pro":
+        if (lane or "").startswith("local"):                           # local-pro, local-pc: no subscription pool
             out_calls.append({"kind": "local", "band": band, "pool": "local", "model": model})
             continue
         if band == "pin":
@@ -497,10 +574,16 @@ def main():
         sim.window_ends.append((lane, "all (open at end)", sim.now, round(s["used"], 1)))
     result = {
         "policy": a.policy, "start": a.start, "end": a.end, "calls": len(stream), "elapsed_s": round(real_time() - t0),
-        "params": {k: v for k, v in vars(a).items() if k not in ("repo", "data", "out")},
+        "params": {k: v for k, v in vars(a).items() if k not in ("repo", "data", "db", "out", "history", "api_ledger",
+                                                                   "compare")},
         "window_ends": [{"lane": l, "window": w, "at": time.strftime("%m-%d %H:%M", time.localtime(t_)), "used_pct": u}
                         for l, w, t_, u in sim.window_ends],
         "api_spent_usd": round(sim.st["anthropic-api"]["spent"], 2),
+        "api_stop_usd": sim.stop_usd,
+        "notes": notes,
+        "actual_7d": actual,
+        "replay_share": share_of(non_drain_eq(sim.eq_by_pool_kind)),
+        "projected_end": projected_end(sim),
         "eq_by_pool_kind": {f"{p}|{k}": round(v, 1) for (p, k), v in sim.eq_by_pool_kind.items()},
         "calls_by_pool": dict(sim.calls_by_pool),
         "drain_eq": {p: round(v, 1) for p, v in sim.drain_eq.items()},
@@ -511,6 +594,99 @@ def main():
     }
     json.dump(result, open(a.out, "w"), indent=1)
     print(f"{a.policy}: {len(stream)} calls in {result['elapsed_s']} s -> {a.out}", file=sys.stderr)
+    return 0
+
+
+def non_drain_eq(by_kind):
+    """$-eq per pool of the replayed calls (routed, pins, degraded), every kind summed; drain work left out."""
+    eq = collections.Counter()
+    for (p, k), v in by_kind.items():
+        if k != "drain":
+            eq[p] += v
+    return eq
+
+
+def share_of(eq):
+    """{pool: {"eq": $-eq, "share": % of the four pools' total}} over POOLS."""
+    tot = sum(eq.get(p, 0.0) for p in POOLS)
+    return {p: {"eq": round(eq.get(p, 0.0), 1), "share": round(100.0 * eq.get(p, 0.0) / tot, 1) if tot else None}
+            for p in POOLS}
+
+
+def actual_share(rows, med, a):
+    """The copied week as it was actually routed: $-eq per pool. Subscription pools from the rows' own tokens (a row
+    without tokens at its band's median, as the replay does); the grant from the API ledger's real spend over the same
+    days when given (its routes rows carry no token counts), else from the rows like the others."""
+    eq = collections.Counter()
+    filled = 0
+    for r in rows:
+        lane, model = r[4], r[5]
+        if lane not in POOLS:
+            continue
+        w = weighted(*r[7:11])
+        if not w:
+            filled += 1
+            w = med.get(r[2], 0)
+        eq[lane] += eq_usd(model, w)
+    out = {"pools": share_of(eq), "median_filled_rows": filled, "api_from": "routes rows (median-filled)"}
+    if a.api_ledger:
+        days = json.load(open(a.api_ledger)).get("days") or {}
+        lo = time.strftime("%Y-%m-%d", time.localtime(a.demand_from))
+        hi = time.strftime("%Y-%m-%d", time.localtime(a.demand_from + WEEK))
+        eq["anthropic-api"] = sum(float((v or {}).get("spent_usd") or 0.0) for d, v in days.items() if lo <= d <= hi)
+        out["pools"] = share_of(eq)
+        out["api_from"] = f"API ledger, local days {lo} .. {hi}"
+    return out
+
+
+def projected_end(sim):
+    """Each pool's used % where its current window ends in the replay: the first recorded reset inside the replay, else
+    the value open at the replay's end; the grant: spent / stop line at the end."""
+    out = {}
+    for lane, w, _t, u in sim.window_ends:
+        if w in ("all", "all (open at end)") and lane not in out:
+            out[lane] = {"used_pct": u, "at": "reset" if w == "all" else "open at end"}
+    api = sim.st["anthropic-api"]
+    out["anthropic-api"] = {"used_pct": round(100.0 * api["spent"] / sim.stop_usd, 1), "at": "grant end"}
+    return out
+
+
+POOL_NAMES = {"claude": "Claude A", "claude#b": "Claude B", "codex": "Codex", "anthropic-api": "API grant"}
+
+
+def compare(results):
+    """Per pool: the actual 7-day share, each policy's replay share and projected end; then the equal-usage checks of
+    §9 (step 2: within ±2 points, step 3: v2 without drain within ±3). On a copy other than §8's, the §8 numbers
+    themselves cannot be reproduced; the check is the one §0 states: B and Codex end within the band of each other."""
+    by = {r["policy"]: r for r in results}
+    first = results[0]
+    cols = list(by)
+    lines = [f"actual 7-day share: {first['actual_7d'].get('api_from')}; "
+             f"{first['actual_7d'].get('median_filled_rows', 0)} rows without tokens filled at their band's median"]
+    for r in results:
+        for n in r.get("notes") or []:
+            lines.append(f"note ({r['policy']}): {n}")
+    head = f"{'pool':10s} {'actual 7d':>9s} " + " ".join(f"{c + ' share':>16s}" for c in cols) + "  " + \
+        " ".join(f"{c + ' end %':>16s}" for c in cols)
+    lines.append(head)
+    for p in POOLS:
+        act = first["actual_7d"]["pools"][p]["share"]
+        sh = [by[c]["replay_share"][p]["share"] for c in cols]
+        en = [by[c]["projected_end"].get(p, {}).get("used_pct") for c in cols]
+        fmt = lambda x: "-" if x is None else f"{x:.1f}"
+        lines.append(f"{POOL_NAMES[p]:10s} {fmt(act):>9s} " + " ".join(f"{fmt(x):>16s}" for x in sh) + "  " +
+                     " ".join(f"{fmt(x):>16s}" for x in en))
+    for c, band in (("v2", 2.0), ("v2-nodrain", 3.0)):
+        if c not in by:
+            continue
+        e = by[c]["projected_end"]
+        b, x = e.get("claude#b", {}).get("used_pct"), e.get("codex", {}).get("used_pct")
+        if b is None or x is None:
+            lines.append(f"check {c} ±{band:g}: n/a (a pool has no end)")
+            continue
+        lines.append(f"check {c}: Claude B {b:.1f} % vs Codex {x:.1f} % at their window ends, gap {abs(b - x):.1f} "
+                     f"points: {'PASS' if abs(b - x) <= band else 'FAIL'} (±{band:g})")
+    return "\n".join(lines)
 
 
 def pick_pin_account(sim, core, a, model, key):
@@ -586,12 +762,15 @@ def v2_choose(sim, core, t, ref, a, res, answers, allowed, key):
     for c in q:
         by_pool[c["lane"]].append(c)
     base = {p: min(cs, key=lambda c: (c["price"] or 99, -c["index"])) for p, cs in by_pool.items()}
-    rate = sim.ctrl.get("rate") or {}
-    weights = {p: rate.get(p, 0.0) / max(0.1, base[p]["price"] or 1.0) for p in by_pool}
-    pick = split_pick(key, weights)
-    if pick is None:
-        end, cap = sim.ctrl.get("end") or {}, sim.ctrl.get("cap") or {}
-        pick = min(by_pool, key=lambda p: (end.get(p, 0) - cap.get(p, 95), POOLS.index(p)))
+    # The router's own pick (scarcity_v2.pick with core.split_pick on the conversation id), on the sim's allocation:
+    # weights rate / base price, the all-zero fallback and its tie-break exactly as core.resolve runs them.
+    from cortados_router import scarcity_v2 as sv2
+    al = sim.ctrl.get("alloc")
+    pk = sv2.pick({p: base[p]["price"] for p in by_pool}, key, al, core.split_pick) if al else None
+    pick = pk["pool"] if pk else None
+    if pick is None:                               # no allocation yet, or no planned pool: today's first route stands
+        ch = res["chosen"] or {}
+        return ch.get("lane"), ch.get("model"), ch.get("model"), band
     b0 = base[pick]
     m = b0
     if (sim.ctrl.get("burn") or {}).get(pick):
@@ -606,4 +785,4 @@ def v2_choose(sim, core, t, ref, a, res, answers, allowed, key):
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import threading
 from collections import OrderedDict
@@ -551,6 +552,21 @@ def pick_refusal(core, pick: "Pick", pairs: list, r: dict[str, Any], body: dict[
     return {"router": execution_routing.ROUTER, "pick_refused": True, **status,
             "error": f"route pick {label}: no selected route can take this conversation now: {'; '.join(parts)}."
                      f"{earliest} Nothing was run on a model outside the pick. Widen it: {widen}"}
+
+
+def gate_refusal(r: dict[str, Any], now: float | None = None) -> dict[str, Any]:
+    """Scarcity v2 (flag on, #147 review round 2): select refused because every qualifying pool is behind its 5-hour
+    gate (`gate_blocked`). That is a rate limit that lifts by itself, so the answer is retryable: quota_blocked (the
+    server's 429) with `retry_after_s`, the seconds until the earliest gate's window rolls (at least 1; absent when no
+    reading carried that reset time). {} for any other result."""
+    gate = r.get("gate_blocked") if isinstance(r, dict) else None
+    if not gate:
+        return {}
+    out: dict[str, Any] = {"quota_blocked": True, "gate_blocked": dict(gate)}
+    if gate.get("reset_epoch") is not None:
+        now = time.time() if now is None else now
+        out["retry_after_s"] = max(1, int(math.ceil(float(gate["reset_epoch"]) - now)))
+    return out
 
 
 def pick_shortfall(core, models: tuple[str, ...], route: dict[str, Any] | None) -> tuple[str, str] | None:
@@ -1676,8 +1692,11 @@ def choose(core, body: dict[str, Any], *, client: str, conversation_id: str, cla
             if moved is None:
                 # E2 (owner 2026-11-24): the selected models could meet the turn but none is usable now. Refused,
                 # naming each route and why; never served on a model the owner did not pick.
-                return pick_refusal(core, route_pick, live_pairs, r, body, claude_bin=claude_bin, codex_bin=codex_bin,
-                                    min_left_pct=min_left_pct, codex_home=codex_home)
+                refused = pick_refusal(core, route_pick, live_pairs, r, body, claude_bin=claude_bin,
+                                       codex_bin=codex_bin, min_left_pct=min_left_pct, codex_home=codex_home)
+                if r.get("gate_blocked"):         # scarcity v2: the pick's routes are gated, a retryable refusal
+                    return {**refused, **gate_refusal(r), "error": f"{refused['error']} ({r['error']})"}
+                return refused
             r = moved
     else:
         r = soft_fallback(r)
@@ -1697,6 +1716,8 @@ def choose(core, body: dict[str, Any], *, client: str, conversation_id: str, cla
         # Not a pick's route: the switching margin remembers free choices (cost noise); a route the pick restricted or
         # escalated would hold the client's later unrestricted conversations (its subagents) on it.
         remember_route(client, r)
+    if r.get("error") and r.get("gate_blocked"):
+        r = {**r, **gate_refusal(r)}
     if r.get("error") and r.get("degraded"):
         r["error"] = ("S1 is unavailable, and a degraded scorer never defaults to Claude; no Codex lane survived either "
                       "(codex-cli missing from PATH, or its capacity spent). " + r["error"])

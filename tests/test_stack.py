@@ -72,8 +72,20 @@ def write_config(home_dir, cfg, mode=0o600):
     return path
 
 
+def clear_inherited_stack_env(test):
+    """Drop the CSTACK_*/PACK_*/CC_SAFETY_NET_* variables this process inherited (the suite may itself run inside a Stack
+    child): child_tasks strips them from every child, so a test comparing a child's env with os.environ would see them
+    on one side only. Restored after the test."""
+    p = mock.patch.dict(os.environ)
+    p.start()
+    test.addCleanup(p.stop)
+    for k in [k for k in os.environ if k.startswith(stack.ENV_PREFIXES)]:
+        del os.environ[k]
+
+
 class StackUnitTests(unittest.TestCase):
     def setUp(self):
+        clear_inherited_stack_env(self)
         self.tmp = os.path.realpath(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, True)
         isolate_git(self)
@@ -261,6 +273,7 @@ class StackUnitTests(unittest.TestCase):
 
 class StackTaskBase(ChildTaskBase):
     def setUp(self):
+        clear_inherited_stack_env(self)                         # first: its cleanup runs last and restores the env
         super().setUp()
         inner = os.environ["CORTADOS_CHILD_CLAUDE_BIN"]
         dumper = os.path.join(self.tmp, "fake-claude-dump")
@@ -565,6 +578,7 @@ class StackRealResolveTests(unittest.TestCase):
     deny-outward hook refuses `git push origin x:main` with exit 2."""
 
     def setUp(self):
+        clear_inherited_stack_env(self)
         self.tmp = os.path.realpath(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, True)
         home = os.path.realpath(os.environ["CORTADOS_TEST_CSTACK"])

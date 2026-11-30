@@ -3258,6 +3258,13 @@ class Handler(BaseHTTPRequestHandler):
                     # It names the client's own pin or exclusion, request-derived: the record keeps the fixed reason.
                     return self._error(400, "invalid_request_error", f"cortados: {route['error']}", wire,
                                        reason="the pin or exclusion names no model this endpoint can serve")
+                if route.get("gate_blocked"):       # scarcity v2: every qualifying pool behind its 5-hour gate
+                    # Retryable by itself once the earliest gate rolls: Retry-After carries the seconds until then
+                    # (Claude Code and the Anthropic SDK honour it), absent when no reading had that reset time.
+                    ra = route.get("retry_after_s")
+                    return self._error(429, "rate_limit_error", f"cortados: {route['error']}", wire,
+                                       reason="every qualifying pool is at its 5-hour limit",
+                                       headers={"retry-after": str(int(ra))} if ra else None)
                 if route.get("quota_blocked"):      # the client's x-cortados-min-left-pct floor excluded every account
                     return self._error(429, "rate_limit_error", f"cortados: {route['error']}", wire,
                                        reason="every route of the route pick is spent or under the quota floor"

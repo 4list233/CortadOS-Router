@@ -185,6 +185,32 @@ class CodexEndpointTests(unittest.TestCase):
         code, err = self.send_with(body, {h: "5"})
         self.assertEqual((code, err["type"]), (429, "rate_limit_error"))
 
+    def test_a_gate_blocked_route_is_a_429_with_retry_after(self):
+        # Scarcity v2 (#147 review round 2): every qualifying pool behind its 5-hour gate is a rate limit that lifts by
+        # itself: 429 with Retry-After at the earliest gate reset, and without the header when no reset is known.
+        body = {"model": "cortados", "tools": [READ_TOOL], "messages": [{"role": "user", "content": "hi"}]}
+        gate = {"reset_epoch": 1.0, "lanes": ["codex"]}
+
+        def send():
+            req = urllib.request.Request(self.url + "/v1/messages", data=json.dumps(body).encode(), method="POST",
+                                         headers={"content-type": "application/json",
+                                                  "authorization": f"Bearer {TOKEN}"})
+            try:
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    return r.status, None, None
+            except urllib.error.HTTPError as e:
+                return e.code, e.headers.get("retry-after"), json.loads(e.read())["error"]
+        self.reg.router = lambda body, client, **kw: {"error": "every qualifying pool is at its 5-hour limit",
+                                                      "quota_blocked": True, "gate_blocked": gate,
+                                                      "retry_after_s": 1234}
+        code, ra, err = send()
+        self.assertEqual((code, err["type"], ra), (429, "rate_limit_error", "1234"))
+        self.assertIn("5-hour limit", err["message"])
+        self.reg.router = lambda body, client, **kw: {"error": "every qualifying pool is at its 5-hour limit",
+                                                      "quota_blocked": True, "gate_blocked": gate}
+        code, ra, _ = send()
+        self.assertEqual((code, ra), (429, None))
+
     def test_an_exclude_header_that_is_not_a_model_id_answers_400(self):
         calls = []
         self.reg.router = lambda body, client, exclude_model=None: calls.append(exclude_model) or dict(self.route)

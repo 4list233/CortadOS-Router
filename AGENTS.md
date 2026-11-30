@@ -20,6 +20,9 @@ is the long form.
   `/usage` pager read to its end or `partial-reading`; quota only, not routed, docs/AGY-LANE.md, #144), `unitcost.py`,
   `api_credits.py` (#114: the API credit lane's grants budget, 95 % stop line, flock'd reserve/settle ledger, upper-bound
   cost estimate; fails closed; executor `provider/anthropic_proxy.py`, README "API credit lane"),
+  `standard_usage.py` + `scarcity_v2.py` (#147 scarcity v2 steps 1–3, docs/SCARCITY-V2.md "Build status": each pool's
+  standardized usage in $-eq; the equal-usage controller, in shadow on every scored decision (router.db `v2_pick` /
+  `v2_shadow`, `scripts/scarcity_v2_shadow_report.py`), routing only behind `selection.scarcity_v2.enabled`, off),
   `transport.py`, `router_db.py` (router.db reader opener — `mode=rw` + `query_only`, never `mode=ro` in a process that
   also writes it, #99 — and the route-log error counter), `local_resources.py`, `local_gate.py` (token-checked reverse proxy run on a local Ollama node: the
   provider's local lane reaches Ollama only through it; it also serves the node's manual switch at

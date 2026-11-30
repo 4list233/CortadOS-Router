@@ -1,8 +1,65 @@
 # Scarcity v2: one standardized usage, equal end-of-window use, expiry pressure, burn-up and drain work
 
-Design only (2026-11-24). Nothing here is built; no production code changed. Branch `scarcity-v2-design`, on top of
-#143 (`83d2197`, routing table v21, under review). The replay script is `scripts/scarcity_v2_replay.py`; it runs offline
-on a read-only copy of the router's state.
+Design 2026-11-24 (branch `scarcity-v2-design`, on top of #143). The replay script is `scripts/scarcity_v2_replay.py`;
+it runs offline on a read-only copy of the router's state.
+
+**Build status (2026-11-29, branch `scarcity-v2-controller`, routing table v24).** Step 4 shipped earlier. Steps 1–3:
+- **1, the metric** (`cortados_router/standard_usage.py`; `python3 -B cortados_router/core.py standard` on a copied
+  home). `unitcost.learn` also learns `eq_per_pct`; `tokens_per_pct` is unchanged. Not yet in the live view or the
+  dashboard (step 8).
+- **2, the controller in shadow** (`cortados_router/scarcity_v2.py`, `selection.scarcity_v2.shadow: true`). On every
+  scored decision, `core.resolve` returns the controller's pick as `scarcity_v2`. router.db keeps it in `v2_pick` and
+  `v2_shadow`, and `scripts/scarcity_v2_shadow_report.py` compares it with today's pick on a copy of router.db. The
+  replay calls `scarcity_v2.allocate`.
+- **3, routing by the controller**, behind **`selection.scarcity_v2.enabled`** (default **false**). With the flag on,
+  its pick goes first among the routes that cleared every rule, and the underuse split, the switching margin and
+  `ceiling_underuse` are skipped for that decision. The hard rules are unchanged. With the flag off, routing is
+  exactly as without the block.
+
+Where the build differs from the text below, and why:
+- **The shadow never calls the host's admission check (`hold_ok`).** A shadow must not touch the host, so its pick may
+  name a route the client's quota floor would refuse (its record says `admission: not checked`). With the flag on,
+  the check applies.
+- **A degraded decision is never routed by the controller**, even with the flag on. v21's ranking and the no-Claude
+  rule stay as they are.
+- **The owner's forecast `o_p` has two parts** (item 9):
+  - his direct use of the login, measured as Δused minus the ledger's $-eq / K over the window so far;
+  - his routed orchestrator main loop: rows with a band window and no child-task run. Its $-eq/h is spread over the
+    subscription pools in proportion to K and left out of the flexible demand R.
+- **The "10 points lower" cap** (§2.4) applies only to a pool sized by neither an owner prior nor a confident learned
+  K. The owner's priors (12.5 / 11) count as confident.
+- **Demand is priced at the chosen model, not the base model** (the log does not keep the base model yet), and comes
+  from the trailing 24 h only, with no same-hours-last-week blend yet.
+- **Every qualifying pool behind its 5-hour gate: no controller pick, and the gate still holds** (review rounds 1
+  and 2). The gate holds in the all-weights-0 fallback too: that fallback takes the open pool with the most room,
+  never a gated one. When none is open (flag on only):
+  - every route on a gated lane is taken out of today's ranking (`skipped`: `5-hour window at its limit (scarcity v2
+    gate) until …`), and today's ranking stands among the rest, lanes the controller does not plan (local, Cursor, a
+    lane without a reading) included. Rule: `scarcity v2: every qualifying pool is behind its 5-hour gate (…); today's
+    ranking stands among the routes not behind a 5-hour gate`.
+  - with no qualifying route left, the turn is **refused, retryably**. §2.3 says a gated pool "takes no new
+    conversation until it rolls" and nothing more about the case where every pool is gated, so the rule chosen in
+    review round 2 is to wait for the earliest roll: resolve returns no route and `gate_blocked` (`reset_epoch`: the
+    earliest gate reset, `lanes`), and the provider answers **HTTP 429** `rate_limit_error` with `Retry-After` set to
+    the seconds until that reset (left out when no reading carried it). Rule: `scarcity v2: every qualifying pool is
+    at its 5-hour limit; refused, retry after <UTC time>`. A route onto a gated pool is never taken silently.
+  - a gate whose own reset has passed gates nothing, and a lane whose reading is stale, failed, from another login or
+    carries an error has no known gate (standard_usage.gated_lanes): today's rules judge it.
+- **Routes are keyed by pool id** (review round 2): a qualifying route counts against the allocation's pool it draws
+  on (standard_usage.route_pool). The controller plans main pools only, so a sub-pool route (Fable on an account, its
+  Fable week a sub-pool, §2.3) counts against its account's main pool (`claude#b`), and routes on two unplanned pools
+  of one lane (Cursor's `cursor-models` and `other-models`) stay apart instead of being merged under the lane.
+- **`projected_pct` adds only flexible routed work** (review round 1): `f` already holds the owner's routed sessions
+  (in `o`) and the forced work (`g`), so the projection is `f + flexible absorption × H / K`
+  (`demand_from_routes` returns `flex_absorbing_eq_h` per pool next to the total `absorbing_eq_h`).
+- **Stickiness with the flag on** (review round 1): when the controller routed the decision, a session stays on its
+  route only inside the pool the controller picked (the per-conversation hash already keeps one conversation on one
+  pool while the weights hold). A near-tie sticky route on another pool gives way (`session moves off …: scarcity v2
+  picked …`). A browser/desktop pin stays the one exception, as today.
+- **Not built in steps 1–3:**
+  - K is not learned with the owner's heartbeat tokens;
+  - pins are not routed by the controller (step 5);
+  - no burn-up (6), no drain (7), no dashboard or live view (8).
 
 ## 0. Summary
 
@@ -483,12 +540,15 @@ The benchmark tier build is local compute and needs no drain budget.
   - Codex has no owner use;
   - S1 is never degraded beyond the logged rows.
 
-Reproduce (any directory holding the four copied files):
+Reproduce (fix round 1 of #147: every input named; the db opened read-only; paths in the live `~/.cortados` refused;
+the result written outside the copy's folder; a missing history degrades to the readings alone, noted in the result):
 ```
-python3 -B scripts/scarcity_v2_replay.py --repo . --data <copy> --policy before --out before.json
-python3 -B scripts/scarcity_v2_replay.py --repo . --data <copy> --policy v2 --out v2.json   # also v2-nodrain, v2-noburn
+A="--gap 1795212516 1795377471 --demand-from 1794890212"      # the §8 runs; the defaults now: no gap, 7 days before --start
+python3 -B scripts/scarcity_v2_replay.py --repo . --data <copy> --db <copy>/router-audit-143.db $A --policy before --out /tmp/r/before.json
+python3 -B scripts/scarcity_v2_replay.py --repo . --data <copy> --db <copy>/router-audit-143.db $A --policy v2 --out /tmp/r/v2.json   # also v2-nodrain, v2-noburn
+python3 -B scripts/scarcity_v2_replay.py --compare /tmp/r/before.json /tmp/r/v2.json   # per-pool shares, ends and the ±2/±3 checks
 ```
-Each run takes ~45 s.
+Each run takes ~30–45 s. The v2 policies pick with the router's own `scarcity_v2.pick` on the simulated allocation.
 
 ### 8.2 Standardized usage at each window end, and the API by 12-02
 
