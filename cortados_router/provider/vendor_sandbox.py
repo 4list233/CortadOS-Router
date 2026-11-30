@@ -53,6 +53,13 @@ class SandboxSpec:
 
 
 @dataclass
+class LaneOutput:
+    text: str
+    usage: dict
+    vendor_ref: str | None
+
+
+@dataclass
 class RunResult:
     stdout: str
     stderr: str

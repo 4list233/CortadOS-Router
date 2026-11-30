@@ -89,6 +89,41 @@ class AgyVendorLane(unittest.TestCase):
             self.a.preflight(workdir=self.home)
         self.assertEqual(cm.exception.kind, "forbidden-env")
 
+    def test_missing_settings_and_binary_map_fixed_errors(self):
+        (self.home / ".gemini/antigravity-cli/settings.json").unlink()
+        with self.assertRaises(LaneError) as cm:
+            self.a.preflight(workdir=self.home)
+        self.assertEqual(cm.exception.kind, "settings-refused")
+        self.a.binary = "agy"
+        with self.assertRaises(LaneError) as cm:
+            self.a.preflight(workdir=self.home)
+        self.assertEqual(cm.exception.kind, "binary-missing")
+
+    def test_shared_env_file_ban(self):
+        self.a.cortados_home.mkdir()
+        (self.a.cortados_home / "env").write_text("GOOGLE_API_KEY=private")
+        with self.assertRaises(LaneError) as cm:
+            self.a.preflight(workdir=self.home)
+        self.assertEqual(cm.exception.kind, "forbidden-env")
+
+    def test_writable_binary_install_refused(self):
+        p = self.home / ".gemini/agy"
+        p.write_text("#!/bin/sh\n")
+        p.chmod(0o755)
+        self.a.binary = str(p)
+        with self.assertRaises(LaneError):
+            self.a.sandbox_spec()
+
+    def test_old_inventory_format(self):
+        self.inventory.write_text("gemini-pro      Gemini Pro\n")
+        self.assertEqual(self.a.models(), frozenset({"gemini-pro"}))
+
+    def test_token_types_fail_closed(self):
+        for usage in ({"input_tokens": True}, {"output_tokens": -1}, []):
+            with self.subTest(usage=usage), self.assertRaises(LaneError) as cm:
+                self.a.parse_output(json.dumps({"status":"SUCCESS", "response":"ok", "usage":usage}), "", 0)
+            self.assertEqual(cm.exception.kind, "bad-output")
+
     def test_refusal_patterns(self):
         for text in ("Authentication required", "Please visit the URL to log in", "Please sign in"):
             self.assertTrue(any(p.search(text) and k == "not-signed-in" for p,k in self.a.refusal_patterns()))

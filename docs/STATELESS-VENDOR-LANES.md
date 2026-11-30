@@ -249,6 +249,23 @@ Modules (all stdlib; tests use fakes only, never a real vendor CLI, never `sandb
 
 See "Build contract" above; details are filled in by each worker.
 
+### Antigravity lane
+
+`provider/agy_lane.py:AgyAdapter` reuses `agy_isolation.prepare`, mapping first-run pending
+to settings-refused, and separately refuses swarm. It serves only inventory machine ids excluding
+orchestrators. The 180,000 UTF-8-byte guard preserves the October containment. Print flag assignment
+keeps leading-dash prompts literal; optional compact JSON schema is not live-verified.
+The sandbox permits only agy's binary plus security/sh, reads Gemini/Keychain/cache state, writes
+Gemini/cache state, and allows loopback; the binary install directory is never writable.
+
+Driver integration: call `preflight(workdir=actual_fresh_workdir)` immediately before execution.
+For saved-chat cleanup, execute `cleanup_argv(output)` (when not None) through the SAME sandbox runner,
+with its own hard timeout and preflight. It targets only a validated conversation UUID with
+`conversations clean --yes <id>`; never use listing differences or edit summary database rows.
+`cleanup()` itself is non-destructive and reports retained chat plus any multi-turn signal.
+Usage keeps only input/output tokens. Authentication notices trigger immediate runner refusal;
+quota classification is provisional. See AGY-LANE.md's 1.5.20 section for the read-only survey.
+
 ## Owner setup steps
 
 Not final. Finding 1 has to be decided first. Raw facts so far: a `cortados-lane` user, a root-owned copy of each CLI
