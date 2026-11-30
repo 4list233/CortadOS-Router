@@ -245,6 +245,17 @@ def _level(pol, pct, used, window, history, model, idle_s, ttl_class, fresh) -> 
     return "ok", "%d tokens%s" % (used, " of %d" % window if window else note)
 
 
+def _parse_json(text: str, source: str, *, require_object: bool = False):
+    # Corrupt checkpoint state follows the fail-closed path used for invalid status values.
+    try:
+        value = json.loads(text)
+    except (ValueError, RecursionError) as exc:
+        raise StatusError("malformed %s JSON: %s" % (source, exc)) from exc
+    if require_object and not isinstance(value, dict):
+        raise StatusError("%s JSON is not an object" % source)
+    return value
+
+
 def read_restarts(path: Optional[str]) -> List[dict]:
     """Restart log: one JSON object per line, {"ts": epoch seconds, "forced": bool}."""
     if not path or not os.path.exists(path):
@@ -253,7 +264,7 @@ def read_restarts(path: Optional[str]) -> List[dict]:
     with open(path, encoding="utf-8") as fh:
         for ln in fh:
             if ln.strip():
-                r = json.loads(ln)
+                r = _parse_json(ln, "restart log", require_object=True)
                 if not isinstance(r, dict) or not isinstance(r.get("ts"), (int, float)):
                     raise StatusError("bad restart log line: %r" % ln.strip())
                 out.append(r)
@@ -279,7 +290,7 @@ def _read_history(path: Optional[str]) -> List[float]:
         for ln in fh:
             ln = ln.strip()
             if ln:
-                v = json.loads(ln)
+                v = _parse_json(ln, "history")
                 if not isinstance(v, (int, float)) or isinstance(v, bool):
                     raise StatusError("history line is not a number: %r" % ln)
                 out.append(float(v))
@@ -293,20 +304,21 @@ def cmd_check(args) -> int:
     if args.breaker_file and os.path.lexists(args.breaker_file):
         try:
             with open(args.breaker_file, encoding="utf-8") as fh:
-                held = json.load(fh)
+                held = _parse_json(fh.read(), "breaker marker", require_object=True)
             why = held.get("reason", "?")
-        except (OSError, ValueError) as exc:  # unreadable marker: still tripped, and say why
+        except (OSError, StatusError, UnicodeDecodeError) as exc:  # unreadable marker: still tripped, and say why
             why = "marker unreadable: %s" % exc
         print("escalate breaker tripped (%s); run `checkpoint ack --breaker-file %s` after the owner decides"
               % (why, args.breaker_file))
         return 0
     try:
         with open(args.status_file, encoding="utf-8") as fh:
-            pct, used, window = read_status(json.load(fh))
+            pct, used, window = read_status(_parse_json(fh.read(), "status", require_object=True))
         level, reason = classify(pol, pct, used, window, _read_history(args.history_file), args.model or "",
                                  args.idle_seconds, args.cache_ttl_class or "", args.fresh,
                                  read_restarts(args.restart_log), args.now)
-    except StatusError as exc:
+    except (StatusError, UnicodeDecodeError) as exc:
+        # Invalid UTF-8 in status, history or restart state is corrupt input too: never report ok.
         print("error: %s" % exc, file=sys.stderr)
         return 2
     if level == "escalate" and args.breaker_file:
