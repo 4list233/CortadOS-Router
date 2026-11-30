@@ -1,5 +1,6 @@
 """#161 part 2 (docs/STACK.md "Outward effects"): the runner pushes a CortadOS Stack worker's own branch after the task
-ends, only when the Stack's stop gate recorded PASS and nothing moved since, then settles as usual.
+ends, only when the Stack's stop gate recorded PASS for the exact commit (`head`) the branch is still at, then
+settles as usual.
 
 Fakes only: a throwaway bare 'origin' in a temp dir (git on this machine, nothing leaves the temp dir), a hand-written
 acceptance.json, and for the end-to-end runner test the suite's fake claude (wrapped so it commits and records a
@@ -11,6 +12,7 @@ import sys
 import textwrap
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -47,10 +49,23 @@ class PushOnPassTests(_Base):
         time.sleep(TICK)
         return git("rev-parse", "HEAD", cwd=rec["path"]).strip()
 
-    def verdict(self, d, result="PASS", raw=None):
+    def head_of(self, rec):
+        """What the stop gate records (cortados-stack acceptance-head): HEAD's commit and tree with replacement off,
+        the branch and whether the worktree was clean."""
+        env_off = ["-c", "core.useReplaceRefs=false"]
+        commit = git(*env_off, "rev-parse", "HEAD", cwd=rec["path"]).strip()
+        return {"commit": commit, "tree": git(*env_off, "rev-parse", commit + "^{tree}", cwd=rec["path"]).strip(),
+                "branch": rec["branch"], "clean": not git("status", "--porcelain", cwd=rec["path"]).strip()}
+
+    def verdict(self, d, result="PASS", raw=None, rec=None, head=None, **override):
+        """Write acceptance.json. With `rec`, its `head` is taken from the worktree now (then `override`), unless
+        `head` is given; without either, the record has no `head` (an older Stack)."""
+        if rec is not None and head is None:
+            head = {**self.head_of(rec), **override}
+        body = {"result": result, "ts": "2026-11-30T00:00:00+0000", **({"head": head} if head is not None else {})}
         path = stack.acceptance_path(d)
         with open(path, "w") as f:
-            f.write(raw if raw is not None else json.dumps({"result": result, "ts": "2026-11-30T00:00:00+0000"}))
+            f.write(raw if raw is not None else json.dumps(body))
         time.sleep(TICK)
         return path
 
@@ -62,11 +77,15 @@ class PushOnPassTests(_Base):
     def test_pass_pushes_the_branch_and_archives(self):
         d, rec = self.task()
         sha = self.commit(rec)
-        self.verdict(d, "PASS")
+        self.verdict(d, "PASS", rec=rec)
         out = ct._settle_workspace(d)
         self.assertEqual(out["stack_push"], "pushed", out)
+        with open(stack.acceptance_path(d)) as f:
+            head = json.load(f)["head"]
+        self.assertEqual(head["commit"], sha)
         self.assertEqual(out["stack_push_sha"], sha)
-        self.assertEqual(self.remote_tip(rec["branch"]), sha)
+        self.assertEqual(self.remote_tip(rec["branch"]), sha)       # exactly head.commit
+        self.assertEqual(git("rev-parse", sha + "^{tree}", cwd=self.origin).strip(), head["tree"])
         self.assertEqual(out["state"], "archived", out)
         self.assertEqual(ct._read_json(os.path.join(d, ct.WORKSPACE_FILE))["stack_push"], "pushed")
         self.assertEqual(ws.read_index(self.root)[TID]["stack_push"], "pushed")
@@ -77,7 +96,7 @@ class PushOnPassTests(_Base):
     def test_a_named_branch_is_pushed_too(self):
         d, rec = self.task(branch="worker-161")
         sha = self.commit(rec)
-        self.verdict(d)
+        self.verdict(d, rec=rec)
         out = ct._settle_workspace(d)
         self.assertEqual((out["stack_push"], out["state"]), ("pushed", "archived"), out)
         self.assertEqual(self.remote_tip("worker-161"), sha)
@@ -96,7 +115,7 @@ class PushOnPassTests(_Base):
             with self.subTest(result=result):
                 d, rec = self.task(tid=f"t2026110812000{i}-0000000{i}")
                 self.commit(rec)
-                self.verdict(d, result)
+                self.verdict(d, result, rec=rec)
                 self.assert_held_unpushed(d, rec, code)
 
     def test_a_missing_verdict_does_not_push(self):
@@ -142,7 +161,7 @@ class PushOnPassTests(_Base):
     def test_a_commit_after_pass_is_not_pushed(self):
         d, rec = self.task()
         self.commit(rec)
-        self.verdict(d, "PASS")
+        self.verdict(d, "PASS", rec=rec)
         self.commit(rec, "late.txt")
         self.assert_held_unpushed(d, rec, "skipped:head_moved_after_pass")
 
@@ -150,7 +169,7 @@ class PushOnPassTests(_Base):
         d, rec = self.task()
         self.commit(rec)
         self.commit(rec, "second.txt")
-        self.verdict(d, "PASS")
+        self.verdict(d, "PASS", rec=rec)
         git("reset", "-q", "--hard", "HEAD~1", cwd=rec["path"])
         self.assert_held_unpushed(d, rec, "skipped:head_moved_after_pass")
 
@@ -158,7 +177,7 @@ class PushOnPassTests(_Base):
         # mtimes can be set by anyone (touch, utime, GIT_COMMITTER_DATE): the evidence is ctime, which cannot
         d, rec = self.task()
         self.commit(rec)
-        self.verdict(d, "PASS")
+        self.verdict(d, "PASS", rec=rec)
         self.commit(rec, "late.txt")
         old = time.time() - 3600
         ref = os.path.join(rec["repo_dir"], ".git", "refs", "heads", *rec["branch"].split("/"))
@@ -171,34 +190,213 @@ class PushOnPassTests(_Base):
             with self.subTest(delta=delta):
                 d, rec = self.task(tid=f"t2026110812040{i}-0000004{i}")
                 self.commit(rec)
-                path = self.verdict(d, "PASS")
+                path = self.verdict(d, "PASS", rec=rec)
                 self.commit(rec, "late.txt")
                 when = time.time() + delta
                 os.utime(path, (when, when))
                 self.assert_held_unpushed(d, rec, "skipped:acceptance_touched")
 
-    def test_a_branch_switch_after_pass_is_not_pushed(self):
+    def test_a_switch_away_and_back_still_pushes_the_tested_commit(self):
+        # the proof is the commit id, not the HEAD file's time: back on the branch at the tested commit is fine
+        d, rec = self.task()
+        sha = self.commit(rec)
+        self.verdict(d, "PASS", rec=rec)
+        git("checkout", "-q", "-b", "elsewhere", cwd=rec["path"])
+        git("checkout", "-q", rec["branch"], cwd=rec["path"])
+        out = ct._settle_workspace(d)
+        self.assertEqual(out["stack_push"], "pushed", out)
+        self.assertEqual(self.remote_tip(rec["branch"]), sha)
+
+    def test_a_worktree_left_on_another_branch_is_not_pushed(self):
         d, rec = self.task()
         self.commit(rec)
-        self.verdict(d, "PASS")
+        self.verdict(d, "PASS", rec=rec)
         git("checkout", "-q", "-b", "elsewhere", cwd=rec["path"])
-        git("checkout", "-q", rec["branch"], cwd=rec["path"])   # back on the branch, but HEAD was rewritten after PASS
+        self.assert_held_unpushed(d, rec, "skipped:branch_mismatch")
+
+    # --- the PASS record's `head` (cortados-stack acceptance-head) is the proof (#161 review round 1) -------------
+
+    def test_a_record_without_head_is_held_as_stack_too_old(self):
+        d, rec = self.task()
+        self.commit(rec)
+        self.verdict(d, "PASS")                                 # an older pinned Stack: result and steps only
+        out = self.assert_held_unpushed(d, rec, "skipped:stack_too_old")
+        self.assertIn("older", out["stack_push_detail"])
+
+    def test_a_malformed_head_is_not_pushed(self):
+        for i, head in enumerate(("abc", {"commit": "x" * 40, "tree": "0" * 40, "branch": None, "clean": True},
+                                  {"commit": "0" * 40, "branch": None, "clean": True}, [])):
+            with self.subTest(head=head):
+                d, rec = self.task(tid=f"t2026110812050{i}-0000005{i}")
+                self.commit(rec)
+                bad = head if not isinstance(head, dict) else {**head, "branch": rec["branch"]}
+                self.verdict(d, "PASS", head=bad)
+                self.assert_held_unpushed(d, rec, "skipped:acceptance_malformed")
+
+    def test_a_head_on_another_branch_is_not_pushed(self):
+        for i, branch in enumerate(("other", None)):
+            with self.subTest(branch=branch):
+                d, rec = self.task(tid=f"t2026110812060{i}-0000006{i}")
+                self.commit(rec)
+                self.verdict(d, "PASS", rec=rec, branch=branch)
+                self.assert_held_unpushed(d, rec, "skipped:branch_mismatch")
+
+    def test_a_head_that_is_not_the_branch_tip_is_not_pushed(self):
+        d, rec = self.task()
+        first = self.commit(rec)
+        self.commit(rec, "second.txt")
+        # PASS names the first commit; the branch is at the second (and its tree), which nobody tested
+        tree = git("rev-parse", first + "^{tree}", cwd=rec["path"]).strip()
+        self.verdict(d, "PASS", head={"commit": first, "tree": tree, "branch": rec["branch"], "clean": True})
         self.assert_held_unpushed(d, rec, "skipped:head_moved_after_pass")
 
-    def test_a_dirty_worktree_is_not_pushed(self):
+    def test_a_tree_mismatch_is_not_pushed(self):
         d, rec = self.task()
         self.commit(rec)
-        with open(os.path.join(rec["path"], "work.txt"), "a") as f:
-            f.write("uncommitted\n")
-        self.verdict(d, "PASS")
+        other_tree = git("rev-parse", "HEAD~1^{tree}", cwd=rec["path"]).strip()
+        self.verdict(d, "PASS", rec=rec, tree=other_tree)
+        self.assert_held_unpushed(d, rec, "skipped:tree_mismatch")
+
+    def test_an_unknown_commit_is_not_pushed(self):
+        d, rec = self.task()
+        self.commit(rec)
+        self.verdict(d, "PASS", rec=rec, commit="1" * 40)
+        out = self.assert_held_unpushed(d, rec, "skipped:git_state")
+        self.assertIn("not a commit", out["stack_push_detail"])
+
+    def test_a_dirty_head_is_not_pushed(self):
+        d, rec = self.task()
+        self.commit(rec)
+        self.verdict(d, "PASS", rec=rec, clean=False)
         self.assert_held_unpushed(d, rec, "skipped:dirty_worktree")
+
+    def _replaced(self, rec):
+        """The review's finding 1: the branch is at a candidate commit, refs/replace/<candidate> names another commit
+        whose tree is what a replacement-following gate would test. Returns (candidate, replacement)."""
+        candidate = self.commit(rec, "untested.txt")
+        git("checkout", "-q", "--detach", "HEAD~1", cwd=rec["path"])
+        with open(os.path.join(rec["path"], "tested.txt"), "w") as f:
+            f.write("tested\n")
+        git("add", "tested.txt", cwd=rec["path"])
+        git("commit", "-q", "-m", "tested", cwd=rec["path"])
+        replacement = git("rev-parse", "HEAD", cwd=rec["path"]).strip()
+        git("checkout", "-q", rec["branch"], cwd=rec["path"])
+        git("replace", candidate, replacement, cwd=rec["path"])
+        # with replacement on, git shows the replacement's tree at the candidate's id: the attack works on plain git
+        self.assertEqual(git("rev-parse", candidate + "^{tree}", cwd=rec["path"]).strip(),
+                         git("rev-parse", replacement + "^{tree}", cwd=rec["path"]).strip())
+        return candidate, replacement
+
+    def assert_never_received(self, oid):
+        p = subprocess.run(["git", "cat-file", "-e", oid], cwd=self.origin, capture_output=True)
+        self.assertNotEqual(p.returncode, 0, f"the remote received {oid}")
+
+    def test_a_replace_ref_is_refused_and_the_untested_commit_never_reaches_the_remote(self):
+        d, rec = self.task()
+        candidate, replacement = self._replaced(rec)
+        rtree = git("rev-parse", replacement + "^{tree}", cwd=rec["path"]).strip()
+        # what a gate fooled by the replacement would record: the candidate's id with the replacement's tree
+        self.verdict(d, "PASS", head={"commit": candidate, "tree": rtree, "branch": rec["branch"], "clean": True})
+        self.assert_held_unpushed(d, rec, "skipped:replace_refs")
+        self.assert_never_received(candidate)
+
+    def test_a_replace_ref_removed_after_the_gate_still_fails_on_the_tree(self):
+        # regression: even with refs/replace gone by push time, the recorded tree no longer matches the commit's own
+        d, rec = self.task()
+        candidate, replacement = self._replaced(rec)
+        rtree = git("rev-parse", replacement + "^{tree}", cwd=rec["path"]).strip()
+        self.verdict(d, "PASS", head={"commit": candidate, "tree": rtree, "branch": rec["branch"], "clean": True})
+        git("replace", "-d", candidate, cwd=rec["path"])
+        self.assert_held_unpushed(d, rec, "skipped:tree_mismatch")
+        self.assert_never_received(candidate)
+
+    def test_a_replace_ref_in_the_environment_cannot_help(self):
+        # GIT_REPLACE_REF_BASE pointing elsewhere, or replacement forced on, is dropped from the push path's env
+        d, rec = self.task()
+        candidate, replacement = self._replaced(rec)
+        git("update-ref", "refs/hidden/" + candidate, replacement, cwd=rec["path"])
+        git("replace", "-d", candidate, cwd=rec["path"])
+        rtree = git("rev-parse", replacement + "^{tree}", cwd=rec["path"]).strip()
+        self.verdict(d, "PASS", head={"commit": candidate, "tree": rtree, "branch": rec["branch"], "clean": True})
+        with mock.patch.dict(os.environ, {"GIT_REPLACE_REF_BASE": "refs/hidden/"}):
+            self.assert_held_unpushed(d, rec, "skipped:tree_mismatch")
+        self.assert_never_received(candidate)
+
+    def test_a_grafts_file_is_refused(self):
+        d, rec = self.task()
+        self.commit(rec)
+        self.verdict(d, "PASS", rec=rec)
+        os.makedirs(os.path.join(rec["repo_dir"], ".git", "info"), exist_ok=True)
+        with open(os.path.join(rec["repo_dir"], ".git", "info", "grafts"), "w") as f:
+            f.write("")
+        self.assert_held_unpushed(d, rec, "skipped:replace_refs")
+
+    def test_a_substituted_ref_directory_is_not_pushed(self):
+        # finding 2: refs/heads/task/ swapped for a symlink to a directory holding a ref to an untested commit. The
+        # router reads no ref file itself any more; git's answer must be exactly head.commit, and it is not.
+        d, rec = self.task()
+        tested = self.commit(rec)
+        self.verdict(d, "PASS", rec=rec)
+        untested = self.commit(rec, "late.txt")
+        heads = os.path.join(rec["repo_dir"], ".git", "refs", "heads")
+        parent, leaf = os.path.split(os.path.join(heads, *rec["branch"].split("/")))
+        os.makedirs(os.path.join(self.tmp, "fake-refs"))
+        with open(os.path.join(self.tmp, "fake-refs", leaf), "w") as f:
+            f.write(untested + "\n")
+        os.rename(parent, parent + ".old")
+        os.symlink(os.path.join(self.tmp, "fake-refs"), parent)
+        out = ct._settle_workspace(d)
+        self.assertTrue(out["stack_push"].startswith("skipped:"), out)
+        self.assertIsNone(self.remote_tip(rec["branch"]))
+        self.assert_never_received(untested)
+        self.assertNotEqual(self.remote_tip(rec["branch"]), tested)
+
+    def test_symlinked_parents_of_the_verdict_are_refused(self):
+        # the chain <task dir>/cstack/state is opened without following any component, not only the last
+        d, rec = self.task()
+        self.commit(rec)
+        self.verdict(d, "PASS", rec=rec)
+        cst = os.path.join(d, stack.STACK_DIR)
+        os.rename(cst, os.path.join(self.tmp, "moved-cstack"))
+        os.symlink(os.path.join(self.tmp, "moved-cstack"), cst)
+        self.assert_held_unpushed(d, rec, "skipped:acceptance_not_regular")
+
+    def test_symlinked_git_directories_are_refused(self):
+        for i, rel in enumerate(((".git", "worktrees"), (".git",))):
+            with self.subTest(rel=rel):
+                d, rec = self.task(tid=f"t2026110812070{i}-0000007{i}")
+                self.commit(rec)
+                self.verdict(d, "PASS", rec=rec)
+                target = os.path.join(rec["repo_dir"], *rel)
+                moved = os.path.join(self.tmp, f"moved-{i}")
+                os.rename(target, moved)
+                os.symlink(moved, target)
+                try:
+                    with open(stack.acceptance_path(d)) as f:
+                        out = ws.push_task_branch(rec, json.load(f)["head"])
+                    self.assertEqual(out["stack_push"], "skipped:git_state", out)
+                    self.assertIsNone(self.remote_tip(rec["branch"]))
+                finally:
+                    os.remove(target)
+                    os.rename(moved, target)
+
+    def test_a_dirty_worktree_is_not_pushed(self):
+        # dirty when the gate ran (its head says clean: false), and dirty now although the head claimed clean
+        for i, claim in enumerate((None, True)):
+            with self.subTest(claim=claim):
+                d, rec = self.task(tid=f"t2026110812080{i}-0000008{i}")
+                self.commit(rec)
+                with open(os.path.join(rec["path"], "work.txt"), "a") as f:
+                    f.write("uncommitted\n")
+                self.verdict(d, "PASS", rec=rec, **({"clean": claim} if claim is not None else {}))
+                self.assert_held_unpushed(d, rec, "skipped:dirty_worktree")
 
     def test_main_is_refused(self):
         for i, branch in enumerate(("main", "Master")):
             with self.subTest(branch=branch):
                 rec = {"kind": "repo", "path": "/nonexistent", "repo_dir": "/nonexistent", "branch": branch,
                        "url": self.origin}
-                out = ws.push_task_branch(rec, time.time_ns())
+                out = ws.push_task_branch(rec, None)
                 self.assertEqual(out["stack_push"], "skipped:protected_branch", out)
 
     def test_the_default_branch_is_refused_whatever_its_name(self):
@@ -207,7 +405,7 @@ class PushOnPassTests(_Base):
         d, rec = self.task(branch="feature")
         git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/feature", cwd=rec["repo_dir"])
         self.commit(rec)
-        self.verdict(d)
+        self.verdict(d, rec=rec)
         out = ct._settle_workspace(d)
         self.assertEqual(out["stack_push"], "skipped:protected_branch", out)
         self.assertEqual(out["state"], "held")
@@ -215,7 +413,7 @@ class PushOnPassTests(_Base):
     def test_a_branch_the_task_was_not_started_on_is_refused(self):
         d, rec = self.task()
         self.commit(rec)
-        self.verdict(d)
+        self.verdict(d, rec=rec)
         meta = ct._read_json(os.path.join(d, "meta.json"))
         meta["workspace"]["branch"] = "some-other-branch"
         ct._write_json(os.path.join(d, "meta.json"), meta)
@@ -229,7 +427,7 @@ class PushOnPassTests(_Base):
                 d, rec = self.task(tid=f"t2026110812030{i}-0000003{i}")
                 self.commit(rec)
                 git("config", "--local", key, value, cwd=rec["repo_dir"])
-                self.verdict(d)
+                self.verdict(d, rec=rec)
                 try:
                     self.assert_held_unpushed(d, rec, "skipped:git_config")
                 finally:
@@ -238,8 +436,8 @@ class PushOnPassTests(_Base):
     def test_a_running_process_group_is_not_pushed(self):
         d, rec = self.task()
         self.commit(rec)
-        path = self.verdict(d)
-        out = ws.push_task_branch(rec, os.stat(path).st_mtime_ns, writers_alive=lambda: True)
+        self.verdict(d, rec=rec)
+        out = ws.push_task_branch(rec, self.head_of(rec), writers_alive=lambda: True)
         self.assertEqual(out["stack_push"], "skipped:writers_running")
         self.assertIsNone(self.remote_tip(rec["branch"]))
 
@@ -255,7 +453,7 @@ class PushOnPassTests(_Base):
         git("commit", "-q", "-m", "other", cwd=other)
         git("push", "-q", "origin", "feature", cwd=other)
         before = self.remote_tip("feature")
-        self.verdict(d)
+        self.verdict(d, rec=rec)
         out = ct._settle_workspace(d)
         self.assertEqual(out["stack_push"], "failed:rejected", out)
         self.assertEqual(out["state"], "held")
@@ -273,7 +471,7 @@ class PushOnPassTests(_Base):
     def test_another_role_is_unchanged(self):
         d, rec = self.task(role="integrator")
         self.commit(rec)
-        self.verdict(d)
+        self.verdict(d, rec=rec)
         out = ct._settle_workspace(d)
         self.assertNotIn("stack_push", out)
         self.assertEqual(out["state"], "held")
@@ -297,8 +495,14 @@ WORKER = textwrap.dedent('''\
                            capture_output=True)
         time.sleep(0.02)
     commit("work.txt")
+    def rev(*a):
+        return subprocess.run(["git", "-c", "core.useReplaceRefs=false", "rev-parse", *a], cwd=cwd, check=True,
+                              capture_output=True, text=True).stdout.strip()
+    branch = subprocess.run(["git", "symbolic-ref", "--short", "HEAD"], cwd=cwd, check=True, capture_output=True,
+                            text=True).stdout.strip()
+    head = {{"commit": rev("HEAD"), "tree": rev("HEAD^{{tree}}"), "branch": branch, "clean": True}}
     with open(os.path.join(os.environ["CSTACK_STATE_DIR"], "acceptance.json"), "w") as f:
-        json.dump({{"result": plan["verdict"], "steps": []}}, f)
+        json.dump({{"result": plan["verdict"], "steps": [], **({{}} if plan.get("no_head") else {{"head": head}})}}, f)
     time.sleep(0.02)
     if plan.get("late_commit"):
         commit("late.txt")
@@ -367,6 +571,12 @@ class PushOnPassRunnerTests(StackTaskBase):
     def test_a_commit_after_pass_is_held(self):
         tid, w, tip, _ = self.run_worker(verdict="PASS", late_commit=True)
         self.assertEqual(w["stack_push"], "skipped:head_moved_after_pass", w)
+        self.assertEqual(w["workspace"]["state"], "held")
+        self.assertEqual(tip, "")
+
+    def test_an_older_stack_without_head_is_held(self):
+        tid, w, tip, _ = self.run_worker(verdict="PASS", no_head=True)
+        self.assertEqual(w["stack_push"], "skipped:stack_too_old", w)
         self.assertEqual(w["workspace"]["state"], "held")
         self.assertEqual(tip, "")
 

@@ -479,7 +479,8 @@ VERDICTS = ("PASS", "FAIL", "BLOCKED")
 PUSH_ROLES = ("worker",)
 # The stop gate writes acceptance.json in one go (write_text: truncate and write), which sets its mtime and ctime to
 # the same instant. A ctime further than this from the mtime means the file's times or inode were changed after it was
-# written (`touch -t`, utime, chmod, a rename into place): the write time is then unknown, so it is not a verdict.
+# written (`touch -t`, utime, chmod, a rename into place), so it is not a verdict. An extra refusal only: what PASS
+# proves is the commit its `head` names (workspaces.push_task_branch), never a file time (#161 review).
 ACCEPTANCE_TIME_SKEW_NS = 1_000_000_000
 
 
@@ -487,33 +488,50 @@ def acceptance_path(task_dir: str) -> str:
     return os.path.join(task_dir, STACK_DIR, "state", ACCEPTANCE_FILE)
 
 
-def read_acceptance(task_dir: str) -> tuple:
-    """(verdict, written_ns, reason_code) for the task's stop-gate record.
+def _open_dir_nofollow(name: str, dir_fd=None) -> int:
+    """A directory fd for `name` (relative to dir_fd when given) that is this user's own real directory, never a
+    symlink. Raises OSError otherwise."""
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            raise OSError("not this user's own directory")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
-    verdict is "PASS", "FAIL" or "BLOCKED" when the record is trustworthy, else None with reason_code saying why:
-    `acceptance_missing`, `acceptance_not_regular` (a symlink, directory, FIFO, a file with another link, another
-    owner, or a state dir that is not this user's own directory: never followed), `acceptance_malformed` (not a JSON
-    object of at most ACCEPTANCE_MAX_BYTES whose `result` is a string), `acceptance_touched` (its ctime and mtime differ
-    by more than ACCEPTANCE_TIME_SKEW_NS), `acceptance_not_pass` (any other result).
-    written_ns is when the verdict was written: the earlier of the file's mtime and ctime, read from the open
-    descriptor (fstat, no race with a rename). No user call can set a ctime, and a file whose mtime was moved (into
-    the future, to cover a later commit) has a ctime that disagrees, so it is refused (docs/STACK.md "Outward
-    effects")."""
-    state = os.path.join(task_dir, STACK_DIR, "state")
+
+def read_acceptance(task_dir: str) -> tuple:
+    """(verdict, record, reason_code) for the task's stop-gate record.
+
+    verdict is "PASS", "FAIL" or "BLOCKED" when the record is trustworthy (record is then the parsed JSON object, whose
+    `head` the push binds to: workspaces.push_task_branch), else (None, None, reason_code): `acceptance_missing`,
+    `acceptance_not_regular` (a symlink, directory, FIFO, a file with another link, another owner, or a `cstack` or
+    `state` directory that is a symlink or not this user's own: no component under the task dir is followed; the
+    chain is opened directory by directory with O_NOFOLLOW, so a parent swapped for a symlink is refused, not
+    followed), `acceptance_malformed` (not a JSON object of at most ACCEPTANCE_MAX_BYTES whose `result` is a string),
+    `acceptance_touched` (its ctime and mtime differ by more than ACCEPTANCE_TIME_SKEW_NS: an extra refusal only, the
+    proof of what was tested is `head`), `acceptance_not_pass` (any other result)."""
+    fds = []
     try:
-        st = os.lstat(state)
-    except FileNotFoundError:
-        return None, None, "acceptance_missing"
-    except OSError:
-        return None, None, "acceptance_not_regular"
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
-        return None, None, "acceptance_not_regular"
-    try:
-        fd = os.open(os.path.join(state, ACCEPTANCE_FILE), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
-        return None, None, "acceptance_missing"
-    except OSError:                                 # ELOOP: a symlink; anything else unreadable is not a verdict
-        return None, None, "acceptance_not_regular"
+        try:
+            fds.append(os.open(task_dir, os.O_RDONLY | os.O_DIRECTORY))
+            for name in (STACK_DIR, "state"):
+                fds.append(_open_dir_nofollow(name, dir_fd=fds[-1]))
+        except FileNotFoundError:
+            return None, None, "acceptance_missing"
+        except OSError:
+            return None, None, "acceptance_not_regular"
+        try:
+            fd = os.open(ACCEPTANCE_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fds[-1])
+        except FileNotFoundError:
+            return None, None, "acceptance_missing"
+        except OSError:                             # ELOOP: a symlink; anything else unreadable is not a verdict
+            return None, None, "acceptance_not_regular"
+    finally:
+        for d in fds:
+            os.close(d)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.getuid():
@@ -536,4 +554,4 @@ def read_acceptance(task_dir: str) -> tuple:
     result = rec["result"]
     if result not in VERDICTS:
         return None, None, "acceptance_not_pass"
-    return result, min(st.st_mtime_ns, st.st_ctime_ns), None
+    return result, rec, None

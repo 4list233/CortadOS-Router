@@ -2511,78 +2511,125 @@ def _config_problem(common: str):
     return None
 
 
-def _small_regular(path: str):
-    """(text, stat) of a regular, single-link file of this user, never through a symlink; None otherwise."""
+# Every git call of the push path sees objects exactly as their ids name them. Reason (#161 review, finding 1): with
+# refs/replace/<candidate> -> another commit, a worker can be tested on the replacement's tree while rev-parse still
+# answers the candidate's id, and the push then sends the original commit, never tested. Replacement processing is
+# off in the environment and in the command line, and a clone holding any replace ref or a grafts file is refused
+# outright (they have no use in a task's clone). The repo-locating variables are dropped so nothing in the host's own
+# environment can point these calls at another repository or object store.
+_PUSH_ENV_DROP = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+                  "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_REPLACE_REF_BASE", "GIT_GRAFT_FILE", "GIT_NAMESPACE",
+                  "GIT_SHALLOW_FILE", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CEILING_DIRECTORIES")
+_PUSH_GIT_PRE = ("-c", "core.useReplaceRefs=false", "-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0",
+                 "-c", "maintenance.auto=false")
+
+
+def _push_env() -> dict:
+    env = {k: v for k, v in os.environ.items() if k not in _PUSH_ENV_DROP and not k.startswith("GIT_CONFIG_KEY_")
+           and not k.startswith("GIT_CONFIG_VALUE_")}
+    env.update({"GIT_TERMINAL_PROMPT": "0", "GIT_NO_REPLACE_OBJECTS": "1"})
+    return env
+
+
+def _push_git(args, cwd, timeout=GIT_TIMEOUT_S):
+    """(returncode, stdout, stderr) of git with replacement objects off and hooks off (_PUSH_GIT_PRE, _push_env).
+    Raises WorkspaceError when git cannot run or times out."""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError:
-        return None
+        p = subprocess.run([GIT, *_PUSH_GIT_PRE, *args], cwd=cwd, capture_output=True, text=True, timeout=timeout,
+                           env=_push_env())
+    except FileNotFoundError:
+        raise WorkspaceError("git is not installed or not on PATH on this execution host") from None
+    except subprocess.TimeoutExpired:
+        raise GitTimeoutError(f"git {args[0]} did not finish within {timeout:g} s") from None
+    return p.returncode, p.stdout, p.stderr
+
+
+def _push_git_ok(args, cwd) -> str:
+    code, out, err = _push_git(args, cwd)
+    if code != 0:
+        raise WorkspaceError(f"git {' '.join(args[:2])} failed (exit {code}): {err.strip()[-400:]}")
+    return out
+
+
+def _real_below(base: str, path: str) -> bool:
+    """`path` is a directory under `base` and no component below `base` is a symlink or not a directory (#161 review,
+    finding 2: a parent swapped for a symlink must not be followed into another tree). `base` is the host's workspace
+    root, the host's own configuration, which may itself be reached through a link."""
+    base, path = os.path.abspath(base), os.path.abspath(path)
+    rel = os.path.relpath(path, base)
+    if rel == os.curdir or rel.startswith(os.pardir):
+        return False
+    cur = base
+    for part in rel.split(os.sep):
+        cur = os.path.join(cur, part)
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            return False
+        if not stat.S_ISDIR(st.st_mode):         # a symlink is not S_ISDIR under lstat
+            return False
+    return True
+
+
+def _holds_anything(path: str) -> bool:
+    """Whether `path` exists as anything but a directory tree without a single non-directory entry (an empty
+    refs/replace/ is what `git replace -d` leaves). Unreadable counts as holding something."""
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.getuid() or st.st_size > (1 << 24):
-            return None
-        chunks = []
-        while True:
-            chunk = os.read(fd, 1 << 20)
-            if not chunk:
-                break
-            chunks.append(chunk)
-        return b"".join(chunks).decode("utf-8", "replace"), st
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
     except OSError:
-        return None
-    finally:
-        os.close(fd)
+        return True
+    if not stat.S_ISDIR(st.st_mode):
+        return True
+    try:
+        with os.scandir(path) as it:
+            return any(not e.is_dir(follow_symlinks=False) or _holds_anything(e.path) for e in it)
+    except OSError:
+        return True
 
 
-def _branch_tip(common: str, branch: str, since_ns: int):
-    """(oid, None) when refs/heads/<branch> is stored where git reads it (the loose ref, else packed-refs) in a file
-    last changed before `since_ns`, else (None, (code, why)). The file's ctime is the evidence: every update of the ref
-    (commit, reset, update-ref, pack-refs) replaces or rewrites that file, and no user call can set a ctime back."""
-    loose = os.path.join(common, "refs", "heads", *branch.split("/"))
-    if os.path.lexists(loose):
-        got = _small_regular(loose)
-        if got is None:
-            return None, ("git_state", "the branch's loose ref is not a regular file")
-        text, st = got
-        oid = text.strip()
-        if not _OID_RE.fullmatch(oid):
-            return None, ("git_state", "the branch's loose ref does not hold one object id (a symbolic ref?)")
-        if st.st_ctime_ns >= since_ns:
-            return None, ("head_moved_after_pass", "the branch ref changed after the stop gate recorded PASS")
-        return oid, None
-    got = _small_regular(os.path.join(common, "packed-refs"))
-    if got is None:
-        return None, ("git_state", "the branch has no loose ref and packed-refs is missing or not a regular file")
-    text, st = got
-    want = "refs/heads/" + branch
-    found = [ln.split(" ", 1)[0] for ln in text.splitlines() if ln.endswith(" " + want) and ln.split(" ", 1)[1] == want]
-    if len(found) != 1 or not _OID_RE.fullmatch(found[0]):
-        return None, ("git_state", "the branch is not in packed-refs exactly once")
-    if st.st_ctime_ns >= since_ns:
-        return None, ("head_moved_after_pass", "packed-refs (which holds the branch) changed after the stop gate "
-                                               "recorded PASS")
-    return found[0], None
+def _head_problem(head, branch: str):
+    """Why the stop gate's `head` record (cortados-stack `acceptance-head`) is not one the router can push, as
+    (code, why), or None. The record binds PASS to an immutable commit: {"commit", "tree", "branch", "clean"}."""
+    if head is None:
+        return ("stack_too_old", "the stop gate's record names no tested commit (`head`): the host's pinned Stack is "
+                                 "older than the acceptance-head change, so nothing is pushed")
+    if not isinstance(head, dict):
+        return ("acceptance_malformed", "the stop gate's `head` is not an object")
+    commit, tree = head.get("commit"), head.get("tree")
+    if not (isinstance(commit, str) and _OID_RE.fullmatch(commit) and isinstance(tree, str)
+            and _OID_RE.fullmatch(tree)):
+        return ("acceptance_malformed", "the stop gate's `head` does not hold a commit and a tree object id")
+    if head.get("clean") is not True:
+        return ("dirty_worktree", "the stop gate tested a worktree with uncommitted or untracked files: the commit is "
+                                  "not what it tested")
+    if head.get("branch") != branch:
+        return ("branch_mismatch", "the stop gate tested another branch (or a detached HEAD) than the task's own")
+    return None
 
 
-def push_task_branch(rec: dict, since_ns: int, writers_alive=None) -> dict:
-    """Push exactly the task's own branch, at the commit it was on when the stop gate recorded PASS, to the URL the
-    workspace was cloned from. `rec` is the active workspace record (prepare()'s), `since_ns` the verdict's write time
-    (stack.read_acceptance). Returns {"stack_push": "pushed" | "skipped:<code>" | "failed:<code>", "stack_push_detail":
-    why, "stack_push_sha": the commit when known}. Never raises.
+def push_task_branch(rec: dict, head, writers_alive=None) -> dict:
+    """Push exactly the commit the stop gate tested, to the task's own branch, at the URL the workspace was cloned
+    from. `rec` is the active workspace record (prepare()'s), `head` the PASS record's `head` object
+    (stack.read_acceptance; None when the record has none). Returns {"stack_push": "pushed" | "skipped:<code>" |
+    "failed:<code>", "stack_push_detail": why, "stack_push_sha": the commit when known}. Never raises.
 
-    Pushed only when ALL hold (each one's failure is a skip: the folder stays and settle() holds it):
-      - the task's process group is gone (`writers_alive`, as for settle()): nothing can commit during or after;
+    The proof is the commit id, never a file time (#161 review): PASS names `head.commit` and its `head.tree`, and a
+    commit id names its tree and history for good once replacement objects are off. Pushed only when ALL hold (each
+    one's failure is a skip: the folder stays and settle() holds it):
+      - `head` is present (else `stack_too_old`), names a commit and a tree, `clean: true`, on the task's own branch;
+      - the task's process group is gone (`writers_alive`, as for settle());
       - the branch is not protected (PROTECTED_BRANCHES, or the clone's default branch);
-      - the clone's config is on the allowlist above (no key that runs a program or redirects the push);
-      - the worktree is registered in the clone (its .git file names an admin dir under <clone>/.git/worktrees that
-        names it back), and that admin dir's HEAD is exactly `ref: refs/heads/<branch>` in a file last changed before
-        PASS: the worktree is on the task's branch and was not switched after the verdict;
-      - the branch ref's file (loose ref, else packed-refs) was last changed before PASS (_branch_tip), and git agrees
-        on the commit it names: no commit, reset or rebase after the verdict;
-      - the worktree is clean (no tracked change, no untracked file): what the gate tested is what HEAD holds, as far
-        as the files now show.
-    Then `git push <url> <commit>:refs/heads/<branch>` from the clone (not the worktree, whose .git file the agent
-    could repoint), hooks off, no force, no tags, no submodules: one ref, at the checked commit, fast-forward only."""
+      - the clone's config is on the allowlist above, and it holds no `refs/replace/*` and no `info/grafts`;
+      - the clone's .git, its worktrees dir and the task's admin dir are real directories (no symlinked component),
+        the worktree is registered (its .git file names that admin dir, which names it back) and its HEAD is exactly
+        `ref: refs/heads/<branch>` (an extra refusal);
+      - with replacement off: `head.commit` is a commit, its tree is `head.tree`, and refs/heads/<branch> is exactly
+        `head.commit` now (a later commit, reset or rebase moves it: `head_moved_after_pass`);
+      - the worktree is clean now too (an extra refusal: settle would hold it anyway).
+    Then `git push <url> <head.commit>:refs/heads/<branch>` from the clone (not the worktree, whose .git file the agent
+    could repoint), replacement and hooks off, no force, no tags, no submodules."""
     path, repo_dir, branch, url = rec.get("path"), rec.get("repo_dir"), rec.get("branch"), rec.get("url")
     if rec.get("kind") != "repo" or not all(isinstance(v, str) and v for v in (path, repo_dir, branch, url)):
         return push_result("skipped:no_repository", "the task has no repository worktree")
@@ -2592,75 +2639,86 @@ def push_task_branch(rec: dict, since_ns: int, writers_alive=None) -> dict:
         return push_result("skipped:protected_branch", str(exc))
     if branch.casefold() in PROTECTED_BRANCHES:
         return push_result("skipped:protected_branch", f"branch {branch!r} is protected; the router never pushes it")
+    problem = _head_problem(head, branch)
+    if problem:
+        return push_result("skipped:" + problem[0], problem[1])
+    commit, tree = head["commit"], head["tree"]
     if url.startswith("-"):
-        return push_result("skipped:git_state", "the clone URL starts with '-'")
+        return push_result("skipped:git_state", "the clone URL starts with '-'", commit)
     if _writers_running(writers_alive):
-        return push_result("skipped:writers_running", WRITERS_RUNNING)
+        return push_result("skipped:writers_running", WRITERS_RUNNING, commit)
     common = os.path.join(repo_dir, ".git")
-    try:
-        st = os.lstat(common)
-    except OSError:
-        return push_result("skipped:git_state", "the clone has no .git directory")
-    if not stat.S_ISDIR(st.st_mode):
-        return push_result("skipped:git_state", "the clone's .git is not a directory")
+    worktrees = os.path.join(common, "worktrees")
+    # The worktree is <root>/active/<id> and the clone <root>/repos/<name> (prepare()); nothing below the root may be
+    # a symlink, so every path read below is the one prepare() made.
+    root = os.path.dirname(os.path.dirname(os.path.abspath(path)))
+    if (os.path.dirname(os.path.dirname(os.path.abspath(repo_dir))) != root or not _real_below(root, common)
+            or not _real_below(root, path)):
+        return push_result("skipped:git_state", "the clone's .git or the worktree is not a real directory (a "
+                                                "symlinked component, or missing)", commit)
     problem = _config_problem(common)
     if problem:
-        return push_result("skipped:git_config", problem)
+        return push_result("skipped:git_config", problem, commit)
+    if os.path.lexists(os.path.join(common, "info", "grafts")):
+        return push_result("skipped:replace_refs", "the clone has an info/grafts file", commit)
     try:
-        default = subprocess.run([GIT, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], cwd=repo_dir,
-                                 capture_output=True, text=True, timeout=GIT_TIMEOUT_S,
-                                 env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}).stdout.strip()
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return push_result("skipped:git_state", f"could not read the clone's default branch: {exc}")
+        replaced = _push_git_ok(["for-each-ref", "--format=%(refname)", "refs/replace/"], cwd=repo_dir).strip()
+    except WorkspaceError as exc:
+        return push_result("skipped:git_state", str(exc), commit)
+    if replaced or _holds_anything(os.path.join(common, "refs", "replace")):
+        return push_result("skipped:replace_refs", "the clone holds refs/replace/* (replacement objects): the tested "
+                                                   "tree cannot be bound to the pushed commit", commit)
+    try:
+        code, default, _ = _push_git(["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], cwd=repo_dir)
+    except WorkspaceError as exc:
+        return push_result("skipped:git_state", f"could not read the clone's default branch: {exc}", commit)
+    default = default.strip()
     if default.startswith("origin/") and default[len("origin/"):].casefold() == branch.casefold():
-        return push_result("skipped:protected_branch", f"branch {branch!r} is the repository's default branch")
+        return push_result("skipped:protected_branch", f"branch {branch!r} is the repository's default branch", commit)
     admin = _gitfile_admin(path)
-    worktrees = os.path.join(common, "worktrees")
-    if admin is None or not _same_dir(os.path.dirname(admin), worktrees) or not _registry_names(path, admin):
-        return push_result("skipped:git_state", "the worktree is not registered in its clone")
-    got = _small_regular(os.path.join(admin, "HEAD"))
-    if got is None:
-        return push_result("skipped:git_state", "the worktree's HEAD is not a regular file")
-    head_text, head_st = got
+    if (admin is None or not _real_below(root, worktrees) or not _real_below(root, admin)
+            or not _same_dir(os.path.dirname(admin), worktrees) or not _registry_names(path, admin)):
+        return push_result("skipped:git_state", "the worktree is not registered in its clone", commit)
+    head_text = _read_small(os.path.join(admin, "HEAD"))
+    if head_text is None:
+        return push_result("skipped:git_state", "the worktree's HEAD is not a regular file", commit)
     if head_text.strip() != "ref: refs/heads/" + branch:
         return push_result("skipped:branch_mismatch", "the worktree is not on the task's branch (detached or "
-                                                       "switched)")
-    if head_st.st_ctime_ns >= since_ns:
-        return push_result("skipped:head_moved_after_pass", "the worktree's HEAD changed after the stop gate "
-                                                             "recorded PASS")
-    oid, why = _branch_tip(common, branch, since_ns)
-    if oid is None:
-        return push_result("skipped:" + why[0], why[1])
+                                                       "switched)", commit)
+    target = "refs/heads/" + branch
     try:
-        resolved = _git(["rev-parse", "--verify", "--end-of-options", f"refs/heads/{branch}^{{commit}}"],
-                        cwd=repo_dir).strip()
-        if resolved != oid:
-            return push_result("skipped:git_state", "git resolves the branch to another commit than its ref file")
-        gitdir = _git(["rev-parse", "--absolute-git-dir"], cwd=path).strip()
+        kind = _push_git(["cat-file", "-t", commit], cwd=repo_dir)
+        if kind[0] != 0 or kind[1].strip() != "commit":
+            return push_result("skipped:git_state", "the tested commit is not a commit in the clone", commit)
+        got_tree = _push_git_ok(["rev-parse", "--verify", "--end-of-options", commit + "^{tree}"], cwd=repo_dir).strip()
+        if got_tree != tree:
+            return push_result("skipped:tree_mismatch", "the tested commit's tree is not the tree the stop gate "
+                                                        "recorded", commit)
+        tip = _push_git(["rev-parse", "--verify", "--quiet", "--end-of-options", target + "^{commit}"], cwd=repo_dir)
+        if tip[0] != 0 or tip[1].strip() != commit:
+            return push_result("skipped:head_moved_after_pass", "the branch no longer points at the commit the stop "
+                                                                "gate tested", commit)
+        gitdir = _push_git_ok(["rev-parse", "--absolute-git-dir"], cwd=path).strip()
         if not _same_dir(gitdir, admin):
-            return push_result("skipped:git_state", "the worktree's git dir is not its registered admin dir")
-        dirty = _git_nohooks(["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"],
+            return push_result("skipped:git_state", "the worktree's git dir is not its registered admin dir", commit)
+        dirty = _push_git_ok(["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"],
                              cwd=path)
     except WorkspaceError as exc:
-        return push_result("skipped:git_state", str(exc), oid)
+        return push_result("skipped:git_state", str(exc), commit)
     if dirty.strip("\0"):
-        return push_result("skipped:dirty_worktree", "the worktree has uncommitted or untracked files; the commit "
-                                                      "is not what the stop gate tested", oid)
-    target = "refs/heads/" + branch
-    # Not _git(): a refused push exits non-zero, and its porcelain status line (stdout) is what says "rejected"; the
-    # environment is _git()'s own.
+        return push_result("skipped:dirty_worktree", "the worktree has uncommitted or untracked files", commit)
+    # A refused push exits non-zero, and its porcelain status line (stdout) is what says "rejected".
+    refspec = f"{commit}:{target}"
     try:
-        p = subprocess.run([GIT, "-c", "core.hooksPath=/dev/null", "push", "--porcelain", "--no-verify",
-                            "--no-follow-tags", "--recurse-submodules=no", url, f"{oid}:{target}"], cwd=repo_dir,
-                           capture_output=True, text=True, timeout=PUSH_TIMEOUT_S,
-                           env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
-    except subprocess.TimeoutExpired:
-        return push_result("failed:timeout", f"git push did not finish within {PUSH_TIMEOUT_S:g} s", oid)
-    except OSError as exc:
-        return push_result("failed:git", f"git push could not run: {exc}", oid)
-    flags = [f[0] for f in (ln.split("\t") for ln in p.stdout.splitlines()) if len(f) >= 2 and f[1] == f"{oid}:{target}"]
-    if p.returncode == 0 and flags and flags[0] in _PUSHED_FLAGS:
-        return push_result("pushed", f"pushed {oid[:12]} to {branch}", oid)
+        code, out, err = _push_git(["push", "--porcelain", "--no-verify", "--no-follow-tags",
+                                    "--recurse-submodules=no", url, refspec], cwd=repo_dir, timeout=PUSH_TIMEOUT_S)
+    except GitTimeoutError:
+        return push_result("failed:timeout", f"git push did not finish within {PUSH_TIMEOUT_S:g} s", commit)
+    except WorkspaceError as exc:
+        return push_result("failed:git", f"git push could not run: {exc}", commit)
+    flags = [f[0] for f in (ln.split("\t") for ln in out.splitlines()) if len(f) >= 2 and f[1] == refspec]
+    if code == 0 and flags and flags[0] in _PUSHED_FLAGS:
+        return push_result("pushed", f"pushed {commit[:12]} to {branch}", commit)
     if flags and flags[0] == "!":
-        return push_result("failed:rejected", (p.stdout + p.stderr).strip()[-400:], oid)
-    return push_result("failed:git", f"git push exit {p.returncode}: {p.stderr.strip()[-400:]}", oid)
+        return push_result("failed:rejected", (out + err).strip()[-400:], commit)
+    return push_result("failed:git", f"git push exit {code}: {err.strip()[-400:]}", commit)

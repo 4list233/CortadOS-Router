@@ -4372,7 +4372,7 @@ def _child_group_alive(d: str):
 
 def _stack_push(d: str, ws: dict):
     """#161 part 2 (docs/STACK.md "Outward effects"): for a task run under the CortadOS Stack in a role that cannot push
-    (stack.PUSH_ROLES: worker), push its own branch when the Stack's stop gate recorded PASS and nothing moved since
+    (stack.PUSH_ROLES: worker), push its own branch at exactly the commit the Stack's stop gate recorded PASS for
     (workspaces.push_task_branch), so settle() then archives it. Returns the `stack_push*` fields to add to the
     workspace record, or None for every other task (no Stack, another role: settling is exactly what it was).
     Never raises: a push that cannot be judged is skipped and the folder is held."""
@@ -4386,7 +4386,7 @@ def _stack_push(d: str, ws: dict):
     if ws.get("stack_push") == "pushed":
         return None                                         # a retried settle: the push already happened
     try:
-        verdict, written_ns, why = stack.read_acceptance(d)
+        verdict, record, why = stack.read_acceptance(d)
         if verdict is None:
             return workspaces.push_result("skipped:" + why, "the stop gate's record is not a trustworthy PASS")
         if verdict != "PASS":
@@ -4400,7 +4400,9 @@ def _stack_push(d: str, ws: dict):
         if not isinstance(started_on, str) or started_on != ws.get("branch"):
             return workspaces.push_result("skipped:branch_mismatch",
                                            "the workspace's branch is not the one the task was started on")
-        return workspaces.push_task_branch(ws, written_ns, writers_alive=lambda: _child_group_alive(d))
+        # The push is bound to the commit the stop gate tested (`head`, cortados-stack acceptance-head); a record
+        # without one (an older pinned Stack) pushes nothing: skipped:stack_too_old.
+        return workspaces.push_task_branch(ws, record.get("head"), writers_alive=lambda: _child_group_alive(d))
     except Exception as exc:                                # never lose the settle over the push: skip and hold
         return workspaces.push_result("failed:error", f"{type(exc).__name__}: {exc}")
 
