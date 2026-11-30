@@ -884,6 +884,10 @@ class LocalSession:
         pass
 
 
+class VendorSession(LocalSession):
+    """Stateless vendor binding, with no backend process."""
+
+
 class ApiSession(LocalSession):
     """A conversation routing moved to the anthropic-api credit lane (routing.prefer_api_credit): relayed statelessly
     by Handler._relay_api, kept only as its binding to the model and its reply fingerprints, as a LocalSession is."""
@@ -1178,6 +1182,11 @@ class Registry:
             factory = LocalSession                  # a local pin: no backend process, only the conversation's binding
         if factory is None and route and provider == routing.API_PROVIDER and not route.get("local"):
             factory = ApiSession                    # the API credit lane: relayed per turn, no backend process
+        if factory is None and provider in routing.vendor_lanes_config.PROVIDERS.values():
+            lane = next(k for k, p in routing.vendor_lanes_config.PROVIDERS.items() if p == provider)
+            cfg = routing.vendor_lanes_config.load()[lane]
+            if cfg["pins" if route.get("pinned") else "auto"]:
+                factory = VendorSession
         if factory is None:
             raise UnservedProvider(f"routed to provider {provider!r}, which this endpoint has no backend for "
                                    f"(served: {', '.join(sorted(self._factories))})")
@@ -2982,6 +2991,99 @@ class Handler(BaseHTTPRequestHandler):
             return m[4:].strip() or "claude-opus-5-5"
         return None
 
+    def _serve_vendor_lane(self, session, turn, body, *, created, one_shot, wire, findable=False):
+        """Buffer one isolated turn before writing any bytes; an automatic failure may safely re-route."""
+        from cortados_router.provider import vendor_lane, vendor_lanes_config
+        from cortados_router.provider.vendor_sandbox import LaneError
+        reg = self.server.registry
+        route = session.route or {}
+        if wire is not ANTHROPIC:
+            self._error(400, "invalid_request_error", "vendor lanes serve Messages only", wire)
+            return None
+        lane = next(k for k, p in vendor_lanes_config.PROVIDERS.items() if p == route["provider"])
+        if not session.lock.acquire(timeout=TURN_TIMEOUT_S):
+            self._error(BUSY_STATUS, "overloaded_error", "cortados: conversation busy", wire)
+            return None
+        try:
+            if (not created or findable) and reg.get(session.id) is not session:
+                self._error(BUSY_STATUS, "overloaded_error", "cortados: conversation replaced", wire)
+                return None
+            if (not created or findable) and session.history != turn.history:
+                self._error(409, "invalid_request_error", "cortados: conversation moved on", wire)
+                return None
+            cfg = vendor_lanes_config.load()[lane]
+            why = None
+            if not cfg["pins" if route.get("pinned") else "auto"]:
+                why = "settings-refused"
+            if not why and not created and not route.get("pinned"):
+                checker = reg.local_recheck
+                try:
+                    ok = checker(wire.routing_body(body), route)[0] if checker else False
+                except Exception:
+                    ok = False
+                    logger.warning("vendor lane: admission unavailable")
+                if ok is not True:
+                    why = "unsupported"
+            try:
+                if why:
+                    raise LaneError(why)
+                adapter = vendor_lane.adapter_for(lane, cfg)
+                message = vendor_lane.complete(body, adapter, session.model, timeout_s=cfg["timeout_s"])
+            except (ImportError, LaneError) as exc:
+                kind = exc.kind if isinstance(exc, LaneError) else "exec-failed"
+                logger.info("vendor lane %s: %s", lane, kind)
+                if created or not route.get("pinned"):
+                    reg.drop(session)
+                if not route.get("pinned"):
+                    return kind
+                self._error(503, "overloaded_error", f"cortados: vendor lane {lane}: {kind}", wire)
+                return None
+            blocks, stop, usage = message["content"], message["stop_reason"], message["usage"]
+            if created:
+                self._record_run(provider=route["provider"], model=session.model, label=session.model,
+                                 tools=not one_shot)
+            self._log_turn_tokens(session, usage)
+            # Publish the fingerprint before terminal bytes, just like local/API relays; undo on delivery failure.
+            n, awaiting = len(session.history), session.awaiting_tool_result
+            previous_reply = getattr(session, "last_reply", None)
+            model = session.model if self._wants_reveal() else turn.model
+            msg_id = wire.new_message_id()
+            _remember_reply(session, turn, msg_id, model, (blocks, stop, usage))
+            session.history.append(anthropic_wire.reply_fingerprint(blocks))
+            session.awaiting_tool_result = any(b.get("type") == "tool_use" for b in blocks)
+            try:
+                if turn.stream:
+                    self.send_response(200)
+                    self._route_header(session)
+                    self.send_header("content-type", "text/event-stream")
+                    self.send_header("cache-control", "no-cache")
+                    self.send_header("connection", "close")
+                    self.end_headers()
+                    self.close_connection = True
+                    self.wfile.write(wire.stream_start(msg_id, model))
+                    for chunk in wire.stream_body(msg_id, model, blocks, stop, usage):
+                        self.wfile.write(chunk)
+                    self.wfile.flush()
+                else:
+                    self._json(200, wire.message_json(msg_id, model, blocks, stop, usage), session=session)
+            except OSError:
+                del session.history[n:]
+                session.awaiting_tool_result = awaiting
+                session.last_reply = previous_reply
+                if created:
+                    reg.drop(session)
+                return None
+            session.last_used = time.time()
+            if route.get("route_id") and not session.route_logged and reg.executed:
+                try:
+                    reg.executed(route)
+                    session.route_logged = True
+                except Exception:
+                    logger.warning("vendor lane: route record failed")
+            return None
+        finally:
+            session.lock.release()
+
     def _serve_api_lane(self, body: dict[str, Any], model: str, wire: Wire) -> None:
         """An `api/<model>` pin: one stateless turn on the anthropic-api credit lane (_api_turn). No session, no S1."""
         # A revealing client (the routed-subagents mod) also sees the credit's % left after the real model the upstream
@@ -3949,6 +4051,24 @@ class Handler(BaseHTTPRequestHandler):
             fork_hold.close()                           # published (or refused): an identical request may look again
             if session is None:
                 return                                  # refused; the answer is sent
+        if isinstance(session, VendorSession):
+            kind = self._serve_vendor_lane(session, turn, body, created=created, one_shot=one_shot, wire=wire,
+                                           findable=findable)
+            if kind is None:
+                return
+            # Nothing was written. Retire the vendor binding and open a backend with the client's full transcript.
+            # A continuation refused admission must not be routed from its harmless opening text back to any
+            # automatic local/vendor lane; this retry offers only the cloud execution lanes, once.
+            retry_body = dict(body, _no_vendor_lanes=True, _vendor_lane_error=kind,
+                              **{routing.NO_LOCAL_KEY: True})
+            retry_seed = anthropic_wire.rebuild_transcript(wire.history_messages(body)) if turn.history else seed
+            session = self._open_conversation(turn, retry_body, wire, one_shot=one_shot, floor=floor, scope=scope,
+                                              pick=pick, seed=retry_seed)
+            if session is None:
+                return
+            created, findable = True, retry_seed is not None
+            if isinstance(session, VendorSession):
+                return self._error(503, "overloaded_error", "cortados: vendor reroute unavailable", wire)
         if isinstance(session, ApiSession):             # the API credit lane: relayed to the API, never a CLI turn
             if not created and self._api_continuation_refused(session, body, wire):
                 return
@@ -4587,6 +4707,9 @@ class Handler(BaseHTTPRequestHandler):
         if not pinned:
             return None
         r = getattr(session, "route", None) or {}
+        vp = routing.vendor_pin(pinned)
+        if vp is not None and r.get("pinned") and r.get("provider") == routing.vendor_lanes_config.PROVIDERS[vp[0]] and r.get("model") == vp[1]:
+            return None
         local = r.get("local")
         # As typed first; a friendly spelling (`sub/gpt-6.1`) is resolved only when that misses (_resolved_pin).
         if local:                       # a local pin answers to its alias or its tag, case-insensitively
