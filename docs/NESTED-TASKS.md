@@ -214,6 +214,10 @@ not see that child's runner as the caller of every in-process start. Not an env 
   3 h (`CORTADOS_CHILD_MAX_S`). Hitting it still cancels the sub-orchestrator's workers.
 - **Steering** (docs/STEER-TASK.md): the main session may steer any running task it knows, a sub-orchestrator only its
   own workers (`steer_task`, the same ancestry rule as start_task); workers and plain children are refused.
+- **Review workers** (#95, README "Review tasks"): a sub-orchestrator that starts a reviewer for a worker's change
+  passes `review_of: <the builder worker's id>`. Its workers run on its own host by default, so the builder's record is
+  there and the host resolves its builder models; the reviewer's requests then avoid them where another route clears
+  the band. A builder on another host is refused with that host named (pass `exclude_models` instead).
 
 ### Waiting (the reliable blocking wait)
 

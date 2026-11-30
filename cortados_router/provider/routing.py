@@ -1310,11 +1310,28 @@ def _excluded_route_usable(core, routes, body: dict[str, Any], claude_bin: str, 
         return None
 
 
+# #95: the soft model avoidance header (choose's `avoid_model`), and the route key that carries a relaxation's record.
+AVOID_MODEL_HEADER = "x-cortados-avoid-model"
+EXCLUDE_RELAXED_KEY = "exclude_relaxed"
+
+
+def _clears_band(r: dict[str, Any]) -> bool:
+    """Whether a select answer's model reaches the index S1's band requires (core.resolve takes the strongest available
+    one when none does). An answer without both numbers (the unscored, degraded path) counts as clearing: nothing
+    shows that the avoided model would do better, so the avoidance holds."""
+    route = r.get("route") or {}
+    idx, req = (route.get("chosen") or {}).get("index"), route.get("required_index")
+    if not isinstance(idx, (int, float)) or not isinstance(req, (int, float)):
+        return True
+    return idx >= req
+
+
 def choose(core, body: dict[str, Any], *, client: str, conversation_id: str, claude_bin: str = "claude",
            codex_bin: str = "codex", exclude_model: str | None = None,
            min_left_pct: float | None = None, codex_home: str | None = None,
            local: str | None = None, workload: str | None = None,
-           band_window: tuple[str, str] | None = None, route_pick: "Pick | None" = None) -> dict[str, Any]:
+           band_window: tuple[str, str] | None = None, route_pick: "Pick | None" = None,
+           avoid_model: str | None = None) -> dict[str, Any]:
     """Route a new conversation. `band_window` (lo, hi; see BAND_HEADER, already validated by the caller) clamps S1's
     band; a pin ignores it. `route_pick` (a Pick from route_pick(), validated): its window is the band window, and a
     model set restricts the candidates to the selected models on every account and lane that serves them (_pick_route:
@@ -1323,7 +1340,14 @@ def choose(core, body: dict[str, Any], *, client: str, conversation_id: str, cla
     A `sub/`-pinned request skips S1 (choose_pinned). `exclude_model` (the x-cortados-exclude-model header, a comma
     list) keeps the conversation off each listed model on every lane, so a review never runs on a model that wrote the
     code. `local` (the x-cortados-local header: LOCAL_MODES) marks the request for a node's sensitive model
-    (sensitive_local); a pin ignores it (the person chose the model)."""
+    (sensitive_local); a pin ignores it (the person chose the model).
+    `avoid_model` (the AVOID_MODEL_HEADER, a comma list; #95): the SOFT form of `exclude_model`, sent by a child task
+    started with review_of / exclude_models. The listed models are left out while another route clears the band (its
+    index reaches the required one); when none does, the best route with them is taken and the routes row records
+    `exclude_relaxed` (core.log_exclude_relaxed): never a refusal. A sub/ pin naming one is refused. A model this
+    endpoint does not serve is passed over (it cannot be routed to). Applied to S1 routing and the cost moves
+    (auto_local, the API credit lane); the sensitive rule and a local route pick keep only the strict exclusion
+    (privacy over review independence)."""
     if local is not None and local not in LOCAL_MODES:
         return {"router": execution_routing.ROUTER, "client_error": True,
                 "error": f"{LOCAL_HEADER}: must be one of {', '.join(LOCAL_MODES)}"}
@@ -1349,6 +1373,17 @@ def choose(core, body: dict[str, Any], *, client: str, conversation_id: str, cla
     excluded_keys = {canonical_model(m) for m in excluded_models} | {model_key(m) for m in excluded_models}
     hit = lambda name: bool({canonical_model(name), model_key(name)} & excluded_keys)
     names = ", ".join(shown_pin(m) for m in excluded_models)   # one model: exactly the single-model wording
+    avoided_models: list[str] = []
+    for item in [i.strip() for i in (avoid_model or "").split(",") if i.strip()]:
+        m = normalize_model(item)
+        if m == "":
+            return {"router": execution_routing.ROUTER, "client_error": True,
+                    "error": f"{AVOID_MODEL_HEADER}: {shown_pin(item)} names a lane, not a model"}
+        if m and m not in avoided_models and not hit(m):
+            avoided_models.append(m)
+    avoided_keys = {canonical_model(m) for m in avoided_models} | {model_key(m) for m in avoided_models}
+    hit_avoided = lambda name: bool({canonical_model(name), model_key(name)} & avoided_keys) if name else False
+    hit_any = lambda name: hit(name) or hit_avoided(name)
     pinned = sub_pin(body)
     if pinned and not pin_name_ok(pinned):
         # #117 round 3: the body's model is client text; a pin with a control character (or too long) is refused
@@ -1371,9 +1406,15 @@ def choose(core, body: dict[str, Any], *, client: str, conversation_id: str, cla
         if hit(pinned):
             return {"router": execution_routing.ROUTER, "client_error": True,
                     "error": f"sub/{shown_pin(pinned)} is the excluded model (x-cortados-exclude-model); pin another model or use cortados"}
+        if hit_avoided(pinned):
+            # #95: a review pinned to the model that built the work is the one route the avoidance exists to prevent;
+            # a pin is the client's explicit choice, so it is refused rather than relaxed.
+            return {"router": execution_routing.ROUTER, "client_error": True,
+                    "error": f"sub/{shown_pin(pinned)} is a model this review must avoid ({AVOID_MODEL_HEADER}: it "
+                             "built the work under review); pin another model or use cortados"}
         r = choose_pinned(core, body, pinned, client=client, conversation_id=conversation_id, claude_bin=claude_bin,
                           codex_bin=codex_bin, min_left_pct=min_left_pct, codex_home=codex_home)
-        if not r.get("error") and hit(r.get("model")):
+        if not r.get("error") and hit_any(r.get("model")):
             # Defence in depth, as on the S1 path: the review guarantee must hold on what was selected, not only on
             # how the client spelled the pin.
             return {"router": execution_routing.ROUTER,
@@ -1400,6 +1441,20 @@ def choose(core, body: dict[str, Any], *, client: str, conversation_id: str, cla
                                  "the review could not be kept off it"}
             constraints["excluded_routes"] += [r for r in routes if r not in constraints["excluded_routes"]]
         constraints["notes"] = [f"excluded by client: {names}"]   # select logs it with the route
+    strict_routes = list(constraints.get("excluded_routes") or [])
+    avoid_routes = [[p, r] for p, r in constraints["allowed_routes"]
+                    if any(model_key(r) == model_key(m) for m in avoided_models) and [p, r] not in strict_routes]
+    relaxed: dict[str, Any] | None = None       # set when the avoidance was given up (recorded on the routes row)
+    if avoid_routes:
+        constraints["excluded_routes"] = strict_routes + avoid_routes
+        constraints["notes"] = list(constraints.get("notes") or []) + [
+            "avoided (built the work under review): " + ", ".join(shown_pin(m) for m in avoided_models)]
+
+    def relax(reason: str) -> None:
+        nonlocal relaxed
+        constraints["excluded_routes"] = list(strict_routes)
+        constraints["notes"] = list(constraints.get("notes") or []) + [f"avoidance relaxed: {reason}"]
+        relaxed = {"avoided": [shown_pin(m) for m in avoided_models], "reason": reason}
     restrict = route_pick is not None and route_pick.restricts
     full_allowed = list(constraints["allowed_routes"])
     pick_models: tuple[str, ...] = ()
@@ -1417,6 +1472,11 @@ def choose(core, body: dict[str, Any], *, client: str, conversation_id: str, cla
         keys = {model_key(m) for m in pick_models}
         pairs = [p for p in full_allowed if model_key(p[1]) in keys]
         excluded_pairs = {tuple(p) for p in constraints.get("excluded_routes") or []}
+        if avoid_routes and not [p for p in pairs if tuple(p) not in excluded_pairs]:
+            # #95: the pick names only the models to avoid: the owner's pick wins over the soft avoidance.
+            relax("the route pick names no other model")
+            base_notes = list(constraints["notes"])
+            excluded_pairs = {tuple(p) for p in strict_routes}
         if not [p for p in pairs if tuple(p) not in excluded_pairs]:
             # The selection names no route this endpoint can run (all excluded, or unserved since the pick was
             # parsed): the client's to change, as an exclusion that empties the pool (400).
@@ -1450,18 +1510,50 @@ def choose(core, body: dict[str, Any], *, client: str, conversation_id: str, cla
     # rules, so it is passed whenever the client sent one, not only with a previous route.
     hold_ok = floor_admits(core, min_left_pct, codex_home) if min_left_pct is not None else None
 
+    # Fix round 1, finding 2 (#95): one S1 decision per request. The first select's answer (degraded too: the score
+    # cache keeps only healthy ones) is reused by every later select here (the avoidance probe and relaxation, a pick
+    # escalation, the API lane's re-route), so S1 timing out is never asked again within the request (core.decide).
+    scored: dict[str, Any] = {}
+
     def select(**extra) -> dict[str, Any]:
-        return execution_routing.select(
+        got = execution_routing.select(
             _NoClaudeWhenDegraded(core), prompt=request_text(body.get("messages") or [], standalone=not body.get("tools")),
             session_id=conversation_id, platform=PLATFORM, face="provider", entrypoint="provider", input_fit=fit,
             constraints=constraints,
             credential_resolver=_credentials(claude_bin, codex_bin), log_platform=f"provider:{client}",
             supports_accounts=True,   # this endpoint applies the routed account's login (server.Registry → bridge CLAUDE_CONFIG_DIR)
             **({"previous": previous} if previous else {}),
-            **({"hold_ok": hold_ok} if hold_ok is not None else {}), **extra)
+            **({"hold_ok": hold_ok} if hold_ok is not None else {}),
+            **({"decision": scored["decision"]} if "decision" in scored else {}), **extra)
+        if "decision" not in scored and isinstance(got.get("decision"), dict):
+            scored["decision"] = got["decision"]
+        return got
+
+    def soft_fallback(r: dict[str, Any]) -> dict[str, Any]:
+        # #95: without the avoided models nothing clears the band (or nothing is available at all). Asked once more
+        # without them, unlogged, within the current allowed set (under a restricted pick: the pick's routes); taken
+        # only when that answer IS an avoided model and it clears the band where the avoiding route did not (or the
+        # avoiding select failed). Otherwise the avoiding answer stands.
+        if not avoid_routes or relaxed is not None or not (r.get("error") or not _clears_band(r)):
+            return r
+        avoiding = constraints["excluded_routes"]
+        constraints["excluded_routes"] = list(strict_routes)
+        probe = select(log=False)
+        constraints["excluded_routes"] = avoiding
+        if not probe.get("error") and hit_avoided(probe.get("model")) and (r.get("error") or _clears_band(probe)):
+            relax("no other route available" if r.get("error") else "no other route clears the band")
+            r = select(**({"route_id": r["route_id"]} if r.get("route_id") else {}))   # replaces the avoiding row
+        return r
     r = select()
     if restrict:
+        # E3 is judged on the pick's capability (the required index and the frontier flag of every selected model,
+        # avoided ones included), which the avoidance does not change, so it is asked first: an escalation leaves the
+        # pick, and the avoidance applies to the escalated pool as to any unrestricted route.
         short = pick_shortfall(core, pick_models, r.get("last_route") if r.get("error") else r.get("route"))
+        if not short:
+            # Fix round 1, finding 1 (#95): the soft fallback inside the pick's own routes, before a refusal (E2) is
+            # final: a capable avoided model in the pick beats a weaker or spent other one, recorded as exclude_relaxed.
+            r = soft_fallback(r)
         if short:
             # E3 (owner 2026-11-24): the turn needs more than every selected model can give (capability, judged on the
             # index and the frontier flag, never on availability), so the conversation escalates to the route normal
@@ -1473,7 +1565,13 @@ def choose(core, body: dict[str, Any], *, client: str, conversation_id: str, cla
             logger.info("route pick %s escalated: %s", route_pick.label, short[1])
             constraints["allowed_routes"] = [p for p in full_allowed if p[0] != API_PROVIDER]
             constraints["notes"] = base_notes + [f"route pick escalated: {short[1]}"]
-            r = select(**({"route_id": r["route_id"]} if r.get("route_id") else {}))
+            if avoid_routes and relaxed is not None:
+                # The pick named only avoided models and was relaxed for them; the escalation leaves the pick, so the
+                # avoidance applies again (its own soft fallback below may still relax it, recorded).
+                relaxed = None
+                constraints["excluded_routes"] = strict_routes + avoid_routes
+                constraints["notes"] += ["avoidance re-applied: the route pick escalated"]
+            r = soft_fallback(select(**({"route_id": r["route_id"]} if r.get("route_id") else {})))
             if not r.get("error"):
                 r = {**r, PICK_ESCALATED_KEY: {"label": route_pick.label, "reason": short[0], "required": req}}
         elif r.get("error"):
@@ -1488,6 +1586,8 @@ def choose(core, body: dict[str, Any], *, client: str, conversation_id: str, cla
                 return pick_refusal(core, route_pick, live_pairs, r, body, claude_bin=claude_bin, codex_bin=codex_bin,
                                     min_left_pct=min_left_pct, codex_home=codex_home)
             r = moved
+    else:
+        r = soft_fallback(r)
     if not r.get("error") and r.get("provider") == API_PROVIDER:
         why = request_sensitivity(body, r, local)
         if why is not None:
@@ -1542,12 +1642,26 @@ def choose(core, body: dict[str, Any], *, client: str, conversation_id: str, cla
                                 [f"route pick {route_pick.label} overridden: sensitive"]}}
             _log_moved(core, body, r, client=client, conversation_id=conversation_id)
         if not r.get("local") and not restrict:
-            r = auto_local(core, body, r, client=client, conversation_id=conversation_id, excluded=hit)
+            r = auto_local(core, body, r, client=client, conversation_id=conversation_id, excluded=hit_any)
         if r.get("local"):
             r = _stamp_sensitivity(r, sensitive)
-            r = prefer_api_credit(core, body, r, client=client, conversation_id=conversation_id, excluded=hit)
+            r = prefer_api_credit(core, body, r, client=client, conversation_id=conversation_id, excluded=hit_any)
         elif sensitive is not None:
             r = _stamp_cloud(r, sensitive, skipped)
+    # A local route is the local rules' (their `excluded` callables above: auto_local and the API lane avoid these
+    # models, the sensitive rule deliberately does not), so only a cloud route is checked here.
+    if not r.get("error") and not r.get("local") and hit_avoided(r.get("model")):
+        if relaxed is None:
+            # Defence in depth, as for the strict exclusion: an avoided model is served only by a recorded relaxation.
+            return {"router": execution_routing.ROUTER,
+                    "error": f"internal: routed to the avoided model {r.get('model')} ({r.get('provider')}) without "
+                             f"a relaxation; refused ({AVOID_MODEL_HEADER})"}
+        relaxed = {**relaxed, "model": r.get("model")}
+        logger.info("%s relaxed: %s on %s (%s)", AVOID_MODEL_HEADER, relaxed["model"], r.get("route_id"),
+                    relaxed["reason"])
+        if r.get("route_id"):
+            core.log_exclude_relaxed(r["route_id"], relaxed)   # a failed write is counted in router_db
+        r = {**r, EXCLUDE_RELAXED_KEY: relaxed}
     if restrict and not r.get("error") and r.get("route_id"):
         # The routes row records the pick its route was chosen under (doc §6), after every rewrite of the row above
         # (escalation, a sensitive move). A failed write is counted in router_db and never fails the request.

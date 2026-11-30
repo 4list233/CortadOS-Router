@@ -79,8 +79,13 @@ def select(core, *, prompt, session_id='', face='default', platform='', entrypoi
            turn_id='', api_request_id='', input_fit=None, task_context=None, recall='',
            current_provider='', current_model='', constraints=None, escalate=None,
            credential_resolver=None, route_id=None, log_platform=None, supports_accounts=False,
-           previous=None, hold_ok=None):
-    """`constraints['workload']` (a host-validated client hint, e.g. 'batch') applies the routing table's
+           previous=None, hold_ok=None, log=True, decision=None):
+    """`decision`: S1's answer an earlier select of the SAME request already obtained (its result's `decision`), reused
+    as is: a host that selects more than once for one request (the provider's avoidance probe and relaxation, #95; a
+    pick escalation) asks S1 once. It matters most for a degraded answer, which the score cache below never keeps: S1
+    timing out must not be asked again within the request (core.decide: no saturation-amplifying retry).
+    `log` False: a probe (the provider's soft model avoidance, #95, asks what the route would be without the
+    avoidance before deciding to relax it): the same answer, no routes row written. `constraints['workload']` (a host-validated client hint, e.g. 'batch') applies the routing table's
     `workloads` row: a band cap (core.resolve maximum_band, under the hard rules) and the unit kind, so a batch call is
     background work (fallback band R1, no face floor). `constraints['band_window']` (lo, hi) clamps the band into a
     window (core.resolve band_window; the hard rules win over its max). `previous` (band -> {lane, model}, the host's memory of this
@@ -106,7 +111,9 @@ def select(core, *, prompt, session_id='', face='default', platform='', entrypoi
     key = (face, session_id, turn_id, unit, revision, hashlib.sha256(request.encode()).hexdigest())
     with _lock:
         cached = _scores.get(key)
-    if cached and time.monotonic() - cached[0] < 180:
+    if isinstance(decision, dict):
+        decision = dict(decision)               # the request's one S1 answer (see above): never asked again
+    elif cached and time.monotonic() - cached[0] < 180:
         decision = dict(cached[1])
     else:
         # Plain request support is verified for the promoted adapter. Do not set
@@ -193,7 +200,8 @@ def select(core, *, prompt, session_id='', face='default', platform='', entrypoi
         route['hard_rules'].extend(failures + list((constraints or {}).get('notes') or [])
                                    + [f'execution entrypoint={entrypoint}',
                                   'scoring context=' + _json(projection)])
-        core.log_route(route_id, {'session_id': session_id, 'platform': log_platform or 'execution-' + (platform or entrypoint),
+        if log:
+            core.log_route(route_id, {'session_id': session_id, 'platform': log_platform or 'execution-' + (platform or entrypoint),
                        'unit_kind': unit, 'actual_model': None, 'request': str(prompt)[:8000],
                        'context': recall or None, 'task_context': task_context,
                        **({'workload': workload} if workload else {}),

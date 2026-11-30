@@ -486,10 +486,18 @@ def _any_window(route: dict) -> bool:
     return bool(route.get("pinned")) and not route.get(routing.PICK_LOCAL_KEY)
 
 
-def _exclude_model_header(headers) -> tuple[str | None, bool]:
-    """The x-cortados-exclude-model header: (its items, stripped and comma-joined, or None when absent/empty, valid).
-    Empty items are ignored; each item must be a model id, and more than EXCLUDE_MODEL_MAX items is invalid."""
-    items = [i.strip() for i in (headers.get(EXCLUDE_MODEL_HEADER) or "").split(",")]
+# #95: the SOFT form of the exclusion (routing.choose's avoid_model): a child task started with review_of /
+# exclude_models sends it on every request, so its routes stay off the builder's models while another route clears the
+# band, and fall back to them (recorded as exclude_relaxed) rather than fail. Same grammar and cap as the strict header.
+AVOID_MODEL_HEADER = routing.AVOID_MODEL_HEADER
+_AVOID_MODEL_BAD = "cortados: x-cortados-avoid-model is not a list of model ids"
+
+
+def _exclude_model_header(headers, name: str = EXCLUDE_MODEL_HEADER) -> tuple[str | None, bool]:
+    """The x-cortados-exclude-model header (or `name`, the same grammar: AVOID_MODEL_HEADER): (its items, stripped and
+    comma-joined, or None when absent/empty, valid). Empty items are ignored; each item must be a model id, and more
+    than EXCLUDE_MODEL_MAX items is invalid."""
+    items = [i.strip() for i in (headers.get(name) or "").split(",")]
     items = [i for i in items if i]
     if not items:
         return None, True
@@ -3210,6 +3218,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(400, "invalid_request_error", _EXCLUDE_MODEL_BAD, wire)
             if also_exclude:                            # a re-route: the model whose node could not hold the request
                 exclude = ",".join(x for x in (exclude, also_exclude) if x)
+            avoid, valid = _exclude_model_header(self.headers, AVOID_MODEL_HEADER)   # #95, soft: never refuses a route
+            if not valid:
+                return self._error(400, "invalid_request_error", _AVOID_MODEL_BAD, wire)
             local, valid = _local_header(self.headers)
             if not valid:
                 return self._error(400, "invalid_request_error", _LOCAL_BAD, wire)
@@ -3218,6 +3229,7 @@ class Handler(BaseHTTPRequestHandler):
                 route_fn = reg.router if one_shot else reg.route_new
                 route = route_fn(wire.routing_body(body), self._client(),
                                  **({"exclude_model": exclude} if exclude else {}),
+                                 **({"avoid_model": avoid} if avoid else {}),
                                  **({"local": local} if local else {}),
                                  **({"workload": workload} if workload else {}),
                                  **({"band_window": pick.window} if pick is not None and pick.window else {}),
@@ -4800,11 +4812,11 @@ def serve(host: str, port: int, token: str, *, claude_bin: str, codex_bin: str, 
         from cortados_router.provider import routing
 
         def router(body, client, exclude_model=None, min_left_pct=None, local=None, workload=None, band_window=None,
-                   route_pick=None):
+                   route_pick=None, avoid_model=None):
             return routing.choose(core, body, client=client, conversation_id=uuid.uuid4().hex, claude_bin=claude_bin,
                                   codex_bin=codex_bin, exclude_model=exclude_model, min_left_pct=min_left_pct,
                                   codex_home=codex_home, local=local, workload=workload, band_window=band_window,
-                                  route_pick=route_pick)
+                                  route_pick=route_pick, avoid_model=avoid_model)
 
         def executed(route):
             core.log_execution(route["route_id"], route["provider"], route["model"])
