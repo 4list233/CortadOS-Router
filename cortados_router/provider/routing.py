@@ -1788,7 +1788,15 @@ def choose(core, body: dict[str, Any], *, client: str, conversation_id: str, cla
         r = soft_fallback(r)
     if not r.get("error") and r.get("provider") == API_PROVIDER:
         why = request_sensitivity(body, r, local)
-        if why is not None:
+        if body.get(NO_API_LANE_KEY):
+            # Defence in depth (#179): the re-open of a conversation moved off the lane must never land back on it;
+            # api_lane_pairs offered nothing, so a selection naming the lane is a fault. Routed again without it, under
+            # the same route id, as a detector mark below is.
+            logger.warning("api credit lane: %s selected the lane for a conversation moved off it; routed again "
+                           "without the lane", r.get("route_id"))
+            constraints["allowed_routes"] = [p for p in constraints["allowed_routes"] if p[0] != API_PROVIDER]
+            r = select(route_id=r.get("route_id"))
+        elif why is not None:
             # Defence in depth (#143): api_lane_pairs cleared the request before S1 answered; a detector that needs S1's
             # answers (the planned S1 signal) is asked here, and a marked request never stays on the API lane. Routed
             # again without the lane, under the same route id (the routes row is replaced, not duplicated).
@@ -2001,6 +2009,12 @@ API_PREFER_REASONS = ("auto_route", "index")
 # turn passes api_continuation_admission like an expiry-preference conversation, without the expiry window.
 API_SCORED_REASON = "api_credit_scored"
 API_BIND_REASONS = (API_BIND_REASON, API_SCORED_REASON)
+# #179: a routing body carrying this key is the re-open of a conversation the provider moved OFF the API credit lane
+# (server.Handler._move_off_api: a later turn no longer passed api_continuation_admission, or the lane's key is held
+# off). The lane never takes it: api_lane_pairs offers nothing, a selection naming the lane anyway is routed again
+# without it (choose, the same routes row), and prefer_api_credit leaves a local route alone. Everything else of an
+# opening's routing applies. The 401 hold alone would not do: a continuation gate failure can happen with the lane on.
+NO_API_LANE_KEY = "_cortados_no_api_lane"
 
 
 def api_lane_pairs(core, body: dict[str, Any], served, *, local: str | None,
@@ -2013,10 +2027,11 @@ def api_lane_pairs(core, body: dict[str, Any], served, *, local: str | None,
     grant more than an hour from expiry, budget left above the stop line, a writable ledger), and each Claude model is
     offered only when this opening turn's upper-bound cost (estimate_max_cost; `fallbacks` and unbounded content are
     refused there) fits under the stop line now. What S1 must say (no outward effect, blast radius 0-1, not degraded)
-    is core.api_lane_refusal's. Any error: [] (the lane is never offered on doubt; routing goes on without it)."""
+    is core.api_lane_refusal's. Never for the re-open of a conversation moved off the lane (NO_API_LANE_KEY, #179).
+    Any error: [] (the lane is never offered on doubt; routing goes on without it)."""
     from cortados_router import api_credits
     try:
-        if local is not None or body.get(NO_LOCAL_KEY) or sub_pin(body):
+        if local is not None or body.get(NO_LOCAL_KEY) or body.get(NO_API_LANE_KEY) or sub_pin(body):
             return []
         if request_sensitivity(body, {}, None) is not None:
             return []
@@ -2075,11 +2090,13 @@ def prefer_api_credit(core, body: dict[str, Any], r: dict[str, Any], *, client: 
     the bind is a COST rule (API_PREFER_REASONS) of a request every sensitivity detector cleared (CLOUD_REROUTE_OK), the
     shared local admission still admits S1's decision (no outward effect, blast radius 0-1, not degraded), the lane is
     on and a counting grant expires within its prefer window (api_credits.state), the model (api_model) is not
-    excluded, and this opening turn's upper-bound cost fits under the stop line now. Anything else, or any error,
-    leaves `r` exactly as it was (logged): the preference never blocks routing."""
+    excluded, and this opening turn's upper-bound cost fits under the stop line now. Never for the re-open of a
+    conversation moved off the lane (NO_API_LANE_KEY, #179). Anything else, or any error, leaves `r` exactly as it was
+    (logged): the preference never blocks routing."""
     from cortados_router import api_credits
     try:
-        if not r.get("local") or r.get("pinned") or body.get(NO_LOCAL_KEY) or r.get("degraded"):
+        if not r.get("local") or r.get("pinned") or body.get(NO_LOCAL_KEY) or body.get(NO_API_LANE_KEY) \
+                or r.get("degraded"):
             return r
         if api_pacing_on(core):
             return r                               # retired by the grant's pacing (selection.api_pacing, table v22)
