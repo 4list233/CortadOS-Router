@@ -1868,8 +1868,9 @@ class CodexSessionUnitTests(unittest.TestCase):
         self.assertEqual(delta["usage"], {"input_tokens": 8341, "output_tokens": 110, "cache_read_input_tokens": 3968,
                                           "cache_creation_input_tokens": 10})
 
-    def test_the_codex_version_pin_names_the_verified_release(self):
-        self.assertEqual(codex_bridge.SUPPORTED_CLI_VERSIONS, ("0.163.0",))
+    def test_the_codex_version_range_is_shared_with_the_bridge(self):
+        from cortados_router import codex_cli_version
+        self.assertEqual((codex_cli_version.SUPPORTED_MIN, codex_cli_version.SUPPORTED_MAX), ("0.163.0", "0.166.0"))
         self.assertNotIn("code_mode_host", codex_isolation.DISABLED_FEATURES)
 
 

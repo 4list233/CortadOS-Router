@@ -42,6 +42,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
+from cortados_router.codex_cli_version import check as check_cli_version
 from cortados_router.provider.anthropic_wire import log_ids, log_safe, log_text, shown_id, shown_name
 from cortados_router.provider.bridge import SCRATCH_NOTE, SCRATCH_REFUSED, BridgeError, names_scratch, write_line
 from cortados_router.provider.codex_isolation import (BENIGN_MCP_TOOLS, DEFAULT_EXEC_YIELD_MS, LEAKED_ITEMS,
@@ -49,9 +50,7 @@ from cortados_router.provider.codex_isolation import (BENIGN_MCP_TOOLS, DEFAULT_
                                                        check_command_line, check_effective_config, child_env,
                                                        command_line, tool_aliases)
 
-# The dynamic-tools API is experimental: each release is verified by hand before it joins this tuple (the /status
-# parser in scarcity_codex.py pins the same way).
-SUPPORTED_CLI_VERSIONS = ("0.163.0",)
+# The dynamic-tools API is experimental; the shared range is intentionally wider than the one live-tested app-server version.
 # The app-server's environment is codex_isolation.child_env: an allowlist (child_env.py, #106), so an OpenAI/Codex API
 # key or access token, which would bill an API account instead of the subscription login, never reaches it.
 # Settle window (seconds) after the first unanswered tool call of a turn. Codex dispatches each item/tool/call as its
@@ -269,9 +268,10 @@ class CodexSession:
             raise self._tool_refusal(exc, params["dynamicTools"]) from exc
         thread = started.get("thread") or {}
         version = thread.get("cliVersion")
-        if version not in SUPPORTED_CLI_VERSIONS:
-            raise BridgeError(f"codex app-server reports cliVersion {log_safe(version)}; this bridge is verified for "
-                              f"{', '.join(SUPPORTED_CLI_VERSIONS)} only (the dynamic-tools API is experimental)")
+        try:
+            check_cli_version(version, "app-server bridge")
+        except ValueError as exc:
+            raise BridgeError(str(exc)) from exc
         if not thread.get("id"):
             raise BridgeError("codex app-server answered thread/start without a thread id")
         if model and started.get("model") != model:
