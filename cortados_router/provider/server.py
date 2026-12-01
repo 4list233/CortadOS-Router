@@ -3180,6 +3180,8 @@ class Handler(BaseHTTPRequestHandler):
         reveal = (api_reveal_suffix() if self._wants_reveal() else None)
         # Recorded once admitted (it is about to run). The label is the reveal the response carries when one was asked
         # for; otherwise the model (the meter is not read just for the record).
+        # No session and no route (this is a stateless pin, not a routed conversation): no routes row to tag, so the
+        # usage half of _api_turn's return is dropped here (#168 — see _relay_api for the routed path that tags one).
         self._api_turn(body, model, wire, reveal=reveal,
                        admitted=lambda: self._record_run(provider="anthropic-api", model=model,
                                                          label=model + reveal if reveal else model,
@@ -3188,18 +3190,19 @@ class Handler(BaseHTTPRequestHandler):
     def _api_turn(self, body: dict[str, Any], model: str, wire: Wire, *, reveal: str | None = None,
                   echo_model: str | None = None, reply: list | None = None,
                   commit: Callable[[list], None] | None = None,
-                  admitted: Callable[[], None] | None = None) -> str:
+                  admitted: Callable[[], None] | None = None) -> tuple[str, dict[str, Any]]:
         """One turn on the anthropic-api credit lane (#114), under the lane's money rules (api_credits): refuse unless
         the lane is on, reserve the request's UPPER-bound cost under the ledger lock before dispatch (never past the
         95% stop line, whatever runs concurrently), proxy to api.anthropic.com, then settle the real cost from the
         response's usage (the full reservation when it is unknown). Fails closed: an unreadable config or ledger
-        refuses. Returns "refused" (answered before anything was sent) or anthropic_proxy.serve's outcome."""
+        refuses. Returns ("refused", {}) (answered before anything was sent) or (anthropic_proxy.serve's outcome,
+        its usage dict) — the caller logs the usage itself (#168: _log_turn_tokens needs it to tag the routes row)."""
         from cortados_router import api_credits
         from cortados_router.provider import anthropic_proxy
         why = api_credits.key_problem()
         if why:
             self._error(503, "overloaded_error", f"cortados: the anthropic-api credit lane is off: {why}", wire)
-            return "refused"
+            return "refused", {}
         body = api_credits.enforce_server_tool_caps(body)   # cap metered tools to what we reserve
         try:
             max_cost = api_credits.estimate_max_cost(body, model)
@@ -3208,7 +3211,7 @@ class Handler(BaseHTTPRequestHandler):
             # routing.prefer_api_credit runs the same estimate and leaves such a request where it was).
             self._error(400, "invalid_request_error", f"cortados: the anthropic-api credit lane cannot bound the cost "
                         f"of this request ({exc}); not permitted on this lane", wire, headers={"x-should-retry": "false"})
-            return "refused"
+            return "refused", {}
         now = time.time()
         cap = anthropic_proxy.turn_cap_s()
         # The turn's hard wall-clock deadline, measured from BEFORE the reservation (so never later than cap after the
@@ -3220,7 +3223,7 @@ class Handler(BaseHTTPRequestHandler):
             logger.error("anthropic-api accounting unavailable, lane off, refusing to spend blind: %s", exc)
             self._error(503, "overloaded_error",
                         f"cortados: the anthropic-api credit lane is off: its accounting is unavailable ({exc})", wire)
-            return "refused"
+            return "refused", {}
         if res_id is None:
             st = api_credits.state(now)
             if not st.get("on"):
@@ -3233,12 +3236,12 @@ class Handler(BaseHTTPRequestHandler):
                        "stops counting")
             self._error(429, "rate_limit_error", f"cortados: the anthropic-api credit lane refused the request: {why}",
                         wire)
-            return "refused"
+            return "refused", {}
         key = api_credits.api_key()
         if not key:                                     # the key went away between the check and the reservation
             api_credits.settle(res_id, 0.0, now)
             self._error(503, "overloaded_error", "cortados: the anthropic-api credit lane has no key", wire)
-            return "refused"
+            return "refused", {}
         logger.info("anthropic-api lane: reserved $%.4f for %s", max_cost, routing.shown_pin(model))
         if admitted is not None:
             try:
@@ -3284,7 +3287,7 @@ class Handler(BaseHTTPRequestHandler):
                 # The reservation stays in the ledger at its full (upper-bound) amount, so the budget still counts it.
                 logger.error("anthropic-api settle gave up for %s: reservation $%.4f retained (charge was $%.4f)",
                              res_id, max_cost, charge)
-        return outcome
+        return outcome, usage
 
     def _relay_api(self, session: "ApiSession", turn, body: dict[str, Any], *, created: bool, one_shot: bool,
                    wire: Wire, findable: bool = False) -> str:
@@ -3324,14 +3327,15 @@ class Handler(BaseHTTPRequestHandler):
             t0 = time.time()
             office_key = self._office_turn_start(session, one_shot=one_shot)
             outcome = "incomplete"
+            usage: dict[str, Any] = {}
 
             def admitted() -> None:
                 if created:
                     self._record_run(provider=str(route.get("provider") or "anthropic-api"), model=session.model,
                                      label=session.model, tools=not one_shot)
             try:
-                outcome = self._api_turn(body, session.model, wire, echo_model=echo, reply=reply, commit=commit,
-                                         admitted=admitted)
+                outcome, usage = self._api_turn(body, session.model, wire, echo_model=echo, reply=reply,
+                                                commit=commit, admitted=admitted)
             except Exception as exc:
                 logger.exception("anthropic-api relay failed")
                 outcome = "incomplete"
@@ -3339,6 +3343,11 @@ class Handler(BaseHTTPRequestHandler):
                     self._error(502, "api_error", f"cortados: API relay failed: {type(exc).__name__}", wire)
                 except Exception:
                     pass
+            # #168: the API lane's routes row carried no Office tags because this turn's tokens were never handed to
+            # _log_turn_tokens — the one writer of office_session/office_run/office_origin/office_via (and tok_*) on
+            # a routes row — the same primitive the CLI lanes use (server.py ~4406/4425). Called unconditionally, as
+            # they are: usage is {} (no tokens) on a refused/incomplete turn, which _log_turn_tokens already handles.
+            self._log_turn_tokens(session, usage)
             if outcome != "completed" and undo:
                 n, awaiting = undo[0]
                 del session.history[n:]
