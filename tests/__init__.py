@@ -50,3 +50,65 @@ def _guarded_tasks_dir() -> str:
 
 
 _child_tasks.tasks_dir = _guarded_tasks_dir
+
+# #171: no test opens a vendor CLI. scarcity.current() starts a background `/usage` probe of claude / codex /
+# cursor-agent / agy (the owner's REAL subscriptions) whenever the reading on disk is "due", and a throwaway
+# CORTADOS_HOME is always due; core.resolve reads it on every scored decision (core._pool_size, _expected_loss_pct,
+# headroom_pct_for), so tests/test_router.py and tests/test_provider_routing.py opened the real CLIs unless the shell
+# happened to set the switch. Set, not setdefault: the environment the suite was started from cannot turn it back on.
+# Tests that need the refresh scheduled (tests/test_local_resources.py, tests/test_resources.py, tests/test_usage.py)
+# patch it "on" per test with scarcity.sample replaced. Guard test: tests/test_scarcity_guard.py.
+os.environ["CORTADOS_SCARCITY_REFRESH"] = "off"
+
+# Belt and braces for the same rule: even a test that turns the refresh on, or calls a sampler directly, must not reach
+# a vendor CLI. Replacing an attribute of `cortados_router.scarcity` is NOT enough: core loads scarcity.py by file path
+# as a second module object (core._scarcity_module, name cortados_router_scarcity), tests/test_router.py loads core
+# itself by file path (a third copy), and each copy has its own tui_capture / SAMPLERS. What every copy shares is the
+# `pty` module: scarcity.tui_capture's `pty.fork()` is the one PTY spawn of all four vendor probes (claude, codex,
+# cursor-agent, agy; agy's `prepare` only resolves the binary and env, the spawn is the same fork), so the guard lives
+# there. It lets through only what the suite made itself: a CLI under the temp dir (the fake agy / codex scripts of
+# tests/test_agy_lane.py, tests/test_router_usage_capture.py) or the Python interpreter; a bare `claude`, `cursor-agent`,
+# a codex inside an app bundle or any binary outside the temp dir raises AssertionError naming this rule, and the argv
+# is recorded in VENDOR_SPAWN_REFUSED for the guard test. A pty.fork from anywhere but tui_capture is refused too (no
+# other PTY spawn exists in the package; a new one must declare itself). Not covered on purpose: agy_isolation.run_models
+# (`agy models`, subprocess.run) is reached only by bin/refresh-inventory.sh and by tests running fakes, never by a
+# refresh. The managed local telemetry refresh (scarcity._sample_local_managed, no vendor CLI) is untouched.
+import pty as _pty  # noqa: E402
+import sys as _sys  # noqa: E402
+
+_real_pty_fork = _pty.fork
+VENDOR_SPAWN_REFUSED = []     # argv[0] of every refused spawn, in order
+_FAKE_CLI_ROOTS = tuple(os.path.realpath(p) for p in (tempfile.gettempdir(), "/tmp"))
+
+
+def _is_test_fake(argv0) -> bool:
+    """Only the suite's own fakes run: the interpreter, or an absolute path under the temp dir."""
+    argv0 = str(argv0)
+    if argv0 == _sys.executable:
+        return True
+    if not os.path.isabs(argv0):
+        return False
+    real = os.path.realpath(argv0)
+    return any(real.startswith(root + os.sep) for root in _FAKE_CLI_ROOTS)
+
+
+def _guarded_pty_fork():
+    caller = _sys._getframe(1)
+    argv = caller.f_locals.get("argv") if caller.f_code.co_name == "tui_capture" else None
+    argv0 = str(argv[0]) if isinstance(argv, (list, tuple)) and argv else f"<pty.fork from {caller.f_code.co_name}>"
+    if not _is_test_fake(argv0):
+        VENDOR_SPAWN_REFUSED.append(argv0)
+        raise AssertionError(f"test isolation: pty.fork would open {argv0!r}; a vendor CLI's /usage probe reads the "
+                             "owner's real subscription (#171). Tests run fake CLIs under the temp dir only; a usage "
+                             "refresh in a test must replace scarcity.sample (CORTADOS_SCARCITY_REFRESH is off suite-wide).")
+    return _real_pty_fork()
+
+
+_pty.fork = _guarded_pty_fork
+
+# The stateless vendor lanes' switches (cortados_router/provider/vendor_lanes_config.py) default to the owner's real
+# ~/.config/cortados/vendor-lanes.json; with the cursor lane switched on there, five tests of
+# tests/test_provider_routing.py failed on the Air (seen while fixing #171). The suite reads a throwaway path that does
+# not exist (every lane off, "config-missing"); tests/test_vendor_lanes_routing.py points it at its own file per test.
+os.environ["CORTADOS_VENDOR_LANES_CONFIG"] = os.path.join(tempfile.mkdtemp(prefix="cortados-test-vendor-lanes-"),
+                                                          "vendor-lanes.json")
