@@ -353,24 +353,30 @@ class VendorEndpointR2Tests(VendorEndpointBase):
         self.assertEqual(self.vendor_sessions(), [])
 
     def test_175_reaped_pin_unreadable_switch_file_is_a_client_error(self):
-        # The switch file failing to load is "pins off" (fails closed), so the same terminal 400.
-        self.post(self.body)
+        # The switch file failing to load is "pins off" (fails closed), so the same terminal 400. (With tools: a
+        # tool-less request is a one-shot, never kept, so there would be nothing to reap and rebuild.)
+        body = dict(self.body, tools=[{"name": "Read", "input_schema": {"type": "object"}}])
+        self.post(body)
         self.reg.reap(-1)
+        self.assertEqual(self.reg.sessions, {})
         self.path.write_text("not json")
-        later = dict(self.body, messages=self.body["messages"] + [
+        later = dict(body, messages=body["messages"] + [
             {"role": "assistant", "content": self.reply["content"]}, {"role": "user", "content": "again"}])
         self.assertEqual(self.error_of(later)[0], 400)
         self.assertEqual(self.complete.call_count, 1)
 
     def test_175_reaped_pin_with_switch_on_is_rebuilt_on_its_lane(self):
         # The guard is only for a switched-off pin: a reaped pin whose lane is still on continues as before.
-        self.post(self.body)
+        body = dict(self.body, tools=[{"name": "Read", "input_schema": {"type": "object"}}])
+        self.post(body)
         self.reg.reap(-1)
-        later = dict(self.body, messages=self.body["messages"] + [
+        self.assertEqual(self.reg.sessions, {})
+        later = dict(body, messages=body["messages"] + [
             {"role": "assistant", "content": self.reply["content"]}, {"role": "user", "content": "again"}])
         self.assertEqual(self.post(later)["content"], self.reply["content"])
         self.assertEqual(self.complete.call_count, 2)
         self.assertFalse(any(c.get("_no_vendor_lanes") for c in self.calls))
+        self.assertEqual(len(self.vendor_sessions()), 1)
 
     def error_of(self, body):
         """(status, error message) of a refused request."""
