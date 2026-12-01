@@ -21,7 +21,7 @@ class CodexCliVersion(unittest.TestCase):
     def test_check_refusal_names_version_range_and_component(self):
         with self.assertRaisesRegex(ValueError, r"0\.167\.0.*0\.163\.0-0\.166\.0.*app-server bridge"):
             codex_cli_version.check("0.167.0", "app-server bridge")
-        with self.assertRaisesRegex(ValueError, r"malformed version '0\.163'\).*0\.163\.0-0\.166\.0"):
+        with self.assertRaisesRegex(ValueError, r"malformed version '0\.163'.*0\.163\.0-0\.166\.0"):
             codex_cli_version.check("0.163", "app-server bridge")
 
     def test_by_path_load_works_without_package_import(self):
