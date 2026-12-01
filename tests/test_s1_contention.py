@@ -82,3 +82,73 @@ class Contention(unittest.TestCase):
         ps = '100 1 100\n101 100 100\n200 100 200\n74454 74451 74451\n'
         with patch.object(night.os, 'getpgrp', return_value=999):
             self.assertEqual(night.work_groups(100, ps=lambda: ps), [100, 200])
+
+
+class BaselineRobustness(unittest.TestCase):
+    """Review t20261201173114-f2e3b435 finding 1: one unusually fast reading must not lower the baseline for good."""
+
+    def test_one_fast_reading_cannot_lower_an_anchored_baseline(self):
+        with patch.dict(os.environ, {'CORTADOS_S1_BASELINE_S': '1.1'}):
+            g = guard(lambda: 1.1)
+        g._record_baseline(night.Reading(0.05, 0.05, 3, 0, 'scorer'))
+        for _ in range(10):
+            g._record_baseline(night.Reading(1.1, 1.1, 3, 0, 'scorer'))
+        self.assertEqual((g.baseline, g.baseline_p90), (1.1, 1.1))
+        # normal latency is in budget, so labelling/training is not held after contention clears
+        self.assertIsNone(g._over_budget(night.Reading(1.1, 1.1, 3, 0, 'scorer'), None))
+
+    def test_one_fast_reading_cannot_lower_an_unanchored_baseline(self):
+        with patch.dict(os.environ, {}, clear=True):
+            g = guard(lambda: 1.1)
+        g._record_baseline(night.Reading(0.05, 0.05, 3, 0, 'scorer'))
+        for _ in range(10):
+            g._record_baseline(night.Reading(1.1, 1.1, 3, 0, 'scorer'))
+        self.assertEqual((g.baseline, g.baseline_p90), (1.1, 1.1))
+
+    def test_the_anchor_is_a_floor_too(self):
+        with patch.dict(os.environ, {'CORTADOS_S1_BASELINE_S': '1.1'}):
+            g = guard(lambda: 1.1)
+        for _ in range(10):
+            g._record_baseline(night.Reading(0.05, 0.08, 3, 0, 'scorer'))
+        floor = 1.1 * night.Guard.BASELINE_FLOOR_FRACTION
+        self.assertEqual((g.baseline, g.baseline_p90), (floor, floor))
+
+    def test_a_full_window_of_clean_readings_still_lowers_the_baseline(self):
+        with patch.dict(os.environ, {'CORTADOS_S1_BASELINE_S': '1.1'}):
+            g = guard(lambda: 1.1)
+        for _ in range(night.Guard.BASELINE_SAMPLES):
+            g._record_baseline(night.Reading(0.9, 1.0, 3, 0, 'scorer'))
+        self.assertEqual((g.baseline, g.baseline_p90), (0.9, 1.0))
+
+
+class UnreadableFailsClosed(unittest.TestCase):
+    """Review t20261201173114-f2e3b435 finding 2: a cycle that may train is never released without a scorer reading."""
+
+    def mk(self):
+        clock, sig, alerts = Clock(0), [], []
+        g = guard(lambda: None, clock=clock, sig=sig, baseline=(1.1, 1.1))
+        g.alerter = lambda n, d: alerts.append(n)
+        g.cycle_trains = True
+        return g, clock, sig, alerts
+
+    def test_unreadable_probes_before_the_limit_keep_training_paused_and_alert(self):
+        g, clock, sig, alerts = self.mk()
+        g._pause(100, 'latency', 'latency')
+        for i in range(night.Guard.MAX_UNREADABLE * 2):
+            clock.t = 30 + i * 30
+            g.tick(100)
+        self.assertTrue(g.paused)
+        self.assertEqual(g.forced_releases, 0)
+        self.assertNotIn((100, signal.SIGCONT), sig)
+        self.assertEqual(alerts, ['guard_scorer_unreadable'])   # once per pause, not every reading
+
+    def test_unreadable_at_the_pause_limit_keeps_training_paused(self):
+        g, clock, sig, alerts = self.mk()
+        g._pause(100, 'latency', 'latency')
+        for i in range(5):
+            clock.t = 2000 + i * 30
+            g.tick(100)
+        self.assertTrue(g.paused)
+        self.assertFalse(g.stop_requested)
+        self.assertEqual(g.forced_releases, 0)
+        self.assertNotIn('guard_forced_resume', alerts)
