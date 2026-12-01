@@ -4,14 +4,20 @@ core.lane_health is replaced (it would sample the vendor CLIs) and core.decide i
 these tests pin what the router does with a scored request, not S1 itself.
 """
 import json
+import os
 import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from cortados_router import core
-from cortados_router.provider import routing
+# The served providers these tests pin (claude-cli, codex-cli) are the vendor lanes' off-by-default state; the owner's
+# real ~/.config/cortados/vendor-lanes.json must not reach them (tests/provider_fakes.py says why; #171 does it suite-wide).
+os.environ.setdefault("CORTADOS_VENDOR_LANES_CONFIG",
+                      os.path.join(tempfile.mkdtemp(prefix="cortados-test-vendor-lanes-"), "vendor-lanes.json"))
+
+from cortados_router import core  # noqa: E402
+from cortados_router.provider import routing  # noqa: E402
 
 EASY = {"steps": 0, "ambiguity": 0, "blast_radius": 0, "context_size": 0, "novelty": 0, "parallelizability": 0,
         "outward": False, "needs_clarification": False, "diversity": False, "work_kind": "code", "urgency": "now", "parts": 0}
