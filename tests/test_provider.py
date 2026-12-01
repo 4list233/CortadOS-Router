@@ -533,6 +533,8 @@ with mock.patch.object(bridge.BridgeSession, "_read_stdout"):
 import time
 import types
 from cortados_router.provider import mcp_shim as shim, timeouts
+# Planted startup delay: longer than the old scaled CLI budget (#157).
+time.sleep(2 * timeouts.CLI_TOOL_TIMEOUT_S / 1000)
 shim.CALL_TIMEOUT_S = timeouts.CALL_TIMEOUT_S / 1000
 shim.ABORT_TIMEOUT_S = timeouts.ABORT_TIMEOUT_S / 1000
 def fail(req, timeout):
