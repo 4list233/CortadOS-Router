@@ -34,6 +34,18 @@ class ReadingStateTests(unittest.TestCase):
         self.assertFalse(reading_state("codex", record(refusing=False,
             windows=[{"used_pct": 97, "reset_epoch": NOW + 60}]), 3600, NOW)["spent_hold"])
 
+    def test_spent_window_does_not_borrow_another_windows_reset(self):
+        v = record(windows=[{"used_pct": 99, "reset_epoch": NOW - 1},
+                            {"used_pct": 20, "reset_epoch": NOW + 60}])
+        self.assertFalse(reading_state("codex", v, 3600, NOW)["spent_hold"])
+
+    def test_spent_hold_from_window_scarcity_and_refused_tightest(self):
+        for v in (record(windows=[{"scarcity": 1., "reset_epoch": NOW + 60}]),
+                  record(windows=[], tightest={"reset_epoch": NOW + 60})):
+            self.assertTrue(reading_state("codex", v, 3600, NOW)["spent_hold"])
+        self.assertFalse(reading_state("codex", record(windows=[
+            {"used_pct": 20, "reset_epoch": NOW + 60}]), 3600, NOW)["spent_hold"])
+
     def test_missing_and_future_readings_are_not_held(self):
         for v in ({}, record(fetched_at=None), record(fetched_at=NOW + 1)):
             state = reading_state("codex", v, 3600, NOW)
@@ -71,6 +83,9 @@ class ReadingStateTests(unittest.TestCase):
             self.assertTrue(row["spent_hold"])
             self.assertFalse(row["stale"])
             self.assertEqual(row["left_pct"], 1.)
+            published = usage._publish({"lanes": [row]}, [])
+            self.assertTrue(published["lanes"][0]["held"])
+            self.assertTrue(published["lanes"][0]["spent_hold"])
             expired = usage._one_lane("codex", record(14400), NOW, scarcity.reading_freshness)
             self.assertTrue(expired["stale"])
             self.assertFalse(expired["held"])

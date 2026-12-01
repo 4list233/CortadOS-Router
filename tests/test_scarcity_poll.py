@@ -114,6 +114,42 @@ class PollTests(unittest.TestCase):
             self.assertIn("error", result["lanes"]["codex"])
             release.set()
 
+    def test_a_failed_probe_never_improves_a_credit(self):
+        self.test_failed_probe_holds_the_last_good_reading()
+
+    def test_failed_probe_holds_the_last_good_reading(self):
+        now = time.time()
+        window = {"window": "week", "pool": "all", "used_pct": 97, "scarcity": .8,
+                  "expiring_pct": 15, "reset_epoch": now + 3600}
+        lane = {"fetched_at": now - 1200, "tried_at": now - 10, "error": "RuntimeError",
+                "scarcity": .8, "refusing": False, "windows": [window],
+                "pools": {"fable": {"scarcity": .8, "expiring_pct": 15}}}
+        self.cache["lanes"] = {"claude": lane}
+        self.save()
+        row = sc.lane_scarcity(refresh=False)["claude"]
+        self.assertTrue(row["held"])
+        self.assertAlmostEqual(row["age_s"], 1200, delta=2)
+        self.assertEqual(row["scarcity"], .8)
+        self.assertFalse(row["refusing"])
+        self.assertEqual(row["expiring_pct"], 0)
+        self.assertEqual(row["pools"]["fable"]["expiring_pct"], 0)
+        from cortados_router import core
+        health = core._health_row(row["scarcity"], row["tightest"], row["expiring_pct"], row["refusing"])
+        self.assertTrue(health["ok"])
+        self.assertEqual(health["scarcity"], .8)
+        lane["fetched_at"] = now - 14400
+        self.save()
+        row = sc.lane_scarcity(refresh=False)["claude"]
+        self.assertFalse(row["held"])
+        self.assertIsNone(row["scarcity"])
+        lane.update(refusing=True, scarcity=1.)
+        window["used_pct"] = 99
+        self.save()
+        self.assertTrue(sc.lane_scarcity(refresh=False)["claude"]["refusing"])
+        window["reset_epoch"] = now - 1
+        self.save()
+        self.assertFalse(sc.lane_scarcity(refresh=False)["claude"]["refusing"])
+
     def test_top_level_stamp_keeps_other_processes_from_resampling(self):
         now = [time.time()]
         scheduler, _ = self.scheduler(now, ["claude"])

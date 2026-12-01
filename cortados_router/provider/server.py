@@ -5107,6 +5107,9 @@ def serve(host: str, port: int, token: str, *, claude_bin: str, codex_bin: str, 
             registry.reap(IDLE_S)
 
     threading.Thread(target=reaper, daemon=True, name="cortados-provider-reaper").start()
+    if not fixed_model:
+        from cortados_router import scarcity_poll
+        scarcity_poll.start_default()
     compaction_store.STORE.maybe_prune_async()          # retention at start; record_turn re-runs it at most hourly
     logger.info("cortados provider on http://%s:%d (model %s, %s)", host, port, wire.MODEL_ID,
                 f"fixed to claude CLI {fixed_model}, no routing" if fixed_model else "routed by S1")

@@ -137,9 +137,11 @@ never defaults to Claude) stay invariant; any change there is an [ESCALATE], not
 
 ### What changes in the readings (polling)
 
-Today the sampler is lazy: `scarcity.current(max_age_s=1200)` starts a background `sample()` only when a routing
-decision finds the top-level reading older than 20 min, and `MIN_INTERVAL` gates each lane. While the router is idle
-nothing samples: the Air's history shows 5–10 h gaps (median 20.6 min, p90 55 min, max 624 min over the last 7 days).
+The provider now owns a 60-second timer (`scarcity_poll.Scheduler`) independent of routing decisions. Cadences:
+Claude A/B and Codex 20 min (start offsets A +0, B +10, Codex +5 min), Cursor 35 min (+15), Antigravity 35 min
+(+25), API 5 min, local telemetry 60 s unchanged. `tables/budgets.json` `lanes.<lane>.poll_interval_s` tunes
+these values; loading a value below `MIN_INTERVAL` raises. The provider needs **one owner-run restart** to start
+the scheduler; until then the lazy path continues. Fixed-model providers start no scheduler.
 
 1. **A per-lane `POLL_INTERVAL` is the cadence; `MIN_INTERVAL` stays as the never-faster floor.** Values and sources
    in the plan's "Polling" table. Owner formula: just behind the vendor's own limit (30 min → 31–35; 1 h → 1 h 05);
@@ -160,7 +162,7 @@ nothing samples: the Air's history shows 5–10 h gaps (median 20.6 min, p90 55 
    its record) instead of excluding it. Beyond the max age the pace signal expires (`scarcity None`, the pool
    excluded as `stale reading`, as today) but the **spent / refusing bit and the 95 % cap test keep the last good
    reading until that reading's own `reset_epoch` passes** (an account read at 99 % cannot have improved before its
-   reset). [ESCALATE E7] confirms the two ages.
+   reset). The hold budget is three polling intervals (Claude/Codex 60 min, Cursor/agy 105 min, API 15 min); managed local keeps its 120-second telemetry expiry.
 4. **The reading's age is recorded per decision**: `routes.reading_age_s` (seconds since the chosen lane's last good
    reading at decision time; NULL for a lane without one), added through `core.EXTRA_COLUMNS`, and per pool `age_s`
    and `held` in the v2 record (`v2_shadow`).

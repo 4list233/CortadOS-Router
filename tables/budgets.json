@@ -2,6 +2,8 @@
  "_doc": "Scarcity is measured in SUBSCRIPTION UNITS, never dollars (Forest 2026-09-19, 2026-09-21): % of the plan's window used versus % of the window's time elapsed, read from each vendor's own usage screen through a PTY (cortados_router/scarcity.py \u2192 ~/.cortados/scarcity.json, history in scarcity-history.jsonl). Local lanes cost nothing; their only scarce resource is free memory. This file holds the plan names and the policy knobs only; the readings are never written here.",
  "lanes": {
   "claude": {
+   "_doc": "Polling: owner rule #170, 2026-12-01; docs/SCARCITY-V2-EQUAL-PACE-PLAN.md Polling table. Owner-tunable; values below MIN_INTERVAL raise at load.",
+   "poll_interval_s": 1200,
    "plan": "Claude Max 20x",
    "windows": [
     "5h",
@@ -11,6 +13,8 @@
    "unit_cost_pct_per_mtok": null
   },
   "codex": {
+   "_doc": "Polling: owner rule #170, 2026-12-01; docs/SCARCITY-V2-EQUAL-PACE-PLAN.md Polling table. Owner-tunable; values below MIN_INTERVAL raise at load.",
+   "poll_interval_s": 1200,
    "plan": "ChatGPT 20x",
    "windows": [
     "5h",
@@ -20,6 +24,8 @@
    "unit_cost_pct_per_mtok": null
   },
   "antigravity": {
+   "_doc": "Polling: owner rule #170, 2026-12-01; docs/SCARCITY-V2-EQUAL-PACE-PLAN.md Polling table. Owner-tunable; values below MIN_INTERVAL raise at load.",
+   "poll_interval_s": 2100,
    "plan": "Google AI Pro",
    "windows": [
     "5h",
@@ -29,6 +35,8 @@
    "unit_cost_pct_per_mtok": null
   },
   "cursor": {
+   "_doc": "Polling: owner rule #170, 2026-12-01; docs/SCARCITY-V2-EQUAL-PACE-PLAN.md Polling table. Owner-tunable; values below MIN_INTERVAL raise at load.",
+   "poll_interval_s": 2100,
    "plan": "Cursor Pro",
    "windows": [
     "1mo"
@@ -37,12 +45,16 @@
    "unit_cost_pct_per_mtok": null
   },
   "local": {
+   "_doc": "Polling: owner rule #170, 2026-12-01; docs/SCARCITY-V2-EQUAL-PACE-PLAN.md Polling table. Owner-tunable; values below MIN_INTERVAL raise at load.",
+   "poll_interval_s": 60,
    "plan": "free",
    "resource": "vram",
    "ram_gate_factor": 1.5,
    "note": "scarcity = memory pressure; 0 when the model is resident and the gate passes"
   },
   "anthropic-api": {
+   "_doc": "Polling: owner rule #170, 2026-12-01; docs/SCARCITY-V2-EQUAL-PACE-PLAN.md Polling table. Owner-tunable; values below MIN_INTERVAL raise at load.",
+   "poll_interval_s": 300,
    "plan": "Anthropic API promotional credit grants (#114)",
    "windows": [
     "grant"
@@ -53,7 +65,6 @@
   }
  },
  "policy": {
-  "reserve_for_forest_interactive_pct": 30,
   "nightly_jobs_max_pct_of_window": 15,
   "reserve_heavy_tiers_when_scarcity_above": 0.7,
   "diversity_off_above": 0.5,

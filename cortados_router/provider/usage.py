@@ -134,10 +134,13 @@ def _one_lane(lane: str, v: dict[str, Any], now: float, freshness: Callable | No
     fetched = float(v.get("fetched_at") or 0)
     if not math.isfinite(fetched):   # json.dumps would emit -Infinity/NaN, which strict JSON parsers reject
         fetched = 0.0
+    from cortados_router.reading_state import reading_state, held_max_age_s
+    state = reading_state(lane, v, held_max_age_s(lane), now)
     if freshness is not None:
         fresh, failed = freshness(lane, v, STALE_AFTER_S, now)
     else:
-        fresh, failed = 0 <= now - fetched < STALE_AFTER_S, False
+        good = reading_state(lane, v, STALE_AFTER_S, now)
+        fresh, failed = good["fresh"], good["failed"]
     wins = [{k: w.get(k) for k in _WIN_KEYS if k in w} for w in (v.get("windows") or []) if isinstance(w, dict)]
     for w in wins:
         if _num(w.get("headroom_pct")):
@@ -166,7 +169,8 @@ def _one_lane(lane: str, v: dict[str, Any], now: float, freshness: Callable | No
     entry = {"lane": lane[:LABEL_MAX], "label": _lane_label(lane), "account": _account(lane),
              "left_pct": min(lefts) if lefts else None, "windows": wins, "pools": pools,
              "sample_age_s": round(now - fetched, 1) if fetched else None,
-             "stale": not fresh or failed,
+             "stale": not ((fresh and not failed) or state["held"]),
+             "held": state["held"], "spent_hold": state["spent_hold"],
              # #144: the lane's known state in words ("not installed", "not logged in", "not configured"); None when
              # the cause is unknown or the lane is healthy. scarcity's own fixed sentences, never screen text.
              "state": _lane_state(v),
@@ -181,7 +185,8 @@ def _one_lane(lane: str, v: dict[str, Any], now: float, freshness: Callable | No
     if configured is not None and lane.split("#", 1)[0] == "claude":
         from cortados_router import core
         if core._reading_for_other_login(v, {"config_dir": configured.get(lane)}):
-            entry.update(left_pct=None, windows=[], pools={}, sample_age_s=None, stale=True, error="reading_for_other_login")
+            entry.update(left_pct=None, windows=[], pools={}, sample_age_s=None, stale=True,
+                         held=False, spent_hold=False, error="reading_for_other_login")
     shared = SHARED_WITH.get(lane.split("#", 1)[0])
     if shared:
         entry["shared_with"] = shared
@@ -198,6 +203,7 @@ def _lanes(scarcity: dict[str, Any], now: float, freshness: Callable | None,
             # same shape as a good entry, flagged stale with no reading, so a dashboard never renders it healthy
             out.append({"lane": str(lane)[:LABEL_MAX], "label": _lane_label(str(lane)), "account": _account(str(lane)),
                         "left_pct": None, "windows": [], "pools": {}, "sample_age_s": None, "stale": True,
+                        "held": False, "spent_hold": False,
                         "error": type(exc).__name__})
     return out
 
@@ -655,7 +661,8 @@ _WINDOW = _Obj({"window": _text, "pool": _text, "used_pct": _number, "headroom_p
 _LANE = _Obj({"lane": _label, "label": _label, "account": _label, "left_pct": _number,
               "windows": _List(_WINDOW, WINDOWS_MAX, "windows_truncated"),
               "pools": _Map(_text, _number, POOLS_MAX, "pools_truncated", merge=_min),
-              "sample_age_s": _number, "stale": _bool, "error": _label, "state": _label,
+              "sample_age_s": _number, "stale": _bool, "held": _bool, "spent_hold": _bool,
+              "error": _label, "state": _label,
               # scarcity.SKIP_KINDS (tests check they match)
               "skip": _Obj({"reason": _enum("probe_busy", "probe_folder_busy", "probe_leftover_running"), "since": _number}),
               "shared_with": _List(_label, SHARED_MAX, "shared_with_truncated")}, source=("scarcity", "lane"))
