@@ -20,6 +20,7 @@ Stdlib only. Tests replace TRANSPORT; nothing here opens SSH in tests.
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -63,6 +64,126 @@ class HostUnreachable(HostError):
         self.ambiguous = ambiguous
 
 
+# ---- The container block (container PRD stage 2a, docs/CONTAINER-PER-TASK.md) ----
+# Optional per host; absent or `"enabled": false` (the default) means every container launch is refused with
+# CONTAINER_DISABLED. Owner decisions 2026-12-01: off by default; capacity is a per-task REQUEST {memory_mib, cpus}
+# admitted against a budget (cortados_router/container_capacity.py), no fixed slots.
+ISOLATION_KINDS = ("host", "container")
+CONTAINER_DISABLED = "container_disabled"
+CONTAINER_CONFIG_INVALID = "container_config_invalid"
+CONTAINER_RUNTIMES = ("docker-desktop", "colima", "engine", "engine-wsl2")   # labels; the docker CLI contract is one
+REQUEST_KEY_RE = re.compile(r"[a-z][a-z0-9+_-]{0,31}")
+HOST_ALIAS_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
+# Bounds (ENG-10: every limit has a reason): a request below 64 MiB cannot start Node; above 64 GiB / 64 CPUs is no VM
+# these hosts can give. A queue wait over 6 h outlives every task cap (the sub-orchestrator's is 6 h).
+REQUEST_MEMORY_MIB = (64, 65536)
+REQUEST_CPUS = (0.05, 64.0)
+QUEUE_MAX_S_LIMIT = 6 * 3600
+CPU_OVERCOMMIT_LIMIT = 8.0
+EGRESS_CPUS = 0.25          # the egress proxy's CPU share (stage 3), held back from the budget now
+
+
+def _num(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _int(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def parse_request(key, obj) -> tuple:
+    """(memory_mib, cpus) of one request entry {"memory_mib": int, "cpus": number}; HostError naming the key otherwise.
+    Shared by the host's `container.requests` and tables/container-requests.json (container_capacity.load_requests)."""
+    if not isinstance(key, str) or not REQUEST_KEY_RE.fullmatch(key):
+        raise HostError(f"request key {key!r} must match {REQUEST_KEY_RE.pattern}")
+    if not isinstance(obj, dict) or set(obj) != {"memory_mib", "cpus"}:
+        raise HostError(f"request {key!r} must be exactly {{\"memory_mib\": <int>, \"cpus\": <number>}}")
+    mem, cpus = obj["memory_mib"], obj["cpus"]
+    if not _int(mem) or not REQUEST_MEMORY_MIB[0] <= mem <= REQUEST_MEMORY_MIB[1]:
+        raise HostError(f"request {key!r}: memory_mib must be an integer in {REQUEST_MEMORY_MIB[0]}..{REQUEST_MEMORY_MIB[1]}")
+    if not _num(cpus) or not REQUEST_CPUS[0] <= cpus <= REQUEST_CPUS[1]:
+        raise HostError(f"request {key!r}: cpus must be a number in {REQUEST_CPUS[0]}..{REQUEST_CPUS[1]}")
+    return mem, float(cpus)
+
+
+class ContainerConfig:
+    """A host's validated `container` block. Every field is checked; any unknown key or wrong type raises HostError
+    (Host turns it into CONTAINER_CONFIG_INVALID: containers off, host tasks unaffected)."""
+
+    FIELDS = ("enabled", "runtime", "docker", "vm_memory_mib", "vm_cpus", "vm_overhead_mib", "egress_reserve_mib",
+              "cpu_overcommit", "max_containers", "queue_max_s", "subnet", "host_alias", "requests")
+    REQUIRED_WHEN_ENABLED = ("runtime", "docker", "vm_memory_mib", "vm_cpus")
+
+    def __init__(self, cfg):
+        if not isinstance(cfg, dict):
+            raise HostError("container must be an object")
+        unknown = sorted(set(cfg) - set(self.FIELDS) - {"_comment"})
+        if unknown:
+            raise HostError(f"container: unknown field(s) {', '.join(unknown)}; known: {', '.join(self.FIELDS)}")
+        self.enabled = cfg.get("enabled", False)
+        if not isinstance(self.enabled, bool):
+            raise HostError("container.enabled must be true or false")
+        if self.enabled:
+            missing = [k for k in self.REQUIRED_WHEN_ENABLED if k not in cfg]
+            if missing:
+                raise HostError(f"container: an enabled block needs {', '.join(missing)}")
+        self.runtime = cfg.get("runtime")
+        if self.runtime is not None and self.runtime not in CONTAINER_RUNTIMES:
+            raise HostError(f"container.runtime must be one of {', '.join(CONTAINER_RUNTIMES)}")
+        self.docker = cfg.get("docker")
+        if self.docker is not None and not (isinstance(self.docker, str) and os.path.isabs(self.docker)
+                                            and os.path.normpath(self.docker) == self.docker):
+            raise HostError("container.docker must be an absolute, normalised path")
+        self.vm_memory_mib = self._get(cfg, "vm_memory_mib", None, _int, 1)
+        self.vm_cpus = self._get(cfg, "vm_cpus", None, _num, 0, strict=True)
+        self.vm_overhead_mib = self._get(cfg, "vm_overhead_mib", 512, _int, 0)
+        self.egress_reserve_mib = self._get(cfg, "egress_reserve_mib", 128, _int, 0)
+        self.cpu_overcommit = float(self._get(cfg, "cpu_overcommit", 1.0, _num, 0, strict=True))
+        if self.cpu_overcommit > CPU_OVERCOMMIT_LIMIT:
+            raise HostError(f"container.cpu_overcommit must be at most {CPU_OVERCOMMIT_LIMIT:g}")
+        self.max_containers = self._get(cfg, "max_containers", None, _int, 1)
+        self.queue_max_s = self._get(cfg, "queue_max_s", 3600, _num, 0, strict=True)
+        if self.queue_max_s > QUEUE_MAX_S_LIMIT:
+            raise HostError(f"container.queue_max_s must be at most {QUEUE_MAX_S_LIMIT}")
+        self.subnet = cfg.get("subnet", "10.77.0.0/24")
+        try:
+            net = ipaddress.IPv4Network(self.subnet, strict=True) if isinstance(self.subnet, str) else None
+        except ValueError:
+            net = None
+        if net is None or net.prefixlen != 24 or not net.is_private:
+            raise HostError("container.subnet must be a private IPv4 /24 network such as 10.77.0.0/24")
+        self.host_alias = cfg.get("host_alias", "host.docker.internal")
+        if not isinstance(self.host_alias, str) or not HOST_ALIAS_RE.fullmatch(self.host_alias):
+            raise HostError("container.host_alias must be a host name")
+        reqs = cfg.get("requests", {})
+        if not isinstance(reqs, dict):
+            raise HostError("container.requests must be an object {<key>: {memory_mib, cpus}}")
+        self.requests = {k: parse_request(k, v) for k, v in reqs.items()}
+        if self.vm_memory_mib is not None and self.memory_budget_mib <= 0:
+            raise HostError("container: vm_memory_mib leaves no memory after vm_overhead_mib and egress_reserve_mib")
+        if self.vm_cpus is not None and self.cpu_budget <= 0:
+            raise HostError(f"container: vm_cpus x cpu_overcommit leaves no CPU after the egress share {EGRESS_CPUS}")
+
+    @staticmethod
+    def _get(cfg, key, default, check, minimum, strict=False):
+        v = cfg.get(key, default)
+        if v is None:
+            return None
+        if not check(v) or (v <= minimum if strict else v < minimum):
+            raise HostError(f"container.{key} must be a {'number' if check is _num else 'whole number'} "
+                            f"{'>' if strict else '>='} {minimum}")
+        return v
+
+    @property
+    def memory_budget_mib(self) -> int:
+        """What container requests may reserve: the VM's memory less its own overhead and the egress proxy's share."""
+        return self.vm_memory_mib - self.vm_overhead_mib - self.egress_reserve_mib
+
+    @property
+    def cpu_budget(self) -> float:
+        return round(self.vm_cpus * self.cpu_overcommit - EGRESS_CPUS, 6)
+
+
 def short_hostname() -> str:
     return socket.gethostname().split(".")[0].lower()
 
@@ -70,7 +191,8 @@ def short_hostname() -> str:
 class Host:
     """One configured execution host (validated on load so a bad entry fails at start_task with a clear message)."""
 
-    FIELDS = ("ssh", "hostnames", "root", "router", "python", "claude", "path", "gui", "provider_url")
+    FIELDS = ("ssh", "hostnames", "root", "router", "python", "claude", "path", "gui", "provider_url", "container",
+              "isolation_default")
 
     def __init__(self, name: str, cfg: dict):
         if not isinstance(name, str) or not HOST_NAME_RE.fullmatch(name):
@@ -106,6 +228,35 @@ class Host:
         if self.ssh and name in HERE_ALIASES:
             raise HostError(f"exec host {name!r}: {', '.join(repr(a) for a in HERE_ALIASES)} mean this machine, so an "
                             "entry with that name cannot have an ssh destination; give it another name")
+        self.isolation_default = cfg.get("isolation_default", "host")
+        if self.isolation_default not in ISOLATION_KINDS:
+            raise HostError(f"exec host {name!r}: isolation_default must be one of {', '.join(ISOLATION_KINDS)}")
+        # The container block never fails the host (its host tasks run as before): a bad block only turns containers
+        # off, with a fixed reason (container_refusal) and a message naming the field (container_error, no secrets).
+        self.container = None
+        self.container_error = None
+        if "container" in cfg:
+            try:
+                self.container = ContainerConfig(cfg["container"])
+            except HostError as exc:
+                self.container_error = f"exec host {name!r}: {exc}"
+
+    def container_refusal(self):
+        """None when this host may launch container tasks; otherwise the fixed reason every container launch is refused
+        with: CONTAINER_CONFIG_INVALID for a block that did not validate, CONTAINER_DISABLED for no block or
+        `enabled: false` (the default: owner decision 2026-12-01, nothing flips it but the owner's edit)."""
+        if self.container_error is not None:
+            return CONTAINER_CONFIG_INVALID
+        if self.container is None or not self.container.enabled:
+            return CONTAINER_DISABLED
+        return None
+
+    def default_isolation(self) -> str:
+        """The isolation a start without one gets: `isolation_default`, but "host" while containers are refused here
+        (owner 2026-12-01: while the switch is off isolation_default stays host)."""
+        if self.isolation_default == "container" and self.container_refusal() is None:
+            return "container"
+        return "host"
 
     @staticmethod
     def _opt_str(cfg, key):

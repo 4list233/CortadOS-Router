@@ -1,0 +1,11 @@
+{
+  "_comment": "Container PRD stage 2a (owner decision 2026-12-01): what one container task REQUESTS from its host's container budget, by key (the harness, `+stack` for a CortadOS Stack task). The container's caps EQUAL the request: --memory = --memory-swap = <memory_mib>m, --cpus = cpus. A host may override any key in its exec-hosts.json `container.requests`. Read by cortados_router/container_capacity.py (load_requests, request_for), which validates this exact shape: version 1, every entry exactly {memory_mib: int 64..65536, cpus: number 0.05..64}. Measured Claude Code RSS is 250-340 MiB (PRD 4.1); 768 MiB leaves room for git, Node hooks and this repo's unittest; a Stack task runs its hooks and acceptance commands in the same container, so it gets twice that.",
+  "version": 1,
+  "requests": {
+    "claude": {"memory_mib": 768, "cpus": 1.0},
+    "claude+stack": {"memory_mib": 1536, "cpus": 1.5},
+    "codex": {"memory_mib": 768, "cpus": 1.0},
+    "cursor": {"memory_mib": 1024, "cpus": 1.0},
+    "agy": {"memory_mib": 1024, "cpus": 1.0}
+  }
+}
