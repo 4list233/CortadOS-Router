@@ -8,6 +8,7 @@
       },
       "claude": {
         "version": "2.1.333",
+        "apt_version": "2.1.333-1",
         "apt_url": "https://downloads.claude.ai/claude-code/apt/latest",
         "fingerprint": "31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE"
       },

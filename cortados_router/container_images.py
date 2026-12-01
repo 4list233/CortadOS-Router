@@ -30,8 +30,9 @@ def _validate(table):
     if entry["base"]["image"] != "debian:12-slim":
         raise ValueError(ERROR)
     _text(entry["base"]["digest"], r"(sha256:[0-9a-f]{64}|pending-first-build)")
-    _keys(entry["claude"], ("version", "apt_url", "fingerprint"))
+    _keys(entry["claude"], ("version", "apt_version", "apt_url", "fingerprint"))
     _text(entry["claude"]["version"], r"[0-9]+\.[0-9]+\.[0-9]+")
+    _text(entry["claude"]["apt_version"], re.escape(entry["claude"]["version"]) + r"-[0-9]+")
     if entry["claude"]["apt_url"] != "https://downloads.claude.ai/claude-code/apt/latest":
         raise ValueError(ERROR)
     _text(entry["claude"]["fingerprint"], r"[A-F0-9]{40}")

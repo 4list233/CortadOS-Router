@@ -38,7 +38,7 @@ e=load_table()["images"]["cortados-task"]
 for k,v in {"BASE":e["base"]["image"]+"@"+e["base"]["digest"],
 "PACKAGES":" ".join(k+"="+v for k,v in e["packages"].items()),
 "NODE_VERSION":e["node"]["version"],"NODE_ARM64_SHA256":e["node"]["sha256"]["arm64"],
-"NODE_AMD64_SHA256":e["node"]["sha256"]["amd64"],"CLAUDE_VERSION":e["claude"]["version"],
+"NODE_AMD64_SHA256":e["node"]["sha256"]["amd64"],"CLAUDE_VERSION":e["claude"]["apt_version"],
 "CLAUDE_APT_URL":e["claude"]["apt_url"],"CLAUDE_KEY_FINGERPRINT":e["claude"]["fingerprint"]}.items(): print(k+"="+v)'
 )
 [[ ${#args[@]} -eq 16 ]] || { printf 'Cannot load build pins.\n' >&2; exit 1; }
