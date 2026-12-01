@@ -1,5 +1,49 @@
 import os
+from pathlib import Path
+import shutil
 import tempfile
+
+# #88: isolate before importing any router module: core caches TABLES at import.
+# paths.tables_dir documents CORTADOS_ROUTER_TABLES. Copy shipped data, excluding
+# every local tables/ entry in .gitignore; never read accounts/addresses/keywords
+# from this checkout. No git executable is needed (git archive works too).
+_SUITE_CONFIG = Path(tempfile.mkdtemp(prefix="cortados-test-config-"))
+_SOURCE_TABLES = Path(__file__).resolve().parents[1] / "tables"
+_SUITE_TABLES = _SUITE_CONFIG / "tables"
+shutil.copytree(_SOURCE_TABLES, _SUITE_TABLES, ignore=shutil.ignore_patterns(
+    "accounts.json", "resources.json", "s1-endpoints.json", "sensitive-keywords.txt",
+    "raw", "__pycache__", "*.pyc", "*.db", "*.safetensors", ".venv*",
+))
+os.environ["CORTADOS_ROUTER_TABLES"] = str(_SUITE_TABLES)
+
+# Empty overrides preserve the absent/default behavior; an explicitly missing
+# S1 endpoints/resources file would instead raise. New names shadow legacy aliases.
+os.environ["CORTADOS_S1_ENDPOINTS"] = ""  # tables/s1-endpoints.json, now absent in the clean copy
+os.environ["CORTADOS_S1_ENDPOINT"] = ""  # no host-selected entry in that map
+os.environ["CORTADOS_S1_URL"] = ""  # no inherited remote scorer endpoint
+os.environ["CORTADOS_LOCAL_RESOURCES_CONFIG"] = ""  # resources.json; no nodes or referenced gate tokens/keywords
+os.environ["CORTADOS_ROUTING_TABLE"] = ""  # use the shipped routing-table.json, not an inherited override
+
+# Each default below otherwise reads a private file outside CORTADOS_HOME.
+# Missing paths are intentional: config-specific tests supply their own fixtures.
+for _name, _file in {
+    "CORTADOS_EXEC_HOSTS_FILE": "exec-hosts.json",  # ~/.config/cortados execution hosts
+    "CORTADOS_PROVIDER_CLIENTS": "clients.json",  # ~/.config/cortados scoped client credentials
+    "CORTADOS_BOT_TOKEN_FILE": "bot-gateway-token",  # inherited bot credential path
+    "CORTADOS_PROVIDER_TOKEN_FILE": "provider-token",  # ~/.config/cortados provider credential
+    "CORTADOS_PROVIDER_URL_FILE": "provider-url",  # ~/.config/cortados provider address
+    "CORTADOS_CONNECTORS_MCP_CONFIG": "connectors.mcp.json",  # ~/.config/cortados connector definitions
+    "CORTADOS_OFFICE_SALT_FILE": "office-salt",  # ~/.config/cortados private session hashing salt
+    "CORTADOS_HEARTBEAT_CONFIG": "heartbeat.json",  # ~/.config/cortados heartbeat/token configuration
+    "CORTADOS_LOCAL_GATE_TOKEN_FILE": "local-gate-token",  # ~/.config/cortados gate credential
+}.items():
+    os.environ[_name] = str(_SUITE_CONFIG / _file)
+
+# local_backend.load treats an explicitly missing file as an error. A minimal
+# Ollama fixture preserves the unconfigured backend instead of reading the owner's
+# ~/.config/cortados/local-backend.json (the MLX example would change behavior).
+(_SUITE_CONFIG / "local-backend.json").write_text('{"backend": "ollama"}\n')
+os.environ["CORTADOS_LOCAL_BACKEND_CONFIG"] = str(_SUITE_CONFIG / "local-backend.json")
 
 # #126 review round 6: every gate a test starts (a vllm-mlx text node) takes its epoch from a throwaway file, never the
 # node's own ~/.config/cortados/local-gate-epoch (cortados_router/local_gate.py next_epoch).
