@@ -17,9 +17,18 @@ class ContainerImagesTests(unittest.TestCase):
         entry = table["images"]["cortados-task"]
         self.assertEqual(images.expected_label("cortados-task"), images.pins_hash(entry))
         self.assertEqual(images.pins_hash(entry), images.pins_hash(dict(reversed(list(entry.items())))))
-        for key in entry:
+        def leaves(value, prefix=()):
+            for key, item in value.items():
+                if isinstance(item, dict):
+                    yield from leaves(item, prefix + (key,))
+                else:
+                    yield prefix + (key,)
+        for path in leaves(entry):
             changed = copy.deepcopy(entry)
-            changed[key] = "different"
+            parent = changed
+            for key in path[:-1]:
+                parent = parent[key]
+            parent[path[-1]] = "different"
             self.assertNotEqual(images.pins_hash(entry), images.pins_hash(changed))
 
     def test_schema(self):
@@ -33,6 +42,20 @@ class ContainerImagesTests(unittest.TestCase):
         altered = copy.deepcopy(good)
         altered["images"]["cortados-task"]["extra"] = "no"
         bad.append(altered)
+        for section in ("base", "claude", "node", "packages", "user"):
+            altered = copy.deepcopy(good)
+            altered["images"]["cortados-task"][section]["unexpected"] = 1
+            bad.append(altered)
+        for section, field, value in (
+            ("base", "digest", "sha256:bad"),
+            ("node", "version", "20.1.1"),
+            ("user", "uid", True),
+            ("packages", "git", "latest"),
+            ("claude", "fingerprint", "bad"),
+        ):
+            altered = copy.deepcopy(good)
+            altered["images"]["cortados-task"][section][field] = value
+            bad.append(altered)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "table.json"
             for value in bad:
@@ -54,3 +77,7 @@ class ContainerImagesTests(unittest.TestCase):
         self.assertNotRegex(text, r"\bgh\b")
         self.assertRegex(text, r"(?m)^USER ")
         self.assertNotIn("--privileged", text)
+        # The shell embeds small Python snippets; compile them without executing a build.
+        import re
+        for source in re.findall(r"python3 -c '([^']+)'", text):
+            compile(source, "Dockerfile-python", "exec")

@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# Manual, synthetic spike only; no credentials, provider calls or proxy.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+if ! command -v docker >/dev/null 2>&1; then
+  printf 'Docker is missing. See docs/runbooks/CONTAINER-HOST-SETUP.md (owner action).\n' >&2
+  exit 1
+fi
+report="${1:-$(mktemp /tmp/cortados-spike-results.XXXXXX)}"
+[[ $# -le 1 ]] || { printf 'Usage: %s [results-file]\n' "$0" >&2; exit 2; }
+# Never overwrite an existing report.
+if [[ -e "$report" && -s "$report" ]]; then printf 'Report already exists: %s\n' "$report" >&2; exit 2; fi
+exec > >(tee "$report") 2>&1
+tasks_root="${CORTADOS_SPIKE_TASKS_ROOT:-$HOME/CortadOS}"
+mkdir -p "$tasks_root/active"
+scratch="$(mktemp -d "$tasks_root/active/container-spike.XXXXXX")"
+task="$scratch/task"
+workspace="$scratch/workspace"
+mkdir "$task" "$workspace"
+# Synthetic mounts only: permit image uid 1000 even when macOS owner uid is 501.
+chmod 0777 "$task" "$workspace"
+name="cortados-spike-$$"
+network="$name"
+cleanup() {
+  status=$?
+  trap - EXIT
+  docker rm -f "$name" >/dev/null 2>&1 || true
+  docker network rm "$network" >/dev/null 2>&1 || true
+  printf '\ncleanup remaining spike containers:\n'
+  docker ps -a --filter label=cortados.spike=1
+  printf 'spike_exit=%s; synthetic artifacts retained at %s\n' "$status" "$scratch"
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+printf 'Container stage 1 spike — %s\n' "$(date -u)"
+docker version
+"$ROOT/scripts/container_image.sh" verify cortados-task
+docker image inspect --format 'id={{.Id}} digests={{json .RepoDigests}}' cortados-task
+docker network create --internal --label cortados.spike=1 "$network"
+# This sentinel must NOT be visible: its parent is deliberately not mounted.
+printf 'host-only\n' > "$scratch/not-mounted"
+start="$(python3 -c 'import time; print(time.monotonic())')"
+docker run -d --name "$name" --label cortados.spike=1 \
+  --network "$network" --read-only --cap-drop ALL --security-opt no-new-privileges \
+  --pids-limit 128 --memory 768m --cpus 1 --user 1000:1000 --tmpfs /tmp:rw,nosuid,nodev \
+  --mount "type=bind,src=$task,dst=$task" \
+  --mount "type=bind,src=$workspace,dst=$workspace" \
+  -e TASK="$task" -e WORKSPACE="$workspace" -e HIDDEN="$scratch/not-mounted" \
+  cortados-task bash -c '
+    set -eu
+    printf "fake-child stdout\n"
+    printf "owned\n" > "$WORKSPACE/owned"
+    test -d "$TASK" && test -d "$WORKSPACE" && test ! -e "$HIDDEN"
+    test ! -e /Users/4list/.ssh && test ! -e /var/run/docker.sock
+    printf "mount-check=PASS\n"
+    if curl -m 5 --connect-timeout 5 https://example.com; then
+      printf "network-check=FAIL\n"; exit 1
+    fi
+    printf "network-check=PASS\n"
+    setsid env -i nohup sleep 100000 >/tmp/orphan.log 2>&1 &
+    printf "%s\n" "$!" > "$TASK/orphan.pid"
+    printf "orphan-started\n"
+    touch "$TASK/ready"
+    exec sleep 100001
+  '
+python3 -c 'import sys,time; elapsed=time.monotonic()-float(sys.argv[1]); print("boot_seconds="+str(elapsed)); assert elapsed < 5, "boot exceeds PRD 5-second budget"' "$start"
+# Readiness bounded at 10 seconds; boot budget is separately <5 seconds.
+for ((i=0; i<100; i++)); do
+  [[ ! -f "$task/ready" ]] || break
+  sleep 0.1
+done
+docker logs "$name" | tee "$scratch/stdout.txt"
+[[ -f "$task/ready" ]]
+python3 -c 'import sys,time; elapsed=time.monotonic()-float(sys.argv[1]); print("ready_seconds="+str(elapsed)); print("Includes network timeout (up to 5s); boot measured separately from StartedAt below.")' "$start"
+docker inspect --format 'created={{.Created}} started={{.State.StartedAt}}' "$name"
+docker inspect --format '{{json .Mounts}}' "$name" | tee "$scratch/mounts.json"
+python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); assert {x["Source"] for x in m if x["Type"]=="bind"}==set(sys.argv[2:]); print("named-bind-mounts=PASS")' "$scratch/mounts.json" "$task" "$workspace"
+python3 -c 'import os,sys; s=os.stat(sys.argv[1]); print("mount_file_uid="+str(s.st_uid)+" gid="+str(s.st_gid)); assert s.st_uid==os.getuid(), "virtiofs ownership mismatch"' "$workspace/owned"
+# cgroup peak is authoritative; stats is a single instantaneous RSS-like sample.
+docker stats --no-stream "$name"
+docker exec "$name" sh -c 'cat /sys/fs/cgroup/memory.peak'
+docker exec "$name" python3 -c 'import pathlib,sys; pid=pathlib.Path(sys.argv[1]).read_text().strip(); command=(pathlib.Path("/proc")/pid/"cmdline").read_bytes().rstrip(b"\\0").replace(b"\\0",b" "); assert command == b"sleep 100000", "orphan was not running"; print("detached-orphan-alive=PASS")' "$task/orphan.pid"
+docker network inspect --format '{{.Internal}}' "$network" | python3 -c 'import sys; assert sys.stdin.read().strip()=="true"; print("internal-network=PASS")'
+docker kill "$name"
+docker rm "$name"
+printf 'Host ORPHAN scan (must be empty):\n'
+ps -ax -o pid=,command= > "$scratch/host-ps.txt"
+python3 -c 'import re,sys; s=open(sys.argv[1]).read(); matches=[x for x in s.splitlines() if re.search(r"(?:^|[ /])sleep 100000\s*$",x)]; print("\n".join(matches)); assert not matches, "orphan sleep found on host"' "$scratch/host-ps.txt"
+printf 'All remaining containers (empty required on dedicated spike host):\n'
+docker ps -a
+[[ -z "$(docker ps -aq)" ]]
+printf 'ORPHAN=PASS\n'
+printf 'Results file: %s\n' "$report"
