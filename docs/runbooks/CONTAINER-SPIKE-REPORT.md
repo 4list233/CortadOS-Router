@@ -90,6 +90,76 @@ the Pro remains default 1 (range 1–2), Studio 2 after trial.
 Red-first commit: `b48c96a` (new modules absent, import/file-not-found failure).
 Focused acceptance:
 `python3 -B -m unittest tests.test_container_images tests.test_host_capacity_measure`.
-Full suite and independent verification/review receipts are reported in the handback.
-Tracker baseline at start: exit 1, #125 branch already merged (pre-existing drift).
-Static type checking: N/A, this stdlib repository configures no static type checker.
+### Worker handback — task t20261201173455-c398e914
+
+Role: Stack worker, built-to-last / feature, cstack 0.2.0.
+Base `dca2ee6`; tested code candidate `802adcf` on `stage1-container-image`.
+Commits: red exam `b48c96a`; implementation `98ea421`; verified Debian
+revision correction `5c25964`; orphan-byte parser correction `802adcf`.
+This evidence-only documentation update does not change tested code.
+
+**Local status: task acceptance PASS; full regression FAIL; independent verification
+and review PENDING. Not approved for integration.**
+
+- Task acceptance (shell syntax, both nonempty runbooks, JSON validity and both focused
+  test modules): exit 0, **6 tests, OK**, final rerun after full suite.
+- `git diff --check`: exit 0. Embedded Python in the Dockerfile and shell scripts
+  is compiled by the focused tests without executing host/container commands.
+- `core.py table` on throwaway state: exit 0, **table v 24 ok**.
+- Tracker: initial exit 1 (#125 merged branch drift); final recheck **exit 0, clean**,
+  72 open issues, Live status dated 2026-12-01. The worker made no issue edits.
+- Static type checking: **N/A**; no static type checker is configured for this stdlib-only
+  project. This is not type-check evidence.
+- Full suite: **5516 collected / 5516 accounted for / 5499 executed / 17 skipped**;
+  **5498 passed, 1 failed**, exit **1**, **3506.979 seconds**. No errors or expected failures.
+  Earlier exploratory suite attempts were cancelled after pin/script corrections;
+  only the complete frozen-candidate run is counted here.
+
+Full command (fresh temporary directories were allocated separately and passed literally
+because the Stack shell hook refused command-substitution plus output redirection):
+
+```sh
+env -u CORTADOS_CHILD_TASK -u CORTADOS_WHOLE_SESSION -u CORTADOS_DELEGATE_BUDGET \
+  CORTADOS_HOME=/var/folders/0w/77g8bc_926bgn26dfr79jt5m0000gn/T/tmp.4pUhksal4O \
+  CORTADOS_TASKS_DIR=/var/folders/0w/77g8bc_926bgn26dfr79jt5m0000gn/T/tmp.LJpzDyfAOh \
+  CORTADOS_SCARCITY_REFRESH=off \
+  python3 -B -m unittest discover -s tests -t .
+```
+
+Raw log: `/tmp/container-stage1-802adcf-suite.log`.
+SHA256: `c80bdfa7195b23f19a62411535154828657bb0fe4640e46e754c06d9ef160c9e`.
+
+```text
+FAIL: test_chrome_opt_in_and_queue (tests.test_child_tasks.ChildTaskTests)
+tests/test_child_tasks.py:883
+self.assertFalse(os.path.exists(os.path.join(ct.task_path(tid2), ct.QUEUED_MARKER)))
+AssertionError: True is not false
+Ran 5516 tests in 3506.979s
+FAILED (failures=1, skipped=17)
+```
+
+Isolated rerun on new throwaway state:
+`python3 -B -m unittest tests.test_child_tasks.ChildTaskTests.test_chrome_opt_in_and_queue`
+→ **1 test in 2.873s, OK**. This suggests an intermittent queue/readiness race but does
+**not** establish its cause or erase the full-suite failure. No child-task implementation
+or existing tests were modified: those paths belong to another worker.
+The top-level orchestrator must track/disposition the failure and arrange a clean independent
+full-suite run. The router verification skill requires an OK full suite first, so its
+`verify.py` evidence is **BLOCKED / NOT RUN**, not silently waived.
+
+### Choices, deviations and residual risks
+
+- [BOUNDED] Signed Anthropic apt rather than npm: official docs now supply a signed
+  repository; exact CLI version 2.1.333 corresponds to package **2.1.333-1**.
+- [BOUNDED] Base digest **pending-first-build**: allowed by the brief; the attempted
+  anonymous lookup was blocked by the shell policy. The first authorized build records it.
+- [BOUNDED] Memory evidence includes both the required instantaneous Docker stats sample
+  and cgroup peak bytes. Neither has been measured yet.
+- [BOUNDED] Synthetic mount directories are writable to uid 1000 even where the Mac owner
+  uid is 501; the test still requires created files to be owned by the host user.
+- Direct Debian packages and artifacts are pinned, but transitive apt packages are not
+  a historical snapshot. Rebuilds fail rather than relax missing direct pins.
+- Docker image build, ownership mapping, networking, cleanup and ORPHAN containment
+  remain **NOT RUN**. All live spike cells above intentionally remain empty.
+- No separate `decisions.tsv` was written because it is outside the explicitly owned paths;
+  consequential decisions are recorded here for the orchestrator to append to its ledger.
