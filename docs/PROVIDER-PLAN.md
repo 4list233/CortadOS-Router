@@ -284,9 +284,11 @@ Built from one real capture of Codex 0.163.0 (Forest approved the probe; the red
   spaces collapsed. The session uuid above the entry is no longer a pool (P1).
 - `resets 12:01 PM on 27 Oct` reads as a date; a weekly reset must land inside the week (plus an hour of slack),
   a 5-hour reset inside its five hours. Missing reset text is allowed only for an untouched window (P1b).
-- An unknown label, unreadable or leftover reset text, an out-of-range reset, or a CLI version not in
-  `PINNED_VERSIONS` raises; `_codex` then keeps the last good reading marked with the error, so the lane goes stale,
-  never fresh-and-wrong. The screen's `OpenAI Codex (vX.Y.Z)` line is the version source; the reading records it.
+- An unknown label, unreadable or leftover reset text, an out-of-range reset, or a CLI version outside the shared
+  inclusive range `0.163.0-0.166.0` (defined in `cortados_router/codex_cli_version.py`) raises; `_codex` then keeps the
+  last good reading marked with the error, so the lane goes stale, never fresh-and-wrong. The screen's `OpenAI Codex
+  (vX.Y.Z)` line is the version source; the reading records it. Versions inside the range whose screen layout changes
+  still fail loudly under the parser's strict layout rules.
 - A third fault found by the capture: the probe's ready pattern was `model:` and the screen prints `Model:`, so every
   probe waited out the full 20-second boot and retried (67 s a sample). It is case-insensitive now.
 - Codex's adversarial review of the first build (2026-10-21) found that a refused screen left the previous reading
@@ -324,8 +326,10 @@ conversation, the client's tools as dynamic tools), `responses_wire.py` (the Ope
 spike log) and the fake Claude CLI; no test opens a vendor CLI. Suite: 291 run, OK, 7 skipped (Hermes integration).
 Both live acceptance checks passed on 2026-10-21 (P2 live findings below); each spends subscription quota.
 
-**The app-server protocol** (verified against Codex CLI 0.163.0 with the spike; the API is experimental, so
-`SUPPORTED_CLI_VERSIONS` pins the version the same way the `/status` parser does):
+**The app-server protocol** (the dynamic-tools API was exercised live on Codex CLI 0.163.0 with the spike; the
+API is experimental. Both this bridge and the `/status` parser enforce the shared inclusive range
+`0.163.0-0.166.0` from `cortados_router/codex_cli_version.py`; an in-range layout or protocol change still fails
+loudly):
 - stdio, one JSON object per line. `initialize {capabilities: {experimentalApi: true}}` (without it,
   `thread/start.dynamicTools` is refused with -32600) → `initialized` → `thread/start {cwd: an empty scratch dir,
   ephemeral: true, sandbox: "read-only", approvalPolicy: "never", model, baseInstructions: the client's system
