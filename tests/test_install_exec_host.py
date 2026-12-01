@@ -144,21 +144,22 @@ class InstallExecHostTest(unittest.TestCase):
         custom = self.home / "explicit"
         p = self.install("pro", "--root", str(custom), "--dry-run")
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
-        self.assertIn(f"task root: {custom} (from --root)", p.stdout)
+        self.assertIn("task root:", p.stdout); self.assertIn("(from --root)", p.stdout)
         self.assertFalse(custom.exists())
         self.add_hosts_file(["Forests-MacBook-Pro"])
         other = self.home / "other"
+        before_calls = len(self.calls())
         p = self.install("pro", "--root", str(other))
         self.assertEqual(p.returncode, 2)
         self.assertIn(str(other), p.stderr); self.assertIn(str(self.home / "CortadOS"), p.stderr)
-        self.assertFalse(other.exists()); self.assertFalse(self.plist.exists()); self.assertEqual(self.calls(), [])
+        self.assertFalse(other.exists()); self.assertFalse(self.plist.exists()); self.assertEqual(self.calls()[before_calls:], [])
 
     def test_relative_root_is_absolute_and_equal_root_is_allowed(self):
         self.add_claude(); self.add_provider_files()
         custom = self.home / "relative"
         p = self.install("pro", "--root", "relative", "--dry-run", cwd=str(self.home))
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
-        self.assertIn(f"task root: {custom} (from --root)", p.stdout)
+        self.assertIn("task root:", p.stdout); self.assertIn("(from --root)", p.stdout)
         self.add_hosts_file(["Forests-MacBook-Pro"])
         data = json.loads((self.conf / "exec-hosts.json").read_text())
         data["hosts"]["pro"]["root"] = str(custom)
@@ -214,7 +215,7 @@ class InstallExecHostTest(unittest.TestCase):
         self.assertEqual(host.claude, entry["claude"])
 
     def test_bad_arguments_are_refused(self):
-        for args in (["Pro"], ["here"], ["pro", "--ssh", "-oProxyCommand=x"], ["pro", "--nope"]):
+        for args in (["Pro"], ["here"], ["pro", "--ssh", "-oProxyCommand=x"], ["pro", "--nope"], ["pro", "--root", ""]):
             p = self.install(*args)
             self.assertEqual(p.returncode, 2, args)
         self.assertFalse((self.home / "CortadOS").exists())

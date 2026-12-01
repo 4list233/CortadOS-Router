@@ -2,7 +2,7 @@
 # Make THIS machine able to run CortadOS start_task child sessions (an execution host, cortados_router/exec_hosts.py).
 # Run it on the machine itself, from its cortados-router checkout:
 #
-#   scripts/install_exec_host.sh <host> [--ssh ALIAS] [--gui|--no-gui] [--provider-url URL] [--claude PATH] [--dry-run]
+#   scripts/install_exec_host.sh <host> [--root PATH] [--ssh ALIAS] [--gui|--no-gui] [--provider-url URL] [--claude PATH] [--dry-run]
 #
 #   <host>          this machine's slug in exec-hosts.json: pro | air | studio
 #   --ssh ALIAS     the ssh destination OTHER machines use to reach this one (omit it for the Pro: nothing ssh-es into
@@ -14,11 +14,11 @@
 #   --dry-run       print what would be created and loaded; change nothing (the read-only checks still run)
 #
 # Idempotent. What it does:
-#   1. creates the task root ~/CortadOS/{active,archive,held} (workspaces.py),
+#   1. creates the task root selected by --root, the host's exec-hosts.json entry, or ~/CortadOS/{active,archive,held} (workspaces.py),
 #   2. installs the daily archive cleanup as the Air has it (com.cortados.archive-cleanup, 04:30, deletes archive/
 #      entries settled more than 3 days ago: child_tasks.py --cleanup-archive), rewriting and reloading the LaunchAgent
 #      only when it differs or is not loaded,
-#   3. checks, read-only, that the claude CLI is present and logged in (`claude auth status`; only `loggedIn` is read),
+#   3. checks, read-only, that the claude CLI is present and logged in (`claude auth status`; only `loggedIn` is read); with --no-gui, an available provider makes a missing login informational,
 #   4. checks that ~/.config/cortados/provider-url and provider-token exist (presence only: never read or printed,
 #      except the URL, which is not a secret),
 #   5. prints this machine's exec-hosts.json entry and whether ~/.config/cortados/exec-hosts.json already names it.
@@ -31,7 +31,9 @@ REPO="$(cd "$(dirname "$0")/.." && pwd)"
 LAUNCHCTL="${CORTADOS_LAUNCHCTL:-/bin/launchctl}"
 PYTHON="/usr/bin/python3"
 CONF_DIR="$HOME/.config/cortados"
+HOSTS_FILE="${CORTADOS_EXEC_HOSTS_FILE:-$CONF_DIR/exec-hosts.json}"
 ROOT="$HOME/CortadOS"
+ROOT_SOURCE="default"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 LOG="$HOME/.cortados/archive-cleanup.out"
 PATH_ENTRY="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -45,9 +47,12 @@ todo() { echo "TODO: $*"; TODO=1; }
 HOST="$1"; shift
 [[ "$HOST" =~ ^[a-z][a-z0-9-]{0,31}$ ]] || die "host must be a slug like pro, air, studio"
 case "$HOST" in here|local) die "'$HOST' is start_task's alias for this machine; name the host (pro, air, studio)" ;; esac
-SSH=""; GUI=1; URL=""; CLAUDE=""; DRY=0
+SSH=""; GUI=1; URL=""; CLAUDE=""; DRY=0; ROOT_ARG=""
 while [ $# -gt 0 ]; do
   case "$1" in
+    --root)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || die "--root requires a non-empty PATH"
+      ROOT_ARG="$2"; shift 2 ;;
     --ssh) SSH="${2:?}"; shift 2 ;;
     --gui) GUI=1; shift ;;
     --no-gui) GUI=0; shift ;;
@@ -65,7 +70,39 @@ fi
 abspath() { "$PYTHON" -I -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$1"; }
 [[ "$HOME" == /* ]] || die "HOME must be an absolute path (got '$HOME')"
 [ -z "$CLAUDE" ] || CLAUDE="$(abspath "$CLAUDE")"
+if [ -n "$ROOT_ARG" ]; then
+  ROOT="$(abspath "$ROOT_ARG")"
+  ROOT_SOURCE="--root"
+fi
+CONFIG_ROOT=""
+ROOT_CONFIG_ERROR=""
+if [ -f "$HOSTS_FILE" ]; then
+  ROOT_INFO="$("$PYTHON" -I -c '
+import json, sys
+try:
+    data = json.load(open(sys.argv[1]))
+    entry = data.get("hosts", {}).get(sys.argv[2], {})
+    root = entry.get("root")
+    print(root if isinstance(root, str) and root else "")
+except Exception as exc:
+    print("ERROR:" + str(exc))
+' "$HOSTS_FILE" "$HOST")"
+  if [[ "$ROOT_INFO" == ERROR:* ]]; then
+    ROOT_CONFIG_ERROR="${ROOT_INFO#ERROR:}"
+  elif [ -n "$ROOT_INFO" ]; then
+    CONFIG_ROOT="$(abspath "$ROOT_INFO")"
+  fi
+fi
+if [ -n "$ROOT_ARG" ] && [ -n "$CONFIG_ROOT" ] && [ "$ROOT" != "$CONFIG_ROOT" ]; then
+  die "--root '$ROOT' differs from exec-hosts.json entry '$HOST' root '$CONFIG_ROOT'"
+fi
+if [ -z "$ROOT_ARG" ] && [ -n "$CONFIG_ROOT" ]; then
+  ROOT="$CONFIG_ROOT"
+  ROOT_SOURCE="exec-hosts.json entry '$HOST'"
+fi
 ME="${CORTADOS_INSTALL_HOSTNAME:-$(hostname -s)}"
+[ -n "$ROOT_CONFIG_ERROR" ] && todo "could not parse $HOSTS_FILE while resolving task root: $ROOT_CONFIG_ERROR (using default root)"
+say "task root: $ROOT (from $ROOT_SOURCE)"
 [ "$DRY" = 1 ] && say "dry run: nothing is created or loaded"
 say "host '$HOST' on this machine ($ME), user $(id -un), checkout $REPO"
 
@@ -140,7 +177,12 @@ except Exception:
     print("unknown")' || echo unknown)"
   case "$LOGGED" in
     yes) say "claude CLI: $CLAUDE, logged in" ;;
-    no) todo "log the claude CLI in on this machine: run '$CLAUDE' and complete /login (children need its login)" ;;
+    no)
+      if [ "$GUI" = 0 ] && { [ -n "$URL" ] || [ -s "$CONF_DIR/provider-url" ]; }; then
+        say "claude CLI: $CLAUDE, not logged in; provider authentication will be used for no-gui children"
+      else
+        todo "log the claude CLI in on this machine: run '$CLAUDE' and complete /login (children need its login)"
+      fi ;;
     *) todo "could not read '$CLAUDE auth status'; run '$CLAUDE auth status' by hand and log in if needed" ;;
   esac
 fi
@@ -177,7 +219,6 @@ print(json.dumps({e["HOST"]: entry}, indent=2))')"
 say "this machine's entry for ~/.config/cortados/exec-hosts.json (\"hosts\"; the same file on every machine,"
 say "template: tables/exec-hosts.example.json):"
 echo "$ENTRY"
-HOSTS_FILE="${CORTADOS_EXEC_HOSTS_FILE:-$CONF_DIR/exec-hosts.json}"
 if [ ! -f "$HOSTS_FILE" ]; then
   todo "create $HOSTS_FILE from tables/exec-hosts.example.json (with the entry above)"
 else
