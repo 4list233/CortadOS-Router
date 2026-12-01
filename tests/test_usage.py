@@ -314,6 +314,12 @@ class CollectTest(unittest.TestCase):
 
     def test_ledger_scan_does_not_block_concurrent_record(self):
         # Review P2: under the rollback journal a long view scan made record()'s commit time out.
+        # #104: this tests reader/writer concurrency, not query speed. A module-local clock
+        # freezes only the view deadline; writer retry deadlines and thread scheduling stay real.
+        # The adjacent test_ledger_query_time_capped owns the production deadline contract.
+        from unittest import mock
+        clock = mock.Mock(wraps=time)
+        clock.monotonic.return_value = 0.0
         home = fixture_home()
         db = home / "usage.db"
         c = sqlite3.connect(db)
@@ -330,7 +336,8 @@ class CollectTest(unittest.TestCase):
         t = threading.Thread(target=writer)
         t.start()
         try:
-            outs = [usage._ledger(db, NOW) for _ in range(5)]
+            with mock.patch.object(usage, "time", clock):
+                outs = [usage._ledger(db, NOW) for _ in range(5)]
         finally:
             stop.set(); t.join()
         self.assertTrue(results and all(results), f"{results.count(False)} of {len(results)} writes failed")
