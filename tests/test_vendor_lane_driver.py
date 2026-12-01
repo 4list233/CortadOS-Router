@@ -76,6 +76,22 @@ class DriverTests(unittest.TestCase):
         self.adapter.preflight.assert_called_once()
         self.adapter.cleanup.assert_called_once_with("/fake/work", self.output)
 
+    def test_175_runner_rechecks_preflight_on_the_real_workdir(self):
+        # #175 finding 3: the driver hands the runner adapter.preflight as its before_start hook, so agy's dotenv guard
+        # covers the turn's own fresh directory, as agy_lane's contract says; the up-front preflight stays.
+        self.complete()
+        hook = self.runner.call_args.kwargs["before_start"]
+        self.adapter.preflight.assert_called_once_with()
+        hook("/real/work")
+        self.adapter.preflight.assert_called_with(workdir="/real/work")
+        self.assertEqual(self.adapter.preflight.call_count, 2)
+
+    def test_175_cleanup_run_has_no_before_start(self):
+        self.adapter.cleanup_argv.return_value = ["/fake/bin", "clean"]
+        self.complete()
+        self.assertEqual(self.runner.call_count, 2)
+        self.assertNotIn("before_start", self.runner.call_args_list[1].kwargs)
+
     def test_success_tool_call(self):
         blocks = [{"type": "tool_use", "id": "toolu_fake", "name": "Read", "input": {"path": "x"}}]
         self.body.update(tools=[{"name": "Read"}], tool_choice={"type": "any"})

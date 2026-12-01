@@ -3029,6 +3029,24 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:                               # an unreadable switch file is "off" (fails closed)
             return True
 
+    @staticmethod
+    def _vendor_pin_off(old) -> str | None:
+        """The lane `old` (a live session or a ReapedConversation) is PINNED to, when that lane's pins switch is now
+        off or its configuration no longer loads (#175 finding 1); None otherwise. Rebuilding such a conversation
+        cannot work (Registry._new has no backend for it) and a pin never moves to another lane, so the answer is the
+        400 a live pinned session gets (_serve_vendor_lane: settings-refused is permanent for a pin), never the
+        retryable 503 of UnservedProvider, which the client would back off on for a failure only the owner can fix."""
+        route = getattr(old, "route", None) or {}
+        lane = next((k for k, p in routing.vendor_lanes_config.PROVIDERS.items() if p == route.get("provider")), None)
+        if lane is None or not route.get("pinned"):
+            return None
+        try:
+            if routing.vendor_lanes_config.load()[lane]["pins"]:
+                return None
+        except Exception:                               # an unreadable switch file is "off" (fails closed)
+            pass
+        return lane
+
     def _serve_vendor_lane(self, session, turn, body, *, created, one_shot, wire, findable=False):
         """Buffer one isolated turn before writing any bytes; an automatic failure may safely re-route."""
         from cortados_router.provider import vendor_lane, vendor_lanes_config
@@ -4633,6 +4651,14 @@ class Handler(BaseHTTPRequestHandler):
         session, or None once a refusal has been answered. The conversation's model is fixed (a changed sub/ pin is
         refused exactly as on any continuation); a refusal to rebuild names its reason."""
         reg = self.server.registry
+        lane = self._vendor_pin_off(rb.session)
+        if lane is not None:
+            # #175 finding 1: a pinned vendor conversation whose lane's pins switch is off is refused as a live one is
+            # (400, fixed words), not rebuilt into Registry._new's UnservedProvider 503.
+            logger.info("conversation %s: its vendor pin's lane is off; refused", str(rb.session.id)[:8])
+            self._error(400, "invalid_request_error", f"cortados: vendor lane {lane}: settings-refused", wire,
+                        reason="the vendor pin cannot be served as configured")
+            return None
         if self._fixed_route_refused(rb.session, turn, body, wire, pick):
             return None
         try:
