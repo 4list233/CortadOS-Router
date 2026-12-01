@@ -129,8 +129,9 @@ is the long form.
   switch is no longer needed for safety; setting it in the shell as well stays recommended (it also covers ad-hoc
   scripts run next to the suite). The suite isolates machine-local tables/config itself in `tests/__init__.py` (#88),
   so routing tests give a true result on a configured host (config-specific tests supply temporary fixtures).
-  Baseline 2026-10-21 on the M5 Max, system Python 3.9, branch p2-codex: 334 run, OK,
-  7 skipped (Hermes integration). The README's "155 / 1 failing" is stale.
+  Baseline 2026-12-01 on the Air, system Python 3.9.6, #88: 5508 run, OK, 19 skipped (7 integration modules,
+  4 missing Node, 5 opt-in real Stack, 1 missing hashlib.scrypt, 2 installed-Claude checks with vendor binaries
+  excluded from PATH). The README's "155 / 1 failing" is stale.
 - Provider tests alone (fakes only; no vendor CLI is opened):
   `python3 -B -m unittest tests.test_provider tests.test_provider_codex tests.test_provider_responses tests.test_provider_routing tests.test_responses_wire`
 - Table check: `python3 -B cortados_router/core.py table` → `table v <N> ok`
