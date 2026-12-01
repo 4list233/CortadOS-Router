@@ -114,6 +114,10 @@ def session_name(raw: Any) -> tuple[str | None, str | None]:
 _RUN_ID_RE = re.compile(r"[A-Za-z0-9_-]{8,64}")       # server._RUN_ID_RE
 ORCHESTRATOR_STATUSES = ("working", "idle", "ended")   # what a heartbeat may say; `ended` removes it
 WORKER_STATUSES = ("working", "idle", "error", "done")
+# A child task's final status from its `finished` event: done (succeeded, or cancelled on purpose), error (failed),
+# blocked (#166: its denied tool calls mean the work was not done; a floor that does not know the word may draw it as
+# error). Beside WORKER_STATUSES, which is what a heartbeat may say.
+FINAL_STATUSES = ("done", "error", "blocked")
 PROVIDERS = ("claude", "codex", "local")
 # Which backend serves a local node (local_backend.BACKENDS, a test keeps the two equal), as the node's gate last
 # reported it (local_lane.node_backend). Published per local worker as `local_backend` so the Office can tell an Ollama
@@ -388,7 +392,7 @@ class OfficeBoard:
             if st == "idle" and not w.get("child_open") and now - (w.get("updated") or now) > DONE_AFTER_S:
                 w["status"] = "done"
                 w["ended_at"] = w.get("ended_at") or w.get("updated")
-            if w["status"] in ("done", "error") and now - (w.get("ended_at") or now) > WORKER_KEEP_S:
+            if w["status"] in FINAL_STATUSES and now - (w.get("ended_at") or now) > WORKER_KEEP_S:
                 continue
             eligible.append(w)
         visible = [w for w in eligible if w.get("session") not in hidden_sessions]
@@ -532,7 +536,8 @@ def _children(events: list[dict[str, Any]], now: float) -> dict[str, dict[str, A
             if v is not None:
                 c[field] = v
         if ev == "finished":
-            c["final"] = "done" if e.get("status") == "succeeded" else "error"
+            st = e.get("status")
+            c["final"] = "done" if st == "succeeded" else "blocked" if st == "blocked" else "error"
         elif ev == "cancelled":
             c["final"] = "done"                     # stopped on purpose by its orchestrator: finished, not failed
     return out
@@ -581,7 +586,7 @@ def _pub_worker(w: dict[str, Any]) -> dict[str, Any]:
 
 def _cap(items: list[dict[str, Any]], n: int) -> dict[str, Any]:
     """The n most relevant workers (working first, then the most recent), and how many were left out."""
-    rank = {"working": 0, "idle": 1, "error": 2, "done": 3}
+    rank = {"working": 0, "idle": 1, "error": 2, "blocked": 2, "done": 3}
     items = sorted(items, key=lambda w: (rank.get(w["status"], 4), -(w.get("updated") or 0)))
     return {"items": [_pub_worker(w) for w in items[:n]], "hidden": max(0, len(items) - n)}
 

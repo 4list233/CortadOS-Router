@@ -256,7 +256,24 @@ Being told when a child ends (#87): `start_task` returns `watch_command`, a bloc
 **After every start_task the orchestrator runs `watch_command` in the background** (a Claude Code session is woken when a
 background command exits; `wait_task` is capped at 50 s by the MCP client timeout, and hand-written `ssh air pgrep` loops
 cannot tell success from failure). It polls `task_status`'s own path (remote tasks over ssh, never a local guess), prints
-one JSON line of metadata per task as it ends and exits 0 all succeeded / 1 any failed, cancelled or stalled (no change
+one JSON line of metadata per task as it ends and exits 0 all succeeded / 1 any failed, cancelled, blocked or stalled (no change
 in state, phase, workspace or child output for 30 min; a report, not a cancel) / 2 could not watch (bad id, host never
 reachable in 3 tries) / 3 `--timeout`. Tests: `tests/test_task_watch.py` (same fakes; the fixtures are
 `tests/test_child_tasks.py`'s `ChildTaskBase`).
+
+The `blocked` state (#166, `docs/proposals/166-BLOCKED-STATE.md`, owner 2026-12-01; stages A and B built, C re-queue
+and D owner approval follow): a child whose denied tool calls mean its work was not done ends `blocked`, never
+`succeeded`, whatever its result text says. Every denial is sorted by cause in `summarize_stream` (`activity.denials`,
+`task_status.denials` with counts by cause): Claude Code's `system/permission_denied` event first (2.1.333:
+`decision_reason_type` / `decision_reason_code`), the denied call's own tool_result against the pinned text tables
+`CLASSIFIER_UNAVAILABLE_TEXTS` / `MODE_DENIAL_TEXTS` second (each text with the CLI version it was read from;
+`tests/fixtures/claude-denial-texts.json` holds the same and the fake claude emits it); a text no table knows is cause
+`other` and a `denial_unclassified` event. `classify()`: cancelled and failed first; then `blocked_by: policy` (a
+classifier verdict on any call: `needs_owner: true`, the exact call in `<task dir>/owner-actions.json` and
+`task_status.owner_actions`, for the owner, never to be worked around), `classifier_unavailable` (no verdict: run the
+task again later; `stopped_by_permission_check` alone counts), `mode` (every call denied by the permission mode, the
+#140 case; a partial denial stays a warning). `blocked` is in `TERMINAL_STATES`; `--watch` exits 1 with `blocked_by`,
+`needs_owner` and denial counts only in its row; the live/Office views, the dashboard, the bot gateway and the run
+export (`blocked_by`, `needs_owner`, `owner_actions`, `denials`) know the value; a sub-orchestrator's report lists
+`children_blocked` / `children_needs_owner`. Tests: `tests/test_child_tasks.py` (`DenialCauseTests`,
+`BlockedStateTests`), the watch, nested, live, office, MCP and gateway suites.

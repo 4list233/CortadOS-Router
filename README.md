@@ -785,7 +785,7 @@ older checkout that does not confirm it adds a warning to the result; `docs/LOCA
   (`task_id`, `state`, `host`, `elapsed_s`, `exit_code`, `error`, `workspace` state/path/branch, a warnings count;
   never the result text, the stderr tail or the prompt: `task_status` has those). Exit 0 when every task ended
   `succeeded` — not yet a checked result: read each line's `warnings` count and `workspace` state (`held` means
-  unpushed work), or call `task_status`, before trusting it; 1 when any `failed`, `cancelled` or `stalled`; 2 when
+  unpushed work), or call `task_status`, before trusting it; 1 when any `failed`, `cancelled`, `blocked` or `stalled`; 2 when
   the watch itself could not run (an unknown id, a task whose status was never readable in 3 attempts — a down host
   or a typo fails in about a minute — or an unexpected error, named by type only on stderr); 3 when `--timeout`
   passed with tasks pending (those lines say `"watch": "timeout"`). 2 outranks 3 outranks 1 however the watch ends.
@@ -803,6 +803,24 @@ older checkout that does not confirm it adds a warning to the result; `docs/LOCA
   report, not a cancel: the task keeps running on its host. Several task ids in ONE watch
   (`--watch <id> <id> ...`, one line per task as each ends) cost less than one watch per task: each remote poll is
   one ssh call, and one command wakes the session once per ending either way.
+
+- The `blocked` state (#166, `docs/proposals/166-BLOCKED-STATE.md`; owner decisions 2026-12-01, stages A and B; the
+  automatic re-queue and the owner's `approve_task` follow as stages C and D): a child whose tool calls were denied did
+  not do the work they were for, whatever its result text says, so it ends `blocked`, never `succeeded`. Every denied
+  call is sorted into a cause — `classifier_unavailable` (the auto-mode safety classifier gave no verdict: an outage,
+  or no check in this session; Claude Code's own `stopped_by_permission_check` counts), `policy` (a verdict, with its
+  category, e.g. "Data Exfiltration"), `mode` (the permission mode, a rule, a hook, no approval surface) or `other`
+  (a text no table knows: warned about and logged as `denial_unclassified`) — from Claude Code's
+  `system/permission_denied` event first (2.1.333) and the denied call's own tool_result text second (tables pinned per
+  CLI version; `tests/fixtures/claude-denial-texts.json`). `task_status` shows `denials` (`total`, `by_cause`, the
+  items with a redacted input summary), `blocked_by` and `needs_owner`; any `policy` denial makes `blocked_by: policy`
+  and `needs_owner: true`, with the exact call (full tool input, redacted) in `owner_actions` and the task dir's
+  `owner-actions.json` — for the owner to decide, never for the orchestrator to run; `classifier_unavailable` means
+  run the task again later, do not hand-run its work; `mode` is the #140 case (every call denied; a partial denial
+  stays a warning). A run that failed or was cancelled keeps that state, with `blocked_by` recorded. `--watch` exits
+  1 for `blocked` and its row carries `blocked_by`, `needs_owner` and denial counts only. A sub-orchestrator's report
+  lists `children_blocked` and `children_needs_owner`. Children get a directive sentence to stop on such a denial and
+  say which calls were denied.
 
 - Execution host (owner decision 2026-11-08, #89/#86; `cortados_router/exec_hosts.py`): `~/.config/cortados/exec-hosts.json`
   (`CORTADOS_EXEC_HOSTS_FILE`; copy `tables/exec-hosts.example.json`, which holds the pro, air and studio entries)
@@ -1202,13 +1220,23 @@ Each finished child task (any terminal state) is exported as one JSON line for a
   `workspace` (kind, state, repo, branch, reason_code; no path, so neither the reason text nor `held_paths`), `orchestrator`, `permission_mode`,
   `effective_permission_mode`, `chrome`, `launch`, `lane` / `model` (login mode), `router_run` (model, label, provider
   with account alias such as `claude-cli#b`, models, builder_models, refusals; fetched by the runner while the
-  provider still holds it, else a note or an error field), `tool_uses`, `tool_errors`, `error`, `prompt`, `events` in
+  provider still holds it, else a note or an error field), `tool_uses`, `tool_errors`, `blocked_by` /
+  `needs_owner` / `owner_actions` and, when any tool call was denied, `denials` (`total`, `by_cause`, every item: tool,
+  cause, code, type, reason, category, input summary; #166, see "The `blocked` state" above — `state` gained the value
+  `blocked`, which breaks a reader that switches on it: the schema becomes `cortados.task-run/2` with that value; see
+  the note under the schema line), `error`, `prompt`, `events` in
   stream order (`text`, `tool_use` with name and input, `tool_result` with content as text, `is_error` and
   `omitted_parts` for non-text parts, `withheld`, and `result` with the final text), `event_counts`,
   `events_dropped` (past 2000 events), `redact_unparsed_lines` (what the runner's redaction withheld), `withheld`
   (that plus anything the export's own pass withheld), `truncated` (fields cut), `scrubbed` (pattern-scrub matches by
   type, below), `logs` (`included` or why withheld), `withheld_reason` (only when prompt, events or caller fields are
   withheld), `withheld_fields` (only when caller fields are, below), `exported_at`.
+- Schema version note (#166, owner 2026-12-01): `state` gained the value `blocked` and the record the fields
+  `blocked_by`, `needs_owner`, `owner_actions` and `denials`. A new `state` value breaks a reader that switches on it,
+  so the owner chose a bump to `cortados.task-run/2` over additive fields under `/1`. The version string written by
+  `EXPORT_SCHEMA` is still `/1` on the branch that built the state: its pin in `tests/test_task_export.py` is outside
+  that task's owned paths, so the one-line bump (constant and pin) is handed to the integrator and lands together; a
+  reader should accept both strings and switch on `state` with `blocked` in mind from now on.
 - Finalized and redacted: the line is written only after the run's logs were redacted and `result.json` is final.
   The runner redacts `stdout.log`, `stderr.log` and `prompt.txt` in place (temp file 0600, atomic rename) with the
   exact launch credentials before it writes the final `result.json`, and records `logs_redacted` / `prompt_redacted`

@@ -111,7 +111,7 @@ DEFAULTS = {
     "max_routes_per_day": 1000,
 }
 POLICY_ERROR = -32001                     # JSON-RPC server-defined error code for a policy refusal
-FINAL_STATES = ("succeeded", "failed", "cancelled")
+FINAL_STATES = ("succeeded", "failed", "cancelled", "blocked")   # child_tasks.TERMINAL_STATES less a stub's start_failed
 LOOPBACK = ("127.0.0.1", "::1", "localhost")
 MAX_BATCH = 20                            # MCP batches are a handful of calls; a longer list is not a real client
 MAX_INFLIGHT = 16                         # bounds connection threads at once (taken at accept); past it: 503

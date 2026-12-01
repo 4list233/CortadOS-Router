@@ -104,7 +104,7 @@ HEARTBEAT_MAX_BYTES = 49152
 # which the provider cannot read. Its heartbeat carries them so the tree shows tasks from every host. 40 is the
 # live view's RECENT_MAX: a day's worth at the owner's pace; running ones are sent first, then the newest finished.
 HB_TASKS_MAX = 40
-HB_TASK_STATES = ("running", "queued", "succeeded", "failed", "cancelled", "unknown")
+HB_TASK_STATES = ("running", "queued", "succeeded", "failed", "cancelled", "blocked", "unknown")
 # the phases tasks_section itself writes, the only ones a heartbeat may carry (a fixed vocabulary, never free text)
 HB_TASK_PHASES = ("waiting for the host's Chrome", "ended on its host; no end event logged", "no end event after 10 h")
 _HB_TASK_KEYS = {"task_id", "title", "state", "phase", "host", "lane", "model", "started_at", "ended_at", "workspace",
@@ -147,7 +147,7 @@ _JOB_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,47}")
 _SUMMARY_RE = re.compile(r"[\x20-\x7e]{1,80}")       # office's title rule: printable ASCII, 80 chars
 _CLIENT_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 _WS_STATE_RE = re.compile(r"[a-z_-]{1,24}")
-_TASK_STATES = ("succeeded", "failed", "cancelled")   # child_tasks.TERMINAL_STATES
+_TASK_STATES = ("succeeded", "failed", "cancelled", "blocked")   # child_tasks.TERMINAL_STATES less a stub's start_failed
 # The main session that started a task (child_tasks.clean_origin): its Office tag, or a named origin (the bot gateway)
 _ORIGIN_SESSION_RE = child_tasks.ORIGIN_SESSION_RE
 _ORIGIN_RULES = (("origin_session", _ORIGIN_SESSION_RE), ("origin_project", office._HEADER_RULES[office.PROJECT_HEADER]),
@@ -172,9 +172,13 @@ ORCH_ROUTED_MAX = 8         # an orchestrator's own routed subagents (route_task
 # the input in `inputs_truncated`.
 TREE_INPUT_MAX = 2000
 # Statuses in the owner's words (docs/PULSE-PER-SESSION.md): running, waiting (queued, or idle between turns), done,
-# failed, unknown (no end event after 10 h, ended without one, or on another host).
+# failed, blocked (#166: drawn like failed, labelled blocked), unknown (no end event after 10 h, ended without one,
+# or on another host).
 _TASK_STATUS = {"running": "running", "queued": "waiting", "succeeded": "done", "cancelled": "done",
-                "failed": "failed", "unknown": "unknown", "elsewhere": "unknown"}
+                "failed": "failed", "blocked": "blocked", "unknown": "unknown", "elsewhere": "unknown"}
+# A count the sections publish only when it is not zero: `blocked` (#166) joined after the live view's shape was
+# pinned by the pulse mod's fixture, so a view without a blocked task keeps its exact shape.
+_OPTIONAL_COUNTS = ("blocked",)
 MEMO_KEYS = 16              # live.Memo: the fleet view plus this many-1 session views memoised side by side
 ORIGINS_MAX = 32            # origin groups listed (sessions with a task in the window); the rest flagged truncated
 ORIGIN_IDS_MAX = 20         # task ids per origin group and per orchestrator item, newest first
@@ -1018,7 +1022,7 @@ def tasks_section(events: list[dict[str, Any]], office_view: dict[str, Any] | No
         rows_out.extend(rows)
     counts = {k: 0 for k in ("running", "queued", "succeeded", "failed", "cancelled", "unknown")}
     for r in rows:
-        counts[r["state"]] += 1
+        counts[r["state"]] = counts.get(r["state"], 0) + 1          # blocked (#166) appears only when counted
     listed = rows if session is None else [r for r in rows if r.get("origin_session") == session]
     running = sorted([r for r in listed if r["state"] == "running"], key=lambda r: -(r["started_at"] or 0))
     queued = sorted([r for r in listed if r["state"] == "queued"], key=lambda r: r["started_at"] or 0)
@@ -1241,8 +1245,8 @@ def _pick_fields(o: dict[str, Any] | None) -> dict[str, Any]:
 
 
 def _rank_task(n: dict[str, Any]) -> tuple:
-    order = {"running": 0, "waiting": 1, "failed": 2, "unknown": 3, "done": 4}
-    return (order.get(n["status"], 5), -(n.get("ended_at") or n.get("started_at") or 0))
+    order = {"running": 0, "waiting": 1, "failed": 2, "blocked": 3, "unknown": 4, "done": 5}
+    return (order.get(n["status"], 6), -(n.get("ended_at") or n.get("started_at") or 0))
 
 
 def orchestrators_section(rows: list[dict[str, Any]], elsewhere: list[dict[str, Any]] | None,
@@ -1336,10 +1340,10 @@ def orchestrators_section(rows: list[dict[str, Any]], elsewhere: list[dict[str, 
 
     def finish(n: dict[str, Any], counts: dict[str, int]) -> None:
         counts[n["status"]] = counts.get(n["status"], 0) + 1
-        # a failed or unknown task once; otherwise each of its failed sub-sessions (a running task whose subagent
-        # failed needs a look too)
+        # a failed, blocked or unknown task once; otherwise each of its failed sub-sessions (a running task whose
+        # subagent failed needs a look too)
         counts["_attention"] = counts.get("_attention", 0) + (
-            1 if n["status"] in ("failed", "unknown") else n["sub_sessions_failed"])
+            1 if n["status"] in ("failed", "blocked", "unknown") else n["sub_sessions_failed"])
         n["tasks"].sort(key=_rank_task)
         for k in n["tasks"]:
             finish(k, counts)
@@ -1396,7 +1400,8 @@ def orchestrators_section(rows: list[dict[str, Any]], elsewhere: list[dict[str, 
             **_pick_fields(o),
             "client": client, "client_source": client_source,
             "last_activity": _r(newest, 3) if newest else None,
-            "counts": {k: counts.get(k, 0) for k in ("running", "waiting", "done", "failed", "unknown")},
+            "counts": {**{k: counts.get(k, 0) for k in ("running", "waiting", "done", "failed", "unknown")},
+                       **{k: counts[k] for k in _OPTIONAL_COUNTS if counts.get(k)}},
             "attention": counts.get("_attention", 0),
             "tasks": top[:ORCH_TASKS_MAX], "tasks_hidden": max(0, len(top) - ORCH_TASKS_MAX),
             "routed": rs[:ORCH_ROUTED_MAX], "routed_hidden": max(0, len(rs) - ORCH_ROUTED_MAX)})

@@ -438,7 +438,8 @@ class ProcessTreeTests(NestedBase):
                 codes = _load(os.path.join(w1, "wait-codes.json"))["codes"]
                 self.assertEqual(codes[-1], 1, codes)                 # --watch: blocked exits 1
                 self.assertEqual(w["children"], [{"task_id": gid, "state": "blocked", "host": "here",
-                                                  "blocked_by": cause, "needs_owner": needs}])
+                                                  "blocked_by": cause, "needs_owner": needs,
+                                                  **({"owner_actions_count": 1} if needs else {})}])
                 self.assertEqual(w["children_blocked"], [gid])
                 self.assertNotIn("children_cancelled", w)
                 self.assertNotIn("children_running", w)

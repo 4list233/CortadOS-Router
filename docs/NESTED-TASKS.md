@@ -209,6 +209,12 @@ not see that child's runner as the caller of every in-process start. Not an env 
     every worker not ended is cancelled.
   - Workers that could not be cancelled (their host did not answer) are `children_unreachable`, with a warning
     (`task_status.warnings`, the watcher's `warnings` count) for follow-up.
+  - A worker that ended `blocked` (#166, docs/proposals/166-BLOCKED-STATE.md: its denied tool calls mean its work was
+    not done; `blocked_by` is `classifier_unavailable`, `policy` or `mode`) is terminal: it is neither cancelled nor a
+    handoff. The report lists such workers in `children_blocked`, and those blocked by a safety-classifier policy
+    verdict in `children_needs_owner` (`{task_id, owner_actions_count}`) with a warning: the exact denied call is in
+    that worker's `task_status.owner_actions`, for the owner to decide; a sub-orchestrator reports it up and never runs
+    it itself. The foreground wait (`--watch`) exits 1 for a blocked worker, as for a failed one.
 - **The run-time cap** (owner decision 2026-11-27, docs/STEER-TASK.md "A"): a sub-orchestrator has 6 h
   (`SUB_ORCHESTRATOR_MAX_S_DEFAULT`, override `CORTADOS_SUB_ORCHESTRATOR_MAX_S`); its workers and every other child keep
   3 h (`CORTADOS_CHILD_MAX_S`). Hitting it still cancels the sub-orchestrator's workers.
