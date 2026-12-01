@@ -1273,7 +1273,10 @@ class Registry:
         only on proof that it is the caller of that session: an exact match whose history carries a tool_use id
         (ClientTurn.history_tool_ids: the backend's own random ids, which only a client that received that
         session's output holds). The User-Agent name is no such proof (every Claude Code sends `claude-cli`), so
-        without it the request is refused, terminally (no_identity); it is never rebuilt and never replayed.
+        without it the request is refused, terminally (no_identity); it is never rebuilt and never replayed. Its one
+        exception to the terminal double match: a proven identity-less request meeting two exact matches while one of
+        them is being moved to another lane (Handler._move_off_api's gate, _move_in_flight) is ConversationBusy, the
+        retry finding the move done (#169; a rebuild never happens without a scope, so _rebuild_in_flight is no help).
         `window` (the request's band window label, None for none; ANY_WINDOW: no filter): only conversations opened
         in that window are matched, replayed or rebuilt from (_in_window). A request whose history only a conversation
         of ANOTHER window holds raises Fork (_rebuild_or_refuse): it opens its own conversation from that history."""
@@ -1295,11 +1298,17 @@ class Registry:
                 # idle reaper closes the conversation the client is still trying to recover.
                 replays[0][0].last_used = time.time()
             inflight = self._rebuild_in_flight(scope, wire_path)
+            moving = len(matches) > 1 and self._move_in_flight(matches, scope, wire_path)
         if scope is None:
             if len(matches) == 1 and turn.history_tool_ids:
                 return matches[0]
             if not matches and len(others) == 1 and turn.history_tool_ids:
                 raise Fork(others[0])
+            if moving and turn.history_tool_ids:
+                # #169: the old and the new conversation of a move both hold these replies for a moment; this request
+                # would be served a moment later, so it is told to retry, never refused for good.
+                raise ConversationBusy("cortados: conversation busy: this conversation is being moved to another lane; "
+                                       "retry")
             # The class: `ambiguous` (several identity-less sessions with this exact history: P1-b's shape),
             # `unproven` (one, but no tool_use id in the history to prove the caller), else _lost_diagnostic's.
             diag = (f"class=ambiguous candidates={len(matches)} request_len={len(turn.history)}" if len(matches) > 1
@@ -1339,6 +1348,13 @@ class Registry:
         """Whether a rebuild in this scope and wire is starting right now (under self._lock): while it is, an old and
         a new session can both hold the same replies for a moment, which is no lasting ambiguity."""
         return scope is not None and any(k[0] == scope and k[1] == wire_path for k in self._rebuilding)
+
+    def _move_in_flight(self, matches: list, scope: str | None, wire_path: str | None) -> bool:
+        """Whether one of `matches` is being moved to another lane right now (under self._lock): Handler._move_off_api
+        holds the gate (scope, wire_path, ("api-move", <its id>)) in self._rebuilding from before the new conversation
+        is published until after the old one is dropped, so the moment both hold the same replies is no lasting
+        ambiguity. Unlike _rebuild_in_flight this needs no scope: an identity-less conversation is moved too (#169)."""
+        return any((scope, wire_path, ("api-move", s.id)) in self._rebuilding for s in matches)
 
     def _rebuild_or_refuse(self, turn: anthropic_wire.ClientTurn, scope: str | None, wire_path: str | None,
                            window: Any = ANY_WINDOW):
@@ -3029,6 +3045,24 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:                               # an unreadable switch file is "off" (fails closed)
             return True
 
+    @staticmethod
+    def _vendor_pin_off(old) -> str | None:
+        """The lane `old` (a live session or a ReapedConversation) is PINNED to, when that lane's pins switch is now
+        off or its configuration no longer loads (#175 finding 1); None otherwise. Rebuilding such a conversation
+        cannot work (Registry._new has no backend for it) and a pin never moves to another lane, so the answer is the
+        400 a live pinned session gets (_serve_vendor_lane: settings-refused is permanent for a pin), never the
+        retryable 503 of UnservedProvider, which the client would back off on for a failure only the owner can fix."""
+        route = getattr(old, "route", None) or {}
+        lane = next((k for k, p in routing.vendor_lanes_config.PROVIDERS.items() if p == route.get("provider")), None)
+        if lane is None or not route.get("pinned"):
+            return None
+        try:
+            if routing.vendor_lanes_config.load()[lane]["pins"]:
+                return None
+        except Exception:                               # an unreadable switch file is "off" (fails closed)
+            pass
+        return lane
+
     def _serve_vendor_lane(self, session, turn, body, *, created, one_shot, wire, findable=False):
         """Buffer one isolated turn before writing any bytes; an automatic failure may safely re-route."""
         from cortados_router.provider import vendor_lane, vendor_lanes_config
@@ -3146,6 +3180,8 @@ class Handler(BaseHTTPRequestHandler):
         reveal = (api_reveal_suffix() if self._wants_reveal() else None)
         # Recorded once admitted (it is about to run). The label is the reveal the response carries when one was asked
         # for; otherwise the model (the meter is not read just for the record).
+        # No session and no route (this is a stateless pin, not a routed conversation): no routes row to tag, so the
+        # usage half of _api_turn's return is dropped here (#168 — see _relay_api for the routed path that tags one).
         self._api_turn(body, model, wire, reveal=reveal,
                        admitted=lambda: self._record_run(provider="anthropic-api", model=model,
                                                          label=model + reveal if reveal else model,
@@ -3154,18 +3190,19 @@ class Handler(BaseHTTPRequestHandler):
     def _api_turn(self, body: dict[str, Any], model: str, wire: Wire, *, reveal: str | None = None,
                   echo_model: str | None = None, reply: list | None = None,
                   commit: Callable[[list], None] | None = None,
-                  admitted: Callable[[], None] | None = None) -> str:
+                  admitted: Callable[[], None] | None = None) -> tuple[str, dict[str, Any]]:
         """One turn on the anthropic-api credit lane (#114), under the lane's money rules (api_credits): refuse unless
         the lane is on, reserve the request's UPPER-bound cost under the ledger lock before dispatch (never past the
         95% stop line, whatever runs concurrently), proxy to api.anthropic.com, then settle the real cost from the
         response's usage (the full reservation when it is unknown). Fails closed: an unreadable config or ledger
-        refuses. Returns "refused" (answered before anything was sent) or anthropic_proxy.serve's outcome."""
+        refuses. Returns ("refused", {}) (answered before anything was sent) or (anthropic_proxy.serve's outcome,
+        its usage dict) — the caller logs the usage itself (#168: _log_turn_tokens needs it to tag the routes row)."""
         from cortados_router import api_credits
         from cortados_router.provider import anthropic_proxy
         why = api_credits.key_problem()
         if why:
             self._error(503, "overloaded_error", f"cortados: the anthropic-api credit lane is off: {why}", wire)
-            return "refused"
+            return "refused", {}
         body = api_credits.enforce_server_tool_caps(body)   # cap metered tools to what we reserve
         try:
             max_cost = api_credits.estimate_max_cost(body, model)
@@ -3174,7 +3211,7 @@ class Handler(BaseHTTPRequestHandler):
             # routing.prefer_api_credit runs the same estimate and leaves such a request where it was).
             self._error(400, "invalid_request_error", f"cortados: the anthropic-api credit lane cannot bound the cost "
                         f"of this request ({exc}); not permitted on this lane", wire, headers={"x-should-retry": "false"})
-            return "refused"
+            return "refused", {}
         now = time.time()
         cap = anthropic_proxy.turn_cap_s()
         # The turn's hard wall-clock deadline, measured from BEFORE the reservation (so never later than cap after the
@@ -3186,7 +3223,7 @@ class Handler(BaseHTTPRequestHandler):
             logger.error("anthropic-api accounting unavailable, lane off, refusing to spend blind: %s", exc)
             self._error(503, "overloaded_error",
                         f"cortados: the anthropic-api credit lane is off: its accounting is unavailable ({exc})", wire)
-            return "refused"
+            return "refused", {}
         if res_id is None:
             st = api_credits.state(now)
             if not st.get("on"):
@@ -3199,12 +3236,12 @@ class Handler(BaseHTTPRequestHandler):
                        "stops counting")
             self._error(429, "rate_limit_error", f"cortados: the anthropic-api credit lane refused the request: {why}",
                         wire)
-            return "refused"
+            return "refused", {}
         key = api_credits.api_key()
         if not key:                                     # the key went away between the check and the reservation
             api_credits.settle(res_id, 0.0, now)
             self._error(503, "overloaded_error", "cortados: the anthropic-api credit lane has no key", wire)
-            return "refused"
+            return "refused", {}
         logger.info("anthropic-api lane: reserved $%.4f for %s", max_cost, routing.shown_pin(model))
         if admitted is not None:
             try:
@@ -3250,7 +3287,7 @@ class Handler(BaseHTTPRequestHandler):
                 # The reservation stays in the ledger at its full (upper-bound) amount, so the budget still counts it.
                 logger.error("anthropic-api settle gave up for %s: reservation $%.4f retained (charge was $%.4f)",
                              res_id, max_cost, charge)
-        return outcome
+        return outcome, usage
 
     def _relay_api(self, session: "ApiSession", turn, body: dict[str, Any], *, created: bool, one_shot: bool,
                    wire: Wire, findable: bool = False) -> str:
@@ -3290,14 +3327,15 @@ class Handler(BaseHTTPRequestHandler):
             t0 = time.time()
             office_key = self._office_turn_start(session, one_shot=one_shot)
             outcome = "incomplete"
+            usage: dict[str, Any] = {}
 
             def admitted() -> None:
                 if created:
                     self._record_run(provider=str(route.get("provider") or "anthropic-api"), model=session.model,
                                      label=session.model, tools=not one_shot)
             try:
-                outcome = self._api_turn(body, session.model, wire, echo_model=echo, reply=reply, commit=commit,
-                                         admitted=admitted)
+                outcome, usage = self._api_turn(body, session.model, wire, echo_model=echo, reply=reply,
+                                                commit=commit, admitted=admitted)
             except Exception as exc:
                 logger.exception("anthropic-api relay failed")
                 outcome = "incomplete"
@@ -3305,6 +3343,11 @@ class Handler(BaseHTTPRequestHandler):
                     self._error(502, "api_error", f"cortados: API relay failed: {type(exc).__name__}", wire)
                 except Exception:
                     pass
+            # #168: the API lane's routes row carried no Office tags because this turn's tokens were never handed to
+            # _log_turn_tokens — the one writer of office_session/office_run/office_origin/office_via (and tok_*) on
+            # a routes row — the same primitive the CLI lanes use (server.py ~4406/4425). Called unconditionally, as
+            # they are: usage is {} (no tokens) on a refused/incomplete turn, which _log_turn_tokens already handles.
+            self._log_turn_tokens(session, usage)
             if outcome != "completed" and undo:
                 n, awaiting = undo[0]
                 del session.history[n:]
@@ -3595,13 +3638,15 @@ class Handler(BaseHTTPRequestHandler):
         """Move a conversation bound to the API credit lane to another lane while the lane's key is held off after the
         API rejected it (api_credits.key_rejection): the new conversation is routed afresh from the history this
         request carries (seeded as a fork is: Registry.new(seed=...); the route's own S1 decision, floor and pick, and
-        the lane is off so it is never chosen), the old binding is dropped (reason "moved") and the new routes row
-        records the move (Registry.route_note). Nothing of this turn was sent to the API. Under a gate keyed by the old
-        conversation (Registry._gate: a concurrent identical request waits, then finds the old one gone and is told to
-        retry; while it is held, find() answers a momentary double match as busy, not ambiguous) and the old
-        conversation's turn lock. Returns the new session, or None when the answer is already sent: busy (retryable),
-        a history that moved on (409), or the new route's own refusal (the old binding is then kept, so a retry may
-        move it again)."""
+        the lane is off so it is never chosen), the old binding is dropped (reason "moved") the moment the new one is
+        returned, and only then the new routes row records the move (Registry.route_note, a SQLite write): no I/O sits
+        in the moment both are registered (#169). Nothing of this turn was sent to the API. Under a gate keyed by the
+        old conversation (Registry._gate, key ("api-move", old.id): a concurrent identical request waits, then finds
+        the old one gone and is told to retry; while it is held, find() answers a momentary double match as busy, not
+        ambiguous, for a request with a conversation identity (_rebuild_in_flight) and for one without
+        (_move_in_flight, #169)) and the old conversation's turn lock. Returns the new session, or None when the answer
+        is already sent: busy (retryable), a history that moved on (409), or the new route's own refusal (the old
+        binding is then kept, so a retry may move it again)."""
         reg = self.server.registry
         key = (scope, self.path.split("?")[0], ("api-move", old.id))
         busy = "cortados: conversation busy: it is being moved off the API credit lane; retry"
@@ -3627,6 +3672,9 @@ class Handler(BaseHTTPRequestHandler):
                                                   pick=pick, seed=seed)
                     if new is None:
                         return None                     # refused; the answer is sent, the old binding kept
+                    # The old binding goes first (#169): from here on only the new conversation holds this history,
+                    # so a duplicate looked up now finds one match. The log and the routes-row write follow.
+                    reg.drop(old, reason="moved")
                     new_rid = (getattr(new, "route", None) or {}).get("route_id")
                     rule = (f"moved off {routing.API_PROVIDER}: the API rejected its credit key (HTTP 401) and the lane "
                             f"is held off; routed again with the conversation's history (was route {old_rid})")
@@ -3639,7 +3687,6 @@ class Handler(BaseHTTPRequestHandler):
                                 logger.warning("route %s: the move off the API lane was not recorded", new_rid)
                         except Exception:
                             logger.exception("route %s: recording the move off the API lane failed", new_rid)
-                    reg.drop(old, reason="moved")
                     return new
                 finally:
                     old.lock.release()
@@ -4633,6 +4680,14 @@ class Handler(BaseHTTPRequestHandler):
         session, or None once a refusal has been answered. The conversation's model is fixed (a changed sub/ pin is
         refused exactly as on any continuation); a refusal to rebuild names its reason."""
         reg = self.server.registry
+        lane = self._vendor_pin_off(rb.session)
+        if lane is not None:
+            # #175 finding 1: a pinned vendor conversation whose lane's pins switch is off is refused as a live one is
+            # (400, fixed words), not rebuilt into Registry._new's UnservedProvider 503.
+            logger.info("conversation %s: its vendor pin's lane is off; refused", str(rb.session.id)[:8])
+            self._error(400, "invalid_request_error", f"cortados: vendor lane {lane}: settings-refused", wire,
+                        reason="the vendor pin cannot be served as configured")
+            return None
         if self._fixed_route_refused(rb.session, turn, body, wire, pick):
             return None
         try:

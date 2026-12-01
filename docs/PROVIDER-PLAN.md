@@ -253,6 +253,7 @@ Not yet in P1, each needing a decision or another phase:
   | `no_writer` | no live session of this scope wrote the request's last reply, and no idle-reaped one within the tool window did (restart, a reap past the window, an edited last reply) | 400 | no |
   | `ambiguous` / `ambiguous_writer` | more than one live session of this scope has the exact history / wrote the last reply | 400 | no |
   | the same, while a rebuild in that scope is in flight | its old and new sessions overlap for a moment | 529 | yes |
+  | the same, or `no_identity`'s double match, while one of the matches is being moved off the API credit lane (`Handler._move_off_api`) | the move's old and new conversations overlap for a moment; an identity-less request too (#169) | 529 | yes |
   | `limit` | the lineage committed `REBUILD_MAX` rebuilds | 400 | no |
   | limit held only by pending starts | another rebuild of the lineage is still starting | 529 | yes |
   | replay too large | seed + new turn exceed the route's `context_length` (before the rebuild, or at its first turn) | 400 | no |

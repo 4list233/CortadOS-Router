@@ -98,7 +98,9 @@ class GatewayTest(unittest.TestCase):
         allowed_tools) reaches child_tasks exactly as the bot sent it, attributed to grokbot."""
         sent = {"chrome": True, "repo": "https://github.com/o/r.git", "branch": "feature/x", "host": "air",
                 "orchestrator": "opus", "permission_mode": "auto", "connectors": ["vercel"],
-                "allowed_tools": ["Bash(npm test:*)"], "title": "Try it"}
+                "allowed_tools": ["Bash(npm test:*)"], "title": "Try it",
+                # #163: local and parent_task_id were advertised yet dropped; child_tasks validates both as for the owner
+                "local": "sensitive", "parent_task_id": "t20261201141908-8e91e3b9"}
         r = self.start(**sent)
         self.assertIn("result", r)
         name, a, cfg = self.child.calls[-1]
@@ -163,6 +165,44 @@ class GatewayTest(unittest.TestCase):
         self.start(bogus="x", allowed_tools=["Read"])
         self.assertNotIn("bogus", self.child.calls[-1][1])
         self.assertEqual(self.child.calls[-1][1]["allowed_tools"], ["Read"])
+
+    # -- #163: nothing advertised is silently dropped ----------------------------------------------------------------
+    def test_every_advertised_start_argument_is_forwarded_or_refused(self):
+        """#163 guard: each property the bot's start_task schema advertises is either forwarded (START_PASSTHROUGH),
+        the gateway's own owner_approval, the task itself, or explicitly refused (START_REFUSED). An advertised field
+        that is none of these would be accepted and silently dropped, changing the bot's request."""
+        props = {t["name"]: t for t in bg.tool_list()}["start_task"]["inputSchema"]["properties"]
+        handled = set(bg.START_PASSTHROUGH) | {bg.APPROVAL_ARG, "task"} | set(getattr(bg, "START_REFUSED", ()))
+        self.assertEqual(sorted(set(props) - handled), [], "advertised yet neither forwarded nor refused")
+        # and the two sets never overlap: a field is forwarded or refused, not both
+        self.assertEqual(set(bg.START_PASSTHROUGH) & set(getattr(bg, "START_REFUSED", ())), set())
+
+    def test_delegate_is_refused_not_dropped(self):
+        """#163: a bot-started sub-orchestrator is a capability the owner never decided for the bot, so `delegate`
+        (true OR false: its presence means the bot relies on a field the gateway does not carry) is refused with an
+        error naming it, nothing is started, and the refusal is in the usage log."""
+        for val in (True, False):
+            r = self.start(task="big task", delegate=val)
+            self.assertEqual(r["error"]["code"], bg.POLICY_ERROR, val)
+            self.assertIn("delegate", r["error"]["message"])
+            self.assertIn("not available through the bot gateway", r["error"]["message"])
+        self.assertEqual(self.child.calls, [])
+        self.assertEqual(self.gw.count("refused"), 2)
+        self.assertEqual(self.gw.count("tasks"), 0)
+        u = self.usage()[-1]
+        self.assertEqual((u["tool"], u["outcome"]), ("start_task", "refused"))
+        self.assertIn("delegate", u["reason"])
+
+    def test_delegate_is_not_advertised_to_bots_while_the_shared_schema_keeps_it(self):
+        """#163: the gateway's copy of the schema drops `delegate`; the owner's shared schema (subagent_mcp) is not
+        mutated, so the owner's own start_task still offers it."""
+        props = {t["name"]: t for t in bg.tool_list()}["start_task"]["inputSchema"]["properties"]
+        self.assertNotIn("delegate", props)
+        self.assertIn("local", props)
+        self.assertIn("parent_task_id", props)
+        owner = {t["name"]: t for t in subagent_mcp._child_tools()}["start_task"]["inputSchema"]["properties"]
+        self.assertIn("delegate", owner)
+        self.assertIn("delegate", subagent_mcp.CHILD_TOOLS[0]["inputSchema"]["properties"])
 
     # -- the owner-approval rule -----------------------------------------------------------------------------------
     def test_prompt_carries_the_approval_rule_after_the_task_and_no_approval_by_default(self):

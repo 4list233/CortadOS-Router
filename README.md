@@ -607,7 +607,11 @@ longer holds a counting grant's days, and a second key (`CORTADOS_ANTHROPIC_API_
 turn the lane off. So does the API rejecting the key: an HTTP 401 for the credit key is never relayed (the client
 would take it for its own credential: Claude Code's "Invalid API key", 2026-11-29); the client gets a retryable 503
 naming the lane, and the lane is off for 15 minutes in that provider process (`api_credits.KEY_REJECTED_HOLD_S`, by the
-key's sha256), so a routed retry goes to another lane; the reason names the key's 8-hex fingerprint only.
+key's sha256), so a routed retry goes to another lane; the reason names the key's 8-hex fingerprint only. An
+established conversation's retry is moved (`server.Handler._move_off_api`): routed afresh from the history it carries,
+the old binding dropped the moment the new conversation is published and the move recorded on the new routes row only
+after that drop; a duplicate request arriving in that moment, with or without a conversation identity, is told busy
+(529) and its retry finds the move done, never refused terminally (#169).
 `python3 -m cortados_router.api_credits status` prints the state (metadata only).
 
 **Where it is used.** An `api/<model>` pin, as before; as a paced scored candidate (below, table v22); and, only while
@@ -1365,7 +1369,10 @@ credentials, query or fragment (anything else is refused). Rerun `plist` and `lo
 `--children-run-as-me` (the gateway binds loopback, so it does not need it). Since #86 the gateway starts children as
 the owner on Grok Bot's behalf: tasks run on the Air's configured execution host (`~/.config/cortados/exec-hosts.json`
 there) in `CortadOS/active/<task_id>` workspaces or any existing folder the bot names, with the caps and the
-owner-approval rule described in `docs/GROKBOT-BRIDGE.md` section 0. A plist written before #86 carries
+owner-approval rule described in `docs/GROKBOT-BRIDGE.md` section 0. Every `start_task` field the bot is offered is
+forwarded as sent (`local` and `parent_task_id` included, checked by `child_tasks` as for the owner, #163) except
+`delegate`, which is not in the bot's schema and is refused if sent (a bot-started sub-orchestrator is not a capability
+the owner has decided for the bot; `bot_gateway.START_REFUSED`). A plist written before #86 carries
 `--workspace-root`, which the gateway now ignores (it says so on stderr); rerun `plist` and `load` to drop it. The plist
 holds no secret values.
 
@@ -1656,7 +1663,10 @@ provider adds each backend turn's reported usage (Claude CLI `result.usage`, Cod
 input, output, cache read, cache write) onto the conversation's `routes` row in router.db (`core.log_tokens`; columns
 `tok_input`, `tok_output`, `tok_cache_read`, `tok_cache_write`, `tok_turns`, `office_session`, added by an additive,
 idempotent migration in `core._db`; older rows stay NULL = not recorded), tagged with the client's
-`x-cortados-session`. `GET /v1/cortados/tasks` carries per-row `tokens` and `token_totals`; the live view's
+`x-cortados-session`. The anthropic-api credit lane writes the same row through the same `_log_turn_tokens`
+primitive (#168): a routed API-lane turn's tokens and Office tags join a session's work split exactly like a
+CLI-lane turn's (the stateless `api/<model>` pin path has no conversation and so no `routes` row to tag).
+`GET /v1/cortados/tasks` carries per-row `tokens` and `token_totals`; the live view's
 `routed.totals.tokens` has them per window (24 h, 7 d), overall, by session tag and by lane/model. Orchestrator side:
 `cortados_router/orchestrator_usage.py` sums the main sessions' own `message.usage` from `~/.claude/projects/*/*.jsonl`
 and their subagents' `<session>/subagents/*.jsonl` (an Agent-tool subagent on a direct model is the main session's own

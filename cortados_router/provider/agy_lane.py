@@ -1,6 +1,8 @@
 """Stateless Antigravity 1.5.20 adapter. No process is started here.
 
-The driver must run preflight(workdir=...) against its actual fresh directory before launch.
+The driver runs preflight() up front (no workdir: the dotenv guard covers the system temp dir and its parents) and
+again as preflight(workdir=<the turn's actual fresh directory>) through the sandbox runner's `before_start` hook,
+right before launch (vendor_lane._complete, vendor_sandbox.run; #175 finding 3).
 cleanup_argv must be executed through the same sandbox runner, never an unsandboxed subprocess.
 """
 from __future__ import annotations

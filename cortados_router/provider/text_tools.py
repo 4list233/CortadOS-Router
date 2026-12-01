@@ -73,6 +73,12 @@ def _tools(tools):
         schema = tool.get("input_schema", {})
         if not isinstance(schema, dict) or not isinstance(tool.get("description", ""), str):
             raise Unsupported("invalid tools")
+        # The two schema fields parse_reply reads (#175 finding 4): refused here, up front, in the shapes it relies on
+        # (`required` a list of strings, `properties` an object), never a TypeError / AttributeError inside parsing.
+        required, properties = schema.get("required", []), schema.get("properties", {})
+        if (not isinstance(required, list) or not all(isinstance(key, str) for key in required)
+                or not isinstance(properties, dict)):
+            raise Unsupported("invalid tools")
         catalog[name] = tool
     return catalog
 

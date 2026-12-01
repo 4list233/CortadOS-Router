@@ -57,6 +57,11 @@ Options you may use
   unrouted on the main Claude subscription. If the result says Chrome was not connected, the task has failed; tell
   Forest, do not retry in a loop.
 - title: a short label for the Office view.
+- local: "sensitive" (a topic cloud models refuse; the task runs on Forest's local model when one is available) or
+  "prefer". parent_task_id: the id of the task this one is part of, for the run record. Both are forwarded as you send
+  them and checked by the task runner exactly as for Forest's own sessions (#163).
+- delegate (a task that starts its own sub-tasks) is NOT available to you: a start_task carrying it is refused, not
+  started without it (#163). For work in several independent pieces, start several plain tasks.
 
 Approval rule (Forest's rule, and the gateway writes it into every task)
 - Anything that pays, posts, sends, publishes, deploys, deletes or destroys data, force-pushes, or otherwise acts
