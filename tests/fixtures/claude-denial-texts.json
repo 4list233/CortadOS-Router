@@ -1,0 +1,46 @@
+{
+  "_comment": "What Claude Code emits when it denies a tool call without a prompt (#166, docs/proposals/166-BLOCKED-STATE.md). Read 2026-12-01 from the installed CLI binaries under ~/.local/share/claude/versions/ with python3 -I string searches (no session opened). The fake claude in tests/test_child_tasks.py emits these shapes and texts, and tests/test_child_tasks.py checks that cortados_router/child_tasks.py's CLASSIFIER_UNAVAILABLE_TEXTS / MODE_DENIAL_TEXTS tables equal the ones here, so the fake and the router cannot drift apart. A new Claude Code version with new texts: add them here AND in the module, each with the version it was read from.",
+  "claude_code_version": "2.1.333",
+  "event": {
+    "type": "system",
+    "subtype": "permission_denied",
+    "fields": ["tool_name", "tool_use_id", "agent_id", "decision_reason_type", "decision_reason_code", "decision_reason", "message", "uuid", "session_id", "written_at"],
+    "field_notes": {
+      "agent_id": "Subagent ID when the denied tool call originated inside a subagent",
+      "decision_reason_type": "Discriminator from PermissionDecisionReason (e.g. 'classifier', 'asyncAgent', 'mode', 'rule')",
+      "decision_reason_code": "closed set, beside decision_reason_type; absent for every other reason, including a single refusal during an outage",
+      "decision_reason": "Human-readable reason from the deciding component, when available",
+      "message": "The rejection message returned to the model in the tool_result"
+    },
+    "decision_reason_types": ["classifier", "asyncAgent", "mode", "rule", "hook"],
+    "decision_reason_codes": ["classifier_transcript_too_long", "outside_reads_blocked", "memory_paused", "auto_mode_no_check_in_session", "auto_mode_stop_no_check_in_session", "auto_mode_stop_no_result_for_calls", "auto_mode_stop_no_verdict", "workflow_first_run"]
+  },
+  "result_record": {
+    "permission_denials": ["tool_name", "tool_use_id", "tool_input"],
+    "safety_stops": "non-negative int, optional",
+    "stopped_by_permission_check": "literal true, optional: a permission check ended this turn by itself (today only auto mode, after a run of responses with no usable safety verdict); a success result can carry it"
+  },
+  "classifier_unavailable_codes": ["auto_mode_no_check_in_session", "auto_mode_stop_no_check_in_session", "auto_mode_stop_no_result_for_calls", "auto_mode_stop_no_verdict"],
+  "classifier_transcript_too_long_code": "classifier_transcript_too_long",
+  "blocked_prefix": "Blocked: ",
+  "classifier_unavailable_texts": [
+    {"text": "Classifier unavailable", "match": "prefix", "version": "2.1.333"},
+    {"text": "Auto mode could not evaluate this action and is blocking it for safety", "match": "prefix", "version": "2.1.333"},
+    {"text": "Auto mode unavailable — stopped after repeated responses with no safety verdict", "match": "prefix", "version": "2.1.333"},
+    {"text": "Auto mode is unavailable: the server returned no safety verdict for ", "match": "prefix", "version": "2.1.333"},
+    {"text": "Auto mode is unavailable: its safety check does not run for this session, so ", "match": "prefix", "version": "2.1.333"},
+    {"text": " is temporarily unavailable, so auto mode cannot determine the safety of ", "match": "contains", "version": "2.1.332"}
+  ],
+  "mode_texts": [
+    {"text": "Permission for this tool use was denied.", "match": "prefix", "version": "2.1.333"},
+    {"text": "no approval surface in this session; permission request denied automatically", "match": "prefix", "version": "2.1.333"},
+    {"text": "nobody can be asked in this headless run; a call that needs a person's approval was denied automatically", "match": "prefix", "version": "2.1.333"},
+    {"text": "Auto mode classifier transcript exceeded context window", "match": "prefix", "version": "2.1.333"}
+  ],
+  "policy_text_example": "The server-side auto mode classifier judged this action dangerous (it gave no explanation)",
+  "legacy": {
+    "version": "2.1.332",
+    "has_permission_denied_event": false,
+    "text_example": "claude-sonnet-5 is temporarily unavailable, so auto mode cannot determine the safety of Bash"
+  }
+}
