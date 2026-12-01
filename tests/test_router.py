@@ -257,6 +257,11 @@ class UsageScreens(unittest.TestCase):
         w = self.sc.parse_codex_status(text, now=now)
         self.assertEqual([(x["window"], x["pool"], x["used_pct"]) for x in w], [("week", "all", 0.0)])   # 100% left = 0% used
         self.assertIn("-11-01 14:55", w[0]["resets_at"]); self.assertTrue(166 < w[0]["resets_in_h"] < 168)   # "2:55 PM on 1 Nov" within the week
+    def test_codex_0_165_inside_shared_range(self):
+        text = (ROOT / "tests/fixtures/codex-status-0.164.0.txt").read_text().replace("0.164.0", "0.165.0")
+        now = __import__("datetime").datetime(2026, 10, 25, 16, 30).timestamp()
+        self.sc.parse_codex_status(text, now=now)
+
     def test_codex_0_166(self):
         text = (ROOT / "tests/fixtures/codex-status-0.166.0.txt").read_text()                     # real 0.166.0 screen, redacted
         now = __import__("datetime").datetime(2026, 11, 6, 22, 4).timestamp()                    # the day of the 0.166.0 capture
