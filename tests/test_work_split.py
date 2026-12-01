@@ -533,6 +533,18 @@ class PerSessionSplitTest(unittest.TestCase):
         self.assertEqual(row["24h"]["routed_pct"], round(100 * 4200 / (4200 + 2000), 1))
         self.assertEqual(row["24h"]["routed_pct_all"], round(100 * 4200 / (4200 + 102000), 1))
 
+    def test_api_lane_tokens_join_the_session_like_any_other_lane(self):
+        # #168: the anthropic-api lane now writes office_session/_origin/_run/_via like the CLI lanes, so this join
+        # (grouped by office_* and lane/model, never filtered to a particular lane) picks an API-lane child-task row
+        # up exactly as it would a "claude#b" or "codex" one.
+        routed = self.routed([(self.MCP, TAG, self.RUN, None, "anthropic-api", "claude-sonnet-5", (1000, 100, 0, 0))])
+        s = work_split.section(routed, self.hb([self.row(TAG)]), NOW)
+        [row] = s["sessions"]
+        r = row["24h"]["routed"]
+        self.assertEqual(r["fresh"], 1100)
+        self.assertEqual(r["by_via"]["child_task"]["fresh"], 1100)
+        self.assertEqual(r["by_route"][0]["route"], "anthropic-api/claude-sonnet-5")
+
     def test_unmatched_tags_on_either_side_are_said_never_paired(self):
         routed = self.routed([("dddddddddddddddd", None, None, None, "codex", "gpt-6.1", (100, 0, 0, 0))])
         s = work_split.section(routed, self.hb([self.row(TAG)]), NOW)
