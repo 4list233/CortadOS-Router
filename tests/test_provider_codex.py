@@ -930,11 +930,17 @@ class CodexEndpointTests(unittest.TestCase):
         start = [m for m in self.inbound() if m.get("method") == "thread/start"][0]["params"]
         self.assertIn(start["cwd"], start["baseInstructions"])           # the note names the dir not to use
 
+    def test_an_in_range_cli_version_is_accepted(self):
+        os.environ["FAKE_CODEX_VERSION"] = "0.166.0"
+        response = self.post({"tools": [READ_TOOL], "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(response["content"], [{"type": "text", "text": "echo: hi"}])
+
     def test_an_unsupported_cli_version_is_refused_with_a_502(self):
-        os.environ["FAKE_CODEX_VERSION"] = "0.1.0"
+        os.environ["FAKE_CODEX_VERSION"] = "0.167.0"
         code, message = self.error_of({"tools": [READ_TOOL], "messages": [{"role": "user", "content": "hi"}]})
         self.assertEqual(code, 502)
-        self.assertIn("0.1.0", message)
+        self.assertIn("0.167.0", message)
+        self.assertIn("0.163.0-0.166.0", message)
         self.assertEqual(self.reg.sessions, {})
 
     def test_a_new_user_message_while_a_call_is_pending_fails_the_call_and_starts_a_new_turn(self):
