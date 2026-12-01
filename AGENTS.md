@@ -169,8 +169,12 @@ into the handback / PR. Codex and Cursor: read that file and follow it the same 
   `python3 -B scripts/tracker_check.py`
   It is read-only (`gh issue list` / `gh issue view` and local git refs) and reports open issues whose branch is
   already merged, unmerged local branches that no open issue mentions, and the age of the Live status date (warning
-  past 2 days). Exit 0 clean, 1 drift, 2 the check could not run; a failed check is never a clean result. Tests:
-  `tests/test_tracker_check.py` (fakes only, no GitHub call).
+  past 2 days). Merged means on GitHub main (#174): a branch is merged when it is an ancestor of the local `main` or
+  of `origin/main` when that ref exists (no fetch; a task runner's shared clone never moves its local main). Task-runner
+  branches — named `task/t<task id>` or recorded for the clone in the workspace index `<root>/index.jsonl`, any state —
+  are exempt from the unmerged-branch finding and shown as a count in the header line, never silently; a missing index
+  exempts nothing, a malformed one warns and exempts nothing. Exit 0 clean, 1 drift, 2 the check could not run; a
+  failed check is never a clean result. Tests: `tests/test_tracker_check.py` (fakes only, no GitHub call).
 
 ## Standards for every task
 Owner rule 2026-11-28: every build task follows the owner's engineering standard

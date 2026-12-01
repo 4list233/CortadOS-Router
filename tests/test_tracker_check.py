@@ -374,7 +374,7 @@ class TaskRunnerCloneTests(unittest.TestCase):
         self.assertIn("merged against main + origin/main", header)
         # task/t… name + indexed-work (+ settled-1, recorded as a deleted task's branch): never silently
         self.assertIn("3 task branches exempt (workspace index / task/t… names)", header)
-        without_remote = self.run_main(fake_git, read_index=self.no_index)[1].splitlines()[0]
+        without_remote = self.run_main(fake_git, read_index=lambda path: None)[1].splitlines()[0]
         self.assertIn("merged against main only (no origin/main ref)", without_remote)
         self.assertIn("0 task branches exempt", without_remote)
 
