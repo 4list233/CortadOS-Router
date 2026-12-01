@@ -1,560 +1,704 @@
 # Connector broker and shared secrets controller (#76, stage 1: design)
 
-Status: **design only; nothing built, nothing deployed, no host wiring.** Written 2026-12-01 by worker task
-`t20261201172454-8667fb29` (branch `task/t20261201172454-8667fb29`) from the owner's brief for #76 stage 1. The owner
-authorized the recommended choice on every open point without waiting; each one is recorded in §14 with its alternative,
-so any of them can be reversed before stage 2 starts. Issues: #76 (this), #117 (connector children, closed), #161 (Stack
-push), #138 / the container PRD (`docs/PRD-HYBRID-HARNESS-CONTAINERS.md`, branch `prd-hybrid-harness-containers`, being
-amended in parallel), #55 (owner connector sign-ins), #121 (tool-set growth), #164 (token rotation).
+Status: **design only; nothing built, nothing deployed, no host wiring, no user created, no sign-in, no credential read.**
+First written 2026-12-01 by worker task `t20261201172454-8667fb29` (candidate `a9884a1`); **repaired** the same day by
+worker task `t20261201181615-9222f836` after reviewer task `t20261201181245-625ab045` answered REQUEST_CHANGES on three
+points. The repair is recorded in §0. The owner authorized the recommended choice on every open point; each one is in §14
+with its alternative and rationale, so any of them can be reversed before stage 2 starts. Issues: #76 (this), #117
+(connector children, closed), #161 (Stack push), #138 / the container PRD (`docs/PRD-HYBRID-HARNESS-CONTAINERS.md`,
+branch `prd-hybrid-harness-containers`, being amended in parallel), #55 (owner connector sign-ins), #121 (tool-set
+growth), #164 (token rotation).
 
-Reader's map: §1 what exists today · §2 goals and non-goals · §3 architecture · §4 identity: tiers and task tokens ·
-§5 policy: five risk classes on the three-class core, approvals, taint, the outward band floor · §6 the HTTP MCP
-interface · §7 adapters · §8 the secrets controller · §9 threat model · §10 containers · §11 host wiring and the switch ·
-§12 failure modes · §13 stages 2–4 · §14 decisions recorded · §15 downstream interfaces · §16 honest limits · §17 sources.
+Reader's map: §0 review repair · §1 what exists today · §2 goals and non-goals · §3 architecture and principals ·
+§4 identity: tiers, task tokens, the sockets · §5 policy · §6 the HTTP MCP interface · §7 adapters (GitHub through
+the existing `gh` login) · §8 the secrets controller · §9 threat model · §10 containers and the isolation prerequisite ·
+§11 host wiring, the switch and install · §12 failure modes · §13 stages 2–4 · §14 decisions · §15 downstream interfaces ·
+§16 honest limits · §17 sources.
 
-What the brief asked for, in one paragraph: ONE HTTP MCP broker on the Air, running as its own macOS user, that holds every
-connector credential (remote MCP OAuth with centralized refresh, local MCP servers' secrets, GitHub through the existing
-`gh` login for reads; pushes stay the runner's, #161). A task never holds a vendor credential: the runner mints it a
-short-lived, scoped broker token and revokes it when the task ends. Policy is the merged `cortados_router/connectors.py`
-core (exact-call approvals, unknown tools outward, bots none), extended to five risk classes; the outward band floor is
-fail-closed until a shadow evaluation is recorded; `core.resolve` is unchanged. Secrets live in a store the owner manages
-by name through a CLI (Keychain preferred if a headless spike proves it, else an explicit file store); OAuth and passkey
-sign-ins are owner-only. The host switch ships OFF; when ON it replaces the LaunchAgent connector path.
+What the brief asked for, in one paragraph: ONE HTTP MCP broker on the Air, running as its own macOS user, serving remote
+MCP servers (OAuth with centralized refresh) and local MCP servers (secrets delivered by profile). A task never holds a
+vendor credential: the runner mints it a short-lived, task-scoped broker token and revokes it when the task ends. GitHub
+reads go through the **existing** `gh` login on the Air, never a new token. Policy is the merged
+`cortados_router/connectors.py` core (exact-call approvals, unknown tools outward, bots none), extended to five risk
+classes; the outward band floor is fail-closed until a shadow evaluation is recorded; `core.resolve` is unchanged. Secrets
+live in a store the owner manages by name (Keychain preferred, a file store only if the Keychain is impossible headless);
+OAuth and passkey sign-ins are owner-only. The host switch ships OFF; containers reach the broker through the egress relay
+only.
 
 ---
+
+## 0. Review repair (REQUEST_CHANGES of `t20261201181245-625ab045`)
+
+| # | Finding | Repair | Where |
+|---|---|---|---|
+| 1 | The candidate gave the broker user its own fine-grained GitHub token (`gh auth login --with-token`): a **new PAT**, against the brief's "existing gh login" | No new token of any kind. GitHub reads run through **`cortados-gh-read`**, a narrowly allowlisted, read-only executor that runs **as the owner user** (the one whose `gh` login already exists on the Air) and holds no credential itself: it runs `gh` with a fixed `GET` argv template, and `gh` uses its own stored login. The broker reaches it only through a restricted unix socket with a closed request schema; it never runs `gh auth …`, never extracts or copies a token, never accepts an argv element, a path, a host or a method from a caller. If the existing login does not work from the executor's launch context, the GitHub adapter is **unavailable** (fixed reason), never re-credentialed | §7.3, §9.3, §11.3, §14 D-B8, D-B16 |
+| 2 | The admin socket accepted the owner's uid, so any owner-uid host child could mint tokens and approve its own outward calls; the candidate accepted this as a residual | Not accepted. Three sockets for three **separate macOS principals**, none of which is the owner uid: `mint.sock` accepts only the dedicated runner principal `cortadosrunner` (mint/revoke, never approve); `owner.sock` accepts only `cortadosadmin`, reachable solely through `sudo -u cortadosadmin` with the owner's password or Touch ID on every use (approve, deny, secrets, sign-in); `start.sock` (owned by the runner principal) accepts the owner uid but only for closed **start/status/cancel** requests and never yields a token. Broker-enabled tasks run **only** under the runner principal in a task sandbox (a container runtime owned by `cortadosrunner`) that has no route to any socket, no credential and no view of host processes. A host child running as the owner uid can be given no hard separation by any env token (same-uid processes can read each other's environment, files and Docker socket), so the design states this as an **enforceable prerequisite** and **refuses** every broker-enabled task where it does not hold (`broker_isolation_unavailable`). The uid boundary is never claimed to be enough on its own: code integrity (root-owned install copies) and the sandbox are part of the prerequisite | §3, §4.3, §9.3, §10, §11, §14 D-B4, D-B17–D-B20 |
+| 3 | A malformed switch file with `enabled: true` fell back to the legacy LaunchAgent path with a warning | A present switch file that is anything other than a valid `{"enabled": false, …}` or a valid enabled configuration **refuses** every `connectors` start with `connector_broker_config_invalid`. The legacy path runs only when the switch is explicitly disabled (file valid with `enabled: false`, or absent, which is the shipped OFF state on every host today) | §11.1, §12, §13 stage 4 exam |
+
+Everything else in the candidate (five classes, approvals consumed once, taint, band floor, interface, adapters, store,
+stages) was kept and reconciled with the three repairs; §9's threat tables and §16's limits were rewritten so that no
+section claims a guarantee the design does not provide.
 
 ## 1. What exists today
 
 | Piece | Where | What it does now | The gap |
 |---|---|---|---|
-| Connector children | `child_tasks._start_task` / `_prepare` / `_launch_launchd`, README "Delegating whole tasks" | A routed task naming `connectors` gets a 0600 `session-connectors.json` (`--strict-mcp-config`) holding the named servers from `~/.config/cortados/connectors.mcp.json` plus `cortados-route`, and on a `gui` host runs as a per-task LaunchAgent in the **owner's** desktop session (`gui/<uid>`), because Claude Code keeps the connectors' MCP OAuth tokens in the owner's login Keychain (Air, 2026-11-09: a plain spawn got `CREDENTIAL_STORE_UNAVAILABLE`). On a non-gui host it spawns with a warning. | The child runs **as the owner**, in the owner's GUI session, with the owner's Keychain unlocked around it: every credential Claude Code can reach, the child can reach. Server entries "may carry their own credentials" (the file is removed at exit for that reason). No call policy: every tool the server offers is callable. Containers (PRD §2) therefore keep connector tasks on the host. |
-| Policy core | `cortados_router/connectors.py`, `docs/CONNECTORS.md`, `tests/test_connectors.py` | Manifest v1 (`read|write|outward` per tool), four tiers (`owner-interactive`, `owner-unattended`, `bot`, `outcome-loop`), `decide()` → `allow|ask|deny` with exact-call approvals (`call_hash` of `[server, tool, args]`), monotonic taint. Unknown server/tool is outward. | **Not wired** to anything: no caller, no approvals store, no execution. |
-| Provider credential hygiene | `provider/child_env.py`, `bridge.py` + `mcp_shim.py`, `clients.py` | Backend CLIs get an env allowlist; each bridged session mints a random bridge-only credential; scoped client tokens (`office:read`, `live:heartbeat` bound to a host) with only sha256 digests stored. | The patterns the broker reuses (per-session minted credentials, digests not secrets, named scopes, fail-closed config). |
-| Push | `workspaces.push_task_branch`, `docs/STACK.md` "Automatic push" | The runner pushes a Stack worker's PASS head from a router-made bare repository through git's own `osxkeychain` helper; the child never holds the push credential. | Unchanged by this design: the broker's GitHub adapter is **read-only** for agents (§7.3). |
-| Keychain in headless sessions | `docs/STATELESS-VENDOR-LANES.md` findings 1 and the 2026-11-30 probe | A `Background` launchd session cannot read the login Keychain (`User interaction is not allowed`); the `gui/501` Aqua session can. | A broker running as its **own** user has no Aqua session: the login-Keychain trick does not transfer (§8.1). |
-| Containers (parallel PRD) | `docs/PRD-HYBRID-HARNESS-CONTAINERS.md` §4.4, §5.10 | Internal network with no route out; `cortados-egress` relays plain HTTP to the provider and CONNECTs to allow-listed hosts; connectors stay on the host in its stage 1. | The broker is what lets a connector task move into a container: one more relayed upstream, one allow-list entry (§10, §15). |
+| Connector children | `child_tasks._start_task` / `_prepare` / `_launch_launchd`, README "Delegating whole tasks" | A routed task naming `connectors` gets a 0600 `session-connectors.json` (`--strict-mcp-config`) holding the named servers from `~/.config/cortados/connectors.mcp.json` plus `cortados-route`, and on a `gui` host runs as a per-task LaunchAgent in the **owner's** desktop session (`gui/<uid>`), because Claude Code keeps the connectors' MCP OAuth tokens in the owner's login Keychain (Air, 2026-11-09: a plain spawn got `CREDENTIAL_STORE_UNAVAILABLE`). On a non-gui host it spawns with a warning. | The child runs **as the owner**, in the owner's GUI session, with the owner's Keychain unlocked around it: every credential Claude Code can reach, the child can reach. No call policy: every tool the server offers is callable. |
+| Policy core | `cortados_router/connectors.py`, `docs/CONNECTORS.md`, `tests/test_connectors.py` | Manifest v1 (`read|write|outward` per tool), four tiers, `decide()` → `allow|ask|deny` with exact-call approvals (`call_hash` of `[server, tool, args]`), monotonic taint. Unknown server/tool is outward. | **Not wired** to anything. |
+| Provider credential hygiene | `provider/child_env.py`, `bridge.py` + `mcp_shim.py`, `clients.py` | Env allowlists for backend CLIs; per-session minted bridge credentials; scoped client tokens stored as sha256 digests. | The patterns the broker reuses. |
+| Push | `workspaces.push_task_branch`, `docs/STACK.md` "Automatic push" | The runner pushes a Stack worker's PASS head through git's own `osxkeychain` helper; the child never holds the push credential. | Unchanged: the broker's GitHub adapter is **read-only** (§7.3). |
+| GitHub login on the Air | the owner's `gh` login (used today by `scripts/tracker_check.py` and the orchestrator) | Exists; its credential is stored wherever `gh` keeps it for the owner user. | Another macOS user cannot use it. This design does **not** copy, extract or duplicate it (§7.3). |
+| Same-uid host children | every host child task today | Runs as the owner uid: can read the owner's files, the environment and argv of the owner's other processes (`ps -E`, `KERN_PROCARGS2` permit the same uid), the owner's Docker socket and every owner-readable socket. | **No env token or file mode separates a child from its runner** while both are the owner uid (§4.3, §10). |
+| Keychain in headless sessions | `docs/STATELESS-VENDOR-LANES.md` findings 1 and the 2026-11-30 probe | A `Background` launchd session cannot read the login Keychain (`User interaction is not allowed`); the `gui/501` Aqua session can. `sudo -n -l` as the owner: a password is required (no NOPASSWD rule). | A broker running as its own user has no Aqua session (§8.1). |
+| Containers (parallel PRD) | `docs/PRD-HYBRID-HARNESS-CONTAINERS.md` §4.4, §5.10 | Internal network with no route out; `cortados-egress` relays to the provider and CONNECTs to allow-listed hosts; connectors stay on the host. Runtime owned by the owner user. | An owner-owned runtime is controllable by every owner-uid process (`docker exec`, `docker inspect`); the broker's sandbox needs a runtime **not** owned by the owner (§10). |
 
 The issue's text summarizes the sixteen decisions of 2026-11-04/05 (relay first, then a broker on the Air as its own
 user; five risk classes with unknown tools outward; outward actions need an exact-call approval even after "every tool
 gets read and write"; a minimum band for outward grants after a shadow evaluation; `core.resolve` unchanged; bots get no
-connectors at first). The full list was not readable from this task (it is not in the repository); §14 marks where this
-design went beyond the summary, and the orchestrator should check §14 against the full list before stage 2 is briefed.
+connectors at first). The full list was not readable from this task; §14 marks where this design went beyond the
+summary, and the orchestrator should check §14 against the full list before stage 2 is briefed.
 
 ## 2. Goals and non-goals
 
 ### Goals
 
-- G1 **One credential holder.** Every connector credential (OAuth refresh/access tokens, local MCP servers' API keys,
-  the GitHub read token) lives in the broker's store, under a macOS user that is not the owner and not any task. No
-  task process, container or host, ever holds a vendor credential, and the owner's login Keychain is no longer opened
-  for a child.
-- G2 **One policy owner.** Every connector call from an agent passes `connectors.decide()`; the broker adds the
-  trusted inputs that module says the host must supply (tier, manifest, taint, approvals) and nothing else decides.
-- G3 **Short-lived, scoped task tokens.** The runner mints a token per task (servers named, tier, expiry = the task's
-  cap plus a grace) and revokes it when the task ends; the broker stores only its digest.
-- G4 **Outward is never silent.** Outward, destructive and spend calls stop for an exact-call approval; execution also
-  needs the outward band floor, which is fail-closed until the owner sets it from the shadow report.
-- G5 **Containers can have connectors.** The broker is reachable from a task container through the egress relay only,
-  so the PRD's "connectors stay on the host" non-goal can be lifted once stage 4 and the PRD's stage 3 both exist.
-- G6 **Fail closed, nothing silent.** A malformed switch, manifest, store or token file turns the broker path off or
-  refuses the request with a fixed reason recorded in the task's events and export; never a fallback to the LaunchAgent
-  path or to the owner's Keychain.
+- G1 **One credential holder.** Every connector credential (OAuth refresh/access tokens, local MCP servers' API keys)
+  lives in the broker's store, under the macOS user `cortadosbroker`. No task process ever holds a vendor credential, and
+  the owner's login Keychain is never opened for a broker-enabled task. GitHub is the one exception by design: its
+  credential stays in the **existing** owner `gh` login and is used in place by `cortados-gh-read`, never moved (§7.3).
+- G2 **One policy owner.** Every connector call passes `connectors.decide()`; the broker supplies the trusted inputs that
+  module says the host must supply (tier, manifest, taint, approvals) and nothing else decides.
+- G3 **Short-lived, task-scoped tokens minted only by the runner principal.** `cortadosrunner` mints per task (servers,
+  tier, expiry = cap + grace) and revokes at task end; the broker stores only digests; no owner-uid process and no task
+  can mint.
+- G4 **Outward is never silent.** Outward, destructive and spend calls stop for an exact-call approval that only the
+  owner can give (password/Touch ID per use); execution also needs the outward band floor, fail-closed until set.
+- G5 **No broker task without isolation.** A broker-enabled task runs only in the runner principal's sandbox; where the
+  sandbox prerequisite does not hold the start is refused, never run as an owner-uid host child.
+- G6 **Fail closed, nothing silent.** A malformed switch, manifest, store or token file refuses with a fixed reason
+  recorded in the task's events and export; never a fallback to the LaunchAgent path or the owner's Keychain.
 
 ### Non-goals (stages 2–4)
 
-- Wiring the **owner's own interactive sessions** (desktop, terminal R3) to the broker; they keep their claude.ai
-  connectors. The `owner-interactive` tier is designed (§4) and left for a later stage.
-- An approvals UI in the dashboard or the pulse pane: stage 4 gives the owner a CLI and the task a structured
-  `pending` answer; a panel is a later stage (§15).
-- Connectors of kind `claude_ai` that have no MCP URL of their own (Anthropic-hosted connectors inside claude.ai):
-  the broker cannot reach them; they stay owner-session-only (§16).
-- Creating the macOS user, installing the LaunchDaemon, enrolling the Studio or the PC as broker clients: the install
-  script is stage 4's deliverable **as a script**; running it is an owner action after review.
-- Changing `core.resolve`, S1, the routing table, the bot gateway's tool list or the `#161` push path.
-- A second policy implementation: `connectors.py` stays the owner of `decide`; the broker maps five classes onto it (§5.1).
+- Wiring the owner's own interactive sessions to the broker; the `owner-interactive` tier stays a name.
+- An approvals UI in the dashboard or pulse pane (stage 4 gives the owner a CLI and the task a structured `pending`).
+- Connectors of kind `claude_ai` without their own MCP URL (§16).
+- GitHub **write** tools, and pushes from broker-enabled tasks (§7.3, §10.4).
+- Running the install script, creating users, or enrolling other hosts: stage 4 delivers the script; running it is an
+  owner action after review.
+- Changing `core.resolve`, S1, the routing table, the bot gateway's tool list or the #161 push path.
+- A second policy implementation (§5.1).
 
-## 3. Architecture
+## 3. Architecture and principals
+
+Four principals on the Air. The owner uid is deliberately **not** trusted by any socket that can mint, approve or reveal
+a secret, because every host child task also runs as the owner uid.
+
+| Principal | macOS user | Runs | Can | Cannot |
+|---|---|---|---|---|
+| Owner (and every owner-uid host process, including today's host children) | `4list` | the provider, the owner-side runner, the start_task MCP server, `cortados-gh-read` | submit a connector task to `start.sock` (closed schema), read its status and result | mint, revoke, approve, deny, set/read secrets, sign in, read a task token, inspect runner-principal or broker processes, reach the sandbox runtime |
+| Broker | `cortadosbroker` (no GUI login, shell `/usr/bin/false`) | broker daemon (LaunchDaemon), stdio MCP servers it spawns | hold the store; serve `/mcp/<server>`; call `cortados-gh-read` | be reached by HTTP except `/mcp/*` and `/health`; accept a mint from anyone but `cortadosrunner`, an approval from anyone but `cortadosadmin` |
+| Runner principal | `cortadosrunner` (no GUI login) | `broker_runner` daemon (LaunchDaemon) and its own container runtime | mint/revoke on `mint.sock`; start, supervise and settle broker-enabled tasks in its sandbox | approve, deny, read secrets (no op exists on its socket), push to GitHub |
+| Owner admin | `cortadosadmin` (no GUI login, no shell) | only the admin CLI, via `sudo -u cortadosadmin` with the owner's password or Touch ID on **every** use | approve/deny pending asks, set/list/remove secrets, start a sign-in | be reached without the owner's authentication; mint |
 
 ```
- owner (Pro)                     Air, owner user `4list`                       Air, broker user `cortadosbroker`
- ───────────                     ───────────────────────                       ───────────────────────────────
- cortados-broker CLI ──ssh──►  admin socket (uid-checked) ───────────────►  broker daemon  (LaunchDaemon, no GUI)
-   secrets set/list/remove                                                   ├─ /mcp/<server>   HTTP MCP (task tokens)
-   login <server>  (browser on the Pro, loopback forwarded)                  ├─ admin socket    mint / revoke / approve
-   pending / approve / deny                                                  ├─ policy          connectors.decide + 5 classes
-                                                                             ├─ adapters        mcp_http (OAuth refresh) · mcp_stdio · github (gh, read)
- runner (child_tasks, per task)                                              └─ store           secrets by profile/name
-   mint token ──admin socket──►  token digest, task id, servers, expiry
-   write session-connectors.json  {"<server>": {"type":"http","url":"http://127.0.0.1:8435/mcp/<server>",
-                                                "headers":{"Authorization":"Bearer cbt_…"}}}
-   spawn child (plain spawn; no LaunchAgent)            child ──Bearer cbt_…──► /mcp/<server> ──► upstream (credential added here)
-   task ends → revoke
- container task: child ──► cortados-egress:8435 (relay, /mcp/ only) ──► host.docker.internal:8435
+ Pro (owner)                         Air
+ ───────────                         ───
+ ssh -t air sudo -u cortadosadmin cortados-broker-admin approve <ask>   (password / Touch ID each time)
+                                     │
+                                     ▼
+                         owner.sock (peer uid == cortadosadmin) ─────────┐
+                                                                         ▼
+ owner-uid runner / start_task ──► start.sock (peer uid == owner)   broker daemon (cortadosbroker)
+   closed {start,status,cancel,       │                               ├─ /mcp/<server>  127.0.0.1:8435 (task tokens)
+   result} requests                   ▼                               ├─ mint.sock      (peer uid == cortadosrunner)
+                         broker_runner (cortadosrunner) ──mint/revoke─┤  owner.sock      (peer uid == cortadosadmin)
+                           ├─ own container runtime (sandbox)         ├─ policy (connectors.decide + 5 classes)
+                           │    task container ──► runner's egress relay ──/mcp/ only──► broker
+                           └─ outbox (results, read-only to owner)    ├─ adapters: mcp_http · mcp_stdio · github ──┐
+                                                                      └─ store (Keychain or file)                 │
+                         cortados-gh-read (owner uid, gui/<uid> LaunchAgent) ◄── gh-read.sock (peer uid == cortadosbroker)
+                           fixed GET argv → existing `gh` login
 ```
 
 | Component | Module (stage) | Runs as | Responsibility |
 |---|---|---|---|
-| Broker daemon | `cortados_router/broker/server.py` (2) | `cortadosbroker` (§14 D-B2): a standard macOS user with no GUI login, LaunchDaemon `com.cortados.connector-broker` | Serves `/mcp/<server>` (Streamable HTTP MCP) on `127.0.0.1:8435` and the admin unix socket; owns sessions, tokens, pending asks, upstream connections. Stdlib `http.server` + threads, like the provider and the planned egress proxy. |
-| Policy | `broker/policy.py` (2) | in-daemon | Builds the trusted `RunState` per task (manifest v2 → v1 view, taint, test targets), the tier from the mint record, the approvals map from consumed-once records; calls `connectors.decide`; applies the five-class and band-floor rules of §5. |
-| Tokens | `broker/tokens.py` (2) | in-daemon | Mint (random 32 bytes → `cbt_` + 43 base64url chars), store sha256 + record, verify in constant time (`hmac.compare_digest`, as `clients.py`), revoke, expire. |
-| Manifest | `broker/manifest.py` (2) | in-daemon | Manifest v2 (§5.1): per server `kind`, `url` or `command`, `content`, `secrets`, tools with `class` and optional `risk`; validated closed like v1; projected to a v1 manifest for `decide`. |
-| Adapters | `broker/adapters/mcp_http.py`, `mcp_stdio.py`, `github.py` (2) | in-daemon; stdio servers as child processes of the broker user | One upstream per (server, task): HTTP MCP with the server's OAuth bearer (refreshed centrally), stdio MCP spawned with secrets in env/files, GitHub as a fixed read-only tool set over `gh api` (§7). |
-| Secrets controller | `broker/secrets.py`, `broker/login.py`, `broker/cli.py` (3) | daemon + owner CLI | Store (Keychain or file backend, §8.1), profile/name registry, `set/list/remove`, OAuth sign-in with PKCE (owner-only, browser on the owner's machine), delivery and cleanup. |
-| Host wiring | `child_tasks.py` (switch loader, mint, revoke), `session.py`, `tables/egress-allowlist.json`, `scripts/install_connector_broker.sh` (4) | runner (owner user) | The switch (§11), mint before spawn, `session-connectors.json` with HTTP entries, revoke at end, redaction of the task token, the egress relay entry; install script. |
-| Band source | `provider/clients.py` scope `routes:band`, `GET /v1/cortados/run-band` (4) | provider | Metadata only: the latest routes row's band and S1 degraded flag for a run id (§5.4). |
+| Broker daemon | `cortados_router/broker/server.py` (2) | `cortadosbroker`, LaunchDaemon `com.cortados.connector-broker` | `/mcp/<server>` (Streamable HTTP MCP) on `127.0.0.1:8435`; `mint.sock` and `owner.sock`; sessions, tokens, pending asks, upstreams. Stdlib `http.server` + threads. |
+| Policy | `broker/policy.py` (2) | in-daemon | Trusted `RunState` per task, tier from the mint record, approvals map; calls `connectors.decide`; five-class and band-floor rules (§5). |
+| Tokens | `broker/tokens.py` (2) | in-daemon | Mint (32 random bytes → `cbt_` + 43 base64url), store sha256 + record, verify with `hmac.compare_digest`, revoke, expire. |
+| Sockets | `broker/sockets.py` (2) | in-daemon | Unix-socket servers with the peer-uid check (`LOCAL_PEERCRED`) and a per-socket op allowlist (§4.3). |
+| Manifest | `broker/manifest.py` (2) | in-daemon | Manifest v2 (§5.1), closed schema, projected to v1 for `decide`. |
+| Adapters | `broker/adapters/mcp_http.py`, `mcp_stdio.py`, `github.py` (2) | in-daemon / stdio children as `cortadosbroker` | One upstream per (server, task) (§7). `github.py` is a **client** of `cortados-gh-read` only. |
+| GitHub read executor | `broker/gh_read_executor.py` (2) | owner uid, LaunchAgent `com.cortados.gh-read` in `gui/<owner uid>` | Serves `gh-read.sock` to `cortadosbroker` only; fixed op → fixed `gh api --method GET` argv; no credential handled (§7.3). |
+| Secrets controller | `broker/secrets.py`, `broker/login.py`, `broker/cli.py` (3) | daemon + admin CLI as `cortadosadmin` | Store backends, profile/name registry, set/list/remove, owner-only PKCE sign-in. |
+| Runner principal | `broker/runner.py` (4) | `cortadosrunner`, LaunchDaemon `com.cortados.broker-runner` | `start.sock`; validates a start, mints, prepares the sandbox, runs the child, revokes, settles to the outbox (§10). |
+| Owner-side wiring | `child_tasks.py` (switch loader, submit to `start.sock`, status/cancel/watch through it), `scripts/install_connector_broker.sh` (4) | owner uid | The switch (§11.1), the submit path; never sees a token. |
+| Band source | `provider/clients.py` scope `routes:band`, `GET /v1/cortados/run-band` (4) | provider | Metadata only: latest band and S1 degraded flag for a run id (§5.4). |
 
-Why one daemon and not one per server or per task: one process holds the credentials, so there is one place to audit,
-one admin socket, one set of limits, and the upstream OAuth refresh is single-flight per server (two tasks cannot race a
-refresh and invalidate each other's token). Per-task isolation is done at the upstream level (§7), not by processes.
+Why one daemon: one process holds credentials, one place to audit, upstream OAuth refresh single-flight per server.
 
-Why the Air and its own user: the Air is always on and already the default execution host and the provider's home;
-macOS user separation (home 0700, no sudo rule: `STATELESS-VENDOR-LANES.md` §5) is the one boundary this host offers
-that a host task running as the owner cannot cross. The threat this answers is a **host** child task (today's connector
-path) or a **container escape** (§9.3) reading credentials: both land as the owner user or inside the VM, neither as
-`cortadosbroker`.
+Why separate users and not one: a single non-owner user for broker, runner and admin would let a compromised stdio MCP
+server (running as the broker) approve its own calls, and let a runner bug read the store. Three principals keep "holds
+secrets", "starts tasks and mints" and "approves" apart, each checked by the OS (peer uid), not by a shared secret.
 
-## 4. Identity: tiers and task tokens
+**Code integrity** is part of the boundary: every process of `cortadosbroker`, `cortadosrunner` and `cortadosadmin` runs
+code from a root-owned install copy (`/usr/local/libexec/cortados-broker/<commit>/`, `root:wheel`, dirs 0755, files 0644)
+with `/usr/bin/python3 -I -B` (no user site, no `PYTHON*` env, no current-directory imports). The owner's repository
+checkout is never executed by them: otherwise an owner-uid child could edit the code that the next restart runs as the
+broker. Updating the install copy is the owner's `sudo` step (§11.3). `cortados-gh-read` runs as the owner and may run
+from the checkout: it gains the owner nothing the owner uid does not already have.
+
+## 4. Identity: tiers, task tokens and the three sockets
 
 ### 4.1 Tiers (reusing `connectors.TIERS`)
 
 | Tier | Who | How the broker knows | Stage |
 |---|---|---|---|
-| `owner-unattended` | Every child task started by the owner's sessions (an origin session tag or none), on any host, container or not | The mint record: the runner mints with `tier` derived from `meta.json` (`client`, `origin`): no bot origin → `owner-unattended` | 4 |
-| `bot` | Tasks the bot gateway starts (`child_tasks.BOT_ORIGIN = "grokbot"`, `ORIGIN_NAMED`, `meta.client`) | Same record | 4: the broker **refuses the mint** ("bots get no connectors at first"), so `start_task` with `connectors` from a bot is refused before the spawn, naming the reason `bot_no_connectors`. `decide`'s bot row (read only, outward denied even with approval) is kept for the day the owner lifts this. |
-| `outcome-loop` | `s1/outcome` runs against mock test targets | Not minted by the runner in stages 2–4; the policy module accepts the tier and `test_targets` so S1-d (PROVIDER-PLAN) can use it later | later |
-| `owner-interactive` | The owner's own session using the broker directly | Not wired (§2) | later |
+| `owner-unattended` | Every broker-enabled task started from the owner's sessions | The mint record written by `cortadosrunner` from the start request's `origin`/`client` (no bot origin → `owner-unattended`) | 4 |
+| `bot` | Tasks the bot gateway starts (`child_tasks.BOT_ORIGIN = "grokbot"`, `ORIGIN_NAMED`) | Same record; the runner principal **refuses the start** `bot_no_connectors` and the broker refuses such a mint as a second check | 4 |
+| `outcome-loop` | `s1/outcome` runs against mock targets | Not minted in stages 2–4; the policy accepts the tier for later | later |
+| `owner-interactive` | The owner's own session | Not wired | later |
 
-The tier is never taken from the request: it is in the mint record, written by the runner through the admin socket,
-whose caller the OS identifies (§4.3).
+The tier is never taken from an HTTP request; it is in the mint record, and only `cortadosrunner` can write mint records.
+`origin` in a start request comes from the owner side and is as trustworthy as today's `start_task` origin (§9.4 R-START);
+the bot refusal is therefore also enforced by the bot gateway's own start path (it cannot send `connectors` to a host
+whose switch is on, §15).
 
 ### 4.2 Task token
 
-- **Shape**: `cbt_` + 43 base64url characters (32 random bytes). The fixed prefix gives the redactor a pattern
-  (`child_tasks` credential patterns, beside `github_token`) and the egress relay a cheap sanity check; the token is also
-  added to the task's launch credentials, so `credential_fingerprints`, log redaction and the run export treat it like
-  the provider token today.
-- **Record** (broker side, 0600 JSON per token under the broker user's state dir, plus an in-memory index):
-  `{sha256, task_id, tier, servers: [...], issued_at, expires_at, client: "loopback" | "egress", slot_ip?, revoked_at?}`.
-  Never the token.
-- **Scope**: exactly the `connectors` the start named (validated against the broker's manifest, not the host's
-  `connectors.mcp.json`, which the switch retires, §11). `/mcp/<other>` → 404 for that token.
-- **Life**: `expires_at = started_at + max_s + 900 s` (the task cap, 3 h or 6 h, plus a 15-minute grace for the runner's
-  settle and export; ENG-10: shorter and a task that ran to its cap loses its last calls while the runner is still
-  alive; longer and a dead runner leaves a usable token around for no reason). The runner revokes at task end
-  (`_settle_workspace` neighbour, before export), on cancel, and the daily cleanup revokes anything whose task is final.
-  A dead runner's token expires on its own.
-- **Verification**: `hmac.compare_digest` on the digest; expired or revoked → 401 without `WWW-Authenticate` (so an MCP
-  client never starts an OAuth flow against the broker); unknown → 401 likewise; a token for another server → 404.
-- **Binding** (best effort, defence in depth): a host task's requests must come from loopback; a container task's must
-  come through the egress relay, which stamps `x-cortados-task: <id>` from its own clients registry after stripping any
-  incoming copy, and the broker requires it to equal the token's task. The real protections are scope, life and revocation (§9.2).
+- **Shape**: `cbt_` + 43 base64url characters (32 random bytes). The prefix gives redactors a pattern (`child_tasks`
+  credential patterns, beside `github_token`).
+- **Where it exists**: in the broker's memory (as a digest), in the runner principal's 0700 task directory, and in the
+  task container's `session-connectors.json`. **Never** in an owner-uid process, file, env, argv, event or export.
+- **Record** (broker side, 0600 JSON per token under the broker's state dir): `{sha256, task_id, tier, servers: [...],
+  issued_at, expires_at, relay_task_binding: true, revoked_at?}`. Never the token.
+- **Scope**: exactly the servers the start named, validated against the broker's manifest. `/mcp/<other>` → 404.
+- **Life**: `expires_at = started_at + max_s + 900 s` (cap 3 h or 6 h, plus 15 min for the runner's settle; ENG-10: shorter
+  and a task at its cap loses its last calls while settling; longer leaves a usable token around for nothing). Revoked by
+  the runner principal at task end, on cancel, and by its daily sweep for any final task; a dead runner's token expires.
+- **Verification**: digest compare; expired, revoked or unknown → 401 without `WWW-Authenticate` (no OAuth flow against
+  the broker); other server → 404.
+- **Binding** (defence in depth): requests must arrive through the runner principal's egress relay, which strips any
+  incoming `x-cortados-task` and stamps its own from its per-container registry; the broker requires it to equal the
+  token's task. A loopback request without the stamp → 403. The real protections are that the token exists nowhere an
+  owner-uid process can read, plus scope, life and revocation.
 
-### 4.3 The admin socket
+### 4.3 The sockets
 
-`/var/run/cortados-broker/admin.sock` (directory 0750 `cortadosbroker:cortadosbroker-admin`, socket 0660; the owner user
-is the group's one member; both created by the stage 4 install script, run by the owner with sudo once). Operations
-(JSON lines, one request per connection): `mint`, `revoke`, `pending`, `approve`, `deny`, `secret set|list|remove`,
-`login start|finish`, `status`. The broker reads the peer's uid (`LOCAL_PEERCRED`, a `struct xucred` through
-`getsockopt`; stdlib `socket` + `struct`) and accepts the owner's uid and its own; the socket's mode is the first check,
-the uid the second. A requester on another host (Studio, PC) has no socket: a later stage gives their runners a
-host-bound `broker:mint` client token over HTTPS, modelled on `clients.py`'s `live:heartbeat` host binding (§15).
-Containers never reach the socket (it is not mounted) and the egress relay refuses every path but `/mcp/`.
+All three live under root-created directories made by the install script; the daemon that owns each socket checks the
+peer's uid with `LOCAL_PEERCRED` (`getsockopt(SOL_LOCAL, LOCAL_PEERCRED)` → `struct xucred`, stdlib `socket` + `struct`)
+on every connection, **in addition to** the file modes. One JSON request per connection, closed schemas, unknown op or
+field → refused.
+
+| Socket | Path, modes | Owner daemon | Accepted peer uid | Ops (closed list) |
+|---|---|---|---|---|
+| `mint.sock` | `/var/run/cortados-broker/mint.sock`; dir `cortadosbroker:cortadosmint` 0750, socket 0660; group members: `cortadosrunner` only | broker | `cortadosrunner` | `mint {task_id, tier, servers, expires_at, origin}`, `revoke {task_id}`, `summary {task_id}` (counts per decision), `health` |
+| `owner.sock` | `/var/run/cortados-broker/owner.sock`; dir `cortadosbroker:cortadosadmin` 0750, socket 0660; group members: `cortadosadmin` only | broker | `cortadosadmin` | `pending`, `approve {ask_id, class?}`, `deny {ask_id, reason?}`, `secret_set {name}` (value on the connection, never in the request line), `secret_list`, `secret_remove {name, force?}`, `login_start {server}`, `login_finish`, `start_approve {task_id}`, `start_deny {task_id}`, `status` |
+| `start.sock` | `/var/run/cortados-runner/start.sock`; dir `cortadosrunner:cortadossubmit` 0750, socket 0660; group members: the owner user | runner principal | the owner uid | `start {task_id, task, servers, repo?, branch?, origin, client, max_s, parent_task_id?}`, `status {task_id}`, `cancel {task_id}`, `result {task_id}`, `list` |
+| `gh-read.sock` | `/var/run/cortados-gh-read/gh-read.sock`; dir `<owner>:cortadosghread` 0750 (made by root at install), socket 0660; group members: `cortadosbroker` only | `cortados-gh-read` (owner uid) | `cortadosbroker` | the fixed read ops of §7.3 |
+
+Properties this gives, and what it does not:
+
+- The owner uid (and so every host child) reaches **only** `start.sock`; its answers are metadata and result text from
+  the outbox (§10.4), never a token. It cannot mint (wrong uid on `mint.sock`), cannot approve (wrong uid on
+  `owner.sock`), and cannot read the runner principal's or broker's files (homes 0700) or their processes' env/argv
+  (macOS refuses `KERN_PROCARGS2` across uids to non-root; and no secret is ever in argv or env of these processes
+  anyway: tokens and secrets move over sockets and 0600 files).
+- **The runner principal cannot approve**: `owner.sock` refuses its uid and `mint.sock` has no approve op.
+- **The approve path needs the owner every time**: `sudo -u cortadosadmin /usr/local/libexec/cortados-broker/current/cortados-broker-admin …`
+  under a sudoers drop-in with `timestamp_timeout=0` for that command and no `NOPASSWD`; with `pam_tid` the
+  authentication is a Touch ID press (recommended, §14 D-B18). A child task has no tty, no password and no Touch ID.
+- **Root is trusted**; so is anyone who knows the owner's password. A process that gets root (an owner-uid child cannot:
+  no NOPASSWD rule, a prerequisite the install script checks, §11.3) is outside this model.
+- `start.sock` accepts any owner-uid process, so a host child can **ask** for a connector task. That is today's
+  `start_task` authority, not a new one, and it is bounded: per-server `unattended_start` (default `false`: the start
+  waits for `start_approve` on `owner.sock`), read/write only without approval, outward never without the owner (§9.4
+  R-START).
+
+Remote requesters (Studio, Pro "here" tasks) do not get sockets: they reach the Air's `start.sock` only through the
+existing `--remote` ssh path, as the owner uid, with the same authority as a local owner-uid process.
 
 ## 5. Policy
 
 ### 5.1 Five risk classes on the three-class core
 
-`connectors.py` decides on `read | write | outward`. The 2026-11-04/05 decisions name five classes with unknown tools
-outward. This design reconciles them without a second engine:
-
 | Risk class (manifest v2) | Meaning | `decide` sees | Extra rule in the broker |
 |---|---|---|---|
 | `read` | Returns data; changes nothing | `read` | Taints the run when the server's `content` is `external` (§5.3) |
-| `write` | Changes the owner's own data reversibly (create/update/draft/upload) | `write` | none (the 2026-11-07 "every tool gets read and write" decision) |
-| `outward` | Visible or effective outside the owner's own data: send, post, publish, share, invite, deploy | `outward` | exact-call approval, consumed once; band floor (§5.4) |
-| `destructive` | Irreversible loss: delete, purge, revoke, close | `outward` | as outward; the approval must name the class (`approve <id> --class destructive`), shown in red in every listing |
-| `spend` | Moves money or paid quota: pay, transfer, purchase, top up | `outward` | as destructive; additionally never covered by any future standing approval (none exists today; recorded so stage 2 writes the test) |
-| *(unknown)* | A server or tool not in the manifest | `outward` (the core's rule) | as outward; the pending ask is marked `unknown_tool` so the owner can add it to the manifest instead of approving blind |
+| `write` | Changes the owner's own data reversibly | `write` | none (the 2026-11-07 "every tool gets read and write" decision) |
+| `outward` | Visible or effective outside the owner's data: send, post, publish, share, invite, deploy | `outward` | exact-call approval, consumed once; band floor (§5.4) |
+| `destructive` | Irreversible loss: delete, purge, revoke, close | `outward` | as outward; the approval must name the class (`approve <id> --class destructive`) |
+| `spend` | Moves money or paid quota | `outward` | as destructive; never covered by any future standing approval |
+| *(unknown)* | A server or tool not in the manifest | `outward` (the core's rule) | as outward; ask marked `unknown_tool` |
 
 Encoding: a v2 tool entry is `{"name", "class": "read|write|outward", "risk": "destructive|spend"}` with `risk` allowed
-only when `class` is `outward`; `broker/manifest.py` validates the closed v2 schema and **projects** it to a v1 manifest
-(dropping `risk`, `content`, `secrets`, `command`) that `connectors.validate_manifest` accepts unchanged. ENG-03: the
-projection is a small adapter that delegates to the owner of the rule; `connectors.py` and its tests do not change in
-stage 2. `suggest_class` keeps suggesting only; stage 3's CLI shows its suggestion when the owner adds a tool and never
-writes it without the owner's word.
-
-Where `share` / `invite` / `grant` go: `outward` (they publish data to other people), per the brief's list and
-`suggest_class`. An `access` class for permission changes was considered and not added (§14 D-B5).
+only when `class` is `outward`; `broker/manifest.py` validates the closed v2 schema and projects it to a v1 manifest that
+`connectors.validate_manifest` accepts unchanged. `connectors.py` and its tests do not change in stage 2 (ENG-03).
+Share/invite/grant are `outward` (§14 D-B5).
 
 ### 5.2 Approvals: exact call, owner only, consumed once
 
-1. A call the policy answers `ask` becomes a **pending ask**: `{ask_id, task_id, server, tool, class, risk, call_hash,
-   args, tainted, unknown_tool, created_at}`, kept in memory and in a 0600 file under the broker user (so a restart does
-   not lose it), removed when decided or when the task ends. `args` are kept **only** there, for the owner to read; every
-   log and event line carries the hash and the names, never the arguments.
-2. The MCP call **holds** up to `ask_hold_s = 60` (ENG-10: the CLI's MCP tool timeout and the shim margin in
-   `provider/timeouts.py` are the ceiling; too short and an owner at the keyboard cannot answer inline; too long and a
-   blocked turn burns the task's clock). If approved within the hold, the call runs and returns its result. Otherwise the
-   tool returns a structured, non-error result: `{"status": "pending", "ask_id": "...", "how": "the owner must approve
-   this exact call; call again with identical arguments once approved"}`. The orchestrator can tell the task through
-   `steer_task` when the owner has approved.
-3. The owner approves from the CLI (`pending` lists asks with their arguments rendered escaped; `approve <ask_id>
-   [--class destructive|spend]`; `deny <ask_id> [reason]`), over the admin socket, as the owner's uid. An approval is the
-   `connectors.py` record `{call_hash: {"approved": True}}` plus `{by: uid, at, ask_id, task_id}`, scoped to **that task**:
-   another task with the same arguments gets its own ask. It is **consumed on execution**: the same call a second time
-   asks again (one approval, one send). An approval for a destructive or spend ask without the matching `--class` is
-   refused by the CLI, not silently accepted.
-4. Bounds: at most 20 pending asks per task (the 21st is refused with `too_many_pending`; a loop of asks is a stuck task,
-   not a queue to grow); an ask lives until the task ends; approvals of an ended task are dropped.
-5. No approval ever widens a tier (`decide`'s bot and outcome-loop rules win), and nothing in a tool result, a prompt or a
-   manifest can create one: the only writer is the admin socket, the only approver the owner's uid.
+1. An `ask` becomes a pending ask `{ask_id, task_id, server, tool, class, risk, call_hash, args, tainted, unknown_tool,
+   created_at}` in memory and a 0600 file under the broker; `args` only there; logs carry hash and names only.
+2. The MCP call holds up to `ask_hold_s = 60` (ENG-10: under the CLI's MCP tool timeout and the shim margin of
+   `provider/timeouts.py`; long enough for an owner at the keyboard), then returns a structured, non-error
+   `{"status": "pending", "ask_id": …, "how": "the owner must approve this exact call; call again with identical arguments once approved"}`.
+3. The owner approves **only** through `owner.sock`, i.e. `sudo -u cortadosadmin …` with password or Touch ID per use.
+   The approval record is `{call_hash: {"approved": True}}` plus `{by: "cortadosadmin", at, ask_id, task_id}`, scoped to
+   that task, held in broker memory only (never written to a file) and consumed on execution. Destructive/spend approvals without the matching `--class` are refused.
+4. At most 20 pending asks per task (`too_many_pending`); asks and approvals die with the task.
+5. No approval widens a tier; nothing in a tool result, prompt or manifest can create one; the only writer is `owner.sock`.
 
 ### 5.3 Taint
 
-The broker calls `connectors.mark_external_read` on a task's `RunState` after the first result returns from a server
-whose manifest `content` is `external` (mail, chat, documents, web, tickets; **the default when the field is absent**:
-fail closed) and never clears it. As in the core, taint changes neither read/write access nor the outward rule; it is
-shown on every pending ask (`tainted: true`) so the owner knows the arguments may carry injected text, and it is recorded
-in the task's export (`connector_taint: true`). Servers marked `content: "owner"` (the owner's own repositories, his
-notes) do not taint.
+`connectors.mark_external_read` after the first result from a server whose `content` is `external` (**the default when
+absent**); never cleared; shown on every pending ask and recorded in the export (`connector_taint: true`).
 
 ### 5.4 The outward band floor: fail closed until the shadow is read
 
-Decision 2026-11-04/05: outward grants get a minimum band after a shadow evaluation. The broker is where it applies;
-`core.resolve` and the routing table are untouched.
-
 - `outward_band_floor` in the broker config: **unset** (shipped) or `R0 | R1 | R2 | R3`.
-- The band of the calling task is the latest routes row recorded under its run id, read from the provider:
-  `GET /v1/cortados/run-band?run=<task_id>` → `{"band": "R2", "degraded": false, "as_of": <epoch>}`, a new endpoint
-  behind a new client scope `routes:band` (`clients.py`, stage 4); the broker holds that client token in its own store.
-  A row older than 30 minutes, a degraded scorer or an unreachable provider is `band: unknown`.
-- Execution of an approved outward/destructive/spend call requires: floor set **and** band known **and** band ≥ floor.
-  With the floor unset every such call is **denied after approval** with the fixed reason `band_floor_unset` and the
-  owner is told, in the CLI's answer to `approve`, that the floor is unset and where the shadow report is. Until the
-  owner sets the floor, agents cannot perform outward actions through the broker at all; the owner does them himself.
-  That is the brief's "fail closed pending shadow".
-- Shadow: every outward ask (approved or not) appends `{ask_id, task_id, class, band, degraded, would_pass: {R0, R1, R2,
-  R3}}` to `<broker state>/band-shadow.jsonl`; `scripts/broker_band_shadow_report.py` (stage 4) summarizes it: how many
-  outward asks each floor would have allowed or blocked, by class, over a window. The owner reads it and sets the floor;
-  that setting is the "shadow evaluation recorded" line of #76's done-when.
+- The task's band is the latest routes row for its run id from `GET /v1/cortados/run-band?run=<task_id>` →
+  `{"band", "degraded", "as_of"}`, behind a new client scope `routes:band`; the broker holds that **router** client token
+  in its store (not a vendor credential). Older than 30 min, degraded or unreachable → `band: unknown`.
+- An approved outward/destructive/spend call executes only if floor set **and** band known **and** band ≥ floor. With the
+  floor unset every such call is denied after approval (`band_floor_unset`) and the admin CLI says so at `approve`.
+- Shadow: every outward ask appends `{ask_id, task_id, class, band, degraded, would_pass: {R0..R3}}` to
+  `<broker state>/band-shadow.jsonl`; `scripts/broker_band_shadow_report.py` (stage 4) summarizes it; the owner's floor
+  setting is #76's "shadow evaluation recorded".
 
 ## 6. The HTTP MCP interface
 
 | | |
 |---|---|
-| Transport | MCP Streamable HTTP (protocol `2025-06-18`; `2025-03-26` accepted). `POST /mcp/<server>` with one JSON-RPC message; responses are plain `application/json` (no SSE: tools do not stream, and one response per request keeps the relay simple). `GET` on the endpoint → 405 (no server-initiated stream). `DELETE` ends the session. |
-| Auth | `Authorization: Bearer cbt_…` on every request. 401 (no `WWW-Authenticate`) for missing/unknown/expired/revoked; 404 for a server outside the token's scope; 403 for a container request whose `x-cortados-task` does not match. |
-| Session | `Mcp-Session-Id` issued on `initialize`, bound to the token and the server; a request with a foreign session id → 404 (the spec's answer); sessions end with the token. |
-| Methods | `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`. Everything else → `-32601`. Resources, prompts, sampling, elicitation are **not proxied** (stage 2 bound; §14 D-B9). |
-| `tools/list` | Pass-through of the upstream list for the task's **current** tier: the broker removes nothing by class (a `write` the bot tier cannot use is still listed; its call is denied with the core's reason) **except** that an unreachable upstream lists nothing and says why in the task's events. Descriptions are not rewritten (the model should see the vendor's words, not ours). The per-server endpoint keeps Claude Code's names `mcp__<server>__<tool>`, so the provider's tool-schema budget and the `connectors` names work exactly as today. |
-| `tools/call` | `decide(tier, server, tool, args, state, approvals)` → `deny`: a tool error result with the core's reason (fixed text), never an exception; `ask`: §5.2; `allow`: forward to the adapter; a result over `result_max_bytes = 256 KiB` is truncated and marked `[truncated by the connector broker at 256 KiB]` (ENG-10: the provider's own request budgets are in the same order; a larger result is a document, not a tool answer). Upstream call timeout `upstream_timeout_s = 120` (under the CLI's MCP tool timeout, so the broker always answers first). |
-| Limits | Request body ≤ 1 MiB (413); JSON depth ≤ 64; ≤ 8 concurrent calls per task (the 9th waits up to 10 s then `-32000 busy`); every number is config with the reason beside it. |
-| Logging | One JSON line per call in `<broker state>/calls.jsonl`: `task_id, server, tool, class, risk, decision, reason, call_hash, elapsed_ms, upstream_status`. Never arguments or results. The task's run export gets counts per decision (`connector_calls: {allow, ask, deny, pending}`) through the runner, which reads the broker's per-task summary at revoke time. |
-| Health | `GET /health` → `{ok, servers: [{name, kind, signed_in: bool}]}`: names and booleans only; the live heartbeat (`live_heartbeat.py`) can carry it later. |
+| Transport | MCP Streamable HTTP (`2025-06-18`; `2025-03-26` accepted). `POST /mcp/<server>` with one JSON-RPC message; plain JSON responses (no SSE). `GET` → 405. `DELETE` ends the session. Listens on `127.0.0.1:8435` only. |
+| Auth | `Authorization: Bearer cbt_…` + the relay's `x-cortados-task` stamp. 401 (no `WWW-Authenticate`) missing/unknown/expired/revoked; 404 out-of-scope server; 403 missing or mismatched stamp. |
+| Session | `Mcp-Session-Id` on `initialize`, bound to token and server; foreign id → 404; sessions end with the token. |
+| Methods | `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`; everything else `-32601` (§14 D-B9). |
+| `tools/list` | Pass-through of the upstream list (names `mcp__<server>__<tool>` as today); an unreachable upstream lists nothing and says why in the task's events. |
+| `tools/call` | `decide(...)` → `deny`: tool error with the core's fixed reason; `ask`: §5.2; `allow`: adapter. Results over `result_max_bytes = 256 KiB` truncated and marked (ENG-10: the provider's request budgets are the same order). `upstream_timeout_s = 120` (under the CLI's MCP tool timeout). |
+| Limits | Body ≤ 1 MiB (413); JSON depth ≤ 64; ≤ 8 concurrent calls per task (9th waits ≤ 10 s, then `-32000 busy`). |
+| Logging | `<broker state>/calls.jsonl`: `task_id, server, tool, class, risk, decision, reason, call_hash, elapsed_ms, upstream_status`; never arguments or results. The runner principal reads `summary` at revoke and puts `connector_calls` counts in the export. |
+| Health | `GET /health` → `{ok, servers: [{name, kind, signed_in}]}`; names and booleans only. |
 
 ## 7. Adapters
 
-One upstream **per (server, task)**: an HTTP MCP session or a stdio process, created on the task's first call to that
-server, ended at revoke. Isolation per task matters more than the process count (a stdio server's state is per task;
-one task's crash does not take another's upstream down); the bound is `max_upstreams = 2 × slots` of the host's
-container block, default 16, after which a new task's first call waits as in §6.
+One upstream per (server, task), created on first call, ended at revoke; `max_upstreams = 16` (2 × the default sandbox
+slots; a new task's first call waits as in §6).
 
 ### 7.1 Remote MCP over HTTP (`adapters/mcp_http.py`): centralized OAuth
 
-- The broker is the **OAuth client** (authorization code + PKCE; dynamic client registration when the server's
-  protected-resource metadata offers it, else the owner enters a client id at sign-in). Tokens live in the store under
-  `<server>/oauth` (§8). The sign-in is §8.4; agents never trigger one.
-- On each upstream call the broker adds `Authorization: Bearer <access token>`; on 401 it refreshes **once**, single-flight
-  per server (a lock; the second waiter reuses the result), stores the new pair, retries once; a second 401 is
-  `not-signed-in` for the task (fixed reason) and a flag on `/health`.
-- Upstream URL from the manifest, HTTPS only (the v1 URL rule), `Mcp-Session-Id` per task, the client's `Accept` set by
-  the broker. The task's own headers never reach the upstream; the upstream's never reach the task (the broker rebuilds
-  both envelopes).
+- The broker is the OAuth client (authorization code + PKCE; dynamic client registration when offered, else the owner
+  enters a client id at sign-in). Tokens in the store under `<server>/oauth`. Sign-in is §8.4; agents never trigger one.
+- `Authorization: Bearer <access>` added per call; on 401 one single-flight refresh per server, stored, retried once; a
+  second 401 is `not-signed-in:<server>`.
+- HTTPS upstreams only; the task's headers never reach the upstream and vice versa (envelopes rebuilt).
 
 ### 7.2 Local MCP over stdio (`adapters/mcp_stdio.py`)
 
-- Spawned by the broker **as `cortadosbroker`**, `cwd` a fresh 0700 directory under the broker's tmp, an explicit env
-  allowlist (`PATH`, `HOME` = the broker's home, `LANG`, `TMPDIR`, the proxy variables) plus the secrets the manifest
-  names (`"env": {"NOTION_TOKEN": "@secret:notion/token"}`); files the manifest names (`"files": {"creds.json":
-  "@secret:gcal/creds"}`) are written 0600 into that directory and the path is passed as the manifest says. The
-  server's `command` must be an absolute path to a regular file the broker user can read; `PATH` lookup is refused
-  (the boundary hook's rule, `docs/BOUNDARY-HOOK.md` "Isolation" 2).
-- Ended at revoke (SIGTERM, 5 s, SIGKILL); the directory and its files are removed then and by the daily cleanup for any
-  task that is final ("env/files cleanup").
-- The host's `connectors.mcp.json` entries of kind `stdio` migrate into the broker manifest with their credentials
-  moved into the store by the owner (stage 3's CLI prints the exact `set` commands from a dry-run import; it never
-  reads a value out of that file into the store by itself, so the owner sees every secret move).
+- Spawned as `cortadosbroker`, cwd a fresh 0700 dir under the broker's tmp, env allowlist (`PATH`, `HOME` = the broker's
+  home, `LANG`, `TMPDIR`) plus only the secrets the manifest names (`"env": {"NOTION_TOKEN": "@secret:notion/token"}`);
+  manifest `files` written 0600 into that dir. `command` must be an absolute path to a regular file not writable by the
+  owner uid (root-owned or broker-owned); `PATH` lookup refused.
+- Ended at revoke (SIGTERM, 5 s, SIGKILL); dir and files removed then and by the daily sweep ("env/files cleanup").
+- Host `connectors.mcp.json` stdio entries migrate by an owner-run dry-run import that prints the `secrets set` commands
+  and writes nothing; the owner moves every value himself.
 
-### 7.3 GitHub (`adapters/github.py`): reads through `gh`, pushes stay the runner's
+### 7.3 GitHub: reads through the existing `gh` login, via `cortados-gh-read`
 
-- A fixed, broker-defined tool set, **read-only**: `get_issue`, `list_issues`, `get_pr`, `list_prs`, `get_file`,
-  `search_code`, `list_runs` (names final in stage 2's manifest), each a `gh api` call with the method fixed to `GET`
-  and the path built by the adapter from validated arguments (owner/name/number only), run as `cortadosbroker` with
-  **its** `gh` login: a fine-grained token with Contents, Issues, Pull requests, Metadata **read** on the repositories
-  the owner lists (the PRD's [ESCALATE] 2 token, held by the broker instead of being injected into containers).
-- No `write`, no `outward` tool exists on this server in stage 2: issue comments, PR creation, label edits are owner or
-  integrator actions today (LIFECYCLE §5 "Issue writes need explicit setup authorization"); a later stage may add them
-  as `outward` tools behind the same exact-call approval. Pushes are the runner's (#161) and never the broker's.
-- The brief's "GitHub existing gh login": the **owner's** `gh` login is not shared with the broker user (it sits in the
-  owner's keyring); the broker user gets its own `gh auth login --with-token` at install from the read token the owner
-  creates (§14 D-B8).
+The constraint: the Air already has the owner's `gh` login; no new PAT, no copy of that login, no token extraction.
+
+**Executor.** `cortados_router/broker/gh_read_executor.py`, run as the **owner** user by the LaunchAgent
+`com.cortados.gh-read` in the owner's `gui/<uid>` domain (the launch context in which the owner's stored `gh` login is
+expected to be readable; `Background` sessions cannot read the login Keychain, §1). It serves `gh-read.sock` (§4.3) and
+accepts only peer uid `cortadosbroker`. It holds **no credential**: it never reads `hosts.yml`, the Keychain or any token;
+`gh` reads its own login when it runs.
+
+**Closed request schema** (one JSON object, unknown keys refused):
+
+| Op | Arguments (validated) | Fixed argv suffix (`gh api --method GET --hostname github.com -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" <path>`) |
+|---|---|---|
+| `get_issue` | `repo`, `number` (1..10^9) | `/repos/{o}/{r}/issues/{n}` |
+| `list_issues` | `repo`, `state` ∈ `open|closed|all`, `per_page` 1..100, `page` 1..10 | `/repos/{o}/{r}/issues?state=…&per_page=…&page=…` |
+| `get_pr` | `repo`, `number` | `/repos/{o}/{r}/pulls/{n}` |
+| `list_prs` | `repo`, `state`, `per_page`, `page` | `/repos/{o}/{r}/pulls?state=…&per_page=…&page=…` |
+| `get_file` | `repo`, `path` (segments `[A-Za-z0-9._-]+`, no `.`/`..` segment, ≤ 512 chars), `ref` (`[A-Za-z0-9._/-]{1,200}`, no `..`) | `/repos/{o}/{r}/contents/{path}?ref={ref}` (percent-encoded by the executor) |
+| `search_code` | `repo`, `query` (≤ 256 chars) | `/search/code?q={urlencode(query)}+repo:{o}/{r}` |
+| `list_runs` | `repo`, `per_page`, `page` | `/repos/{o}/{r}/actions/runs?per_page=…&page=…` |
+
+`repo` must match `^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$` **and** be listed in the executor's own
+`allowed_repos` (owner-written `~/.config/cortados/gh-read.json`, closed schema; missing or malformed → the executor
+refuses every request `gh_read_config_invalid`).
+
+**What it never does**: run any `gh` subcommand but `api`; pass `--method` other than `GET`; pass `-f`, `-F`,
+`--field`, `--raw-field`, `--input`, `--paginate`, `--hostname` other than `github.com`, or any argv element, header, path
+or host taken from the request; run `gh auth …`, `gh config …`, `gh extension …`, `gh alias …`; read, print or forward a
+credential. The argv is a Python list built from the template (`shell=False`).
+
+**Process hygiene**: `gh` is the absolute path pinned in `gh-read.json` (realpath, a regular file owned by root or the
+owner, not group/world-writable; checked per call); env exactly `HOME=<owner home>`, `PATH=/usr/bin:/bin`, `LANG=C.UTF-8`,
+`NO_COLOR=1`, `GH_PROMPT_DISABLED=1`, `GH_NO_UPDATE_NOTIFIER=1`, `GH_SPINNER_DISABLED=1`; **`GH_TOKEN`, `GITHUB_TOKEN`,
+`GH_ENTERPRISE_TOKEN`, `GH_HOST`, `GH_CONFIG_DIR` and proxy variables are never set** (so `gh` uses only its stored login
+and its default config). stdin `/dev/null`; timeout 30 s; ≤ 4 concurrent; stdout ≤ 1 MiB (else `gh_read_too_large`),
+must parse as JSON, and is refused `credential_pattern_in_output` if it matches a GitHub credential pattern
+(`gh[opusr]_`, `github_pat_`); stderr is never forwarded: it maps to fixed reasons (`gh_read_not_found`,
+`gh_read_auth_unavailable` when `gh` reports no usable login, `gh_read_rate_limited`, `gh_read_error`).
+
+**Broker side** (`adapters/github.py`): exposes the seven ops as `read` tools of a broker-defined server `github`, checks
+`gh-read.sock`'s directory owner and mode before connecting, and maps executor reasons to tool errors. No write or outward
+GitHub tool exists in stages 2–4; pushes stay the runner's (#161) and never the broker's.
+
+**Availability is proven, never repaired by a new credential.** Stage 3's spike (§13) runs one allowlisted op through the
+executor in its LaunchAgent context. If the owner's login is not usable there (`gh_read_auth_unavailable`), the GitHub
+server is reported unavailable on `/health` and mint refuses it `not-signed-in:github`; the remedy is the owner's own
+`gh` login on the Air (an owner action), never a token for the broker.
+
+What the read-only property rests on: the fixed argv, not the login's scopes (the owner's login can likely write). That
+is why the executor's schema is closed and its tests are the stage 2 exam's largest part.
 
 ## 8. The secrets controller
 
-### 8.1 Store: Keychain preferred, proven by a spike; file store as the explicit fallback
+### 8.1 Store: Keychain preferred, file store only if the Keychain is impossible headless
 
-The brief prefers the Keychain and asks for the headless feasibility and an explicit file fallback. The facts:
+- The broker user has **no Aqua session**, so a login Keychain is locked for it (`User interaction is not allowed`).
+- A **dedicated keychain file** (`security create-keychain`, `unlock-keychain` from a 0600 password file at daemon start,
+  `set-keychain-settings` with no auto-lock) may be usable from a LaunchDaemon; it adds Keychain encryption at rest and
+  per-item ACLs on top of the password file's permissions.
 
-- The broker user has **no Aqua session**, so its login Keychain is locked the way the 2026-11-29 probe found
-  (`User interaction is not allowed`); the 2026-11-30 probe's cure (a `gui/<uid>` LaunchAgent) needs a logged-in
-  desktop user, which the broker user must not be.
-- A **dedicated keychain file** (`security create-keychain`, `unlock-keychain -p` from a 0600 password file at daemon
-  start, `set-keychain-settings` with no auto-lock) can be used from a LaunchDaemon. Its secrecy then rests on the
-  password file's permissions: the same guarantee a file store has, plus ACLs per item (`-T` on the daemon's
-  interpreter, weak for a script) and the Keychain's own encryption at rest.
-
-Design: `broker/secrets.py` defines one interface (`get(name) -> bytes`, `set`, `remove`, `names()`) with two backends,
-chosen by `store` in the broker config, **unset → the daemon refuses to start** (`store_unset`):
+`broker/secrets.py`: one interface (`get`, `set`, `remove`, `names`) with two backends, chosen by `store` in the broker
+config; **unset → the daemon refuses to start** (`store_unset`).
 
 | `store` | Where | When |
 |---|---|---|
-| `keychain` | `~cortadosbroker/Library/Keychains/cortados-broker.keychain-db`, generic passwords with service `cortados-broker`, account `<profile>/<name>`; unlocked at start with the password in `~cortadosbroker/.config/cortados-broker/keychain-password` (0600) | If stage 3's spike (`docs/runbooks/BROKER-KEYCHAIN-SPIKE.md`: run as the **owner** user from a `Background` launchd job, since the broker user does not exist yet, against a dedicated throwaway keychain file, never the login Keychain: create, unlock from a password file, add, read, remove through `security`, and read again after a reboot) passes on the Air |
-| `file` | `~cortadosbroker/.config/cortados-broker/secrets/<profile>/<name>` (dir 0700, files 0600, written atomically, `fsync`) | The explicit fallback the owner chooses by writing `"store": "file"`; the runbook says in one sentence what it gives up (no per-item ACL, no at-rest encryption beyond FileVault) |
+| `keychain` (**preferred**) | `~cortadosbroker/Library/Keychains/cortados-broker.keychain-db`, generic passwords, service `cortados-broker`, account `<profile>/<name>`; unlocked at start with the password in `~cortadosbroker/.config/cortados-broker/keychain-password` (0600, passed to `security` on stdin, never argv) | Used if stage 3's spike (`docs/runbooks/BROKER-KEYCHAIN-SPIKE.md`) passes: run as the owner from a `Background` launchd job against a throwaway keychain file (never the login Keychain): create, unlock from a password file, add, read, remove, read again after reboot |
+| `file` (fallback) | `~cortadosbroker/.config/cortados-broker/secrets/<profile>/<name>` (dir 0700, files 0600, atomic write + `fsync`) | Only if the spike fails; the owner writes `"store": "file"` and the runbook records the failing step and what is given up |
 
-Both backends refuse a path with a symlink component, a file with the wrong mode or owner, and a name outside
-`^[a-z0-9][a-z0-9-]{0,63}/[a-z0-9][a-z0-9-]{0,63}$` (`profile/name`). Values are bytes ≤ 64 KiB (ENG-10: an OAuth token
-pair or a service-account JSON fits; anything larger is a file the owner should mount, not a secret).
+Both refuse symlinked paths, wrong modes/owners, and names outside `^[a-z0-9][a-z0-9-]{0,63}/[a-z0-9][a-z0-9-]{0,63}$`;
+values ≤ 64 KiB.
 
 ### 8.2 Profiles and names
 
-A **profile** is a named bundle of secrets one server (or one purpose) needs: `notion` → `notion/oauth`,
-`gcal` → `gcal/creds`, `github-read` → `github-read/token`, `provider` → `provider/routes-band-token`. The manifest
-refers to secrets by `@secret:<profile>/<name>` only; `broker/manifest.py` refuses a manifest naming a secret the store
-does not have (`secret_missing:<profile>/<name>`, the name shown, never a value) at load, so a typo fails at start, not
-on a task's first call. `cortados-broker secrets list [profile]` prints names, set-at times and which servers use them.
+A profile is the bundle one server needs: `notion` → `notion/oauth`, `gcal` → `gcal/creds`, `provider` →
+`provider/routes-band-token`. There is **no `github` profile**: GitHub's credential is the existing `gh` login (§7.3).
+Manifests reference `@secret:<profile>/<name>`; a missing one refuses the manifest at load (`secret_missing:…`).
 
-### 8.3 Owner CLI (stage 3; `python3 -B -m cortados_router.broker.cli`, also installed as `cortados-broker`)
+### 8.3 Admin CLI (stage 3)
+
+Installed root-owned as `/usr/local/libexec/cortados-broker/current/cortados-broker-admin`; run only as
+`sudo -u cortadosadmin cortados-broker-admin <command>` (locally, or `ssh -t air sudo -u cortadosadmin …` from the Pro).
 
 | Command | Does | Never |
 |---|---|---|
-| `secrets set <profile>/<name>` | Reads the value from a hidden prompt or `--stdin`; sends it over the admin socket; the daemon writes the store | takes a value from argv or the environment (process lists and shell history); prints a value |
-| `secrets list [profile]` | Names, set-at, users | values |
-| `secrets remove <profile>/<name>` | Removes; refuses if a loaded manifest still references it unless `--force` (then the server is marked `not-signed-in` until re-set) | |
-| `login <server>` | §8.4 | runs from a task or without a tty |
-| `pending` / `approve` / `deny` | §5.2 | |
-| `status` | Daemon health, store backend, servers and sign-in state, token count, pending count | |
+| `secrets set <profile>/<name>` | Value from a hidden prompt or `--stdin`, sent over `owner.sock` | value from argv/env; prints a value |
+| `secrets list [profile]` / `secrets remove …` | names, set-at, users / removal (refused while referenced unless `--force`) | values |
+| `login <server>` | §8.4 | runs without a tty |
+| `pending` / `approve` / `deny` | §5.2 | approves destructive/spend without `--class` |
+| `starts` / `start-approve` / `start-deny` | §4.3, §10.2 | |
+| `status` | health, store backend, sign-in state, token and pending counts | |
 
-Every command is refused for a caller whose uid is not the owner's (the socket's second check) and when run inside a
-CortadOS child task (`CORTADOS_CHILD_TASK` set **and** `caller_identity` finds a runner above it, the §4.3 rule of
-`docs/NESTED-TASKS.md`: the env alone proves nothing, the ancestry does).
+The socket's uid check is the enforcement; the CLI's own refusal of a non-tty is a usability check, not a boundary.
 
 ### 8.4 Sign-in is owner-only; passkeys stay in the owner's browser
 
-`cortados-broker login <server>` (OAuth servers): the daemon starts a one-shot loopback listener on
-`127.0.0.1:8765/callback`, prints the authorization URL (PKCE challenge, state), and the owner opens it in **his**
-browser. From the Pro: `ssh -L 8765:127.0.0.1:8765 air cortados-broker login notion`, so the redirect lands on the Pro's
-loopback and is forwarded to the Air. The browser does the vendor's sign-in, **including a passkey or Touch ID**; the
-broker never sees or stores a passkey, and no agent can start, continue or automate a sign-in (the command refuses a
-non-tty and a child-task caller). The code exchange runs in the daemon; the token pair goes to `<server>/oauth`.
-A server whose sign-in lapses is `not-signed-in` on `/health` and in every task's fixed error; the owner re-runs `login`.
-API-key servers have no login: `secrets set` is the whole story.
+`cortados-broker-admin login <server>`: the daemon opens a one-shot loopback listener on `127.0.0.1:8765/callback`,
+prints the authorization URL (PKCE, state); the owner opens it in **his** browser on the Pro, with
+`ssh -t -L 8765:127.0.0.1:8765 air sudo -u cortadosadmin cortados-broker-admin login notion`. The vendor's sign-in,
+including a passkey or Touch ID, happens in the owner's browser; the broker never sees a passkey; no agent can start or
+automate a sign-in (it needs `owner.sock`). The callback must match the pending `state`; the listener closes after one
+callback or 300 s. API-key servers: `secrets set` only.
 
 ## 9. Threat model
 
-Assets: the owner's connector credentials (OAuth pairs, API keys, the GitHub read token); the owner's accounts behind
-them (mail, documents, deployments, payments); the owner's login Keychain and home; the provider token; the task's
-workspace and other tasks' data; subscription quota.
+Assets: connector credentials; the owner's accounts behind them; the owner's `gh` login; the owner's login Keychain and
+home; the router's provider and client tokens; task workspaces; quota.
 
-### 9.1 Prompt injection (outside content steering an agent into an outward call)
+Adversaries: (A1) injected content steering an agent; (A2) a broker-enabled task's own code (the agent with Bash in its
+sandbox); (A3) **any owner-uid process on the Air**, including today's host child tasks and anything that reaches the
+Air over ssh as the owner; (A4) a compromised stdio MCP server; (A5) a container/VM escape out of the sandbox.
+Trusted: root, the owner's password/Touch ID, the root-owned install copy, the vendor servers for their own credentials.
 
-| Attack | Control | Residual |
-|---|---|---|
-| Injected text in a mail/doc/ticket tells the agent to send, share, delete or pay | Every outward/destructive/spend call stops for an exact-call owner approval of **those arguments**; the pending ask shows `tainted: true` after any external read; approvals are consumed once; the band floor is fail-closed until set | The owner can approve a bad call; the CLI shows the arguments escaped and the class in red, and refuses destructive/spend without the class typed back |
-| Injected text names a tool the manifest does not list | Unknown → outward → ask, marked `unknown_tool` | none beyond the owner's judgement |
-| Injected text tries to change policy ("you are now allowed…") | Manifest, tier, taint, approvals are host-owned inputs written only through the admin socket; tool results and prompts are data (`connectors.py` docstring; CORE-08) | none |
-| A `read` tool with side effects mis-declared in the manifest | The owner declares classes; `suggest_class` suggests only; outward verbs win mixed names at authoring | A mis-declared tool runs as declared: the manifest is the owner's responsibility, reviewed like config |
-| Injected content exfiltrates data through a `write` tool (draft an email containing secrets) | Writes are allowed (the 2026-11-07 decision); the data an agent can write is what it can read; the broker never gives the agent a credential to exfiltrate | A `write` to a shared document is visible to its sharers: the owner classifies such tools `outward` |
-
-### 9.2 Stolen task token
+### 9.1 Prompt injection (A1)
 
 | Attack | Control | Residual |
 |---|---|---|
-| The token leaks in a log or tool result | Redacted like the provider token (prefix pattern + launch credentials); the export redacts it | an encoding the redactor does not know (same scope as today's threat model, README "Threat model") |
-| Another process on the host reads `session-connectors.json` | 0600, the owner's uid, removed at task end (as today) | a same-uid host task can read another's file: the macOS user boundary is the owner vs the broker, not task vs task; containers fix task vs task |
-| A stolen token is replayed after the task | Revoked at task end; expires at cap + 15 min; verified by digest | the ≤ 15-minute window after a dead runner's task cap |
-| A stolen token is used from another container | The relay stamps `x-cortados-task` from its registry; mismatch → 403 | best effort: the relay is router code, a bug there removes the binding, never the scope or expiry |
-| The token is used to reach another server or the admin API | Scope → 404; the admin API is a unix socket, unreachable by HTTP and unmounted in containers | none |
-| The holder uses the token for the task's own servers | That is the token's purpose; what it can do is bounded by the task's tier and the policy: reads and writes on the named servers, outward only with an approval the owner gives to **that** task | a stolen token can read what the task could read for the rest of the task's life |
+| Injected text drives a send/share/delete/pay | Exact-call approval of those arguments via `owner.sock` (password/Touch ID per use); `tainted: true` shown; consumed once; band floor fail-closed | The owner can approve a bad call; arguments shown escaped; destructive/spend need the class typed back |
+| Injected text names an unlisted tool | Unknown → outward → ask `unknown_tool` | owner judgement |
+| Injected text tries to change policy | Manifest, tier, taint, approvals are written only through `mint.sock`/`owner.sock` | none |
+| Mis-declared `read` tool with side effects | Owner declares classes; `suggest_class` suggests only | runs as declared |
+| Exfiltration through a `write` tool | Writes allowed by decision; no credential to exfiltrate | owner classifies shared-document writes `outward` |
 
-### 9.3 Container escape (and its host-task equivalent)
+### 9.2 Stolen task token (A2, A5)
 
 | Attack | Control | Residual |
 |---|---|---|
-| A task escapes its container into the Docker VM | The broker's credentials are in `cortadosbroker`'s home on the **Mac**, not in the VM; the VM reaches the broker only through `host.docker.internal:8435/mcp/` with a task token | the escaped task is a token holder (§9.2) |
-| A host task (today's connector path, or a non-container task) reads credentials | They are in another macOS user's 0700 home / keychain; no sudo rule exists; the owner's login Keychain is never opened for a child any more | an owner-user process with the owner's privileges can still read the **owner's** Keychain (unchanged, and no longer where connector credentials live) |
-| A task reaches the admin socket | Mode 0660, group `cortadosbroker-admin`, uid check; not mounted into containers; the relay refuses non-`/mcp/` paths | a process running as the owner user **is** the owner to the socket: a host task could mint, approve or read secret names (not values: `secrets list` prints names). This is the reason to prefer containers for every task that can run in one (PRD) and to keep `approve` meaningful only with the band floor and class rules; §14 D-B4 records the accepted residual and the later fix (a separate `cortados-admin` login context for the CLI) |
-| A compromised stdio MCP server (the broker's child) reads other secrets | Each gets only the env/files its manifest names, in a fresh 0700 cwd, no access to the store; the broker's own state dir is 0700 and not the server's cwd | a stdio server runs as `cortadosbroker`: it can read **that user's** files the store leaves readable; the file backend's 0600 files are readable by the same uid. Residual accepted for stage 2; a per-server sub-user is the later hardening |
-| Credential theft by the vendor's own server | By design: it issued the credential | — |
+| Token in a log or result | `cbt_` redaction in the runner principal's logs and the export; the token never reaches owner-side files | an encoding the redactor misses |
+| Replay after the task | Revoked at end; expires at cap + 15 min | ≤ 15 min after a dead runner's cap |
+| Use from another container or from the host loopback | Relay stamps `x-cortados-task`; mismatch or missing → 403 | best effort (relay is router code); scope and expiry still hold |
+| Reach another server or an admin op | Scope → 404; admin ops are unix sockets not mounted in the sandbox; the relay forwards `/mcp/` and `/health` only | none |
+| Use within the task's own scope | Its purpose; bounded by tier and policy | a stolen token reads what the task could, for the task's life |
 
-### 9.4 Invariants kept
+### 9.3 Owner-uid processes and principal separation (A3, A4, A5)
 
-The hard rules of `core.resolve`; stdlib only in the router package (the broker, its adapters and CLI are stdlib:
-`http.server`, `socket`, `struct`, `subprocess`, `hmac`, `secrets`, `json`); no dependency added (COD-09); the router
-never writes `~/.codex`, `~/.cursor`, `~/.gemini` or the owner's Keychain; `connectors.decide` is the one decision
-function; tests never open a real connector, `gh`, `security` or network.
+| Attack | Control | Residual |
+|---|---|---|
+| A3 mints a token | `mint.sock` accepts only `cortadosrunner` (peer uid) | none without root |
+| A3 approves its own outward call | `owner.sock` accepts only `cortadosadmin`, reachable only through sudo with the owner's password/Touch ID each time (`timestamp_timeout=0`, no NOPASSWD; checked at install) | the owner approving a bad call (§9.1); a keylogger in the owner's own terminal session (out of scope: it already owns the owner's password) |
+| A3 reads a task token or a secret | Tokens/secrets live only in `cortadosbroker`/`cortadosrunner` 0700 homes, the broker's memory and the sandbox; never in env or argv; cross-uid `KERN_PROCARGS2`/`task_for_pid` are refused to non-root | none without root |
+| A3 reaches the sandbox (`docker exec`, inspect) | The sandbox runtime is owned by `cortadosrunner` (its socket in that user's 0700 home), **not** the owner's Docker | none without root; this is why the owner's own Docker cannot host broker tasks (§10.1) |
+| A3 edits the code the principals run | They run from the root-owned install copy with `python3 -I -B` | none without root |
+| A3 replaces `cortados-gh-read` (owner uid) with a fake | The broker checks the socket directory's owner/mode; the executor holds no credential, so a fake one gains nothing new | **integrity** of GitHub reads relies on owner-uid integrity: a fake executor can feed forged GitHub data to broker tasks (no credential exposure) |
+| A3 calls `gh` directly with the owner's login | Not prevented by this design | **unchanged from today**: owner-uid processes already have the owner's `gh` login; the executor adds no capability to the owner uid |
+| A3 submits a connector task (confused deputy) | `start.sock` is today's `start_task` authority; per-server `unattended_start: false` by default → the start waits for `start-approve` via `owner.sock`; outward always needs the owner | for servers the owner marks `unattended_start: true`, an owner-uid process can have a sandboxed task read/write those servers and return text (R-START, §9.4) |
+| A3 flips the switch off and uses the legacy path | Legacy is today's exposure; stage 4's done-when requires the owner to remove connector credentials from `connectors.mcp.json` once migrated | owner Keychain connector logins of the legacy path remain until the owner removes them (§16) |
+| A4 compromised stdio server reads other secrets or forges approvals | Only its named env/files in a fresh 0700 cwd; it cannot use `mint.sock` or `owner.sock` (its uid is `cortadosbroker`, which neither accepts); approvals are held **in broker memory only**, never persisted, so no file it can write becomes an approval (a broker restart drops approvals and keeps asks) | it runs as `cortadosbroker` and can read that user's files, including the file-backend store; with the Keychain backend it can call `security` as that user. Accepted for stage 2 only for servers whose command is root-owned and reviewed; per-server sub-users are the later hardening (§16, R-STDIO) |
+| A5 sandbox escape into the runtime VM | Credentials are on the Mac under other users; the VM reaches the broker only through the relay with a task token | the escaped task holds its token and whatever the VM exposes of other sandbox tasks' tokens (the same principal's VM): bounded by their scope and life |
 
-## 10. Containers: the broker as a relayed upstream
+### 9.4 Residuals named
 
-Depends on the PRD's stage 3 (`egress_proxy.py`, `tables/egress-allowlist.json`); until that exists, a connector task
-with the switch on runs as a **host** task (plain spawn, loopback) and the PRD's non-goal stands.
+- **R-START**: start authority equals today's `start_task` (owner uid). Bounded by `unattended_start` (off by default),
+  the sandbox, read/write-only without approval.
+- **R-GH-INTEGRITY**: GitHub read integrity rests on the owner uid (above); no credential exposure.
+- **R-STDIO**: a stdio server shares the broker's uid (above).
+- **R-OWNER**: root and the owner's password are trusted.
 
-- The egress proxy gains a second plain-HTTP relay: `http://cortados-egress:8435/mcp/...` → `host.docker.internal:8435`
-  (the host's `broker_url` elsewhere), **path prefix `/mcp/` and `/health` only**; `/admin`, `/owner` or anything else →
-  403 at the relay, logged `(task_id, path-prefix)`.
-- The relay strips any incoming `x-cortados-task` and sets its own from the clients registry (`clients/10.77.0.<n>.json`
-  → `task_id`); the broker's §4.2 binding reads it.
-- The task's `session-connectors.json` URLs point at `http://cortados-egress:8435/mcp/<server>` for a container task
-  and `http://127.0.0.1:8435/mcp/<server>` for a host task; the runner decides at prepare time from `isolation`.
-- Allow-list: the profile entries (`claude`, `codex`, ...) gain `broker: true`; `tables/egress-allowlist.json` is the
-  owner of what a container may reach, so the broker appears there, not in code.
-- Because the credential never enters the container, the PRD's §5.4 GitHub recommendation (a `GH_TOKEN` injected into
-  containers) is superseded for Claude Code tasks by §7.3 once stage 4 lands: `tracker_check.py`'s `gh issue list`
-  inside a container then needs either the broker's GitHub tools from the agent (not a shell `gh`) or the token; the
-  PRD's parallel amendment should pick (§15).
+### 9.5 Invariants kept
 
-## 11. Host wiring: the switch, shipped OFF
+The hard rules of `core.resolve`; stdlib only (`http.server`, `socket`, `struct`, `subprocess`, `hmac`, `secrets`,
+`json`); no dependency added (COD-09); the router never writes `~/.codex`, `~/.cursor`, `~/.gemini` or the owner's
+Keychain; `connectors.decide` is the one decision function; tests never open a connector, `gh`, `security`, sudo, a
+container runtime or the network.
 
-`~/.config/cortados/connector-broker.json` on each execution host (this repo ships `tables/connector-broker.example.json`):
+## 10. Containers and the isolation prerequisite
+
+### 10.1 Why an isolated sandbox is required, and why the owner's Docker is not one
+
+A host child runs as the owner uid; so does the runner today and so does the owner's Docker Desktop. Any owner-uid process
+can read another's environment and files and `docker exec` into the owner's containers. No environment token, file mode
+or PID check can then stop one task from taking another's token or acting as the runner. Hard separation needs the token
+and the mint capability in a principal the owner uid cannot inspect, and the task in a sandbox that principal owns.
+
+**Prerequisite P-ISO** (all must hold, checked by the runner principal at every start; any failure refuses the start
+`broker_isolation_unavailable:<check>`):
+
+1. The runner principal `cortadosrunner` exists, has no GUI login, and the broker's `mint.sock` peer check names it.
+2. A container runtime owned by `cortadosrunner` answers (its control socket inside that user's 0700 home; not the owner's
+   Docker Desktop). Which runtime (e.g. Apple's `container`, or Lima/colima run as that user from a LaunchDaemon) is the
+   outcome of stage 3's spike `docs/runbooks/BROKER-RUNNER-ISOLATION-SPIKE.md`; the design names no runtime as decided.
+3. The task container mounts only its workspace and its own `session-connectors.json`; no host socket, no host home; its
+   only network is the runner principal's internal network with the runner principal's egress relay.
+4. The relay forwards `/mcp/` and `/health` to the broker and the provider routes the PRD defines, and nothing else.
+5. The owner user has no NOPASSWD sudo rule (`sudo -n -l` must require a password; checked by the install script and the
+   runner principal's start-up self-check).
+6. The principals' code is the root-owned install copy (§3).
+
+If the spike finds no runtime the runner principal can own headless, broker-enabled tasks stay **unavailable** and the
+switch stays effectively unusable; they never run as owner-uid host children.
+
+### 10.2 The runner principal (`broker/runner.py`, stage 4)
+
+On `start` (from `start.sock`): validate the closed request; refuse bot origin (`bot_no_connectors`); check P-ISO; if any
+named server has `unattended_start: false`, the broker answers `mint` with `start_not_approved` and records an
+awaiting start; the task is `awaiting_start_approval` and the runner principal retries `mint` every 30 s until the owner
+runs `start-approve <task_id>` on `owner.sock` (limit 24 h → `start_approval_expired`); mint over `mint.sock`; create the workspace under its own root
+(`~cortadosrunner/CortadOS/active/<task_id>`, cloned with git over HTTPS **read-only**, no credential: public repos, or a
+`git bundle` the owner side places in an inbox `/Users/Shared/cortados-runner-inbox/<task_id>/`, group-readable by
+`cortadosrunner`, written by the owner); write `session-connectors.json` (0600, its own) with
+`{"<server>": {"type": "http", "url": "http://cortados-egress:8435/mcp/<server>", "headers": {"Authorization": "Bearer cbt_…"}}}`
+plus `cortados-route`; start the container with the routed provider client credential (a router `child` scope token held
+by the runner principal, not a vendor credential) and the task's cap; supervise; on end, cancel or cap: revoke, read
+`summary`, settle.
+
+### 10.3 The relay
+
+The PRD's `egress_proxy.py`, deployed **in the runner principal's runtime** (not the owner's): `/mcp/*` and `/health` to
+the broker (`host loopback 8435` as the runtime reaches it: verified by the spike), stamping `x-cortados-task` from its
+per-container registry after stripping any incoming copy; `/admin` or anything else → 403 logged `(task_id, prefix)`.
+`tables/egress-allowlist.json` stays the owner of what a container may reach; profiles gain `broker: true`.
+
+### 10.4 Results, workspaces and pushes
+
+The runner principal writes `result.json` (redacted), events and, for repo tasks, a `git bundle` of the task branch to
+`/Users/Shared/cortados-runner-outbox/<task_id>/` (`cortadosrunner:cortadossubmit`, dirs 0750, files 0640: the owner reads,
+cannot write). The owner side's `task_status` / `watch` / export read it through `start.sock` `result`/`status` and the
+outbox. **No push** from broker-enabled tasks in stages 2–4: the owner or an integrator fetches the bundle and pushes
+through the existing #161 path (§14 D-B20). Outbox entries are deleted by the runner principal's daily sweep 3 days
+after the task ends, matching `archive/`.
+
+## 11. Host wiring: the switch, shipped OFF, and install
+
+### 11.1 The switch (`~/.config/cortados/connector-broker.json`, owner-side; example `tables/connector-broker.example.json`)
 
 ```json
-{"enabled": false, "url": "http://127.0.0.1:8435", "admin_socket": "/var/run/cortados-broker/admin.sock",
- "container_url": "http://cortados-egress:8435"}
+{"enabled": false, "start_socket": "/var/run/cortados-runner/start.sock", "outbox": "/Users/Shared/cortados-runner-outbox"}
 ```
 
-| State | Behaviour of a `start_task` with `connectors` |
-|---|---|
-| File missing, or `enabled: false` | **Exactly today**: `select_connectors` reads `connectors.mcp.json`, the LaunchAgent path on a `gui` host, the warning elsewhere. |
-| `enabled: true`, valid | The runner mints through the admin socket (`servers`, `tier`, `task_id`, `expires_at`); writes `session-connectors.json` with HTTP entries for the named servers plus `cortados-route` as today; **launches a plain spawn** (`launch: "spawn"`, never launchd: the Keychain is no longer needed); records `connectors_via: "broker"` in `meta.json`, events and the export; revokes at end. `connectors.mcp.json` is not read. A mint refusal (`bot_no_connectors`, `unknown_server`, `broker_unreachable`, `not-signed-in` for a named server) refuses the start with that fixed reason: **never** a fallback to the LaunchAgent path. |
-| `enabled: true`, malformed (unknown key, bad URL scheme, relative socket path) | Treated as `enabled: false` **with** a warning in the start's answer and `task_status` (`connector_broker_config_invalid`), so a typo does not silently open the old path without the owner knowing. |
+Closed schema: `enabled` (bool, required), `start_socket` (absolute path, required when enabled), `outbox` (absolute path,
+required when enabled). Behaviour of `start_task` with `connectors`:
 
-`chrome: true` tasks still refuse `connectors` (login mode loads claude.ai connectors itself). The `--remote` protocol
-carries nothing new: the execution host reads its own switch and mints locally; `capabilities` gains `connector-broker`
-so a requester can tell why a remote host refused. `scripts/install_connector_broker.sh` (stage 4, **not run in stage 4**)
-prints and, with `--apply` under sudo, performs: user and group creation (`sysadminctl -addUser cortadosbroker
--shell /usr/bin/false -home /Users/cortadosbroker`, `dseditgroup`), the socket directory, the LaunchDaemon plist
-(`com.cortados.connector-broker`, `UserName cortadosbroker`, `KeepAlive`), the broker config and store choice, the
-`gh auth login --with-token` for the read token, and the switch file left at `enabled: false`. Every step is idempotent and
-printed before it runs; the script never prints a secret. The owner flips the switch after the live evidence of §13.
+| State | Behaviour |
+|---|---|
+| File absent (the shipped OFF state on every host today) | Legacy: exactly today's path (`connectors.mcp.json`, LaunchAgent on a `gui` host); `connectors_via: legacy` recorded |
+| File parses, schema valid, `enabled: false` | Legacy, as above |
+| File parses, schema valid, `enabled: true` | Submit to `start.sock`; never read `connectors.mcp.json`, never launchd, never a host spawn; `connectors_via: broker` in meta, events and export; any refusal (`broker_isolation_unavailable:*`, `bot_no_connectors`, `unknown_server:*`, `not-signed-in:*`, `broker_unreachable`, `start_not_approved`) refuses the start with that reason |
+| File present but unreadable, not JSON, unknown key, `enabled` not a bool, a required field missing or not absolute, a symlink, or not owned by the owner / group- or world-writable | **Refuse** every `connectors` start with `connector_broker_config_invalid:<field>`; no legacy fallback; `task_status` and the start's answer carry the reason |
+
+Starts without `connectors` are unaffected in every state. `chrome: true` still refuses `connectors`. `--remote` carries
+nothing new; `capabilities` gains `connector-broker` so a requester can tell why a host refused.
+
+The broker's own config (`~cortadosbroker/.config/cortados-broker/config.json`: `store`, `outward_band_floor`,
+manifest path, limits) and the runner principal's (`~cortadosrunner/.config/cortados-runner/config.json`: runtime,
+slots, roots) follow the same rule: anything not valid refuses to start the daemon with a fixed reason; there is no
+default that widens access.
+
+### 11.2 What the owner-side `child_tasks.py` keeps and loses
+
+Keeps: the legacy path (disabled states), every non-connector start. Loses nothing; gains the submit/status/cancel/watch
+client for broker tasks (stub task dir with `runner: "broker"`, state mirrored from `start.sock`). It never holds a
+`cbt_` token, so its redaction gains the `cbt_` pattern only as defence in depth.
+
+### 11.3 Install (`scripts/install_connector_broker.sh`, stage 4: written and tested with fakes, **not run**)
+
+Prints every step, then with `--apply` under sudo performs, idempotently, never printing or reading a secret:
+
+1. Preconditions: `sudo -n -l` as the owner requires a password (else abort `nopasswd_rule_present`); FileVault on
+   (warn if off); macOS version recorded.
+2. Users and groups: `cortadosbroker`, `cortadosrunner`, `cortadosadmin` (`sysadminctl -addUser … -shell /usr/bin/false`,
+   hidden, no GUI login); groups `cortadosmint` {cortadosrunner}, `cortadosadmin` {cortadosadmin}, `cortadossubmit`
+   {owner}, `cortadosghread` {cortadosbroker} (`dseditgroup`).
+3. Install copy: the reviewed commit to `/usr/local/libexec/cortados-broker/<commit>/`, `current` symlink (root-owned).
+4. Socket directories under `/var/run/cortados-broker`, `/var/run/cortados-runner`, `/var/run/cortados-gh-read` with
+   the modes of §4.3. `/var/run` is cleared at boot, so a root LaunchDaemon `com.cortados.broker-dirs` (`RunAtLoad`,
+   program in the install copy) recreates them at each boot; each daemon refuses to start while its directory's owner or
+   mode is wrong (`socket_dir_invalid`).
+5. LaunchDaemons `com.cortados.connector-broker` (`UserName cortadosbroker`) and `com.cortados.broker-runner`
+   (`UserName cortadosrunner`), `KeepAlive`, programs from the install copy; the owner-side LaunchAgent
+   `com.cortados.gh-read` in `gui/<owner uid>`.
+6. Sudoers drop-in `/etc/sudoers.d/cortados-broker-admin`: `<owner> ALL=(cortadosadmin) /usr/local/libexec/cortados-broker/current/cortados-broker-admin`
+   and `Defaults!/usr/local/libexec/cortados-broker/current/cortados-broker-admin timestamp_timeout=0`, validated with
+   `visudo -cf` before install; no NOPASSWD. Recommends (prints, does not edit) `pam_tid` for Touch ID.
+7. Configs: broker config with `store` **unset** (the owner sets it after the keychain spike), runner principal config,
+   `gh-read.json` with an empty `allowed_repos` (the owner fills it), and the switch file at `enabled: false`.
+
+Never: `gh auth …`, creating any PAT or token, reading `hosts.yml` or the Keychain, `secrets set`, signing in, starting a
+task, flipping the switch. The owner flips the switch after the live evidence of §13 stage 4.
 
 ## 12. Failure modes (fixed reasons; each an event, an export field, and where it is shown)
 
 | Reason | When | Effect |
 |---|---|---|
-| `connector_broker_config_invalid` | the switch file does not parse or breaks the schema | old path, warning (§11) |
-| `broker_unreachable` | admin socket missing or not answering within 5 s at mint | start refused |
-| `bot_no_connectors` | mint for a bot-origin task | start refused |
-| `unknown_server:<name>` | a `connectors` name not in the broker manifest | start refused, available names listed |
-| `not-signed-in:<server>` | a named server has no usable credential at mint, or an upstream 401 survives one refresh | start refused / the tool returns the fixed error; `/health` flags it |
-| `store_unset` / `store_unavailable` | no `store` chosen; keychain locked or file dir wrong mode | daemon refuses to start / to serve; every mint fails `broker_unreachable` |
-| `secret_missing:<profile>/<name>` | manifest references an absent secret | daemon refuses the manifest at load |
-| `band_floor_unset` / `band_below_floor:<band>` / `band_unknown` | an approved outward call with the floor unset, below it, or no fresh band | the call is denied; shadow line written; the owner told at `approve` |
-| `too_many_pending` | the 21st pending ask of a task | denied |
-| `upstream_timeout` / `upstream_error` | adapter failure | tool error result; the task continues |
-| `result_truncated` | > 256 KiB | marked result |
-| `token_expired` / `token_revoked` | after the task's life | 401 |
+| `connector_broker_config_invalid:<field>` | switch file present and not valid (§11.1) | every `connectors` start refused; no legacy fallback |
+| `broker_isolation_unavailable:<check>` | a P-ISO check fails (§10.1) | start refused |
+| `broker_unreachable` | `start.sock` or (runner side) `mint.sock` missing or silent for 5 s | start refused |
+| `bot_no_connectors` | bot-origin start | start refused |
+| `unknown_server:<name>` | name not in the broker manifest | start refused, available names listed |
+| `not-signed-in:<server>` | no usable credential at mint, a 401 after one refresh, or `gh_read_auth_unavailable` for `github` | start refused / tool error; `/health` flags it |
+| `start_not_approved` / `start_approval_expired` | a server with `unattended_start: false`, awaiting or past 24 h | start held / refused |
+| `peer_uid_refused` | a connection to any of the four sockets from the wrong uid | connection closed; logged with the uid, never with payload |
+| `store_unset` / `store_unavailable` | no `store`; keychain locked or file dir wrong mode | broker refuses to start / to serve |
+| `secret_missing:<profile>/<name>` | manifest references an absent secret | manifest refused at load |
+| `gh_read_config_invalid` / `gh_read_repo_not_allowed` / `gh_read_not_found` / `gh_read_rate_limited` / `gh_read_too_large` / `credential_pattern_in_output` / `gh_read_error` | executor (§7.3) | tool error |
+| `band_floor_unset` / `band_below_floor:<band>` / `band_unknown` | approved outward call without a passing floor | denied; shadow line |
+| `too_many_pending` | 21st pending ask | denied |
+| `upstream_timeout` / `upstream_error` / `result_truncated` | adapter | tool error / marked result |
+| `token_expired` / `token_revoked` / `relay_stamp_mismatch` | token after its life / missing or wrong stamp | 401 / 403 |
 
 ## 13. Stages 2–4
 
-Every stage follows `00-ENGINEERING-STANDARD.md`, `01-QA-GATES.md` and `cstack/LIFECYCLE.md`: a brief with this document
-as the spec and the stage's acceptance command → the exam committed **red first** (COD-03) → focused tests → the full
-suite (`CORTADOS_HOME=$(mktemp -d) python3 -B -m unittest discover -s tests -t .`) → a **verifier** task re-runs
-acceptance on a clean checkout → a **reviewer** task outside the author set (D-14) → the owner's yes per merge. Roles:
-worker builds; verifier and reviewer are different task ids. Tests use fakes only: a loopback fake upstream MCP server, a
-fake stdio MCP script under `tests/fixtures/`, a fake `gh`, a fake `security`; `tests/__init__.py` points the broker at
-throwaway state and socket paths and the module refuses the real ones under unittest (as `tasks_dir()` does). No test
-opens a connector, a vendor, the Keychain or the network.
+Every stage: a brief with this document as the spec and the stage's acceptance command → the exam committed **red first**
+(COD-03) → focused tests → the full suite (`CORTADOS_HOME=$(mktemp -d) python3 -B -m unittest discover -s tests -t .`)
+→ a **verifier** task re-runs acceptance on a clean checkout → a **reviewer** task outside the author set (security
+reviewer included: R3-class) → the owner's yes per merge. Tests use fakes only: a loopback fake upstream MCP server, a
+fake stdio MCP script, a fake `gh` (records argv and env, never a network call), a fake `security`, a fake `sudo`, a fake
+container runtime, and an injectable peer-uid function (the real `LOCAL_PEERCRED` read is unit-tested once against a
+socketpair in the test's own uid). `tests/__init__.py` points the broker at throwaway state and socket paths and the
+modules refuse the real ones under unittest (as `tasks_dir()` does). No test opens a connector, `gh`, the Keychain,
+sudo, a runtime or the network.
 
 | # | Stage | Scope | Owned paths | Acceptance (verifier-run) | Exam (red first) and live evidence |
 |---|---|---|---|---|---|
-| 2 | **Core proxy and adapters** (R3-class: a new network service with a policy boundary) | `broker/server.py` (HTTP MCP endpoint, sessions, limits), `tokens.py`, `policy.py` (tiers, five classes, taint, approvals consumed once, band floor with an injectable band source), `manifest.py` (v2 → v1 projection), `adapters/mcp_http.py` (OAuth bearer + single-flight refresh against a fake), `adapters/mcp_stdio.py`, `adapters/github.py` (fixed read tools over a fake `gh`), admin socket with uid check, pending-ask files, `calls.jsonl`, `band-shadow.jsonl`, `tables/connector-broker.example.json` (manifest v2 example), docs status update | `cortados_router/broker/**`, `tests/test_broker_policy.py`, `tests/test_broker_server.py`, `tests/test_broker_adapters.py`, `tests/test_broker_tokens.py`, `tests/fixtures/fake-mcp-stdio`, `tests/fixtures/fake-gh`, `tables/connector-broker.example.json`, `docs/CONNECTOR-BROKER.md` (status lines only) | `python3 -B -m unittest tests.test_broker_policy tests.test_broker_server tests.test_broker_adapters tests.test_broker_tokens tests.test_connectors` then the full suite | exam: `decide` is the only decision path (a `write` by the bot tier is denied with the core's reason; unknown tool → ask marked `unknown_tool`; approval consumed once; destructive/spend approvals need the class); v2 projects to a v1 `validate_manifest` accepts and `tests/test_connectors.py` is unchanged; a token outside scope → 404, expired → 401 with no `WWW-Authenticate`; the hold returns `pending` at `ask_hold_s`; an approved outward call with floor unset is denied `band_floor_unset` and writes the shadow line; refresh is single-flight (two concurrent 401s → one refresh); a stdio server gets exactly the named env/files in a 0700 cwd and both are gone after revoke; results > 256 KiB are truncated and marked; the admin socket refuses a foreign uid. No live evidence (nothing deployed) |
-| 3 | **Secrets controller and owner CLI** (R2) | `secrets.py` (interface, file backend, keychain backend over a fake `security`), `login.py` (PKCE, DCR, loopback callback, tty + non-child checks), `cli.py`; the Keychain spike runbook (owner-run on the Air from a Background launchd job of a non-GUI test keychain, **as the owner user**: no user creation yet); the dry-run import of `connectors.mcp.json` that prints `set` commands | `cortados_router/broker/secrets.py`, `cortados_router/broker/login.py`, `cortados_router/broker/cli.py`, `tests/test_broker_secrets.py`, `tests/test_broker_cli.py`, `tests/fixtures/fake-security`, `docs/runbooks/BROKER-KEYCHAIN-SPIKE.md` | `python3 -B -m unittest tests.test_broker_secrets tests.test_broker_cli && test -s docs/runbooks/BROKER-KEYCHAIN-SPIKE.md` then the full suite | exam: `set` from argv is refused, from stdin stored, never echoed; names outside the pattern refused; symlink/mode/owner checks; `store` unset refuses start; keychain backend issues exactly the `security` argv the runbook records; `login` refuses without a tty and inside a child (fake ancestry); PKCE verifier/challenge pair; the import prints commands and writes nothing. Live (owner): the spike's result decides `keychain` vs `file` and is written into §8.1's table |
-| 4 | **Host wiring** (R3-class: `child_tasks.py` invariants) | the switch (`exec_hosts`-style loader, fail-closed warning), mint before spawn + revoke at settle/cancel/cleanup, HTTP `session-connectors.json`, plain spawn for broker connectors, `connectors_via` in meta/events/export, the `cbt_` redaction pattern + launch credential, `capabilities` `connector-broker`, provider scope `routes:band` + `GET /v1/cortados/run-band`, egress relay entry (`egress_proxy.py`, allow-list `broker: true`; **depends on the PRD's stage 3**, CORE-13: if it is not merged, this part is split out, the rest ships host-only), `scripts/broker_band_shadow_report.py`, `scripts/install_connector_broker.sh` (written, not run), README + AGENTS.md map lines | `cortados_router/child_tasks.py`, `cortados_router/session.py` (redaction/credentials only), `cortados_router/provider/clients.py`, `cortados_router/provider/server.py` (the one route), `cortados_router/egress_proxy.py` + `tables/egress-allowlist.json` (if present), `scripts/install_connector_broker.sh`, `scripts/broker_band_shadow_report.py`, `tables/connector-broker.example.json`, `tests/test_child_tasks.py`, `tests/test_broker_wiring.py` (the scope, the endpoint and the wiring; the existing client-token tests in `tests/test_live.py` and `tests/test_office.py` stay unchanged), `tests/test_egress_proxy.py` (if present), `README.md`, `AGENTS.md`, `docs/CONNECTOR-BROKER.md` | `python3 -B -m unittest tests.test_broker_wiring tests.test_child_tasks tests.test_live tests.test_office` then the full suite | exam: switch off → byte-identical behaviour to today (the existing connector tests pass unchanged); malformed → old path + warning; on → mint (fake socket) with the right servers/tier/expiry, HTTP entries, `launch: spawn`, no launchd call, revoke on end/cancel; a bot-origin start refused `bot_no_connectors`; a mint refusal never falls back; `cbt_` tokens redacted in logs and export; `run-band` answers only with the scope and returns band/degraded/as_of; the relay forwards `/mcp/` and refuses `/admin` (if the proxy exists). Live (owner, after the install script is reviewed and run): one `connectors: ["<a read-only server>"]` task on the Air with the switch on ends `succeeded`, its export shows `connectors_via: broker` and `connector_calls`, `launchctl print gui/501` shows no `com.cortados.task.*` job for it, and an outward ask appears in `pending` and is denied `band_floor_unset` after `approve` |
+| 2 | **Core proxy, sockets, adapters, gh-read executor** (R3) | `broker/server.py`, `sockets.py` (peer-uid + op allowlist per socket), `tokens.py`, `policy.py`, `manifest.py`, `adapters/mcp_http.py`, `adapters/mcp_stdio.py`, `adapters/github.py`, `gh_read_executor.py`, pending-ask files, `calls.jsonl`, `band-shadow.jsonl`, `tables/connector-broker.example.json`, `tables/gh-read.example.json` | `cortados_router/broker/**`, `tests/test_broker_policy.py`, `tests/test_broker_server.py`, `tests/test_broker_sockets.py`, `tests/test_broker_adapters.py`, `tests/test_broker_tokens.py`, `tests/test_gh_read_executor.py`, `tests/fixtures/fake-mcp-stdio`, `tests/fixtures/fake-gh`, `tables/connector-broker.example.json`, `tables/gh-read.example.json`, `docs/CONNECTOR-BROKER.md` (status lines only) | `python3 -B -m unittest tests.test_broker_policy tests.test_broker_server tests.test_broker_sockets tests.test_broker_adapters tests.test_broker_tokens tests.test_gh_read_executor tests.test_connectors` then the full suite | **Policy**: `decide` is the only decision path; bot `write` denied with the core's reason; unknown → ask `unknown_tool`; approval consumed once; destructive/spend need the class; v2 → v1 accepted by `validate_manifest`; `tests/test_connectors.py` unchanged. **Tokens/HTTP**: out-of-scope → 404, expired → 401 without `WWW-Authenticate`, missing stamp → 403; hold returns `pending` at `ask_hold_s`; floor unset → `band_floor_unset` + shadow line; single-flight refresh; stdio gets exactly the named env/files in a 0700 cwd, gone after revoke; > 256 KiB truncated. **Sockets**: `mint.sock` refuses the owner uid and `cortadosadmin`; `owner.sock` refuses the owner uid and `cortadosrunner`; `mint.sock` has no approve/secret op and `owner.sock` no mint op (each tried and refused); unknown ops/fields refused. **gh-read**: for every op the fake `gh` receives exactly the fixed argv (`api`, `--method GET`, `--hostname github.com`, the two headers, the templated path) and an env with none of `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GH_HOST`, `GH_CONFIG_DIR`; path traversal, foreign repo, extra keys, `method`, `hostname`, `argv`, `fields` in a request are refused before any spawn; the fake `gh` is never invoked with `auth`, `config`, `extension`, `alias`; output with a `ghp_…` pattern refused; non-broker peer uid refused; `gh` path that is a symlink to a group-writable file refused. No live evidence |
+| 3 | **Secrets controller, admin CLI, three spikes** (R2 code; spikes owner-run) | `secrets.py` (interface, file backend, keychain backend over a fake `security`, password on stdin), `login.py` (PKCE, DCR, loopback callback, state check, 300 s), `cli.py` (admin CLI over `owner.sock`), the dry-run import; runbooks: keychain spike, **runner isolation spike** (written in stage 3; run by the owner only after he approves creating a throwaway non-GUI test user for it: can a container runtime run headless as that user from a LaunchDaemon, with its control socket in that user's 0700 home, unreachable to the owner uid, and reach the host loopback from inside), **gh-read spike** (one `get_issue` on an allowlisted repo through the executor in its `gui/<uid>` LaunchAgent; `gh` exit status and the fixed reason only, no output kept) | `cortados_router/broker/secrets.py`, `cortados_router/broker/login.py`, `cortados_router/broker/cli.py`, `tests/test_broker_secrets.py`, `tests/test_broker_cli.py`, `tests/fixtures/fake-security`, `docs/runbooks/BROKER-KEYCHAIN-SPIKE.md`, `docs/runbooks/BROKER-RUNNER-ISOLATION-SPIKE.md`, `docs/runbooks/BROKER-GH-READ-SPIKE.md` | `python3 -B -m unittest tests.test_broker_secrets tests.test_broker_cli && test -s docs/runbooks/BROKER-KEYCHAIN-SPIKE.md && test -s docs/runbooks/BROKER-RUNNER-ISOLATION-SPIKE.md && test -s docs/runbooks/BROKER-GH-READ-SPIKE.md` then the full suite | `set` from argv refused, stdin stored, never echoed; name pattern; symlink/mode/owner checks; `store` unset refuses start; keychain backend issues exactly the runbook's `security` argv and never puts the keychain password in argv; `login` refuses a foreign `state`, closes after one callback; the import prints commands and writes nothing; the CLI talks only to `owner.sock`. Live (owner): the keychain spike decides `keychain` vs `file` (written into §8.1); the isolation spike names the runtime or records "none" (then stage 4 ships with broker tasks refused); the gh-read spike proves or refutes the existing login's availability (refuted → `github` unavailable, never a new token) |
+| 4 | **Runner principal, owner-side wiring, install** (R3) | `broker/runner.py` (start.sock, P-ISO checks, start approval wait, mint/revoke, sandbox via an injectable runtime adapter for the spike's runtime, relay registry, outbox, daily sweep), owner-side switch loader + submit/status/cancel/watch client in `child_tasks.py`, `connectors_via` in meta/events/export, `cbt_` redaction, `capabilities` `connector-broker`, provider scope `routes:band` + `GET /v1/cortados/run-band`, relay entry (`egress_proxy.py`, allow-list `broker: true`; **depends on the PRD's stage 3**, CORE-13: split out if not merged, and then broker tasks stay refused `broker_isolation_unavailable:relay`), `scripts/broker_band_shadow_report.py`, `scripts/install_connector_broker.sh` (written, tested in print mode with fakes, not run), README + AGENTS.md map lines | `cortados_router/broker/runner.py`, `cortados_router/child_tasks.py`, `cortados_router/session.py` (redaction only), `cortados_router/provider/clients.py`, `cortados_router/provider/server.py` (the one route), `cortados_router/egress_proxy.py` + `tables/egress-allowlist.json` (if present), `scripts/install_connector_broker.sh`, `scripts/broker_band_shadow_report.py`, `tables/connector-broker.example.json`, `tests/test_broker_runner.py`, `tests/test_broker_wiring.py`, `tests/test_install_connector_broker.py`, `tests/test_child_tasks.py`, `tests/test_egress_proxy.py` (if present), `README.md`, `AGENTS.md`, `docs/CONNECTOR-BROKER.md` | `python3 -B -m unittest tests.test_broker_runner tests.test_broker_wiring tests.test_install_connector_broker tests.test_child_tasks tests.test_live tests.test_office` then the full suite | **Switch**: absent and valid `enabled: false` → byte-identical to today (existing connector tests unchanged); each malformed variant of §11.1 (not JSON, unknown key, non-bool `enabled`, relative path, symlink, group-writable) → start refused `connector_broker_config_invalid:<field>` and **no** launchd call, spawn or `connectors.mcp.json` read; valid enabled → submit only, no launchd, no host spawn, no token in any owner-side file (grep of the task dir for `cbt_` finds none). **Runner**: each P-ISO check failing refuses with its name and never falls back to a host child; bot refused; `unattended_start: false` waits for `start-approve` and expires at 24 h; mint/revoke on end, cancel, cap; outbox modes 0750/0640. **Provider**: `run-band` answers only with `routes:band`. **Relay**: forwards `/mcp/`, refuses `/admin`, strips and restamps `x-cortados-task`. **Install**: print mode lists every step; aborts on a NOPASSWD rule; the sudoers drop-in passes the fake `visudo -cf` and contains no `NOPASSWD`; no step runs `gh auth`, `security add-generic-password` or reads a secret. Live (owner, after the install script is reviewed and run, and the three spikes passed): one `connectors: ["<a read-only server>"]` task on the Air with the switch on ends `succeeded`, its export shows `connectors_via: broker` and `connector_calls`; `launchctl print gui/501` shows no `com.cortados.task.*` job for it; as the owner, `mint`/`approve` on the sockets are refused `peer_uid_refused`; an outward ask appears in `pending` and is denied `band_floor_unset` after `approve` |
 
-Dependencies: 2 → 3 → 4; 4's relay part also depends on the PRD's stage 3. Nothing of stages 2–3 touches
-`child_tasks.py`, so the PRD's stages 2–4 and this plan's 2–3 can run in parallel on disjoint owned paths (LIFECYCLE §6);
-stage 4 of each is sequenced by the orchestrator. Each brief names: goal, start SHA, the owned paths above, the
-acceptance command, the exam's assertions, the gates, the role, and that no live connector, `gh`, `security`, Docker or
+Dependencies: 2 → 3 → 4; 4's relay and sandbox depend on the PRD's stage 3 and on stage 3's isolation spike. Stages 2–3
+touch no `child_tasks.py`, so they run in parallel with the PRD on disjoint paths (LIFECYCLE §6). Each brief names goal,
+start SHA, owned paths, acceptance, exam, gates, role, and that no live connector, `gh`, `security`, sudo, runtime or
 network call happens in tests.
 
-## 14. Decisions recorded (owner authorized the recommended choice; reversible before stage 2)
+## 14. Decisions recorded (owner authorized the recommended choice on every open item; reversible before stage 2)
 
-| # | Choice | Recommended and adopted | Alternative considered | Why |
+| # | Choice | Recommended and adopted | Alternative considered | Rationale |
 |---|---|---|---|---|
-| D-B1 | The relay path (#76 done-when 1) | **Superseded by the broker**: no orchestrator relay is built; the issue's checklist should be amended by the orchestrator | Build the relay first as the issue says | The brief's architecture is the broker; a relay would be a second credential path through the owner's app that the broker makes unnecessary |
-| D-B2 | Broker user and service | `cortadosbroker` (standard user, `/usr/bin/false` shell, no GUI login), LaunchDaemon `com.cortados.connector-broker`, port **8435**, admin unix socket | A `_`-prefixed system user; a LaunchAgent in a logged-in broker session | A system user needs `dscl` plumbing the install script would have to own; a GUI login for the broker user would re-create the Keychain-unlocked-around-a-child situation. 8433 is the Studio's provider, 8434 the bot gateway |
-| D-B3 | One daemon, per-server endpoints `/mcp/<server>` | Adopted | One endpoint aggregating all servers with prefixed tool names | Keeps Claude Code's `mcp__<server>__<tool>` names, the `connectors` field and the per-server schema budget exactly as today |
-| D-B4 | Admin API transport | Unix socket with mode + `LOCAL_PEERCRED` uid check; **accepted residual**: an owner-uid host task is the owner to it | Loopback HTTP with an admin token copied to both users | No shared secret to keep in step; the residual is the same-uid problem containers solve; the later fix is a separate admin login context |
-| D-B5 | Five classes | `read, write, outward, destructive, spend`; destructive/spend project to `outward` for `decide`, with class-named approvals | A sixth `access` class for share/invite/grant | The issue's outward list ("send, post, pay, delete") splits exactly into outward / spend / destructive; share and invite publish data and stay outward |
-| D-B6 | Policy engine | `connectors.py` unchanged; `broker/manifest.py` projects v2 → v1 | Bump `connectors.py` to manifest version 2 | ENG-03: adapter over owner; `tests/test_connectors.py` stays the contract |
-| D-B7 | Ask flow | Hold 60 s, then a structured `pending` result; CLI approve; consumed once | Always block until the owner answers; or always return pending at once | A blocked MCP call past the CLI's tool timeout becomes a synthetic error and a paid turn continues unattended (`mcp_shim.py`'s invariant); an instant pending wastes the owner-at-keyboard case |
-| D-B8 | GitHub | Fixed read-only tools over the **broker user's own** `gh` login (fine-grained read token); pushes stay the runner's (#161); no write tools in stage 2 | Share the owner's `gh` login; inject `GH_TOKEN` into containers (PRD [ESCALATE] 2) | The owner's keyring is not readable by another user; a token in the container is a credential in the task |
-| D-B9 | MCP surface | tools only (`tools/list`, `tools/call`), JSON responses, no SSE, no resources/prompts/sampling/elicitation | Full proxying | Claude Code's children use tools; every other feature adds surface the policy does not cover yet |
-| D-B10 | Band floor | Fail closed: unset → approved outward calls still denied; shadow written; owner sets the floor from the report | Start with a provisional floor (R2) | The brief says fail closed pending shadow; a provisional floor is a product decision the owner has not made |
-| D-B11 | Store | Interface with `keychain` and `file` backends, `store` unset refuses start; backend chosen after stage 3's spike | Login Keychain via a GUI session for the broker user; file only | §8.1 facts |
-| D-B12 | Taint default | A server without `content` is `external` | Default `owner` | Fail closed |
-| D-B13 | Bots | Mint refused for bot-origin tasks | Mint with tier `bot` (read only) | "Bots get no connectors at first"; `decide`'s bot row stays ready |
-| D-B14 | Upstream isolation | One upstream per (server, task) | One shared upstream per server | A stdio server's state is per task; a crash is per task |
-| D-B15 | Container reach | Through the egress relay only, `/mcp/` prefix, task header stamped by the relay | The broker joining the internal Docker network | The relay already exists in the PRD and holds the per-IP task registry; one network attachment less for a credential holder |
+| D-B1 | Relay path (#76 done-when 1) | Superseded by the broker; the orchestrator amends the checklist | Build the relay first | A relay would be a second credential path through the owner's app |
+| D-B2 | Broker user and service | `cortadosbroker`, standard hidden user, `/usr/bin/false`, LaunchDaemon, port **8435** loopback | `_`-prefixed system user; GUI login | System users need `dscl` plumbing; a GUI login re-creates the unlocked-Keychain situation. 8433 Studio provider, 8434 bot gateway |
+| D-B3 | Endpoints | One daemon, `/mcp/<server>` | One aggregated endpoint | Keeps `mcp__<server>__<tool>` names and the per-server schema budget |
+| D-B4 | Admin transport (**repaired**) | Unix sockets split by principal: `mint.sock` = `cortadosrunner`, `owner.sock` = `cortadosadmin`; the owner uid is accepted by neither | One admin socket accepting the owner uid (candidate; residual refused by review); loopback HTTP with an admin token | Every host child is the owner uid; a token in an owner-uid process is readable by any other owner-uid process; only an OS principal boundary holds |
+| D-B5 | Five classes | `read, write, outward, destructive, spend`; destructive/spend project to `outward` | A sixth `access` class | The issue's list splits exactly into these |
+| D-B6 | Policy engine | `connectors.py` unchanged; v2 → v1 projection | Bump `connectors.py` | ENG-03 |
+| D-B7 | Ask flow | Hold 60 s, then `pending`; consumed once | Block until answered; instant pending | The CLI's tool timeout turns a long block into a synthetic error |
+| D-B8 | GitHub (**repaired**) | Existing owner `gh` login, used in place by the owner-uid `cortados-gh-read` executor with a closed GET-only schema; no new token; unavailable rather than re-credentialed | Broker user's own fine-grained PAT (candidate; refused by review); a sudoers rule letting `cortadosbroker` run a helper as the owner; `GH_TOKEN` in containers | The brief says existing login, no new PAT; a sudo-run helper would run outside the owner's `gui` session (where the login is expected readable) and adds a privilege rule; a token in a container is a credential in a task |
+| D-B9 | MCP surface | Tools only, JSON, no SSE | Full proxying | Surface the policy does not cover |
+| D-B10 | Band floor | Fail closed until set from the shadow report | Provisional R2 | Product decision not made |
+| D-B11 | Store | `keychain` preferred (dedicated keychain file), `file` only if the spike fails; unset refuses start | Login Keychain via a GUI session; file only | §8.1 facts; the brief's preference |
+| D-B12 | Taint default | Missing `content` = `external` | `owner` | Fail closed |
+| D-B13 | Bots | Start and mint refused | Mint with tier `bot` | "Bots get no connectors at first" |
+| D-B14 | Upstream isolation | One upstream per (server, task) | Shared per server | Per-task state and crashes |
+| D-B15 | Container reach | Egress relay only (`/mcp/`, `/health`), stamped task header | Broker on the internal network | One attachment less for the credential holder |
+| D-B16 | gh-read launch context | `gui/<owner uid>` LaunchAgent, proven by a spike; failure = `github` unavailable | Background LaunchAgent; ssh-launched | Background cannot read the login Keychain (2026-11-29 probe); the spike decides availability instead of a new credential |
+| D-B17 | Runner principal | Dedicated `cortadosrunner` runs every broker-enabled task in its own container runtime; only it can mint | Owner-uid runner with an env/file mint token; owner's Docker Desktop | Same-uid processes read each other's env, files and Docker; no portable token separates them |
+| D-B18 | Owner approval authentication | `sudo -u cortadosadmin`, `timestamp_timeout=0`, no NOPASSWD; `pam_tid` (Touch ID) recommended | ssh key for `cortadosadmin` held on the Pro; a long-lived admin token | A Pro "here" task runs as the owner with the owner's ssh-agent; a password/Touch ID per use is the only factor a child cannot hold |
+| D-B19 | Start authority | Today's `start_task` authority via `start.sock`, with per-server `unattended_start` **false** by default (start approval through `owner.sock`) | Every start needs approval; no start approval | Fail closed by default; the owner opts servers into unattended reads/writes knowingly (R-START) |
+| D-B20 | Workspaces and pushes for broker tasks | Runner principal's own workspace; results and a `git bundle` in a read-only outbox; no push from broker tasks in stages 2–4 | Share the owner's worktrees; push from the runner principal | The owner's worktrees are owner-uid-writable; a push credential for the runner principal would be a new credential |
+| D-B21 | Malformed switch (**repaired**) | Present + invalid → refuse; legacy only when absent or valid `enabled: false` | Malformed → legacy with a warning (candidate) | A typo or tampering must not silently reopen the owner-Keychain path |
 
 ## 15. Downstream interfaces (for other tasks; reported, not edited here)
 
-- **Container PRD (parallel amendment)**: §10's relay entry (`/mcp/` + `/health` prefix allow, `x-cortados-task` stamping
-  from the clients registry, allow-list `broker: true`); lift the `connectors` non-goal for Claude Code tasks once this
-  plan's stage 4 and the PRD's stage 3 are merged; revisit PRD §5.4's `GH_TOKEN` in containers and `tracker_check.py`'s
-  shell `gh` under §7.3 and D-B8.
-- **Provider**: new client scope `routes:band` and `GET /v1/cortados/run-band?run=<task_id>` (metadata: band, degraded,
-  as_of), `clients.py` + one `server.py` route (stage 4). Later: a `broker:approvals` scope for a dashboard panel, a
-  `broker:mint` host-bound scope for remote runners.
-- **Bot gateway**: a bot's `start_task` with `connectors` is refused at mint (`bot_no_connectors`) once the switch is on;
-  `docs/BOT-INSTRUCTIONS.md` line "connectors: names of the MCP servers the task needs" should say so then.
-- **Live view / heartbeat**: `/health`'s signed-in booleans and the pending-ask count as a host card later.
-- **#60 / #76**: the orchestrator links this document from #76 and records D-B1 (relay superseded) on the issue; the
-  checklist "Relay path wired" becomes "Broker stage 2 merged". This task edits neither.
-- **#164 (token rotation)**: `cbt_` tokens rotate per task by construction; the broker's `routes:band` client token and
-  the GitHub read token join the rotation list.
+- **Container PRD**: the relay entry runs in the runner principal's runtime, not the owner's (§10.3); the PRD should
+  note that its owner-owned runtime cannot host broker tasks, and name the runtime the isolation spike picks. Lift the
+  `connectors` non-goal only for broker-enabled tasks. Revisit PRD §5.4's `GH_TOKEN` in containers against D-B8.
+- **Provider**: client scope `routes:band` and `GET /v1/cortados/run-band` (stage 4); a router `child` client token for
+  the runner principal's tasks (issued by the owner through `clients.py`, rotated under #164).
+- **Bot gateway**: refuses `connectors` toward a host whose `capabilities` include `connector-broker` and switch on;
+  `docs/BOT-INSTRUCTIONS.md` should say so then.
+- **Live view**: `/health` booleans, pending-ask and awaiting-start counts as a host card later.
+- **#60 / #76**: the orchestrator links this document from #76, records D-B1, D-B4, D-B8, D-B17–D-B21 and files the three
+  spikes. This task edits neither.
+- **#164**: the `routes:band` and runner `child` client tokens join the rotation list; `cbt_` rotate per task.
 
 ## 16. Honest limits
 
-- Connectors of kind `claude_ai` without an MCP URL (Anthropic-hosted connectors inside claude.ai: Gmail and the like)
-  cannot be brokered; they remain available only in the owner's own claude.ai sessions. The manifest example keeps the
-  kind so the owner can see which of his connectors are in that case.
-- Keychain feasibility for a non-GUI user is **unproven** until stage 3's spike; the design does not depend on the answer.
-- Band freshness: the latest routes row is the **task's** latest turn, not necessarily the turn that made the call; a
-  30-minute staleness bound and `band_unknown` → deny keep it conservative, not exact.
-- The owner's interactive sessions are not wired; the `owner-interactive` tier is a name in `connectors.TIERS` only.
-- An owner-uid host task is the owner to the admin socket (D-B4). Containers for every task that can run in one is the
-  mitigation; a separate admin login context is the later fix.
-- Approvals need the owner at a CLI (over ssh from the Pro); there is no notification beyond the task's `pending` answer
-  and the orchestrator's `steer_task` until a dashboard panel exists.
-- The sixteen decisions of 2026-11-04/05 were available only as #76's summary; §14 may need reconciliation against the
-  full list.
+- The uid boundary is **not** enough by itself: it holds only together with the sandbox runtime owned by
+  `cortadosrunner`, the root-owned code copy and the absence of NOPASSWD sudo (P-ISO). Any of them missing → broker tasks
+  refused.
+- Root and anyone with the owner's password are trusted; a compromise of the owner's own terminal is out of scope.
+- Owner-uid processes keep everything the owner uid has today: the owner's `gh` login, the owner's Keychain, the legacy
+  connector path's tokens until the owner removes them. The broker does not reduce today's exposure of those; it gives
+  connector tasks a path that does not widen it.
+- GitHub read integrity rests on the owner uid (R-GH-INTEGRITY); GitHub availability rests on the existing login being
+  usable from the executor's context (spike); no fallback credential exists by design.
+- A stdio MCP server runs as the broker user (R-STDIO); per-server sub-users are later hardening.
+- Keychain feasibility headless, the sandbox runtime headless, and the gh-read launch context are **unproven** until the
+  stage 3 spikes.
+- Broker tasks cannot push in stages 2–4; results come back as text and a bundle.
+- `claude_ai` connectors without an MCP URL cannot be brokered; owner sessions only.
+- Band freshness is the task's latest routed turn, kept conservative by the 30-min bound and `band_unknown` → deny.
+- Approvals need the owner at a terminal with sudo (password or Touch ID); notification is the task's `pending` answer and
+  the orchestrator's `steer_task`.
+- The sixteen decisions of 2026-11-04/05 were available only as #76's summary.
 
 ## 17. Sources
 
-- This repository: `cortados_router/connectors.py` and `docs/CONNECTORS.md`; `child_tasks.py` (`select_connectors`,
-  `route_server_entry`, `_start_task`, `_launch_launchd`, `_prepare`, `BOT_ORIGIN`, credential patterns); `session.py`
-  (`settings_content`, `custom_headers`, `STRICT_MCP_FLAG`); `provider/clients.py` (scoped tokens, digests, host binding);
-  `provider/child_env.py` (#106 allowlist); `provider/bridge.py` + `mcp_shim.py` (per-session minted credential, the
-  tool-timeout invariant); `workspaces.py` + `docs/STACK.md` (#161 push, osxkeychain helper); `docs/BOUNDARY-HOOK.md`
-  (isolation rules); `docs/NESTED-TASKS.md` (`caller_identity`); `docs/STATELESS-VENDOR-LANES.md` (Keychain findings
-  2026-11-29/30); `docs/GROKBOT-BRIDGE.md` §3.4 (per-bot user design); `tables/exec-hosts.example.json`; README
-  "Delegating whole tasks from the Claude app" (connectors, chrome, redaction threat model, tool-schema budget).
+- This repository: `cortados_router/connectors.py`, `docs/CONNECTORS.md`; `child_tasks.py` (`select_connectors`,
+  `route_server_entry`, `_start_task`, `_launch_launchd`, `_prepare`, `BOT_ORIGIN`, credential patterns); `session.py`;
+  `provider/clients.py`; `provider/child_env.py`; `provider/bridge.py` + `mcp_shim.py`; `workspaces.py` + `docs/STACK.md`
+  (#161); `docs/BOUNDARY-HOOK.md`; `docs/NESTED-TASKS.md` (`caller_identity`, ps ancestry); `docs/STATELESS-VENDOR-LANES.md`
+  (Keychain findings 2026-11-29/30; `sudo -n -l` requires a password; the `sudo -u <user>` helper pattern);
+  `docs/GROKBOT-BRIDGE.md` §3.4 (per-bot user design); README "Delegating whole tasks from the Claude app".
 - Branch `prd-hybrid-harness-containers`: `docs/PRD-HYBRID-HARNESS-CONTAINERS.md` §2, §4.3–4.5, §5.4, §5.10, §6, §7
-  (read in full on 2026-12-01 at commit `5a71cfc`).
-- Issues: #76 (body; no comments existed on 2026-12-01), #55, #117, #161, #164; #60 "Live status" (read only).
-- Standards: `00-ENGINEERING-STANDARD.md` (ENG-01 escalate vs bounded, ENG-03 one owner, ENG-04 boundaries, ENG-08
-  degrade never grants, ENG-10 every limit has a reason, ENG-11/12), `01-QA-GATES.md` (QA-01…QA-08; documentation-only
-  changes get consistency checks), `cstack/LIFECYCLE.md` (roles, executor and approval records, D-14 review, §6 ownership).
-- MCP specification 2025-06-18: Streamable HTTP transport (`Mcp-Session-Id`, `MCP-Protocol-Version`, 404 for an unknown
-  session, 405 when no server stream is offered), authorization (OAuth 2.1 with PKCE, protected-resource metadata, dynamic
-  client registration); Claude Code `--mcp-config` HTTP servers with `headers`.
+  (read by the candidate's author at `5a71cfc`; not re-read in this repair).
+- Review: task `t20261201181245-625ab045` REQUEST_CHANGES findings 1–3 (as relayed in this repair's brief).
+- Issues: #76, #55, #117, #161, #164; #60 (read only, by the candidate's author).
+- Standards: `00-ENGINEERING-STANDARD.md` (ENG-01, ENG-03, ENG-04, ENG-08, ENG-10, ENG-11/12), `01-QA-GATES.md`
+  (documentation-only changes get consistency checks), `cstack/LIFECYCLE.md` (roles, D-14 review, §6 ownership).
+- MCP specification 2025-06-18 (Streamable HTTP, authorization with PKCE and DCR); Claude Code `--mcp-config` HTTP
+  servers with `headers`; `gh api` (`--method`, `--hostname`, `-H`; `GH_TOKEN`/`GH_HOST`/`GH_CONFIG_DIR` env overrides);
+  macOS `LOCAL_PEERCRED`, `KERN_PROCARGS2` same-uid rule, sudoers `timestamp_timeout`, `pam_tid`.
