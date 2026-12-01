@@ -415,9 +415,9 @@ class RoutedConversationTests(LaneHarness):
         return {"model": "cortados", "max_tokens": 200, "tools": self.TOOLS, "stream": stream,
                 "messages": [{"role": "user", "content": "hi"}]}
 
-    def follow(self, first, content):
+    def follow(self, first, content, text="more"):
         return {**first, "messages": first["messages"] + [{"role": "assistant", "content": content},
-                                                          {"role": "user", "content": "more"}]}
+                                                          {"role": "user", "content": text}]}
 
     def test_a_routed_conversation_runs_on_the_api_and_continues_there(self):
         first = self.opener()
@@ -573,7 +573,7 @@ class RoutedConversationTests(LaneHarness):
         (session,) = self.reg.sessions.values()
         self.assertIsInstance(session, server.ApiSession)
         self.assertEqual(len(session.history), 1)             # untouched: the same history may continue later
-        self.assertEqual((self.notes, self.reg.closed, len(self.routed)), ([], [], 1))
+        self.assertEqual((self.notes, list(self.reg.closed), len(self.routed)), ([], [], 1))
         self.assertEqual(self.post(follow)["content"][0]["text"], "answer 2")   # the corrected retry continues
 
     def test_a_move_the_new_route_refuses_keeps_the_binding_for_a_later_retry(self):
@@ -586,7 +586,7 @@ class RoutedConversationTests(LaneHarness):
         self.reg.router = lambda body, client, **kw: {"router": "test", "error": "no route is available"}
         self.assertEqual(self.error_of(follow)[0], 503)        # retryable, and the binding stays
         self.assertEqual(list(self.reg.sessions.values()), [old])
-        self.assertEqual((self.notes, self.reg.closed, len(FakeAPI.seen)), ([], [], 1))
+        self.assertEqual((self.notes, list(self.reg.closed), len(FakeAPI.seen)), ([], [], 1))
         self.reg.router = inner
         self.assertTrue(self.post(follow)["content"][0]["text"].startswith("echo: [cortados relay]"))
         self.assertNotIn(old, self.reg.sessions.values())
