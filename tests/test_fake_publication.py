@@ -26,6 +26,6 @@ class FakePublicationTests(unittest.TestCase):
                  mock.patch.object(sys, "argv", ["fake"]), \
                  mock.patch.object(sys, "path", list(sys.path)), \
                  mock.patch("json.dump", side_effect=paused_dump):
-                exec(compile(FAKE.format(py=sys.executable), "<fake>", "exec"), {})
+                exec(compile(FAKE.format(py=sys.executable, fixture_dir=os.path.join(os.path.dirname(__file__), "fixtures")), "<fake>", "exec"), {})
             with open(path) as f:
                 self.assertEqual(json.load(f)["prompt"], "hello")

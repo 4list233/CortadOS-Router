@@ -18,6 +18,7 @@ With $FAKE_CLAUDE_STALL set it never reads stdin (a hung CLI).
 """
 import json
 import os
+from fake_output import atomic_output
 import subprocess
 import sys
 import time
@@ -28,7 +29,7 @@ if os.environ.get("FAKE_CLAUDE_STALL"):
 
 args = sys.argv[1:]
 if os.environ.get("FAKE_CLAUDE_ARGV"):
-    with open(os.environ["FAKE_CLAUDE_ARGV"], "w") as f:
+    with atomic_output(os.environ["FAKE_CLAUDE_ARGV"]) as f:
         keys = ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "MCP_TOOL_TIMEOUT")
         json.dump({"argv": args, "cwd": os.getcwd(), "env": {k: os.environ.get(k) for k in keys}}, f)
 mcp = None
@@ -51,7 +52,7 @@ if mcp:
     rpc("initialize", {"protocolVersion": "2025-06-18"})
     tools = [t["name"] for t in rpc("tools/list", {})["tools"]]
 if os.environ.get("FAKE_CLAUDE_TOOLS_DIR"):
-    with open(os.path.join(os.environ["FAKE_CLAUDE_TOOLS_DIR"], f"{os.getpid()}.json"), "w") as f:
+    with atomic_output(os.path.join(os.environ["FAKE_CLAUDE_TOOLS_DIR"], f"{os.getpid()}.json")) as f:
         json.dump({"argv": args, "tools": tools}, f)
 
 
