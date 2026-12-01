@@ -272,13 +272,14 @@ class ReviewFixes(unittest.TestCase):
             t[0] += 30; g.tick(4242)
         self.assertEqual(sig, [signal.SIGSTOP, signal.SIGCONT])   # blind after a forced release: no re-pause on no data
 
-    def test_pause_released_after_max_pause(self):
+    def test_over_budget_pause_stops_training_after_max_pause(self):
         lats = iter([1.0] + [9.0] * 100)
         g, sig, logs, alerts, t = self.mkguard(lambda: next(lats), max_pause_s=120)
         g.idle_probe()
         for _ in range(5):
             t[0] += 30; g.tick(4242)
-        self.assertEqual(sig[:2], [signal.SIGSTOP, signal.SIGCONT])
+        self.assertEqual(sig, [signal.SIGSTOP])
+        self.assertTrue(g.stop_requested)
         self.assertIn('CORTADOS_S1_MAX_PAUSE_S', alerts[0][1])
 
     def test_cycle_ending_while_paused_sends_sigcont(self):
@@ -569,13 +570,17 @@ class ReviewFixesRound4(unittest.TestCase):
 
     def test_unexpected_probe_exception_does_not_kill_a_running_cycle(self):
         logs, alerts = [], []
+        calls = [0]
         def boom():
-            raise RuntimeError('secret-host')
+            calls[0] += 1
+            if calls[0] <= 2:
+                raise RuntimeError('secret-host')
+            return 1.1   # recovery: labels may no longer run blind on a permanent outage
         g = self._guard(boom, logs, alerts)
         with tempfile.TemporaryDirectory() as tmp, patch('builtins.print'):
             rc, _ = night.run_cycle([sys.executable, '-c', 'import time; time.sleep(0.2)'], g,
                                     result_file=Path(tmp) / 'r', poll_s=0.05)
-        # (no baseline: the existing pause-to-measure / unreadable-release path may also alert; only the config alert is ours)
+        # The supervisor survives the fault; recovery supplies readable, in-budget probes before labels resume.
         self.assertEqual(rc, 0); self.assertEqual([n for n, _ in alerts].count('scorer_probe_crashed'), 1, alerts)
         self.assertNotIn('secret-host', repr(alerts) + '\n'.join(logs))
 

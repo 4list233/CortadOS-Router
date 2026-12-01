@@ -12,14 +12,15 @@ gpu_alone under CORTADOS_S1_CONTINUOUS=1); a guard SIGSTOPs the work process gro
 and SIGCONTs it after RESUME_AFTER consecutive good readings. Latency (#116) = the scorer's own p50/p90 of its recent /score
 requests (serve.py GET /latency, i.e. what routed calls waited), topped up by a fixed short probe when it is quiet, read at most
 every CORTADOS_S1_PROBE_S (default 30) s; a request or probe past the router's S1 timeout is over every budget. The baseline is
-the median of readings taken while the tree is paused or no cycle is running. A pause stops every process group in the cycle's
+the low-water median of readings taken while the tree is paused or no cycle is running, capped by an optional measured
+CORTADOS_S1_BASELINE_S anchor. A pause stops every process group in the cycle's
 tree (the studio gate runs its trainer in its own group and records it in data/trainer-group.json), each recorded in
 data/latency-guard-stopped.json before its SIGSTOP so a restarted supervisor continues them all (recover_stopped_groups); a
 pause whose process discovery failed is incomplete, retried at every reading and never a baseline. Every group is continued
 before any stop. Still over budget when CORTADOS_S1_MAX_PAUSE_S ends in a cycle that may train: the cycle is stopped the
 ordinary graceful way and training is held (training_resume_at: 1 h when the stop came inside the training window, else the
 next window start, or midnight without a valid window; state "stopped_for_day"); labelling-only cycles keep running meanwhile
-(CORTADOS_S1_TRAIN_ALLOWED=0) and are paused/released by the normal rules. Every graceful stop also TERMs, then KILLs, the
+(CORTADOS_S1_TRAIN_ALLOWED=0) and stay paused while over budget, even after the pause limit. Every graceful stop also TERMs, then KILLs, the
 trainer group the gate recorded, should its gate have crashed (Guard.stop_trainer_group). The guard's state goes to
 data/latency-guard.json for the live view. Design: docs/ROUTER-DESIGN.md §4d.1 "The latency guard".
 
@@ -941,6 +942,12 @@ class Guard:
         self.forced_releases = 0   # consecutive forced releases (supervisor lifetime); a normal resume resets it
         self.stuck_alerted = False   # 'cycle result marker cannot be removed' alerted once per supervisor lifetime
         self.stop_seen = False   # the stop flag existed at some poll of the last run_cycle (set there, not by new_cycle)
+        # A known clean baseline can cap learning on a host already busy at startup.
+        raw_baseline = os.environ.get("CORTADOS_S1_BASELINE_S")
+        self.baseline_ceiling = (_env_float("CORTADOS_S1_BASELINE_S", 1.1, above=0)
+                                 if raw_baseline is not None else None)
+        self.baseline_low = self.baseline_ceiling
+        self.baseline_p90_low = self.baseline_ceiling
         self.baseline_samples: list[float] = []       # baseline p50s
         self.baseline_p90_samples: list[float] = []   # baseline p90s (absent for a legacy float source: p90 = p50)
         self.last = None
@@ -980,19 +987,25 @@ class Guard:
 
     @property
     def baseline(self) -> float | None:
-        return statistics.median(self.baseline_samples) if self.baseline_samples else None
+        rolling = statistics.median(self.baseline_samples) if self.baseline_samples else None
+        values = [x for x in (rolling, self.baseline_low) if x is not None]
+        return min(values) if values else None
 
     @property
     def baseline_p90(self) -> float | None:
-        if self.baseline_p90_samples:
-            return statistics.median(self.baseline_p90_samples)
-        return self.baseline
+        rolling = statistics.median(self.baseline_p90_samples) if self.baseline_p90_samples else self.baseline
+        values = [x for x in (rolling, self.baseline_p90_low) if x is not None]
+        return min(values) if values else None
 
     def _record_baseline(self, r: Reading) -> None:
         if not (math.isfinite(r.p50) and math.isfinite(r.p90)):
             return   # a timed-out scorer with the tree stopped is not a baseline (it is down or overloaded by routing)
         self.baseline_samples = (self.baseline_samples + [r.p50])[-self.BASELINE_SAMPLES:]
         self.baseline_p90_samples = (self.baseline_p90_samples + [r.p90])[-self.BASELINE_SAMPLES:]
+        # Stopping our tree does not stop unrelated MLX evaluations or agents. Never
+        # redefine their contention as normal: retain the clean low-water medians.
+        self.baseline_low = self.baseline
+        self.baseline_p90_low = self.baseline_p90
 
     def _read_latency(self):
         """(Reading or None, refusal reason or None). Config errors are logged once per cycle, alerted, and read as None.
@@ -1574,14 +1587,17 @@ class Guard:
                 over = self._over_budget(lat, refused)
                 if over is not None and self.cycle_trains:
                     return self._stop_for_day(pgid, f"{why} and scoring still over budget ({over})", over)
-                if over is not None:
-                    # A labelling-only cycle (outside the window, or during a day stop): the normal pause rules apply, and
-                    # their end at the limit is the forced release with its hold-off (owner 2026-11-22, item 2).
-                    why += f" and scoring still over budget ({over}); a labelling-only cycle is released, not stopped"
+                if not self.cycle_trains:
+                    # Daytime labelling is allowed only within the scoring budget.
+                    # A pause limit is not permission to run blind for another 30 min.
+                    # Keep the ordinary three-good-readings hysteresis, including when
+                    # the scorer cannot be measured, without stopping labels for the day.
+                    self._judge(pgid, lat, refused, mem)
+                    return
                 return self._release(pgid, why)
             if lat is not None and self.pause_complete:
                 self._record_baseline(lat)   # every group is stopped: this reading is the scorer alone
-            if self.unreadable >= self.MAX_UNREADABLE:
+            if self.unreadable >= self.MAX_UNREADABLE and self.cycle_trains:
                 return self._release(pgid, f"{self.unreadable} consecutive unreadable scorer probes while paused")
         elif self.hold_until is not None:
             if self.clock() < self.hold_until:

@@ -1226,7 +1226,7 @@ class StopForDay(unittest.TestCase):
             self.assertIn(False, seen)
             self.assertTrue(g.cycle_trains)   # reset after the cycle
 
-    def test_a_labelling_only_cycle_over_budget_at_the_limit_is_released_not_stopped(self):
+    def test_a_labelling_only_cycle_over_budget_at_the_limit_stays_paused(self):
         sig, clock = [], Clock(0.0)
         g, alerts = self.mkday(lambda: 9.0, clock, sig=sig)
         g.cycle_trains = False
@@ -1235,8 +1235,10 @@ class StopForDay(unittest.TestCase):
         g.tick(100)
         self.assertFalse(g.stop_requested)
         self.assertIsNone(g.day_stop_until)
-        self.assertEqual(alerts, ["guard_forced_resume"])
-        self.assertEqual(sig, [(100, signal.SIGSTOP), (100, signal.SIGCONT)])
+        self.assertEqual(alerts, [])
+        self.assertTrue(g.paused)
+        self.assertIsNone(g.hold_until)
+        self.assertEqual(sig, [(100, signal.SIGSTOP)])
 
     def test_a_paused_labelling_cycle_during_a_day_stop_shows_paused_and_keeps_the_stop_across_a_restart(self):
         with tempfile.TemporaryDirectory() as tmp:

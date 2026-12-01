@@ -371,8 +371,11 @@ never the trainer; (3) a reading with no baseline was never judged. Now:
   hold it, and their p50 and p90. Fewer than 3 such samples (a quiet scorer): one probe (`X-CortadOS-Probe: 1`) tops the
   reading up; a probe past `CORTADOS_S1_TIMEOUT_S` or refused is an infinite sample. A scorer without `/latency` (older
   serve.py) is read by the probe alone.
-- *Baseline*: the median p50 and median p90 of the last 5 readings taken with the tree stopped or no cycle running. With
-  none yet, the first reading of a cycle pauses the tree once to measure it.
+- *Baseline*: low-water median p50 and median p90 of the last 5 readings taken with the tree stopped or no cycle running.
+  They may improve but never rise during a supervisor lifetime: stopping our tree does not stop unrelated evaluation or
+  agents. `CORTADOS_S1_BASELINE_S` optionally anchors both percentiles to a measured clean ceiling at startup (Studio: 1.1 s),
+  so a busy startup cannot redefine contention as normal. Re-measure this anchor when the scorer/model changes. Without
+  an anchor or samples, the first reading of a cycle pauses the tree once to measure it.
 - *Rule*: pause when p50 > baseline p50 + budget, or p90 > baseline p90 + budget, or any sample timed out; budget =
   `CORTADOS_S1_LATENCY_BUDGET_S` (1.0 s, Forest 2026-11-03) by day, `CORTADOS_S1_NIGHT_LATENCY_BUDGET_S` (6.0 s) inside
   the night window. Resume after 3 consecutive in-budget readings (hysteresis). Free memory below `CORTADOS_S1_MIN_FREE_GB`
@@ -420,11 +423,19 @@ never the trainer; (3) a reading with no baseline was never judged. Now:
   Only TRAINING is held (owner 2026-11-22): the next cycle starts at once and every cycle during the stop is labelling-only,
   through the same switch the night window uses (`CORTADOS_S1_TRAIN_ALLOWED=0`: nightly.sh labels and refreshes the dataset,
   skips every gated step, the calibration sweep included; label.py's 15% per-account quota floor unchanged). The guard
-  pauses such a cycle like any other; at the pause limit a labelling-only cycle gets the forced release (there is no training
-  in it to stop for the day). While a sweep request is pending, the sweep shortcut in the delay between cycles is off during
+  pauses such a cycle like any other. Labelling-only cycles remain paused past the pause limit until three consecutive
+  readings are within budget (owner 2026-12-01); there is no unguarded forced-release interval. While a sweep request is pending,
+  the sweep shortcut in the delay between cycles is off during
   a day stop (no cycle may sweep then). Between cycles the supervisor takes an idle reading every `CORTADOS_S1_PROBE_S`, so
   the state stays fresh; a supervisor restart reads the day stop back from the state file (`until`, whatever the state; a
-  value more than 2 days ahead is ignored). Low memory or an unreadable scorer at the limit is still the forced release.
+  value more than 2 days ahead is ignored). Training-capable cycles still force release for low memory or an unreadable
+  scorer at the limit. Labelling-only cycles require readable, in-budget readings to resume after that limit.
+
+  `build_sft.py` is a synchronous child of nightly.sh, in its process group, so it is covered by the same tree pause (not
+  a missing trainer). Separate manual evaluations and agent tasks are outside that tree and must be scheduled at background
+  QoS/low priority; the guard must not signal unrelated tasks. The continuous LaunchAgent template is
+  `integrations/launchd/com.cortados.s1-continuous.plist`: ProcessType Background, LowPriorityIO, Nice 19, one label worker.
+  Substitute its placeholders locally and preserve the existing private scorer token; never commit a populated plist.
 - *Stopping a trainer whose gate crashed* (owner 2026-11-22: the guard must always be able to stop the trainer): every
   graceful stop (window end, stop for the day, and a supervisor stop) ends with `Guard.stop_trainer_group`, after the
   cycle's group has drained. A live gate has stopped its trainer and removed `trainer-group.json` by then, so nothing is
