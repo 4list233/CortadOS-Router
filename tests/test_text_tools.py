@@ -223,3 +223,43 @@ class TextToolsR2Tests(unittest.TestCase):
         for body in bodies:
             with self.subTest(body=repr(body)), self.assertRaises(t.Unsupported):
                 t.render_prompt(body)
+
+
+# ---- Follow-ups (#175) ----
+class TextToolsFollowUpTests(unittest.TestCase):
+    """#175 finding 4: a client tool schema whose `required` is not a list of strings or whose `properties` is not an
+    object is refused up front as `unsupported` (400 for a pin), not crashed on inside parse_reply (TypeError /
+    AttributeError, which surfaced as the transient `vendor-error`)."""
+    BAD_SCHEMAS = {
+        "required_string": {"required": "path"},
+        "required_object": {"required": {"path": True}},
+        "required_null": {"required": None},
+        "required_unhashable_item": {"required": [[]]},
+        "required_int_item": {"required": [1]},
+        "properties_list": {"properties": []},
+        "properties_null": {"properties": None},
+        "properties_string": {"properties": "path"},
+    }
+
+    def tool(self, schema):
+        return {"name": "read", "description": "Read", "input_schema": {"type": "object", **schema}}
+
+    def test_bad_schema_shapes_refused_up_front_with_fixed_words(self):
+        for label, schema in self.BAD_SCHEMAS.items():
+            tool = self.tool(schema)
+            with self.subTest(label=label):
+                with self.assertRaises(t.Unsupported) as cm:
+                    t.render_prompt({"messages": [{"role": "user", "content": "hi"}], "tools": [tool]})
+                self.assertEqual(cm.exception.kind, "unsupported")
+                self.assertEqual(str(cm.exception), "invalid tools")
+                with self.assertRaises(t.Unsupported):      # never TypeError / AttributeError
+                    t.parse_reply(answer(calls=[{"name": "read", "input": {"path": "x"}}]), [tool])
+
+    def test_valid_shapes_still_accepted(self):
+        for schema in ({}, {"required": [], "properties": {}}, {"required": ["path"]},
+                       {"properties": {"path": {"type": "string"}}}):
+            tool = self.tool(schema)
+            with self.subTest(schema=schema):
+                t.render_prompt({"messages": [{"role": "user", "content": "hi"}], "tools": [tool]})
+                blocks, stop = t.parse_reply(answer(calls=[{"name": "read", "input": {"path": "x"}}]), [tool])
+                self.assertEqual(stop, "tool_use")
