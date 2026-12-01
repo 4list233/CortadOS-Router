@@ -3,6 +3,7 @@
 Config-specific tests may patch these defaults with files in their own temporary
 directories. These assertions run outside those patches.
 """
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -37,7 +38,7 @@ class SuiteIsolationTests(unittest.TestCase):
 
     def test_private_config_defaults_are_missing(self):
         for name in (
-            "CORTADOS_API_CREDIT_CONFIG", "CORTADOS_LOCAL_BACKEND_CONFIG",
+            "CORTADOS_API_CREDIT_CONFIG",
             "CORTADOS_EXEC_HOSTS_FILE", "CORTADOS_PROVIDER_CLIENTS",
             "CORTADOS_BOT_TOKEN_FILE", "CORTADOS_PROVIDER_TOKEN_FILE",
             "CORTADOS_PROVIDER_URL_FILE", "CORTADOS_CONNECTORS_MCP_CONFIG",
@@ -46,6 +47,10 @@ class SuiteIsolationTests(unittest.TestCase):
         ):
             with self.subTest(env=name):
                 self.assertFalse(self.assert_throwaway(os.environ.get(name)).exists())
+
+    def test_backend_is_an_unconfigured_ollama_fixture(self):
+        path = self.assert_throwaway(os.environ.get("CORTADOS_LOCAL_BACKEND_CONFIG"))
+        self.assertEqual(json.loads(path.read_text()), {"backend": "ollama"})
 
     def test_optional_table_overrides_cannot_select_live_files(self):
         # Missing *explicit* S1/resources files are errors, not default-off.

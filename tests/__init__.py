@@ -27,7 +27,6 @@ os.environ["CORTADOS_ROUTING_TABLE"] = ""  # use the shipped routing-table.json,
 # Each default below otherwise reads a private file outside CORTADOS_HOME.
 # Missing paths are intentional: config-specific tests supply their own fixtures.
 for _name, _file in {
-    "CORTADOS_LOCAL_BACKEND_CONFIG": "local-backend.json",  # ~/.config/cortados backend selection
     "CORTADOS_EXEC_HOSTS_FILE": "exec-hosts.json",  # ~/.config/cortados execution hosts
     "CORTADOS_PROVIDER_CLIENTS": "clients.json",  # ~/.config/cortados scoped client credentials
     "CORTADOS_BOT_TOKEN_FILE": "bot-gateway-token",  # inherited bot credential path
@@ -39,6 +38,12 @@ for _name, _file in {
     "CORTADOS_LOCAL_GATE_TOKEN_FILE": "local-gate-token",  # ~/.config/cortados gate credential
 }.items():
     os.environ[_name] = str(_SUITE_CONFIG / _file)
+
+# local_backend.load treats an explicitly missing file as an error. A minimal
+# Ollama fixture preserves the unconfigured backend instead of reading the owner's
+# ~/.config/cortados/local-backend.json (the MLX example would change behavior).
+(_SUITE_CONFIG / "local-backend.json").write_text('{"backend": "ollama"}\n')
+os.environ["CORTADOS_LOCAL_BACKEND_CONFIG"] = str(_SUITE_CONFIG / "local-backend.json")
 
 # #126 review round 6: every gate a test starts (a vllm-mlx text node) takes its epoch from a throwaway file, never the
 # node's own ~/.config/cortados/local-gate-epoch (cortados_router/local_gate.py next_epoch).
