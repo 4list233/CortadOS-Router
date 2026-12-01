@@ -286,7 +286,7 @@ class UsageScreens(unittest.TestCase):
                             (head + " Weekly limit: [█]\n40%\nleft (resets 12:01 PM on 27 Oct, maybe)", "unreadable reset"),
                             (head + " Weekly limit: [█]\n40%\nleft", "no reset time"),
                             (">_ OpenAI Codex (v0.170.0)\n Weekly limit: [█]\n100%\nleft", "outside the supported range"),
-                            (" Weekly limit: [█]\n100%\nleft", "reports no version"),
+                            (" Weekly limit: [█]\n100%\nleft", "is not reported"),
                             # adversarial review 2026-10-21: an incomplete entry must not borrow the next entry's figures …
                             (head + " Weekly limit: [█]\n GPT-5.3-Codex-Spark Weekly limit: [█]\n100%\nleft", "'Weekly limit' entry unreadable"),
                             # … a truncated or misplaced reset is not "no reset" …

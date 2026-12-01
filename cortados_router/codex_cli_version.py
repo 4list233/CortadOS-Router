@@ -31,6 +31,12 @@ _MIN = parse(SUPPORTED_MIN)
 _MAX = parse(SUPPORTED_MAX)
 
 
+def _shown(version: object) -> str:
+    """Render an untrusted version for one bounded, escaped refusal message."""
+    rendered = repr(version)
+    return rendered if len(rendered) <= 40 else rendered[:37] + "..."
+
+
 def supported(version: str) -> bool:
     try:
         value = parse(version)
@@ -40,24 +46,20 @@ def supported(version: str) -> bool:
 
 
 def check(version: str | None, component: str) -> str:
+    shown = "<not reported>" if version is None else _shown(version)
     if version is None:
-        raise UnsupportedCodexVersion(
-            f"Codex CLI reports no version; supported range {SUPPORTED_MIN}-{SUPPORTED_MAX} ({component}); "
-            "install a supported Codex CLI, or verify the new version and widen the range in "
-            "cortados_router/codex_cli_version.py"
-        )
-    try:
-        value = parse(version)
-    except ValueError:
-        raise UnsupportedCodexVersion(
-            f"Codex CLI reports a malformed version {version!r}; supported range {SUPPORTED_MIN}-{SUPPORTED_MAX} "
-            f"({component}); install a supported Codex CLI, or verify the new version and widen the range in "
-            "cortados_router/codex_cli_version.py"
-        ) from None
-    if not (_MIN <= value <= _MAX):
-        raise UnsupportedCodexVersion(
-            f"Codex CLI v{version} is outside the supported range {SUPPORTED_MIN}-{SUPPORTED_MAX} ({component}); "
-            "install a supported Codex CLI, or verify the new version and widen the range in "
-            "cortados_router/codex_cli_version.py"
-        )
-    return version
+        state = "not reported"
+    else:
+        try:
+            value = parse(version)
+        except ValueError:
+            state = "malformed"
+        else:
+            if _MIN <= value <= _MAX:
+                return version
+            state = "outside the supported range"
+    raise UnsupportedCodexVersion(
+        f"Codex CLI version {shown} is {state}; supported range {SUPPORTED_MIN}-{SUPPORTED_MAX} ({component}); "
+        "install a supported Codex CLI, or verify the new version and widen the range in "
+        "cortados_router/codex_cli_version.py"
+    )

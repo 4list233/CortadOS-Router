@@ -5,9 +5,10 @@ codex 0.162 put "Session: <uuid>" directly above "Weekly limit:", and the old wh
 uuid as a model name, so every sample became its own pool; the reset, now written "12:01 PM on 27 Oct", was never
 read, so the week always looked under a day from its reset.
 
-Rules: an unknown label, unreadable or leftover reset text, a reset outside its window, or a CLI version this parser
-was not verified against fails loudly, and the sample is then stale, never fresh. Nothing is guessed. Every verified
-version has its real redacted screen in tests/fixtures/codex-status-<version>.txt.
+Rules: an unknown label, unreadable or leftover reset text, a reset outside its window, or a CLI version outside the
+shared supported range fails loudly, and the sample is then stale, never fresh. Versions inside the range still follow the
+strict layout rules below; nothing is guessed. Every captured version has its real redacted screen in
+tests/fixtures/codex-status-<version>.txt.
 The supported version range is shared with the app-server bridge. This plugin is loaded by path from scarcity.py (it is
 not a package), so it imports the shared sibling by package when available and by path otherwise.
 """
