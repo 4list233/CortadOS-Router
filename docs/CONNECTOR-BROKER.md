@@ -39,6 +39,11 @@ Everything else in the candidate (five classes, approvals consumed once, taint, 
 stages) was kept and reconciled with the three repairs; §9's threat tables and §16's limits were rewritten so that no
 section claims a guarantee the design does not provide.
 
+**Round 3 repair** (reviewer `t20261201182710-713d74c4`): approval metadata and token revocations lacked a durable
+audit contract. §6.1 now specifies write-ahead, redacted, chained audit events; §6.2 specifies crash and restart
+recovery; §12 adds fixed failures, §13 names acceptance tests, and §14 records the authorized choices. The three
+earlier repairs above are unchanged.
+
 ## 1. What exists today
 
 | Piece | Where | What it does now | The gap |
@@ -245,8 +250,12 @@ Share/invite/grant are `outward` (§14 D-B5).
    `{"status": "pending", "ask_id": …, "how": "the owner must approve this exact call; call again with identical arguments once approved"}`.
 3. The owner approves **only** through `owner.sock`, i.e. `sudo -u cortadosadmin …` with password or Touch ID per use.
    The approval record is `{call_hash: {"approved": True}}` plus `{by: "cortadosadmin", at, ask_id, task_id}`, scoped to
-   that task, held in broker memory only (never written to a file) and consumed on execution. Destructive/spend approvals without the matching `--class` are refused.
-4. At most 20 pending asks per task (`too_many_pending`); asks and approvals die with the task.
+   that task. Executable authority is held in broker memory only and consumed once before dispatch; durable,
+   redacted `approval_granted` and `approval_consumed` events retain `approval_id = ask_id`, approving principal
+   and time (§6.1), but replay never restores authority (§6.2). Destructive/spend approvals without the matching
+   `--class` are refused. Pending asks and grants expire after 15 min or at task/token end, whichever is earlier;
+   both use monotonic deadlines in the current process. A denied ask writes `approval_denied` before acknowledging.
+4. At most 20 pending asks per task (`too_many_pending`); asks and approvals die with the task. The 15-min window bounds stale authorization without requiring immediate owner response; shorter disrupts review, longer leaves abandoned grants usable.
 5. No approval widens a tier; nothing in a tool result, prompt or manifest can create one; the only writer is `owner.sock`.
 
 ### 5.3 Taint
@@ -277,8 +286,116 @@ absent**); never cleared; shown on every pending ask and recorded in the export 
 | `tools/list` | Pass-through of the upstream list (names `mcp__<server>__<tool>` as today); an unreachable upstream lists nothing and says why in the task's events. |
 | `tools/call` | `decide(...)` → `deny`: tool error with the core's fixed reason; `ask`: §5.2; `allow`: adapter. Results over `result_max_bytes = 256 KiB` truncated and marked (ENG-10: the provider's request budgets are the same order). `upstream_timeout_s = 120` (under the CLI's MCP tool timeout). |
 | Limits | Body ≤ 1 MiB (413); JSON depth ≤ 64; ≤ 8 concurrent calls per task (9th waits ≤ 10 s, then `-32000 busy`). |
-| Logging | `<broker state>/calls.jsonl`: `task_id, server, tool, class, risk, decision, reason, call_hash, elapsed_ms, upstream_status`; never arguments or results. The runner principal reads `summary` at revoke and puts `connector_calls` counts in the export. |
+| Logging | `audit.jsonl` (§6.1) is authoritative, including approval identity/time and mint/revoke events. `calls.jsonl` is a rebuildable redacted projection: `task_id, server, tool, class, risk, decision, reason, call_hash, call_id, approval_id, elapsed_ms, upstream_status`; never arguments or results. The runner principal reads `summary` at revoke and puts `connector_calls` counts in the export. |
 | Health | `GET /health` → `{ok, servers: [{name, kind, signed_in}]}`; names and booleans only. |
+
+### 6.1 AUDIT LOG: durable, redacted, write-ahead
+
+`<broker state>/audit.jsonl` is append-only, one canonical JSON object plus newline per event, broker-owned 0600
+under a 0700 directory; owner-uid children cannot read it. A single serialized writer opens with `O_APPEND`
+(no symlinks; owner/mode checked), writes the whole record, flushes and `fsync`s **before** the action takes effect
+or its success is acknowledged. Creation/rotation also fsyncs the directory. No adapter dispatch, token delivery,
+approval activation/consumption, revocation acknowledgement or secret mutation precedes its durable event.
+A partial write, short write, disk-full, flush/fsync error or checkpoint failure latches the broker unavailable
+(`audit_write_failed`); the action is refused, no successful acknowledgement, no further dispatch. Revocation
+failure cannot leave a usable token: the latch blocks all calls. Already-dispatched effects cannot be undone;
+their outcomes remain uncertain until recovery. Error reporting is a fixed reason only, never the failed payload;
+an unavailable audit cannot record its own failure, so stderr/health reports that reason without claiming durability.
+
+Closed record schema (non-applicable fields are null, never arbitrary caller strings):
+
+| Fields | Meaning |
+|---|---|
+| `seq, wall_time, event, epoch` | Strictly increasing integer across rotations/restarts; UTC wall time; allowlisted event; broker boot id |
+| `task_id, token_id, principal` | Validated task id; full SHA-256 fingerprint of the random token (never bearer material); authenticated role `runner/owner/broker` plus fixed peer principal/uid |
+| `server, tool, call_hash, call_id, approval_id` | Validated bounded names, SHA-256 of canonical `[server, tool, args]` (the policy's exact-call encoding); broker-generated correlation ids |
+| `decision, reason, approving_principal, approved_at` | Allowlisted decision and fixed reason code; authenticated `cortadosadmin` identity and grant time on grant/consume and linked decisions, never a caller's claim |
+| `secret_name, operation_id, prev_hash, record_hash` | Validated profile/name only for secret changes; generated operation id; previous record hash; SHA-256 of canonical record excluding `record_hash` |
+
+Event vocabulary: `token_minted`, `token_revoked`, `token_expired`, `approval_requested`, `approval_granted`,
+`approval_denied`, `approval_consumed`, `approval_expired`, `call_decision`, `call_outcome`, `secret_set`,
+`secret_removed`, `secret_outcome`, `broker_start`, `broker_stop`, `broker_recovered`, `audit_rotated`,
+`audit_retained`. Token mint events include validated scope/tier/expiry metadata, never a token. Revocations
+carry one of `task_end|cancel|cap|owner|expiry|restart`; expiry records `token_expired` then `token_revoked`
+before acknowledging refusal. Approval reasons are `requested|owner|consumed|expiry|task_end|restart` or a fixed
+policy refusal from §12; admin denial text is not logged. Call decisions are `allowed|ask|denied`, outcomes
+`succeeded|failed|unknown`; reason codes are the closed §12/policy vocabulary, not upstream errors or payloads.
+Every decision needing an approval links its `approval_id` and approving principal/time. Under the per-approval
+lock: recheck exact task/hash/class, token, expiry and band; persist `approval_consumed`, remove authority,
+persist `call_decision: allowed`, then dispatch. Failed checks do not dispatch; a failure between consumption
+and dispatch loses the grant, never restores it. Each call gets a unique `call_id`; its result is audited before
+return. `approval_requested` precedes publishing a pending ask; grant/deny/expiry precedes the state transition.
+
+**Redaction is schema-based, not just a regex.** No tokens, secret values, OAuth material, argument values, prompt
+text, result bodies, raw exceptions or upstream stderr ever enter audit, projections or ordinary logs. Only hashes
+represent calls. Unknown names are bounded validated identifiers (invalid names map to a fixed placeholder);
+secret events contain the name, never a value or value hash. Pending-ask argument files (§5.2) are private transient
+approval-display data, not audit logs; removed on expiry/revoke/restart. Planted canary strings test every log path.
+
+Daily UTC rotation renames the closed file to `audit-<date>-<first-seq>.jsonl`; the next file continues seq/hash.
+Keep at least 30 days (one monthly incident-review window; less loses recent evidence, more grows private disk use)
+**and** all events needed for still-live tokens/asks/unresolved operations, even if older.
+Rotation and retention are serialized, audited and directory-fsynced. Before pruning an eligible prefix, durably
+write a retention anchor (last removed seq/hash and next file) and preserve its checkpoint; never silently reset
+to a new genesis. A separate root-owned checkpoint helper, reachable only by the broker principal, atomically
+fsyncs the latest seq/hash before action acknowledgement/dispatch. The root-owned retention anchor and checkpoint
+are unreadable/unwritable to owner-uid children. This is install plumbing, not a mint or approve endpoint.
+
+Proposed owner command `sudo -u cortadosadmin cortados-broker-admin audit verify` asks the broker/helper to check
+schema/redaction fields, complete newline records, contiguous seq, every record hash and `prev_hash` across files,
+retention anchor, and final checkpoint. Exit 0 only for a complete verified chain; mismatch/truncation exits nonzero.
+When the daemon cannot start, the same verify command uses a read-only offline verifier through the helper; it
+never starts serving or repairs the log. A hash chain alone cannot detect deleting its tail: the independently protected checkpoint detects that; neither
+protects against trusted root rewriting both, and a broker-uid compromise can forge future events (R-STDIO remains).
+An append fsynced before checkpoint completion may survive a crash: startup verifies any complete continuation
+from the checkpoint and advances it before recovery, but never ignores a partial line or mismatch.
+
+### 6.2 CRASH AND RESTART
+
+Persisted: the audit chain/checkpoints, secret store, validated configuration, digest-only token metadata and
+transient private ask files. Not persisted as authority: live token acceptance, grants, upstream sessions,
+in-flight execution or taint state. Audit replay is recovery/accounting only, **never** an approval loader.
+
+Before binding HTTP or admin/mint sockets, verify the whole retained chain and anchor/checkpoint. Corrupt JSON,
+partial final line, missing segment, broken hash/seq, or checkpoint mismatch → `audit_corrupt`, refuse to serve.
+There is no automatic repair/truncation. The owner inspects and archives the evidence under sudo; an explicit
+owner-authorized new genesis references the archived terminal checkpoint, never silently discards history.
+Write `broker_start`, then replay and durably reconcile:
+
+1. Every minted token without a revocation receives `token_revoked` reason `restart`, including expired ones
+   (also `token_expired` if due). Token files cannot override replay. Retain fingerprints/tombstones for their
+   remaining life so old callers get `broker_restarted` (401), never a revived token.
+2. Every pending or granted-but-unconsumed approval receives `approval_expired` reason `restart`; remove ask
+   files and all start approvals too. Never auto-grant; consumed grants stay consumed.
+3. Every `call_decision: allowed` without a terminal outcome receives `call_outcome: unknown` reason
+   `broker_restarted`. This includes the window before actual dispatch: the broker cannot know whether the
+   upstream acted. No automatic outward retry (nor automatic retry of other calls during recovery); the owner
+   checks upstream state before authorizing any new attempt. No exactly-once claim.
+4. Reconcile unresolved secret intents as below; write `broker_recovered` before serving. Recovery is idempotent:
+   a second crash resumes only missing terminal events. A graceful stop writes `broker_stop` before closing;
+   it does not exempt the next start from revoking tokens.
+
+**Runner choice:** no automatic re-mint for a still-running task. On `broker_restarted` the runner terminates the
+sandbox, marks the task failed with that reason, and settles its redacted result; a fresh owner-requested start
+must mint a new token and obtain new approvals. This sacrifices availability rather than silently resetting taint,
+approval context or replaying an uncertain effect. A dead broker gives sessions/relay/runner `broker_unreachable`;
+they fail closed, do not retry outward calls, and never fall back to vendor credentials or the legacy path.
+A revoke unavailable at task end remains pending in the runner; relay binding is removed immediately and the runner
+retries revocation only, not calls. Recovery revokes it in any case.
+
+Clock policy: wall time is audit metadata, not a source of renewed authority. Within a boot, token/approval TTL
+uses a monotonic deadline capped by the mint's wall expiry. Backward wall movement never extends TTL; a forward
+jump past wall expiry expires it. Clock rollback detected against the last audit wall time refuses new mints/grants
+`clock_untrusted` until owner correction; restart invalidation applies regardless of clock.
+
+Secret writes use a write-ahead `secret_set/secret_removed` intent with generated operation id before the store
+mutation, then `secret_outcome` before CLI success. Keychain writes are atomic **per item**, not a transaction with
+audit; the file backend uses atomic replace + file/directory fsync. A crash can leave the old or new whole item,
+never a half-value; a durable intent is not proof the mutation happened. Unfinished operations get
+`secret_outcome: unknown` on recovery, and the affected name is blocked from injection (`secret_state_unknown`)
+until the owner explicitly sets/removes it again. No value is recovered from audit. CLI disconnect/write failure
+reports failure or `secret_state_unknown`, never claims success; it instructs owner reconciliation by name.
+This also applies to OAuth store updates; no uncertain credential is injected.
 
 ## 7. Adapters
 
@@ -449,7 +566,7 @@ Trusted: root, the owner's password/Touch ID, the root-owned install copy, the v
 | A3 calls `gh` directly with the owner's login | Not prevented by this design | **unchanged from today**: owner-uid processes already have the owner's `gh` login; the executor adds no capability to the owner uid |
 | A3 submits a connector task (confused deputy) | `start.sock` is today's `start_task` authority; per-server `unattended_start: false` by default → the start waits for `start-approve` via `owner.sock`; outward always needs the owner | for servers the owner marks `unattended_start: true`, an owner-uid process can have a sandboxed task read/write those servers and return text (R-START, §9.4) |
 | A3 flips the switch off and uses the legacy path | Legacy is today's exposure; stage 4's done-when requires the owner to remove connector credentials from `connectors.mcp.json` once migrated | owner Keychain connector logins of the legacy path remain until the owner removes them (§16) |
-| A4 compromised stdio server reads other secrets or forges approvals | Only its named env/files in a fresh 0700 cwd; it cannot use `mint.sock` or `owner.sock` (its uid is `cortadosbroker`, which neither accepts); approvals are held **in broker memory only**, never persisted, so no file it can write becomes an approval (a broker restart drops approvals and keeps asks) | it runs as `cortadosbroker` and can read that user's files, including the file-backend store; with the Keychain backend it can call `security` as that user. Accepted for stage 2 only for servers whose command is root-owned and reviewed; per-server sub-users are the later hardening (§16, R-STDIO) |
+| A4 compromised stdio server reads other secrets or forges approvals | Only its named env/files in a fresh 0700 cwd; it cannot use `mint.sock` or `owner.sock` (its uid is `cortadosbroker`, which neither accepts); approvals are held **in broker memory only**, never persisted, so no file it can write becomes executable approval authority (redacted audit is durable but never restores grants; a broker restart expires grants and asks, §6.2) | it runs as `cortadosbroker` and can read that user's files, including the file-backend store; with the Keychain backend it can call `security` as that user. Accepted for stage 2 only for servers whose command is root-owned and reviewed; per-server sub-users are the later hardening (§16, R-STDIO) |
 | A5 sandbox escape into the runtime VM | Credentials are on the Mac under other users; the VM reaches the broker only through the relay with a task token | the escaped task holds its token and whatever the VM exposes of other sandbox tasks' tokens (the same principal's VM): bounded by their scope and life |
 
 ### 9.4 Residuals named
@@ -600,6 +717,15 @@ task, flipping the switch. The owner flips the switch after the live evidence of
 | `too_many_pending` | 21st pending ask | denied |
 | `upstream_timeout` / `upstream_error` / `result_truncated` | adapter | tool error / marked result |
 | `token_expired` / `token_revoked` / `relay_stamp_mismatch` | token after its life / missing or wrong stamp | 401 / 403 |
+| `audit_write_failed` | append, flush, fsync, rotation or checkpoint failure | refuse action; latch all serving unavailable; fixed health/stderr reason if audit cannot be written |
+| `audit_corrupt` | startup or verify detects corrupt/partial/broken/missing audit or checkpoint | refuse start; owner inspect/archive, no silent repair |
+| `broker_restarted` | old token or unresolved dispatched call after recovery | 401; task fails, no automatic re-mint; call outcome unknown, no retry |
+| `clock_untrusted` | wall rollback across persisted audit time | no new mints/grants until owner correction; no expiry extension |
+| `secret_state_unknown` | uncompleted secret operation at crash or uncertain CLI outcome | no injection of affected name; explicit owner reconciliation |
+
+If the broker is down, sessions and relay also use `broker_unreachable`, with no credentials/legacy fallback.
+Audit-write failure cannot promise a durable event/export from the dead broker; the runner records the fixed failure
+in its own task events/export when reachable (§6.1).
 
 ## 13. Stages 2–4
 
@@ -623,6 +749,82 @@ Dependencies: 2 → 3 → 4; 4's relay and sandbox depend on the PRD's stage 3 a
 touch no `child_tasks.py`, so they run in parallel with the PRD on disjoint paths (LIFECYCLE §6). Each brief names goal,
 start SHA, owned paths, acceptance, exam, gates, role, and that no live connector, `gh`, `security`, sudo, runtime or
 network call happens in tests.
+
+### 13.1 Concrete acceptance tests (future build stages; not implemented by this design task)
+
+These named modules/cases extend the stage table, not replace its exams. Add them to each stage's owned paths;
+stage 2 additionally owns `broker/audit.py` and its verifier/checkpoint protocol; stage 4 owns the root checkpoint
+helper install plumbing. Stage 2 tests use an injectable fake helper. No live install is needed to test the core.
+Commands below are runnable **after their stage is built**, not evidence that these nonexistent modules pass today.
+Every test uses throwaway state and fakes; clocks, crash points, audit writer and peer checks are injectable.
+
+**Stage 2 — core, audit and recovery.** Modules: `tests/test_connector_broker_audit.py`,
+`tests/test_connector_broker_recovery.py`, plus the existing planned policy/socket/adapter modules in the table.
+
+- `test_write_ahead_order`: mint/grant/consume/revoke/call with fake writer + adapter -> append, flush, fsync and checkpoint precede activation, acknowledgement or dispatch.
+- `test_redaction`: planted bearer, OAuth, secret, argument and prompt canaries in calls/errors -> none appear in `audit.jsonl`, rotations, projections or ordinary logs.
+- `test_chain_verify`: valid multi-file chain + anchor/checkpoint -> verifier exit 0; changed byte, reordered record, deleted middle/tail or partial line -> nonzero.
+- `test_retention`: 31-day logs with a live token/unresolved call -> only eligible prefix removed, anchored chain verifies and seq continues.
+- `test_audit_failure`: short write, ENOSPC, flush/fsync/checkpoint failure before each action -> `audit_write_failed`, no effect/success, all subsequent dispatch blocked.
+- `test_restart_tokens`: multiple minted/live/expired tokens and forged token metadata -> every unrevoked mint revoked with restart reason before serving; old tokens get `broker_restarted`.
+- `test_restart_approvals`: pending, granted-unconsumed and consumed asks at crash -> first two expired with restart reason, private files removed, consumed never reused.
+- `test_mid_call_crash`: crash after allowed record, before/after fake dispatch, before outcome -> `call_outcome: unknown`, zero recovery dispatches; second recovery adds no duplicate outcome.
+- `test_corrupt_start`: bad JSON/chain, missing file or torn last line -> `audit_corrupt`, no bound serving sockets and no silent truncation.
+- `test_exact_single_use`: approved call with changed task/server/tool/args/class or two concurrent consumers -> mismatch refused; only one identical authorized dispatch with linked approver/time.
+- `test_unknown_outward`: unknown tool and read-tier task -> outward ask, never silent allow.
+- `test_child_socket_boundary`: fake owner-uid child and sandbox route table -> mint/approve sockets unreachable/refused; runner cannot approve, admin cannot mint.
+- `test_clock_expiry`: wall rollback/forward and restart -> monotonic TTL never extended, rollback blocks mint/grant, restart restores no authority.
+
+Stage 2 acceptance command (table command plus new cases):
+
+```sh
+python3 -B -m unittest tests.test_broker_policy tests.test_broker_server tests.test_broker_sockets tests.test_broker_adapters tests.test_broker_tokens tests.test_gh_read_executor tests.test_connectors tests.test_connector_broker_audit tests.test_connector_broker_recovery
+```
+
+**Stage 3 — secrets controller + CLI.** Modules: `tests/test_broker_secrets.py`, `tests/test_broker_cli.py`.
+
+- `test_secret_audit_order`: set/remove through fake security/file store -> name-only intent durable before mutation, outcome durable before CLI success; audit failure prevents mutation.
+- `test_secret_redaction`: planted values/password/OAuth material via stdin and failing backend -> no value in audit, argv, CLI output or logs; list-names returns names only.
+- `test_secret_crash`: crash before/after atomic item mutation -> complete old/new item, unknown outcome, injection blocked by name until owner set/remove; CLI never reports false success.
+- `test_secret_allowlist`: task profile names one of two secrets -> only named secret injected into private env/files, neither in images/prompts/logs.
+- `test_cli_boundary`: wrong peer uid, value in argv, foreign OAuth state, no tty sign-in -> refusal; passkey step remains owner-only.
+- `test_store_invalid`: unset backend, symlink, wrong owner/mode or invalid name -> fail closed, no store fallback.
+
+Stage 3 acceptance command (also retains the table's three runbook existence checks):
+
+```sh
+python3 -B -m unittest tests.test_broker_secrets tests.test_broker_cli
+test -s docs/runbooks/BROKER-KEYCHAIN-SPIKE.md && test -s docs/runbooks/BROKER-RUNNER-ISOLATION-SPIKE.md && test -s docs/runbooks/BROKER-GH-READ-SPIKE.md
+```
+
+**Stage 4 — runner wiring behind the switch, shipped OFF.** Modules: `tests/test_broker_runner.py`,
+`tests/test_broker_wiring.py`, `tests/test_install_connector_broker.py`.
+
+- `test_switch_off_identical`: absent/valid OFF config + same child_tasks input -> byte-identical legacy launch argv/env/config/result (existing metadata contract retained), no broker socket calls.
+- `test_malformed_config`: each §11.1 malformed config and enabled invalid broker config -> fixed refusal, no legacy credential read, launchd or host spawn.
+- `test_task_end_revoke`: success/cancel/cap/dead runner sweep -> durable token_revoked with correct fixed reason; relay binding removed; no token in owner-side output.
+- `test_restart_runner`: running task receives `broker_restarted` -> sandbox ends failed, zero automatic mint/retry; fresh owner start requires new token/approval.
+- `test_broker_down`: sessions/relay/runner lose broker or revoke connection -> fail closed with fixed reason, pending revoke retried only, no vendor credential/legacy fallback.
+- `test_relay_boundary`: sandbox requests mint/admin path or forges task stamp -> refused or stamp replaced; only allowed MCP route reaches broker.
+- `test_install_dry_run`: install print mode with fake dscl/sysadminctl/dseditgroup/launchctl/sudo/visudo/security and temporary filesystem root -> plan only, no mutating fake calls, zero real host paths/users/jobs touched.
+- `test_install_fake_apply`: apply against fake filesystem and command allowlist -> correct principals/modes, root-owned checkpoint/anchor helper, OFF config, no auth/token/secret read; rerun idempotent.
+- `test_install_no_privilege_bypass`: fake NOPASSWD rule or invalid sudoers -> abort before changes; checkpoint helper cannot mint/approve and refuses wrong peer.
+
+Stage 4 acceptance command (install script written/tested with fakes, **NOT run on the host**):
+
+```sh
+python3 -B -m unittest tests.test_broker_runner tests.test_broker_wiring tests.test_install_connector_broker tests.test_child_tasks tests.test_live tests.test_office
+```
+
+After each build stage, the full suite acceptance command is:
+
+```sh
+CORTADOS_HOME=$(mktemp -d) CORTADOS_VENDOR_LANES_CONFIG=/nonexistent python3 -B -m unittest discover -s tests -t .
+```
+
+No stage command authorizes live sign-in, user creation, installation or enabling the switch. Stage 1 round 3 is
+documentation-only: its acceptance checks file presence, the audit/recovery/test contracts and `git diff --check`;
+the full suite and future test modules are not claimed as executed here.
 
 ## 14. Decisions recorded (owner authorized the recommended choice on every open item; reversible before stage 2)
 
@@ -649,6 +851,11 @@ network call happens in tests.
 | D-B19 | Start authority | Today's `start_task` authority via `start.sock`, with per-server `unattended_start` **false** by default (start approval through `owner.sock`) | Every start needs approval; no start approval | Fail closed by default; the owner opts servers into unattended reads/writes knowingly (R-START) |
 | D-B20 | Workspaces and pushes for broker tasks | Runner principal's own workspace; results and a `git bundle` in a read-only outbox; no push from broker tasks in stages 2–4 | Share the owner's worktrees; push from the runner principal | The owner's worktrees are owner-uid-writable; a push credential for the runner principal would be a new credential |
 | D-B21 | Malformed switch (**repaired**) | Present + invalid → refuse; legacy only when absent or valid `enabled: false` | Malformed → legacy with a warning (candidate) | A typo or tampering must not silently reopen the owner-Keychain path |
+| D-B22 | Durable audit | Write-ahead append/fsync + independent root checkpoint, daily rotation, ≥30-day retention with anchors and live-state pinning (§6.1) | Memory-only grants/call projection; hash chain without a terminal checkpoint | Retains approver/time and revocations; detects tail removal as well as edits, within trusted-root limits |
+| D-B23 | Restart authority | Revoke all tokens, expire all pending/granted asks, fail running tasks; no automatic re-mint | Restore grants/tokens or automatically re-mint | Owner authorized recommended fail-closed recovery; avoids losing taint/context invisibly |
+| D-B24 | Uncertain effects | Unknown call/secret outcome, no automatic call retry; owner reconciles secret name before injection | Infer success from intent or retry outward calls | A write-ahead intent cannot prove an external effect happened; prevent duplicates and false success |
+| D-B25 | Audit/clock failure | Refuse serving on audit failure/corruption; rollback blocks new grants/mints, never extends TTL | Best-effort audit or wall-only expiry | An unaudited effect or extended grant defeats accountability and bounded life |
+| D-B26 | Approval lifetime | 15 min capped by task/token end; monotonic deadline, no replay authority | Task-long grants restored after restart | Bounds stale approval use while allowing the owner's exact-call interaction |
 
 ## 15. Downstream interfaces (for other tasks; reported, not edited here)
 
