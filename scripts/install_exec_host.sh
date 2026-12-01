@@ -43,7 +43,7 @@ say() { echo "install_exec_host: $*"; }
 TODO=0
 todo() { echo "TODO: $*"; TODO=1; }
 
-[ $# -ge 1 ] || die "usage: $0 <host> [--ssh ALIAS] [--gui|--no-gui] [--provider-url URL] [--claude PATH] [--dry-run]"
+[ $# -ge 1 ] || die "usage: $0 <host> [--root PATH] [--ssh ALIAS] [--gui|--no-gui] [--provider-url URL] [--claude PATH] [--dry-run]"
 HOST="$1"; shift
 [[ "$HOST" =~ ^[a-z][a-z0-9-]{0,31}$ ]] || die "host must be a slug like pro, air, studio"
 case "$HOST" in here|local) die "'$HOST' is start_task's alias for this machine; name the host (pro, air, studio)" ;; esac
@@ -102,7 +102,7 @@ if [ -z "$ROOT_ARG" ] && [ -n "$CONFIG_ROOT" ]; then
 fi
 ME="${CORTADOS_INSTALL_HOSTNAME:-$(hostname -s)}"
 [ -n "$ROOT_CONFIG_ERROR" ] && todo "could not parse $HOSTS_FILE while resolving task root: $ROOT_CONFIG_ERROR (using default root)"
-say "task root: $ROOT (from $ROOT_SOURCE)"
+say "task root: $ROOT ($ROOT_SOURCE)"
 [ "$DRY" = 1 ] && say "dry run: nothing is created or loaded"
 say "host '$HOST' on this machine ($ME), user $(id -un), checkout $REPO"
 
@@ -168,13 +168,18 @@ if [ -z "$CLAUDE" ] || [ ! -x "$CLAUDE" ]; then
   CLAUDE="${CLAUDE:-$HOME/.local/bin/claude}"
 else
   # A provider env in this shell would make claude report that login instead of the machine's own: cleared here.
-  LOGGED="$(env -u ANTHROPIC_BASE_URL -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_API_KEY -u CLAUDE_CODE_OAUTH_TOKEN \
-            "$CLAUDE" auth status --json 2>/dev/null | "$PYTHON" -I -c '
+  set +e
+  AUTH_JSON="$(env -u ANTHROPIC_BASE_URL -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_API_KEY -u CLAUDE_CODE_OAUTH_TOKEN \
+               "$CLAUDE" auth status --json 2>/dev/null)"
+  AUTH_RC=$?
+  set -e
+  LOGGED="$(printf '%s' "$AUTH_JSON" | "$PYTHON" -I -c '
 import json, sys
 try:
-    print("yes" if json.load(sys.stdin).get("loggedIn") is True else "no")
+    value = json.load(sys.stdin).get("loggedIn")
+    print("yes" if value is True else "no" if value is False else "unknown")
 except Exception:
-    print("unknown")' || echo unknown)"
+    print("unknown")')"
   case "$LOGGED" in
     yes) say "claude CLI: $CLAUDE, logged in" ;;
     no)
