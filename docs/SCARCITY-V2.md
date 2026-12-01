@@ -61,6 +61,125 @@ Where the build differs from the text below, and why:
   - pins are not routed by the controller (step 5);
   - no burn-up (6), no drain (7), no dashboard or live view (8).
 
+## Equal pace (owner decision 2026-12-01, #170)
+
+**Status: design delta, not built.** The build plan is `docs/SCARCITY-V2-EQUAL-PACE-PLAN.md` (stages 2–4; this
+section is stage 1). It supersedes, in this document: §3.1 step 3 (the owner-reserve cap), §5's "A is protected by the
+owner reserve", §7 "The owner's reserve", §10 items 2 and 9, and the overflow fallback as discussed on #170. Each
+superseded passage carries a one-line note pointing here; the text stays as history. Everything else in §0–§11 stands.
+
+### The owner's rule (#170, 2026-12-01, condensed)
+
+There is never overflow and never an unused pool. Every subscription's used % rises at a similar, steady rate until its
+reset, counting BOTH the owner's own human use and CortadOS routing, from live readings. Routing chooses the band (S1 +
+tables); within a band the pool whose used % is lowest relative to its pace wins: Claude A, Claude B, Codex, Cursor,
+Antigravity and local models all compete. Example: the owner's own use puts A and B at 80 %; R3 work then goes to
+Codex / Cursor / Antigravity (whatever clears R3) until they too reach ~80 %, then Claude again. No fixed reserve on A:
+equal pace leaves the owner his share. Cross-family only when a task asks for it (`review_of` / `exclude_models`, the
+existing `x-cortados-avoid-model` mechanism). The hard rules of `core.resolve` (outward floor → R3; a degraded scorer
+never defaults to Claude) stay invariant; any change there is an [ESCALATE], not part of this delta.
+
+### What changes in the controller
+
+1. **One uniform cap.** `cap_p` is the same for every subscription pool: **95 %** (the provider floor's stop line,
+   `reserve_base_pct`), **100 %** for a spend-down pool (its 100 % already is the stop line). The owner-reserve term
+   `− 0.5 × o_p` is gone (`reserve_owner_factor` retired; `cap_of` no longer reads `owner_pct`). The §2.4 "unsized K"
+   10-point penalty stays. Every pool that receives work is therefore forecast to end its window at the same level
+   `L`, and `L` can reach 95 for all of them at once: that is "similar, steady rate until its reset".
+2. **Human use stays in the baseline.** `f_p = u_p + o_p + g_p` is unchanged: `u_p` is the vendor's live reading
+   (which already includes the owner's own sessions on that login), `o_p` the owner's forecast until the reset
+   (`standard_usage.owner_direct_rates` + his routed orchestrator sessions), `g_p` the forced demand. That is
+   "counting both": the owner's use raises `f_p`, so a pool he is spending on needs less routed work to reach `L`, and
+   none once `f_p ≥ L`. No reserve is needed for his share: his forecast is already in the water level.
+3. **The fallback is "lowest forecast end relative to its cap".** When every rate is 0 (every eligible pool's baseline
+   is at or above `L`, which with uniform caps means at or above cap) or a pool is over its cap, the pick among the
+   pools with a qualifying route is the one with the **most room, or the least over**, its cap: `max(cap_p − F_p)`,
+   negatives included; a tie by the conversation hash, never by configured order. This is the owner's "lowest used %
+   relative to its pace" at the limit, and it means the controller **never refuses a turn for overflow** while any
+   planned pool has a qualifying route (the 5-hour gate of §2.3 is the one remaining refusal, and it is retryable).
+   A route onto a pool over its cap is recorded as such in the rule text (`over its cap by N points`).
+4. **Pools.** Everything the router can send work to is a pool, including lanes with no provider backend today (a pool
+   with no qualifying route simply has no weight in `pick`; its rate still shapes `L`):
+   - **Cursor** as one pool, `cursor`: its main window is the reading's `month (included, both pools)` (pool key
+     `info` today, promoted to the lane's main pool for the controller); `cursor-models` and `other-models` stay
+     sub-pools that draw on it (as the Fable week draws on its account), so `route_pool` counts a Cursor route against
+     `cursor`. `K_cursor` = the plan's included dollars ÷ 100: Cursor Pro includes $20 of API-priced usage a month →
+     **0.20 $-eq per %** (source `plan`, confident; [ESCALATE E2] confirms the amount). The reading's value has not
+     moved in 140 samples (1 % used): under equal pace Cursor will take work as soon as a route qualifies there (the
+     stateless Cursor lane's switches, #175), which is the rule's intent.
+   - **Antigravity** as TWO pools, `antigravity:gemini` and `antigravity:claude-gpt`: each group has its own week and
+     five-hour window; the five-hour gate applies per pool. `eligible` no longer requires `sub == "all"`: a lane whose
+     reading has no `all` window plans each sub-pool that has a long window and a K. K priors are the owner's
+     ([ESCALATE E3]); until set, the pools are `unsized` and not planned. `ceiling_tokens.antigravity = 0` still holds
+     the auto lane off ([ESCALATE E4]); the pools are planned regardless, so the day the lane is lifted nothing else
+     changes.
+   - **Local** as a **capacity pool**: no window, no used %, no reset. Its rate is what the node can absorb:
+     `r_local = spare admissions × tokens/s × 3600 × blended $/1M ÷ 1e6 ÷ 2` in $-eq/h (spare admissions = the gate's
+     `limit − inflight`; tokens/s from the model's catalogue `tokens_per_s`, or the deployment's
+     `measured_tokens_per_second` when recorded; no figure → unsized, not planned). It competes only for the bands its
+     models clear, and only as the **overflow sink** (recommended, [ESCALATE E5]): demand the subscription pools cannot
+     absorb at `L = cap` (R exceeds Σ_p K_p (cap_p − f_p)/H_p plus the spend-down paces) is offered to local, and in
+     the all-zero fallback an open local pool with spare capacity is taken before a subscription pool over its cap.
+     In $-eq a local hour is worth cents, so letting it compete at every level would make it negligible anyway (its
+     weight `r / price` with the $0.10 price floor); as the sink it serves "never overflow". The existing local
+     bindings (sensitive, `prefer`, R0 `auto_route`, the refusal fallback, the index route) run before the controller
+     and are untouched, and `provider/effect_boundary.py` is untouched.
+5. **Pins** (step 5, stage 3b): a Claude pin's account is chosen by the controller's rates under the same flag
+   (`w_a = r_a / price(model)`, `split_pick` on the conversation id); all weights 0 → most room under its cap (least
+   over), tie by hash. `static_scarcity_rank` + configured order stay only for the unscored fallback path and for the
+   flag off. A Fable pin needs the account's Fable sub-pool unexcluded. `accounts.json "reserve": true` keeps its
+   meaning as an explicit override. Why this matters: on 11-27→11-30, 3,336 pins went to account A by configured
+   order while B had room (`docs/REACTIVE-SCARCITY-SCOPE.md` §3 on branch `scope-t20261201124838-ba3e9bfe`).
+6. **Cross-family only on request.** No new mechanism: `x-cortados-avoid-model` / `exclude_models` remove routes before
+   `core.resolve` sees them, so the controller never picks one. An acceptance test pins that.
+7. **The flag stays OFF** (`selection.scarcity_v2.enabled: false`) through every stage; the shadow record and
+   `scripts/scarcity_v2_shadow_report.py` compare.
+
+### What changes in the readings (polling)
+
+Today the sampler is lazy: `scarcity.current(max_age_s=1200)` starts a background `sample()` only when a routing
+decision finds the top-level reading older than 20 min, and `MIN_INTERVAL` gates each lane. While the router is idle
+nothing samples: the Air's history shows 5–10 h gaps (median 20.6 min, p90 55 min, max 624 min over the last 7 days).
+
+1. **A per-lane `POLL_INTERVAL` is the cadence; `MIN_INTERVAL` stays as the never-faster floor.** Values and sources
+   in the plan's "Polling" table. Owner formula: just behind the vendor's own limit (30 min → 31–35; 1 h → 1 h 05);
+   never faster than the vendor allows, never hours old. Where the binding limit is the probe's cost rather than the
+   vendor (Claude: the CLI re-fetches at ≥ 60 s but each probe is two `claude` TUI processes for 15–100 s on the 16 GB
+   Air) the value is cost-bound and labelled so.
+2. **A scheduler independent of decisions**: a timer thread in the provider process (`provider/server.py` startup)
+   ticks every 60 s and runs `sample()` for the lanes past their `POLL_INTERVAL`, **one probe at a time**, lanes
+   staggered by a start offset so at most one vendor CLI is open. The existing cross-process `scarcity.lock` covers
+   other samplers; `CORTADOS_SCARCITY_REFRESH=off` disables it like every probe. The lazy trigger in `current()` stays
+   for processes without a scheduler and is skipped where one runs. Needs one provider restart (owner-run).
+3. **A failed probe never makes an account look better.** Today `reading_freshness` → `lane_scarcity` publishes
+   `scarcity None` for a lane whose last try failed, `core._health_row` reads None as "unknown: routed on price only"
+   (ok True), and `standard_usage` excludes the pool: both improve the account's standing. New: the lane **holds its
+   last good reading** (`held: true`) while that reading is younger than the lane's max age (3 × `POLL_INTERVAL`):
+   the gates and the ranking (`scarcity`, `tightest`, `refusing`, `pools`) use the held figures, the expiring credit
+   is 0 while held (a credit would improve it), and `standard_usage` plans the pool on them (`held: true`, `age_s` in
+   its record) instead of excluding it. Beyond the max age the pace signal expires (`scarcity None`, the pool
+   excluded as `stale reading`, as today) but the **spent / refusing bit and the 95 % cap test keep the last good
+   reading until that reading's own `reset_epoch` passes** (an account read at 99 % cannot have improved before its
+   reset). [ESCALATE E7] confirms the two ages.
+4. **The reading's age is recorded per decision**: `routes.reading_age_s` (seconds since the chosen lane's last good
+   reading at decision time; NULL for a lane without one), added through `core.EXTRA_COLUMNS`, and per pool `age_s`
+   and `held` in the v2 record (`v2_shadow`).
+5. **The 5-hour gate has no Claude input today.** The vendor dropped the 5-hour panel for these accounts on
+   2026-10-30 (last history line with `5-hour session`; `cachedUsageUtilization.utilization.five_hour` is null). §2.3's
+   gate stays for the day it returns; the Codex reading today also carries only `week`. Antigravity's groups do
+   carry a five-hour window, so the gate is live there once the lane is planned.
+
+### Superseded passages (kept as history, each marked below)
+
+| Passage | Was | Now |
+|---|---|---|
+| §3.1 step 3 | `cap_p = 95 − 0.5 × o_p` | uniform 95 (spend-down 100), §Equal pace item 1 |
+| §5 last paragraph | A gets pins only under its owner reserve | A gets pins by the same rates as any pool; its own use is in `f_A` |
+| §7 "The owner's reserve" | half the owner's forecast kept as slack; `reserve_for_forest_interactive_pct` a hard limit | no reserve term; `reserve_for_forest_interactive_pct` is read by no code and is retired ([ESCALATE E6]) |
+| §10 item 2 | decide the 0.5 factor, the 2-hour owner-active window, `reserve: true` on A | the factor is gone; owner-active (2 h) stays for drain and burn-up only (§6, §7); `reserve: true` stays an explicit override |
+| §10 item 9 | apply the reserve formula to B? | moot: no pool has a reserve; every pool ends at the same `L` |
+| #170 overflow discussion | all-zero → most room; no pick when nothing planned qualifies | least over its cap, local sink first, never a refusal for overflow (item 3) |
+
 ## 0. Summary
 
 **The owner's goal (2026-11-24, condensed):**
@@ -88,6 +207,8 @@ Inside the chosen pool:
 
 Pins choose their account by the same rates, so account A is no longer first by configured order. A carries the
 owner's own sessions, and its owner reserve keeps routed work off it.
+*(Superseded 2026-12-01: no owner reserve; A's own use is in its baseline `f_A`. See "Equal pace (owner decision
+2026-12-01, #170)" above.)*
 
 **Headline replay numbers.** Same S1 answers and token counts, 2026-11-23 23:40 → 12-02 18:00, 16,925 conversations;
 details in §8.
@@ -146,6 +267,8 @@ A **pool** is one quota that resets as a unit:
 - `anthropic-api` (the grant, up to its stop line).
 
 Cursor and Antigravity have no provider backend (#143 audit §5) and stay out until they do.
+*(Superseded 2026-12-01: Cursor (one pool), Antigravity (two pools) and local (a capacity pool) are planned; see
+"Equal pace" item 4 above.)*
 
 Vendors meter in their own units: Claude's % counts Opus heavier than Sonnet, and Codex's % has its own weights. v2
 keeps each vendor's % as the measurement. To compare and move work between pools, it expresses each pool's size in
@@ -200,7 +323,8 @@ For pool p at time t:
   rate each needs: `K_p × (L − f_p) / H_p` dollars per hour. There is no conversion between window lengths.
 - **5-hour session windows** renew too fast to lose anything (as `scarcity._roll` already says). They are **gates,
   not targets**: a pool whose 5-hour window is ≥ 95 % used takes no new conversation until it rolls. Its rate is held,
-  not given away, and the split skips it for that sample.
+  not given away, and the split skips it for that sample. *(Note 2026-12-01: the gate has no Claude input today; the
+  vendor dropped the 5-hour panel on 2026-10-30. See "Equal pace", readings item 5.)*
 - **The Fable week** is a sub-pool with its own `u`, `H` and `f`. It never takes a share of conversations on its own:
   Fable is a model choice inside the account (§4). Its forecast decides whether Fable goes first in burn-up.
 
@@ -238,6 +362,8 @@ routed, blended with the same 24 hours one week earlier once the history holds i
    end is `F_p = max(f_p, min(L, cap_p))`.
 3. `cap_p` is the owner reserve of §7: `95 − 0.5 × o_p` for a subscription, 100 for the grant (its 100 % already is
    the 95 % stop line).
+   *(Superseded 2026-12-01: `cap_p` is a uniform 95 for every subscription pool, 100 for a spend-down pool; see
+   "Equal pace" item 1.)*
 
 This is the "equal standardized usage" rule. Every pool that receives work is forecast to end at the same L, and a
 pool already above L (its own baseline, e.g. A with the owner's week) receives nothing. A pool with more room in
@@ -355,7 +481,8 @@ so only the account is chosen:
    hash, not by configured order.
 
 So a pin lands where routed work would, and A, which carries the owner's sessions, gets pins only when its forecast
-leaves room under its reserve. In the replay, pins and routed work on A fall from 274 to 29 $-eq, and A ends its week
+leaves room under its reserve. *(Superseded 2026-12-01: under its uniform cap, like every pool; see "Equal pace"
+items 1 and 5.)* In the replay, pins and routed work on A fall from 274 to 29 $-eq, and A ends its week
 at 88.5 % instead of 96.7 %. At the owner's measured pace, 87 % of A's week is his own use. Codex pins stay on the one
 Codex login.
 
@@ -480,6 +607,9 @@ The benchmark tier build is local compute and needs no drain budget.
   owner's forecast remaining use as slack on top of the forecast itself, plus the 5 % floor. With A's measured owner
   pace (≈ 61 % of the week still to come at its start), routed work cannot use A at all until late in its week. The
   floor's existing 95 % stop and `reserve_for_forest_interactive_pct` (30, budgets.json) stay as hard limits.
+  *(Superseded 2026-12-01: no reserve term; the cap is a uniform 95 and the owner's forecast is in `f_p`.
+  `reserve_for_forest_interactive_pct` is read by no code and is to be retired. See "Equal pace" item 1 and
+  [ESCALATE E6] in the plan.)*
 - **Owner-active pools:** a login with owner use seen in the last 2 hours gets no drain and no burn-up. Its rate is
   computed at `cap − 10`.
 - **The client floor** (`x-cortados-min-left-pct`) and every continuation recheck are unchanged; v2 never picks a route
@@ -701,6 +831,10 @@ Each runs the full suite and the verify-router evidence block.
    - the factor 0.5;
    - the 2-hour "owner-active" window;
    - whether A should also stay `reserve: true` as a belt-and-braces override.
+
+   *(Superseded 2026-12-01 by the owner's decision on #170: pins follow the rates, no reserve on A, the factor is
+   gone; the 2-hour owner-active window stays for drain and burn-up only; `reserve: true` stays an explicit override.
+   See "Equal pace" item 5.)*
 3. **Burn-up:**
    - burn line 85 %;
    - band window = one band up (or the base model's tier);
@@ -726,6 +860,9 @@ Each runs the full suite and the verify-router evidence block.
 9. **Equal usage vs spare for the owner across accounts:** with B and Codex filled to ~89 %, the owner has little B left
    late in a week if he switches his own sessions to B. Should the reserve formula also apply to B, or only to the
    account his sessions run on (A today)?
+
+   *(Superseded 2026-12-01: moot under equal pace; no pool has a reserve and every pool ends at the same `L`. His
+   own use on whichever account raises that account's baseline and keeps routed work off it. See "Equal pace".)*
 
 ---
 
