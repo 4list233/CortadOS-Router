@@ -44,6 +44,7 @@ class FakeAPI(BaseHTTPRequestHandler):
     seen: list = []
     usage = {"input_tokens": 1000, "output_tokens": 100}
     status = 200
+    content = None                             # the reply's content blocks; None: one text block "answer <n>"
     gate = None                                # a threading.Event: set: every request waits for it (concurrency tests)
     inflight = 0
     peak = 0
@@ -71,7 +72,7 @@ class FakeAPI(BaseHTTPRequestHandler):
                 self.wfile.write(raw)
                 return
             n = len(cls.seen)
-            content = [{"type": "text", "text": f"answer {n}"}]
+            content = cls.content or [{"type": "text", "text": f"answer {n}"}]
             if body.get("stream"):
                 self.send_response(200)
                 self.send_header("content-type", "text/event-stream")
@@ -104,7 +105,7 @@ class FakeAPI(BaseHTTPRequestHandler):
     @classmethod
     def reset(cls):
         cls.seen, cls.status, cls.gate, cls.inflight, cls.peak = [], 200, None, 0, 0
-        cls.usage = {"input_tokens": 1000, "output_tokens": 100}
+        cls.usage, cls.content = {"input_tokens": 1000, "output_tokens": 100}, None
 
 
 class BurstServer(ThreadingHTTPServer):
@@ -658,6 +659,75 @@ class RejectedKeyMoveTests(LaneHarness):
         self.assertTrue(self.post(second)["content"][0]["text"].startswith("echo: [cortados relay]"))
         self.assertNotIn(old, self.reg.sessions.values())
         self.assertEqual(len(FakeAPI.seen), 2)
+
+    def test_an_identity_less_duplicate_during_the_move_is_told_busy_not_refused(self):
+        """#169: for a moment the move holds two live conversations with the same replies (the new one is published
+        before the old binding is dropped). An identity-less duplicate of the moving request (no conversation identity
+        header, so Registry.find has no scope; the tool_use id in its history is its proof) arriving in that moment
+        must get the retryable busy answer (BUSY_STATUS), never the terminal no_identity refusal (400). The moment is
+        pinned deterministically: the registry's drop of the old binding waits for the test, never a timed race."""
+        self.HEADERS = {}                                           # no conversation identity: scope None
+        FakeAPI.content = [{"type": "tool_use", "id": "toolu_move", "name": "Read", "input": {}}]
+        first = self.opener()
+        got = self.post(first)
+        (old,) = self.reg.sessions.values()
+        self.assertIsInstance(old, server.ApiSession)
+        self.assertIsNone(getattr(old, "scope", None))
+        second = {**first, "messages": first["messages"] + [
+            {"role": "assistant", "content": got["content"]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_move", "content": "ok"}]}]}
+        FakeAPI.status = 401
+        self.assertEqual(self.error_of(second)[0], 503)             # the key is held off; the retry is a move
+        self.assertEqual(list(self.reg.sessions.values()), [old])
+        published, resume = threading.Event(), threading.Event()
+        real_drop = self.reg.drop
+
+        def drop(s, reason="dropped"):
+            if s is old:                                            # the move's own drop: the new one is published
+                published.set()
+                resume.wait(10)
+            real_drop(s, reason=reason)
+        patch = mock.patch.object(self.reg, "drop", drop)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.addCleanup(resume.set)
+        mover: dict = {}
+
+        def move():
+            try:
+                mover["got"] = self.post(second)
+            except urllib.error.HTTPError as e:
+                mover["error"] = (e.code, e.read().decode())
+        thread = threading.Thread(target=move)
+        thread.start()
+        self.assertTrue(published.wait(10), "the move never reached the drop of the old binding")
+        self.assertEqual(len(self.reg.sessions), 2)                 # the window: old and new both registered
+        code, msg = self.error_of(second)                           # the identity-less duplicate, inside the window
+        self.assertEqual(code, server.BUSY_STATUS, msg)
+        self.assertIn("busy", msg)
+        resume.set()
+        thread.join(10)
+        self.assertFalse(thread.is_alive())
+        self.assertIn("got", mover, mover)                          # the move itself completed on the new lane
+        self.assertTrue(mover["got"]["content"][0]["text"].startswith("echo: [cortados relay]"), mover["got"])
+        (new,) = self.reg.sessions.values()
+        self.assertNotIsInstance(new, server.ApiSession)
+        self.assertEqual([rid for rid, _ in self.notes], ["r2"])    # the move is still recorded on the new row
+
+    def test_the_move_is_recorded_only_after_the_old_binding_is_dropped(self):
+        """#169: the new routes row's note (Registry.route_note: a SQLite write in production) must not sit between
+        the new conversation's publication and the old binding's drop; it is written after the drop, so no I/O widens
+        the moment both are registered."""
+        first = self.opener()
+        got = self.post(first)
+        (old,) = self.reg.sessions.values()
+        second = self.follow(first, got["content"])
+        FakeAPI.status = 401
+        self.assertEqual(self.error_of(second)[0], 503)
+        still_registered: list = []
+        self.reg.route_note = lambda rid, rule: still_registered.append(old.id in self.reg.sessions) or True
+        self.assertTrue(self.post(second)["content"][0]["text"].startswith("echo: [cortados relay]"))
+        self.assertEqual(still_registered, [False])
 
 
 class RouteNoteTests(unittest.TestCase):

@@ -1273,7 +1273,10 @@ class Registry:
         only on proof that it is the caller of that session: an exact match whose history carries a tool_use id
         (ClientTurn.history_tool_ids: the backend's own random ids, which only a client that received that
         session's output holds). The User-Agent name is no such proof (every Claude Code sends `claude-cli`), so
-        without it the request is refused, terminally (no_identity); it is never rebuilt and never replayed.
+        without it the request is refused, terminally (no_identity); it is never rebuilt and never replayed. Its one
+        exception to the terminal double match: a proven identity-less request meeting two exact matches while one of
+        them is being moved to another lane (Handler._move_off_api's gate, _move_in_flight) is ConversationBusy, the
+        retry finding the move done (#169; a rebuild never happens without a scope, so _rebuild_in_flight is no help).
         `window` (the request's band window label, None for none; ANY_WINDOW: no filter): only conversations opened
         in that window are matched, replayed or rebuilt from (_in_window). A request whose history only a conversation
         of ANOTHER window holds raises Fork (_rebuild_or_refuse): it opens its own conversation from that history."""
@@ -1295,11 +1298,17 @@ class Registry:
                 # idle reaper closes the conversation the client is still trying to recover.
                 replays[0][0].last_used = time.time()
             inflight = self._rebuild_in_flight(scope, wire_path)
+            moving = len(matches) > 1 and self._move_in_flight(matches, scope, wire_path)
         if scope is None:
             if len(matches) == 1 and turn.history_tool_ids:
                 return matches[0]
             if not matches and len(others) == 1 and turn.history_tool_ids:
                 raise Fork(others[0])
+            if moving and turn.history_tool_ids:
+                # #169: the old and the new conversation of a move both hold these replies for a moment; this request
+                # would be served a moment later, so it is told to retry, never refused for good.
+                raise ConversationBusy("cortados: conversation busy: this conversation is being moved to another lane; "
+                                       "retry")
             # The class: `ambiguous` (several identity-less sessions with this exact history: P1-b's shape),
             # `unproven` (one, but no tool_use id in the history to prove the caller), else _lost_diagnostic's.
             diag = (f"class=ambiguous candidates={len(matches)} request_len={len(turn.history)}" if len(matches) > 1
@@ -1339,6 +1348,13 @@ class Registry:
         """Whether a rebuild in this scope and wire is starting right now (under self._lock): while it is, an old and
         a new session can both hold the same replies for a moment, which is no lasting ambiguity."""
         return scope is not None and any(k[0] == scope and k[1] == wire_path for k in self._rebuilding)
+
+    def _move_in_flight(self, matches: list, scope: str | None, wire_path: str | None) -> bool:
+        """Whether one of `matches` is being moved to another lane right now (under self._lock): Handler._move_off_api
+        holds the gate (scope, wire_path, ("api-move", <its id>)) in self._rebuilding from before the new conversation
+        is published until after the old one is dropped, so the moment both hold the same replies is no lasting
+        ambiguity. Unlike _rebuild_in_flight this needs no scope: an identity-less conversation is moved too (#169)."""
+        return any((scope, wire_path, ("api-move", s.id)) in self._rebuilding for s in matches)
 
     def _rebuild_or_refuse(self, turn: anthropic_wire.ClientTurn, scope: str | None, wire_path: str | None,
                            window: Any = ANY_WINDOW):
@@ -3613,13 +3629,15 @@ class Handler(BaseHTTPRequestHandler):
         """Move a conversation bound to the API credit lane to another lane while the lane's key is held off after the
         API rejected it (api_credits.key_rejection): the new conversation is routed afresh from the history this
         request carries (seeded as a fork is: Registry.new(seed=...); the route's own S1 decision, floor and pick, and
-        the lane is off so it is never chosen), the old binding is dropped (reason "moved") and the new routes row
-        records the move (Registry.route_note). Nothing of this turn was sent to the API. Under a gate keyed by the old
-        conversation (Registry._gate: a concurrent identical request waits, then finds the old one gone and is told to
-        retry; while it is held, find() answers a momentary double match as busy, not ambiguous) and the old
-        conversation's turn lock. Returns the new session, or None when the answer is already sent: busy (retryable),
-        a history that moved on (409), or the new route's own refusal (the old binding is then kept, so a retry may
-        move it again)."""
+        the lane is off so it is never chosen), the old binding is dropped (reason "moved") the moment the new one is
+        returned, and only then the new routes row records the move (Registry.route_note, a SQLite write): no I/O sits
+        in the moment both are registered (#169). Nothing of this turn was sent to the API. Under a gate keyed by the
+        old conversation (Registry._gate, key ("api-move", old.id): a concurrent identical request waits, then finds
+        the old one gone and is told to retry; while it is held, find() answers a momentary double match as busy, not
+        ambiguous, for a request with a conversation identity (_rebuild_in_flight) and for one without
+        (_move_in_flight, #169)) and the old conversation's turn lock. Returns the new session, or None when the answer
+        is already sent: busy (retryable), a history that moved on (409), or the new route's own refusal (the old
+        binding is then kept, so a retry may move it again)."""
         reg = self.server.registry
         key = (scope, self.path.split("?")[0], ("api-move", old.id))
         busy = "cortados: conversation busy: it is being moved off the API credit lane; retry"
@@ -3645,6 +3663,9 @@ class Handler(BaseHTTPRequestHandler):
                                                   pick=pick, seed=seed)
                     if new is None:
                         return None                     # refused; the answer is sent, the old binding kept
+                    # The old binding goes first (#169): from here on only the new conversation holds this history,
+                    # so a duplicate looked up now finds one match. The log and the routes-row write follow.
+                    reg.drop(old, reason="moved")
                     new_rid = (getattr(new, "route", None) or {}).get("route_id")
                     rule = (f"moved off {routing.API_PROVIDER}: the API rejected its credit key (HTTP 401) and the lane "
                             f"is held off; routed again with the conversation's history (was route {old_rid})")
@@ -3657,7 +3678,6 @@ class Handler(BaseHTTPRequestHandler):
                                 logger.warning("route %s: the move off the API lane was not recorded", new_rid)
                         except Exception:
                             logger.exception("route %s: recording the move off the API lane failed", new_rid)
-                    reg.drop(old, reason="moved")
                     return new
                 finally:
                     old.lock.release()
