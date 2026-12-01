@@ -146,8 +146,11 @@ temporary paths were used as instructed by the hook.
    **Each named test: 20/20.** Ran concurrently with module batches, **not the
    full suite**; this does not satisfy the requested full-suite-load gate.
 5. core.py table: `table v 24 ok`; git diff --check: exit 0.
-6. tracker_check: exit 1, only known #125 merged branch pro-vision-guard finding.
-   No tracker/branch repair attempted.
+6. Initial tracker_check: exit 1, known #125 merged branch pro-vision-guard finding.
+   Stop hook attempt 1/3 subsequently failed lint with that finding plus an untracked
+   unmerged shared-clone branch, sv2-equal-pace-design. Table check remained OK.
+   Neither branch is owned by this task; no tracker/branch repair attempted.
+   The hook feedback supplies no full-suite result and no authorization to run vendor CLIs.
 7. Static type checker: not configured for this stdlib project; not type-check evidence.
 
 ## Blockers / remaining work
