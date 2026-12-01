@@ -234,7 +234,7 @@ class CollectTest(unittest.TestCase):
         t = fixture_view()["tasks"]
         self.assertEqual(t["status"], "ok")
         self.assertEqual(t["counts"], {"running": 1, "queued": 1, "succeeded": 1, "failed": 1, "cancelled": 1,
-                                       "unknown": 1})
+                                       "unknown": 1, "blocked": 0})
         r = t["running"][0]
         self.assertEqual((r["task_id"], r["state"], r["host"], r["model"], r["lane"], r["provider"], r["tool"]),
                          (RUNNING, "running", "air", "claude-sonnet-5", "claude#b", "claude", "Bash"))
@@ -281,8 +281,11 @@ class CollectTest(unittest.TestCase):
         group = [g for g in v["orchestrators"]["items"] if any(n["task_id"] == blocked for n in g["tasks"])][0]
         self.assertEqual(group["counts"]["blocked"], 1)
         self.assertGreaterEqual(group["attention"], 1)
-        # a counts dict without a blocked task does not grow a key (the pinned pulse fixture keeps its shape)
-        self.assertNotIn("blocked", fixture_view()["tasks"]["counts"])
+        # Zero is part of the stable shape in both views, not an optional count.
+        empty = fixture_view()
+        self.assertEqual(empty["tasks"]["counts"]["blocked"], 0)
+        for group in empty["orchestrators"]["items"]:
+            self.assertEqual(group["counts"]["blocked"], 0)
         # a heartbeat may say a task ended blocked
         item = {"task_id": blocked, "state": "blocked", "started_at": NOW - 2000, "ended_at": NOW - 1500, "workspace": "held"}
         hb, bad = live.validate_heartbeat({"host": "pro", "tasks": {"items": [item]}}, NOW)

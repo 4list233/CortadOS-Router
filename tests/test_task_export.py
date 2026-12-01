@@ -32,6 +32,42 @@ def _wait_export(d, timeout=30):
 
 
 class TaskExportTests(ChildTaskBase):
+    def test_result_caps_denials_but_export_keeps_all_and_late_policy(self):
+        tid, d = self._manual_task("stream-export")
+        events = []
+        listed = []
+        for i in range(60):
+            tool_id = "denial_%d" % i
+            listed.append({"tool_use_id": tool_id, "tool_name": "Bash", "tool_input": {"command": "check"}})
+            events.append({"type": "system", "subtype": "permission_denied", "tool_use_id": tool_id,
+                           "tool_name": "Bash", "decision_reason_type": "classifier",
+                           "decision_reason": ("Data Exfiltration: blocked" if i == 59 else "Classifier unavailable")})
+        output = {"type": "result", "subtype": "success", "is_error": False,
+                  "result": "done", "permission_denials": listed}
+        events.append(output)
+        def summary(path, cwd):
+            with open(path, "w") as f:
+                for event in events:
+                    f.write(json.dumps(event) + "\n")
+            return real_summary(path, cwd)
+        real_summary = ct.summarize_stream
+        old = signal.getsignal(signal.SIGTERM)
+        self.addCleanup(signal.signal, signal.SIGTERM, old)
+        with mock.patch.object(ct, "summarize_stream", side_effect=summary):
+            self.assertEqual(ct._run(d), 0)
+        res = _load(os.path.join(d, "result.json"))
+        self.assertEqual(len(res["activity"]["denials"]), 50)
+        self.assertEqual(ct.classify(res), "blocked")
+        self.assertEqual(ct.blocked_cause(res), "policy")
+        status = {}
+        ct._activity(status, res.get("output"), res["activity"], {})
+        self.assertEqual(status["denials"]["total"], 60)
+        self.assertEqual(status["denials"]["by_cause"]["policy"], 1)
+        [rec] = self.records()
+        self.assertEqual(len(rec["denials"]["items"]), 60)
+        self.assertEqual(rec["denials"]["total"], 60)
+        self.assertEqual(rec["blocked_by"], "policy")
+
     def export_file(self):
         return os.path.join(os.environ["CORTADOS_HOME"], "exports", "task-runs.jsonl")
 
@@ -77,7 +113,7 @@ class TaskExportTests(ChildTaskBase):
         self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(os.stat(os.path.dirname(path)).st_mode), 0o700)
         [rec] = self.records()
-        self.assertEqual(rec["schema"], "cortados.task-run/1")
+        self.assertEqual(rec["schema"], "cortados.task-run/2")
         self.assertEqual(rec["task_id"], tid)
         self.assertEqual(rec["state"], "succeeded")
         self.assertEqual(rec["title"], "Export test")
