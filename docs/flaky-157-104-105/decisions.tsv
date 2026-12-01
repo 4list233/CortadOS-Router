@@ -1,0 +1,5 @@
+ts	phase	decision	why	evidence	result
+2026-12-01	BUILD	Publish fixture snapshots through one atomic writer	Existence is the readers' readiness contract	red-157-publication.log and green-157-publication.log	Implemented
+2026-12-01	BUILD	Virtualize shim transport time, retain real owner termination	Scaled deadlines incorrectly charged interpreter startup	red-157-shim.log and green-157-shim-final.log	Implemented
+2026-12-01	BUILD	Freeze only ledger view clock in concurrency test	Query deadline has an independent test and deliberate degraded view outcome	red-104-clock.log and green-104-clock.log	Implemented
+2026-12-01	VERIFY	Leave full acceptance blocked pending help-only CLI authorization	Required suite invokes real claude --help, forbidden by task brief	InstalledClaudeTests and asynchronous clarification	Blocked
