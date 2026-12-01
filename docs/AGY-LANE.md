@@ -20,7 +20,8 @@ refuses `plugins.swarm.enabled=true` with fixed words "agy swarm is on" (the quo
 The stateless adapter maps first-run pending to `settings-refused`. It uses `--print=<prompt>`
 (Go-style string-flag assignment, including leading dashes), plan mode and a print timeout;
 optional compact `--json-schema` is supported but **untested live**. No model calls were made for this build.
-The runner must check dotenv against the actual per-turn workdir before launching, not only its parent.
+The driver checks dotenv against the actual per-turn workdir right before launch, not only its parent: `preflight()`
+up front, then `preflight(workdir=<the fresh turn directory>)` through `vendor_sandbox.run`'s `before_start` hook (#175).
 
 Names-only survey of the probe id found `conversations/<id>.db` and `brain/<id>`; no matching
 implicit entry. `agy conversations clean --help` confirms positional ids and `--yes`.
