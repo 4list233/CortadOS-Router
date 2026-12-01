@@ -97,6 +97,33 @@ class RunTests(unittest.TestCase):
                   env={"HOME": str(self.home)}, timeout_s=1, tmp_root=str(self.runs))
         self.assertEqual(list(self.runs.iterdir()), [])
 
+    def test_175_before_start_gets_the_real_workdir_before_launch(self):
+        # #175 finding 3: the driver's per-turn check (agy's dotenv guard) runs on the actual fresh workdir, after it is
+        # made and before the process starts.
+        seen = []
+
+        def hook(workdir):
+            self.assertTrue(Path(workdir).is_dir())
+            self.assertEqual(Path(workdir).parent, self.runs)
+            self.assertEqual(sorted(p.name for p in Path(workdir).iterdir()), ["tmp"])
+            seen.append(workdir)
+        result = self.run_vendor("success", before_start=hook)
+        self.assertEqual(seen, [result.workdir])
+        self.assertEqual(result.stdout, "ok\n")
+        self.assertEqual(list(self.runs.iterdir()), [])
+
+    def test_175_before_start_failure_aborts_before_launch_and_cleans(self):
+        pids = self.root / "pids"
+
+        def hook(workdir):
+            raise s.LaneError("forbidden-env")
+        with self.assertRaises(s.LaneError) as cm:
+            self.run_vendor("timeout", timeout_s=5, args=[str(pids)], before_start=hook)
+        self.assertEqual(cm.exception.kind, "forbidden-env")
+        self.assertTrue(cm.exception.workdir)
+        self.assertFalse(pids.exists())                 # the vendor process never ran
+        self.assertEqual(list(self.runs.iterdir()), [])
+
     def test_argv_mismatch(self):
         with self.assertRaises(ValueError):
             s.run(["/wrong"], spec=s.SandboxSpec("/bin/echo"), env={}, timeout_s=1)
