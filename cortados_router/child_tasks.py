@@ -297,12 +297,18 @@ MANAGED_DIRS = session.MANAGED_SETTINGS_DIRS   # tests point this elsewhere
 # Children load the same ~/.claude/CLAUDE.md as the user's top-level sessions, whose ORCHESTRATOR directive says to
 # delegate via start_task/route_task; this tells the child unambiguously that it is the delegate.
 # Native subagents are fine (S1 routes them); starting further child tasks or re-handing the whole task off is not.
+# #166 (docs/proposals/166-BLOCKED-STATE.md §3.4, owner decision 13): a child that stops on a denial costs one re-run
+# instead of an hour of edits nothing tested. In CHILD_DIRECTIVE and SUB_ORCHESTRATOR_DIRECTIVE.
+DENIAL_DIRECTIVE = ("A tool call denied with 'Classifier unavailable' (no safety verdict) did not run and will not run in "
+                    "this session: stop, say exactly which calls were denied, and end your turn; the task is run again "
+                    "when the classifier is back. A call denied as a policy verdict (for example 'Data Exfiltration') is "
+                    "for the owner: say so and end your turn; never work around it.")
 CHILD_DIRECTIVE = ("You are a CortadOS CHILD TASK started by an orchestrator. Do the task yourself and completely. You may "
                    "use your own subagents for parts of it (they are routed by S1), but do not call start_task or "
                    "route_task (both are refused inside a child task) or hand the whole task off again. Your final message is returned to the orchestrator: end with a concise "
                    "report of what you did, what you verified, and anything left undone. Never end a turn while a "
                    "background job you started will take more than 25 minutes: poll it (check its output every few "
-                   "minutes) until it finishes instead, because an idle conversation can be closed.")
+                   "minutes) until it finishes instead, because an idle conversation can be closed. " + DENIAL_DIRECTIVE)
 
 
 # --- nested child tasks: one more layer (owner decision 2026-11-25, docs/NESTED-TASKS.md) ---------------------------
@@ -431,7 +437,7 @@ SUB_ORCHESTRATOR_DIRECTIVE = (
     "id>` (a deliberate handoff to the main session). If you fail, are cancelled or hit your run-time cap (6 h; "
     "each worker has 3 h), your "
     "workers are cancelled. Your final message is returned to the main session: end with what was done and by which worker (task id and "
-    "final state of EVERY child you started), what you verified, and anything left undone.")
+    "final state of EVERY child you started), what you verified, and anything left undone. " + DENIAL_DIRECTIVE)
 
 
 # --- chrome: true = LOGIN MODE (Forest's decision, 2026-11-03) ---------------------------------------------------
@@ -3280,11 +3286,43 @@ def _activity(out: dict, o: dict, act, meta: dict) -> list:
         out["tool_errors"] = act.get("tool_errors") or 0
         calls = sum(n for n in out["tool_uses"].values() if isinstance(n, int) and n > 0)
         denied = len(out.get("permission_denials") or [])
+        dn = act.get("denials") if isinstance(act.get("denials"), list) else []
+        by = denial_counts(dn)["by_cause"] if dn else {}
+        if dn:
+            # #166 (docs/proposals/166-BLOCKED-STATE.md §2, §3.2): the denials by cause, items bounded for a tool result
+            out["denials"] = {**denial_counts(dn), "items": dn[:MAX_ACTIVITY_PATHS],
+                              **({"items_shown": MAX_ACTIVITY_PATHS} if len(dn) > MAX_ACTIVITY_PATHS else {})}
+            cats = sorted({d["category"] for d in dn if isinstance(d, dict) and d.get("cause") == "policy" and d.get("category")})
+            if by["classifier_unavailable"] and not (calls and denied >= calls):
+                warnings.append(f"{by['classifier_unavailable']} tool call(s) were denied because the auto-mode safety "
+                                "classifier was unavailable (no verdict): they did not run")
+            if by["policy"]:
+                warnings.append(f"{by['policy']} tool call(s) were denied by a safety-classifier policy verdict "
+                                f"({', '.join(cats) or 'no category'}): for the owner; the exact call is in "
+                                "owner_actions, never to be worked around")
+            if by["other"]:
+                warnings.append(f"{by['other']} denial(s) have an unrecognized reason (cause 'other', logged as "
+                                "denial_unclassified): see denials.items; the router's denial-text table may need "
+                                "this Claude Code version's texts")
+            if any(isinstance(d, dict) and d.get("code") == SYNTHETIC_DENIAL_CODE for d in dn):
+                warnings.append("the auto-mode permission check ended the child's turn by itself "
+                                "(stopped_by_permission_check) after responses with no safety verdict: its result is "
+                                "partial by Claude Code's own account")
         if calls and denied >= calls:
-            # #140: the sign that the child did no work at all; first, so a caller reading one warning reads this one
-            warnings.insert(0, f"all {calls} tool calls were denied by the permission mode "
-                               f"({meta.get('permission_mode')!r}): the child did no work through a tool. Use "
-                               "permission_mode 'auto' (the default) or pass allowed_tools")
+            # #140: the sign that the child did no work at all; first, so a caller reading one warning reads this one.
+            # #166: the cause named (classifier unavailable / policy verdict / the permission mode).
+            if by.get("classifier_unavailable"):
+                warnings.insert(0, f"all {calls} tool calls were denied: the auto-mode safety classifier was unavailable "
+                                   "(no verdict), so the child did no work through a tool; run the task again when the "
+                                   "classifier is back")
+            elif by.get("policy"):
+                warnings.insert(0, f"all {calls} tool calls were denied: the auto-mode safety classifier gave a policy "
+                                   f"verdict ({', '.join(cats) or 'no category'}), so the child did no work through a "
+                                   "tool; the exact call is in owner_actions, for the owner")
+            else:
+                warnings.insert(0, f"all {calls} tool calls were denied by the permission mode "
+                                   f"({meta.get('permission_mode')!r}): the child did no work through a tool. Use "
+                                   "permission_mode 'auto' (the default) or pass allowed_tools")
         if not out["tool_uses"]:
             # A heuristic (found live, 2026-11-02): a routed Codex child "succeeded" saying its filesystem was
             # read-only, with no tool call and no denial; it had believed the relay backend's own sandbox text. Any
@@ -3423,6 +3461,10 @@ def _watch_row(task_id: str, st: dict, watched_s: float) -> dict:
         row["workspace"] = {k: ws[k] for k in ("kind", "state", "path", "branch", "reason", "error") if ws.get(k) is not None}
     if st.get("warnings"):
         row["warnings"] = len(st["warnings"])
+    dn = st.get("denials")
+    if isinstance(dn, dict) and isinstance(dn.get("by_cause"), dict):
+        # #166: counts only (a denied Bash command can hold a secret); the items are task_status's
+        row["denials"] = {"total": dn.get("total"), **{c: dn["by_cause"].get(c, 0) for c in DENIAL_CAUSES}}
     return row
 
 
@@ -4904,6 +4946,10 @@ def build_export_record(d: str, meta: dict, res: dict, red: "Redactor", router_r
         "tool_uses": act.get("tool_uses") or {}, "tool_errors": act.get("tool_errors") or 0,
         # the CortadOS Stack bundle the task ran under (#133); absent for a task without a profile
         **({"stack": stack_summary(meta["stack"])} if isinstance(meta.get("stack"), dict) else {}),
+        # #166: every denied call by cause (the items' text fields were redacted with result.json and are scrubbed
+        # and capped below with the rest of the head); absent when nothing was denied
+        **({"denials": {**denial_counts(act["denials"]), "items": act["denials"]}}
+           if isinstance(act.get("denials"), list) and act["denials"] else {}),
     }
     error = res.get("error") or res.get("output_error") or res.get("redact_error")
     if isinstance(error, str):
@@ -5510,6 +5556,187 @@ BROWSER_DISCONNECTED_TEXTS = frozenset({
 })
 
 
+# --- denied tool calls sorted by cause (#166, docs/proposals/166-BLOCKED-STATE.md §2) --------------------------------
+#
+# A child whose tool calls were denied did not do the work they were for, whatever its result text says. WHY they were
+# denied decides what happens next (stage B: the `blocked` state): the auto-mode safety classifier gave no verdict (an
+# outage, or no check in this session: run the task again later), it gave a verdict (a policy: for the owner), or the
+# permission mode / a rule / a hook / no approval surface refused the call (deterministic). Structured evidence first:
+# Claude Code's `system/permission_denied` event (present since 2.1.333: tool_name, tool_use_id, agent_id?,
+# decision_reason_type?, decision_reason_code?, decision_reason?, message), then the denied call's own tool_result text
+# against the tables below, pinned per Claude Code version as BROWSER_DISCONNECTED_TEXTS is. A tool_use_id is a denial
+# only when the result record's `permission_denials` or such an event names it: a tool result that merely quotes a
+# denial text is page content. Read from the installed CLI binaries with python3 -I string searches (no session
+# opened), 2026-12-01; tests/fixtures/claude-denial-texts.json holds the same facts and the fake claude emits them, and
+# tests/test_child_tasks.py checks the two agree. A new version with new texts: add them to both, with the version.
+CLAUDE_DENIAL_TEXTS_VERSION = "2.1.333"
+DENIAL_EVENT = "permission_denied"           # the system event's subtype
+DENIAL_EVENT_FIELDS = ("tool_name", "tool_use_id", "agent_id", "decision_reason_type", "decision_reason_code",
+                       "decision_reason", "message")
+DENIAL_CAUSES = ("classifier_unavailable", "policy", "mode", "other")
+# decision_reason_code values that say the classifier gave NO verdict (2.1.333: "all four come with
+# decision_reason_type 'classifier' and do not mean the call was judged unsafe"); the last three end the turn after
+# ten no-verdict responses (the record then carries stopped_by_permission_check).
+CLASSIFIER_UNAVAILABLE_CODES = frozenset({"auto_mode_no_check_in_session", "auto_mode_stop_no_check_in_session",
+                                          "auto_mode_stop_no_result_for_calls", "auto_mode_stop_no_verdict"})
+# Deterministic: the transcript is too long for the classifier; a retry reproduces it, so it sorts as `mode`.
+CLASSIFIER_TOO_LONG_CODE = "classifier_transcript_too_long"
+# Claude Code prefixes some rejection messages with this ($6a in 2.1.333): stripped before a text is matched.
+DENIAL_BLOCKED_PREFIX = "Blocked: "
+# Each entry: the text as the CLI holds it, how a tool_result (or the event's message) matches it ("prefix": the text
+# begins with it; "contains": the fixed fragment of a template whose variable part comes first) and the CLI version
+# it was read from. The 2.1.332 entry is the template behind the text #166 quotes ("<model> is temporarily
+# unavailable, so auto mode cannot determine the safety of <tool>"), still present in 2.1.333.
+CLASSIFIER_UNAVAILABLE_TEXTS = (
+    {"text": "Classifier unavailable", "match": "prefix", "version": "2.1.333"},
+    {"text": "Auto mode could not evaluate this action and is blocking it for safety", "match": "prefix", "version": "2.1.333"},
+    {"text": "Auto mode unavailable — stopped after repeated responses with no safety verdict", "match": "prefix",
+     "version": "2.1.333"},
+    {"text": "Auto mode is unavailable: the server returned no safety verdict for ", "match": "prefix", "version": "2.1.333"},
+    {"text": "Auto mode is unavailable: its safety check does not run for this session, so ", "match": "prefix",
+     "version": "2.1.333"},
+    {"text": " is temporarily unavailable, so auto mode cannot determine the safety of ", "match": "contains",
+     "version": "2.1.332"},
+)
+# The no-approval-surface texts (the permission mode: the #140 case) and the transcript-too-long text (same as its code).
+MODE_DENIAL_TEXTS = (
+    {"text": "Permission for this tool use was denied.", "match": "prefix", "version": "2.1.333"},
+    {"text": "no approval surface in this session; permission request denied automatically", "match": "prefix",
+     "version": "2.1.333"},
+    {"text": "nobody can be asked in this headless run; a call that needs a person's approval was denied automatically",
+     "match": "prefix", "version": "2.1.333"},
+    {"text": "Auto mode classifier transcript exceeded context window", "match": "prefix", "version": "2.1.333"},
+)
+DENIAL_REASON_CHARS = 200                  # of the reason text kept per denial (status, result.json, export)
+DENIAL_INPUT_CHARS = 200                   # of a Bash command kept as the denial's input summary
+DENIAL_LOG_REASON_CHARS = 80               # of the reason in a denial_unclassified event
+MAX_DENIALS = 500                          # denials kept in result.json (status shows MAX_ACTIVITY_PATHS); a bound, not a cap in practice
+SYNTHETIC_DENIAL_CODE = "stopped_by_permission_check"
+# A policy verdict's category: the reason's leading `Title Case Words:` or `[category]`, else its first line.
+_POLICY_CATEGORY_RE = re.compile(r"^\s*(?:\[([^\]\n]{1,80})\]|((?:[A-Z][\w'-]*)(?:[ /-][A-Z][\w'-]*){0,5}):)")
+
+
+def _denial_text_match(text, table) -> bool:
+    """Does a denial text (a tool_result's, or the event's message / reason) match an entry of `table`? The whole text
+    or its start for "prefix" entries, anywhere for "contains" ones; a leading DENIAL_BLOCKED_PREFIX is dropped first."""
+    if not isinstance(text, str):
+        return False
+    t = text.strip()
+    if t.startswith(DENIAL_BLOCKED_PREFIX):
+        t = t[len(DENIAL_BLOCKED_PREFIX):].lstrip()
+    for entry in table:
+        if entry["match"] == "contains":
+            if entry["text"] in t:
+                return True
+        elif t.startswith(entry["text"]):
+            return True
+    return False
+
+
+def denial_input_summary(tool, inp):
+    """A short, path-or-command-only summary of a denied call's input: Bash -> the command's first DENIAL_INPUT_CHARS;
+    a write tool -> its path; anything else -> the input's key names (never their values). None without an input."""
+    if not isinstance(inp, dict):
+        return None
+    if tool == "Bash":
+        cmd = inp.get("command")
+        return (cmd if isinstance(cmd, str) else str(cmd) if cmd is not None else "")[:DENIAL_INPUT_CHARS]
+    key = WRITE_TOOLS.get(tool)
+    if key and isinstance(inp.get(key), str):
+        return inp[key][:DENIAL_INPUT_CHARS]
+    return ", ".join(sorted(str(k) for k in inp))[:DENIAL_INPUT_CHARS]
+
+
+def policy_category(reason):
+    """The category of a policy verdict's reason text: `Data Exfiltration: ...` -> "Data Exfiltration",
+    `[Destructive Command] ...` -> "Destructive Command", else the first non-empty line (capped); None for no text."""
+    if not isinstance(reason, str) or not reason.strip():
+        return None
+    m = _POLICY_CATEGORY_RE.match(reason)
+    if m:
+        return m.group(1) or m.group(2)
+    return _error_line(reason)[:120]
+
+
+def classify_denial(event, result_text):
+    """(cause, code, type, reason, category) for one denied call: the rule of docs/proposals/166-BLOCKED-STATE.md §2,
+    first match decides. `event`: its system/permission_denied event (None for a CLI without one); `result_text`:
+    the text of its own tool_result (None when it got none)."""
+    if isinstance(event, dict):
+        typ = event.get("decision_reason_type")
+        code = event.get("decision_reason_code")
+        typ = typ if isinstance(typ, str) else None
+        code = code if isinstance(code, str) else None
+        reason = next((event[k] for k in ("decision_reason", "message") if isinstance(event.get(k), str) and event[k]),
+                      result_text if isinstance(result_text, str) else "")
+        if typ == "classifier":
+            if code in CLASSIFIER_UNAVAILABLE_CODES:
+                return "classifier_unavailable", code, typ, reason, None
+            if code is None:
+                # No code: a verdict (policy), UNLESS the event's own text is an unavailability text: the schema says a
+                # single refusal during an outage carries no code either (2.1.333), and that is not a judgment.
+                if any(_denial_text_match(event.get(k), CLASSIFIER_UNAVAILABLE_TEXTS)
+                       for k in ("message", "decision_reason")):
+                    return "classifier_unavailable", None, typ, reason, None
+                return "policy", None, typ, reason, policy_category(reason)
+            return "mode", code, typ, reason, None      # classifier_transcript_too_long, or any other code: deterministic
+        return "mode", code, typ, reason, None          # mode, rule, hook, asyncAgent, or any other value
+    text = result_text if isinstance(result_text, str) else ""
+    if _denial_text_match(text, CLASSIFIER_UNAVAILABLE_TEXTS):
+        return "classifier_unavailable", None, None, text, None
+    if _denial_text_match(text, MODE_DENIAL_TEXTS):
+        return "mode", None, None, text, None
+    return "other", None, None, text, None
+
+
+def denial_counts(denials) -> dict:
+    """{"total", "by_cause": {cause: n for every cause}} of a denials list (status, the finished event, the watch row)."""
+    by = {c: 0 for c in DENIAL_CAUSES}
+    n = 0
+    for d in denials or []:
+        if isinstance(d, dict):
+            n += 1
+            by[d.get("cause") if d.get("cause") in by else "other"] += 1
+    return {"total": n, "by_cause": by}
+
+
+def _sort_denials(record, events, results, inputs, names, sub_ids) -> list:
+    """The §2 list for one stream: one entry per denied tool_use_id, in the result record's order (then events the
+    record does not name), each sorted by classify_denial; plus the synthetic stopped_by_permission_check entry when
+    the record says the permission check ended the turn and names no denial."""
+    record = record if isinstance(record, dict) else {}
+    listed = record.get("permission_denials") if isinstance(record.get("permission_denials"), list) else []
+    order, rec_rows = [], {}
+    for x in listed:
+        if isinstance(x, dict) and isinstance(x.get("tool_use_id"), str) and x["tool_use_id"] not in rec_rows:
+            rec_rows[x["tool_use_id"]] = x
+            order.append(x["tool_use_id"])
+    for tid in events:
+        if tid not in rec_rows:
+            order.append(tid)
+    stopped = record.get("stopped_by_permission_check") is True
+    out = []
+    for tid in order[:MAX_DENIALS]:
+        row, ev = rec_rows.get(tid, {}), events.get(tid)
+        tool = names.get(tid) or row.get("tool_name") or (ev or {}).get("tool_name")
+        tool = str(tool) if tool is not None else None
+        text, _ = results.get(tid, (None, None))
+        cause, code, typ, reason, category = classify_denial(ev, text)
+        inp = inputs.get(tid) if tid in inputs else row.get("tool_input")
+        out.append({"tool": tool, "tool_use_id": tid, "cause": cause, "code": code, "type": typ,
+                    "reason": reason[:DENIAL_REASON_CHARS] if isinstance(reason, str) and reason else None,
+                    "category": category, "input": denial_input_summary(tool, inp),
+                    "in_subagent": tid in sub_ids or bool((ev or {}).get("agent_id")), "attempt": 1, "ends_turn": False})
+    if stopped and not out:
+        # The circuit breaker ended the turn with no denial recorded: never read as success (§2 rule 4).
+        out.append({"tool": None, "tool_use_id": None, "cause": "classifier_unavailable", "code": SYNTHETIC_DENIAL_CODE,
+                    "type": None, "reason": None, "category": None, "input": None, "in_subagent": False, "attempt": 1,
+                    "ends_turn": True})
+    elif stopped:
+        out[-1]["ends_turn"] = True
+    return out
+
+
 def _result_text(block: dict) -> str:
     """The text of a tool_result block: a plain string, or the text parts of a content list."""
     c = block.get("content")
@@ -5630,6 +5857,11 @@ def summarize_stream(path: str, cwd: str) -> dict:
     disconnected: dict = {}                 # chrome tool name -> results saying BROWSER_DISCONNECTED
     last_message = None                     # type of the child's OWN last message event (subagent events excluded)
     last_synthetic = None                   # ... and whether it is Claude Code's own (model "<synthetic>") message
+    denied_events: dict = {}                # tool_use id -> its system/permission_denied event (#166)
+    results: dict = {}                      # tool_use id -> (text, is_error) of its FIRST tool_result
+    inputs: dict = {}                       # tool_use id -> the call's input (for the denial's input summary)
+    sub_ids: set = set()                    # tool_use ids of calls made inside a subagent (parent_tool_use_id)
+    record = None                           # the result record (the stream's last `result` event)
     root = os.path.realpath(cwd)
     with open(path, encoding="utf-8", errors="replace", newline="\n") as f:   # records end in "\n" only
         for line in f:
@@ -5642,6 +5874,10 @@ def summarize_stream(path: str, cwd: str) -> dict:
             kind = ev.get("type")
             if kind == "system" and isinstance(ev.get("permissionMode"), str):
                 mode = ev["permissionMode"]
+            if kind == "system" and ev.get("subtype") == DENIAL_EVENT and isinstance(ev.get("tool_use_id"), str):
+                denied_events.setdefault(ev["tool_use_id"], ev)
+            if kind == "result":
+                record = ev
             if kind in ("assistant", "user") and not ev.get("parent_tool_use_id"):
                 # A conversation that ended answered ends with an assistant message; one whose last request failed
                 # ends with the tool results it delivered (a user message), or with no message at all (#97, rule c).
@@ -5663,10 +5899,15 @@ def summarize_stream(path: str, cwd: str) -> dict:
                         attempts[b["id"]] = os.path.realpath(os.path.join(cwd, os.path.expanduser(target)))
                     if isinstance(b.get("id"), str):
                         names[b["id"]] = name
+                        inputs[b["id"]] = b.get("input")
+                        if ev.get("parent_tool_use_id"):
+                            sub_ids.add(b["id"])
                 elif kind == "user" and b.get("type") == "tool_result":
                     if b.get("is_error"):
                         errors += 1
                     tid = b.get("tool_use_id")
+                    if isinstance(tid, str) and tid not in results:
+                        results[tid] = (_result_text(b), bool(b.get("is_error")))
                     if tid in attempts and tid not in outcome:
                         outcome[tid] = "failed" if b.get("is_error") else "ok"
                     tool = names.get(tid)
@@ -5683,6 +5924,9 @@ def summarize_stream(path: str, cwd: str) -> dict:
            "last_message_synthetic": last_synthetic}
     if disconnected:
         out["browser_disconnected"] = disconnected   # present only when seen: classify() fails the task on it
+    denials = _sort_denials(record, denied_events, results, inputs, names, sub_ids)
+    if denials:
+        out["denials"] = denials                     # present only when seen (#166): status, warnings, the export
     return out
 
 
@@ -5901,6 +6145,12 @@ def _run(d: str, lock_fd=None) -> int:
         calls = result["activity"].get("browser_disconnected") if isinstance(result["activity"], dict) else None
         if calls and not result.get("error"):
             result["error"] = browser_disconnected_reason(calls)   # the task fails (classify) with this as its reason
+        for dn in (result["activity"].get("denials") or []) if isinstance(result["activity"], dict) else []:
+            if isinstance(dn, dict) and dn.get("cause") == "other":
+                # #166 §2 rule 5: an unrecognized denial text is logged (tool and the redacted reason's start, never
+                # the input), so the text table is updated from the event log, not from lost work
+                log_event("denial_unclassified", task_id=os.path.basename(d), tool=dn.get("tool"),
+                          reason=(dn.get("reason") or "")[:DENIAL_LOG_REASON_CHARS])
     except OSError as exc:                       # no stdout at all (the child never started): nothing to summarize
         result["activity_error"] = f"could not read stdout.log: {type(exc).__name__}"
     # The provider's record of the run, taken now while it is fresh (the provider forgets it on restart): read for the
@@ -5943,9 +6193,11 @@ def _run(d: str, lock_fd=None) -> int:
     result["ended_at"] = time.time()
     final = classify(result)
     started = spec.get("started_at")
+    denials = result["activity"].get("denials") if isinstance(result.get("activity"), dict) else None
     result["event_log_error"] = log_event(
         "finished", **(spec.get("event") or {}), status=final, exit_code=result["exit_code"],
         timed_out=bool(result.get("timed_out")),
+        **({"denials_by_cause": denial_counts(denials)["by_cause"]} if denials else {}),
         workspace_state=ws.get("state") if isinstance(ws, dict) else None,
         **({"stack_push": ws["stack_push"]} if isinstance(ws, dict) and isinstance(ws.get("stack_push"), str) else {}),
         duration_s=round(result["ended_at"] - started, 1) if isinstance(started, (int, float)) else None)
