@@ -133,7 +133,7 @@ def allocate(pools: list[dict[str, Any]], flex_eq_h: float, cfg: dict[str, Any] 
         out[pid] = {"rate_eq_h": round(rate[pid], 4), "cap": round(cap[pid], 2), "f": round(f[pid], 2),
                     "F": round(end, 2), "H": p["H"], "K": p["K"], "spend_down": p in sd,
                     "gated": bool((p.get("gate") or {}).get("gated")), "age_s": p.get("age_s"),
-                    "held": bool(p.get("held"))}
+                    "fetched_at": p.get("fetched_at"), "held": bool(p.get("held"))}
     total_cap = sum(float(p["capacity_eq_h"]) for p in cap_pools)
     for p in cap_pools:
         c = float(p["capacity_eq_h"])
@@ -213,14 +213,16 @@ def _age(v: Any) -> int | None:
 
 def summary(alloc: dict[str, Any]) -> dict[str, Any]:
     """The allocation as compact log metadata (no request text): L, demand, overflow and each pool's
-    [rate, cap, forecast end, reading age s] (a capacity pool: [rate, "capacity", capacity $-eq/h, report age s]),
-    followed by "gated" / "held" when they apply."""
+    [rate, cap, forecast end, reading fetched_at (epoch s)] (a capacity pool: [rate, "capacity", capacity $-eq/h, gate
+    report age s]), followed by "gated" / "held" when they apply. The reading's time, not its age: the record must not
+    change with the wall clock between two decisions on the same reading (tests.test_api_pacing's byte-identical
+    flag-off check); the age at decision is routes.ts − fetched_at, and routes.reading_age_s holds the chosen lane's."""
     pools = {}
     for p, a in sorted((alloc.get("pools") or {}).items()):
         if a.get("kind") == CAPACITY:
             row = [a["rate_eq_h"], CAPACITY, a["capacity_eq_h"], _age(a.get("age_s"))]
         else:
-            row = [a["rate_eq_h"], a["cap"], a["F"], _age(a.get("age_s"))]
+            row = [a["rate_eq_h"], a["cap"], a["F"], _age(a.get("fetched_at"))]
         pools[p] = row + (["gated"] if a.get("gated") else []) + (["held"] if a.get("held") else [])
     return {"L": alloc.get("L"), "flex": alloc.get("flex_eq_h"), "overflow_eq_h": alloc.get("overflow_eq_h", 0.0),
             "pools": pools, **({"excluded": alloc["excluded"]} if alloc.get("excluded") else {})}

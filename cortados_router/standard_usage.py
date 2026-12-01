@@ -264,18 +264,19 @@ def pools_from_reading(reading: dict[str, Any], now: float, *, unit_costs: dict[
             continue
         excluded = None
         held = False
+        fa = v.get("fetched_at")
+        fetched_at = float(fa) if isinstance(fa, (int, float)) and not isinstance(fa, bool) else None
         if state is not None:
             st = state(lane, v) or {}
             age_s = st.get("age_s")
+            fetched_at = st.get("fetched_at", fetched_at)
             held = bool(st.get("held"))
             if not held and st.get("failed"):
                 excluded = "last reading failed"
             elif not held and not st.get("fresh"):
                 excluded = "stale reading"
         else:
-            fa = v.get("fetched_at")
-            age_s = round(max(0.0, now - float(fa)), 1) if isinstance(fa, (int, float)) and not isinstance(fa, bool) \
-                else None
+            age_s = round(max(0.0, now - fetched_at), 1) if fetched_at is not None else None
         if excluded is None and lane in other_login:
             excluded = "reading is for another login"
         if excluded is None and v.get("error") and not held:
@@ -292,7 +293,8 @@ def pools_from_reading(reading: dict[str, Any], now: float, *, unit_costs: dict[
             gate = max(five, key=lambda w: float(w["used_pct"]), default=None)
             rec: dict[str, Any] = {"pool": pid, "lane": lane, "sub": sub, "excluded": excluded,
                                    "spend_down": base_lane(lane) in SPEND_DOWN_LANES and sub == "all",
-                                   "plannable": sub == "all" or not has_main, "age_s": age_s, "held": held}
+                                   "plannable": sub == "all" or not has_main, "age_s": age_s,
+                                   "fetched_at": fetched_at, "held": held}
             if gate is not None:
                 rec["gate"] = {"window": gate.get("window"), "used_pct": float(gate["used_pct"]),
                                "gated": float(gate["used_pct"]) >= FIVE_HOUR_GATE_PCT,

@@ -286,7 +286,7 @@ class Record(unittest.TestCase):
         self.assertEqual(len(got["alloc"]["pools"]), 7)
         self.assertEqual(set(got["alloc"]["excluded"]), {"antigravity:gemini", "antigravity:claude-gpt"})
         self.assertEqual(got["alloc"]["pools"]["local:studio"][1:4], ["capacity", s["pools"]["local:studio"][2], 8])
-        self.assertEqual(got["alloc"]["pools"]["codex"][3], 0)                  # [rate, cap, F, age_s, flags…]
+        self.assertEqual(got["alloc"]["pools"]["codex"][3], int(NOW))           # [rate, cap, F, fetched_at, flags…]
 
 
 # ------------------------------------------------------------------ inside core.resolve
@@ -352,8 +352,10 @@ class InResolve(ShadowBase):
         for lane in core._sc_mod.lanes.values():
             lane["fetched_at"] = self.now - 600
         r = self.resolve(dec(), split_key="c1")
-        for p in r["scarcity_v2"]["alloc"]["pools"].values():      # [rate, cap, F, age_s, flags…]
-            self.assertAlmostEqual(p[3], 600, delta=30)
+        for p in r["scarcity_v2"]["alloc"]["pools"].values():      # [rate, cap, F, fetched_at, flags…]
+            self.assertAlmostEqual(p[3], self.now - 600, delta=1)
+        again = self.resolve(dec(), split_key="c1")                # the record does not move with the clock
+        self.assertEqual(json.dumps(again["scarcity_v2"], sort_keys=True), json.dumps(r["scarcity_v2"], sort_keys=True))
         no_reading = dict(r, chosen={**r["chosen"], "lane": "local-pro", "model": "qwen"})
         with mock.patch.object(core, "STATE", home):
             self.assertTrue(core.log_route("t1", {"session_id": "c1"}, {"engine": "t", "engine_ms": 1,

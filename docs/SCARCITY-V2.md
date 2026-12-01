@@ -157,8 +157,10 @@ written above, with these build facts:
   `over_by` when it takes the least-over pool, and the flag-on rule then reads `scarcity v2: <lane>/<model> for this
   conversation (over its cap by N points; least over)`. Only capacity pools qualifying and all full: no pick, today's
   ranking stands.
-- The shadow record's pools are `[rate, cap, F, reading age s]` (a capacity pool `[rate, "capacity", capacity $-eq/h,
-  report age s]`) followed by `gated` / `held`, plus `overflow_eq_h`; a nine-pool record stays under `V2_SHADOW_MAX`.
+- The shadow record's pools are `[rate, cap, F, reading fetched_at (epoch s)]` (a capacity pool `[rate, "capacity",
+  capacity $-eq/h, gate report age s]`) followed by `gated` / `held`, plus `overflow_eq_h`; a nine-pool record stays
+  under `V2_SHADOW_MAX`. The reading's time rather than its age, so two decisions on one reading log the same record
+  (the flag-off byte-identity check); the age is `routes.ts − fetched_at`.
 - Cursor's `info` month is promoted to the main pool `cursor` in `standard_usage` only (`scarcity.pool_for`, `_roll`
   and `provider/usage.py` keep excluding it). Antigravity's groups are plannable when the lane has no `all` window and
   have no K until the owner sets `k_prior_eq_per_pct["antigravity:gemini" / "antigravity:claude-gpt"]`, so today they
