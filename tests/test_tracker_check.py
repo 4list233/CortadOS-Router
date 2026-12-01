@@ -45,14 +45,38 @@ def fake_gh_factory(issues=ISSUES, tracker_body=ISSUES[3]["body"], calls=None):
     return gh
 
 
-def fake_git(cmd):
-    assert cmd[0] == "git", cmd
-    if cmd[1] == "for-each-ref":
-        return REFS
-    if cmd[1] == "branch":
-        assert "--merged" in cmd
-        return MERGED
-    raise AssertionError(f"unexpected git call {cmd}")
+def fake_git_factory(refs=REFS, merged=MERGED, remote_main_sha=None, merged_remote="", common_dir="/clone/.git",
+                     calls=None):
+    """A clone whose local refs are `refs`; `remote_main_sha` is refs/remotes/origin/main's tip (None: no such ref,
+    the pre-#174 fixture); `merged_remote` answers `git branch --merged origin/main`; `common_dir` answers
+    `git rev-parse ... --git-common-dir`."""
+    def git(cmd):
+        if calls is not None:
+            calls.append(cmd)
+        assert cmd[0] == "git", cmd
+        if cmd[1] == "for-each-ref":
+            if cmd[-1].startswith("refs/remotes/"):
+                assert cmd[-1] == "refs/remotes/origin/main", cmd
+                return f"refs/remotes/origin/main {remote_main_sha}\n" if remote_main_sha else ""
+            assert cmd[-1] == "refs/heads", cmd
+            return refs
+        if cmd[1] == "branch":
+            assert "--merged" in cmd
+            base = cmd[cmd.index("--merged") + 1]
+            if base == "main":
+                return merged
+            if base == "origin/main":
+                assert remote_main_sha, f"--merged origin/main asked without the ref: {cmd}"
+                return merged_remote
+            raise AssertionError(f"unexpected merge base {cmd}")
+        if cmd[1] == "rev-parse":
+            assert "--git-common-dir" in cmd, cmd
+            return common_dir + "\n"
+        raise AssertionError(f"unexpected git call {cmd}")
+    return git
+
+
+fake_git = fake_git_factory()   # no origin/main ref: exactly the behaviour before #174
 
 
 class ParsingTests(unittest.TestCase):
@@ -253,6 +277,178 @@ class MainTests(unittest.TestCase):
         with self.assertRaises(tc.CheckError) as cm:
             tc.run(["/nonexistent/binary/for/tracker-check-test", "x"])
         self.assertIn("not installed", str(cm.exception))
+
+
+# ---- #174: the check on a task runner's shared clone (local main never moves; task branches have no issue) ----
+
+REMOTE_SHA = "f" * 40
+TASK_BRANCH = "task/t20261201125354-a7c38422"
+# The Air's clone: local main is stale (never updated by the task runner), origin/main is ahead of it, and the
+# finished task branches are ancestors of origin/main only. `handmade` is an owner's branch with its own commits.
+AIR_REFS = "\n".join([
+    f"main {MAIN_SHA}",
+    f"origin-main-tip {REMOTE_SHA}",       # at origin/main's tip: empty (a fresh worktree of a current task)
+    f"settled-1 {'1' * 40}",               # merged on GitHub, not into the stale local main
+    f"settled-2 {'2' * 40}",               # same
+    f"handmade {'3' * 40}",                # unmerged everywhere, mentioned nowhere: still drift
+    f"{TASK_BRANCH} {'4' * 40}",           # unmerged, a task's default branch name: exempt
+    f"indexed-work {'5' * 40}",            # unmerged, recorded in the clone's workspace index: exempt
+    f"other-clone-work {'6' * 40}",        # unmerged, recorded in the index for ANOTHER clone: not exempt
+]) + "\n"
+AIR_MERGED_LOCAL = "main\n"
+AIR_MERGED_REMOTE = "main\norigin-main-tip\nsettled-1\nsettled-2\n"
+TRACKER_ONLY = [ISSUES[3]]
+
+
+def index_lines(clone_dir, other_clone="/elsewhere/repos/CortadOS-Router"):
+    import json
+    rows = [
+        {"task_id": "t20261101000000-00000001", "state": "active", "repo_dir": clone_dir, "branch": "indexed-work",
+         "path": "/x/active/t20261101000000-00000001"},
+        {"task_id": "t20261101000000-00000002", "state": "held", "repo_dir": other_clone, "branch": "other-clone-work"},
+        {"task_id": "t20261101000000-00000003", "state": "deleted", "repo_dir": clone_dir, "branch": "settled-1"},
+        {"task_id": "t20261101000000-00000004", "state": "archived", "repo_dir": None, "branch": None,
+         "kind": "folder"},
+    ]
+    return "\n".join(json.dumps(r) for r in rows) + "\n"
+
+
+class TaskRunnerCloneTests(unittest.TestCase):
+    CLONE = "/Users/runner/CortadOS/repos/CortadOS-Router"
+
+    def run_main(self, git, read_index=None, issues=TRACKER_ONLY, today="2026-11-09"):
+        out, err = io.StringIO(), io.StringIO()
+        kwargs = {} if read_index is None else {"read_index": read_index}
+        rc = tc.main(["--today", today], gh=fake_gh_factory(issues=issues), git=git, out=out, err=err, **kwargs)
+        return rc, out.getvalue(), err.getvalue()
+
+    def air_git(self, **kw):
+        kw.setdefault("refs", AIR_REFS)
+        kw.setdefault("merged", AIR_MERGED_LOCAL)
+        kw.setdefault("remote_main_sha", REMOTE_SHA)
+        kw.setdefault("merged_remote", AIR_MERGED_REMOTE)
+        kw.setdefault("common_dir", self.CLONE + "/.git")
+        return fake_git_factory(**kw)
+
+    def no_index(self, path):
+        self.assertEqual(path, "/Users/runner/CortadOS/index.jsonl")   # <clone>/../../index.jsonl
+        return None
+
+    def test_parse_branches_merges_against_local_main_or_origin_main(self):
+        b = tc.parse_branches(AIR_REFS, AIR_MERGED_LOCAL, "main", remote_tip=REMOTE_SHA,
+                              merged_remote_list=AIR_MERGED_REMOTE)
+        self.assertEqual(b.merged, {"settled-1", "settled-2"})
+        self.assertEqual(b.empty, {"origin-main-tip"})
+        self.assertEqual(b.unmerged, {"handmade", TASK_BRANCH, "indexed-work", "other-clone-work"})
+        self.assertEqual(b.base_refs, ["main", "origin/main"])
+        # Without the remote ref the stale local main is the only base: exactly the behaviour before #174.
+        old = tc.parse_branches(AIR_REFS, AIR_MERGED_LOCAL, "main")
+        self.assertEqual(old.merged, set())
+        self.assertEqual(old.empty, set())
+        self.assertEqual(old.base_refs, ["main"])
+        self.assertEqual(tc.parse_branches(REFS, MERGED, "main"), tc.parse_branches(REFS, MERGED, "main", None, ""))
+
+    def test_air_scenario_settled_branches_are_not_drift_and_handmade_branch_still_is(self):
+        rc, out, err = self.run_main(self.air_git(), read_index=self.no_index)
+        self.assertEqual(rc, 1, out)
+        body = out.split("(b)")[1].split("(c)")[0]
+        for settled in ("settled-1", "settled-2", "origin-main-tip"):
+            self.assertNotIn(settled, body)
+        self.assertIn("    handmade\n", body)                   # the check stays real
+        self.assertNotIn(TASK_BRANCH, body)                     # task/t… name: exempt
+        self.assertIn("    indexed-work\n", body)               # no index on this machine: no exemption
+        self.assertIn("    other-clone-work\n", body)
+        self.assertEqual(err, "")
+
+    def test_task_named_branch_only_is_clean(self):
+        refs = f"main {MAIN_SHA}\n{TASK_BRANCH} {'4' * 40}\n"
+        rc, out, _ = self.run_main(self.air_git(refs=refs, merged_remote="main\n"), read_index=self.no_index)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("result: clean", out)
+        self.assertIn("1 task branch exempt", out)
+
+    def test_header_shows_base_refs_and_exempt_count(self):
+        rc, out, _ = self.run_main(self.air_git(), read_index=lambda path: index_lines(self.CLONE))
+        header = out.splitlines()[0]
+        self.assertIn("4 unmerged / 2 merged / 1 empty local branches", header)
+        self.assertIn("merged against main + origin/main", header)
+        # task/t… name + indexed-work (+ settled-1, recorded as a deleted task's branch): never silently
+        self.assertIn("3 task branches exempt (workspace index / task/t… names)", header)
+        without_remote = self.run_main(fake_git, read_index=self.no_index)[1].splitlines()[0]
+        self.assertIn("merged against main only (no origin/main ref)", without_remote)
+        self.assertIn("0 task branches exempt", without_remote)
+
+    def test_index_record_for_this_clone_exempts_and_for_another_clone_does_not(self):
+        rc, out, err = self.run_main(self.air_git(), read_index=lambda path: index_lines(self.CLONE))
+        body = out.split("(b)")[1].split("(c)")[0]
+        self.assertNotIn("indexed-work", body)
+        self.assertIn("    other-clone-work\n", body)
+        self.assertIn("    handmade\n", body)
+        self.assertEqual(rc, 1)
+        self.assertEqual(err, "")
+
+    def test_index_is_located_from_the_git_common_dir_and_read_from_disk(self):
+        import os
+        import tempfile
+        with tempfile.TemporaryDirectory() as root:
+            clone = os.path.join(root, "repos", "CortadOS-Router")
+            os.makedirs(os.path.join(clone, ".git"))
+            with open(os.path.join(root, "index.jsonl"), "w", encoding="utf-8") as fh:
+                fh.write(index_lines(clone))
+            calls = []
+            git = self.air_git(common_dir=os.path.join(clone, ".git"), calls=calls)
+            rc, out, err = self.run_main(git)       # the default reader: the real file
+            body = out.split("(b)")[1].split("(c)")[0]
+            self.assertNotIn("indexed-work", body)
+            self.assertIn("    other-clone-work\n", body)
+            self.assertIn("3 task branches exempt", out)
+            rev_parse = [c for c in calls if c[1] == "rev-parse"]
+            self.assertEqual(len(rev_parse), 1, calls)
+            self.assertIn("--git-common-dir", rev_parse[0])
+            self.assertEqual(err, "")
+            # Every git call stays read-only: list refs, list merged branches, resolve the common dir.
+            self.assertEqual(sorted({c[1] for c in calls}), ["branch", "for-each-ref", "rev-parse"])
+
+    def test_missing_index_means_no_exemption_without_a_warning(self):
+        import os
+        import tempfile
+        with tempfile.TemporaryDirectory() as root:
+            clone = os.path.join(root, "repos", "CortadOS-Router")
+            rc, out, err = self.run_main(self.air_git(common_dir=os.path.join(clone, ".git")))
+            self.assertIn("    indexed-work\n", out)
+            self.assertIn("1 task branch exempt", out)      # only the task/t… name
+            self.assertNotIn("warning", out + err)
+
+    def test_unparsable_index_warns_and_exempts_nothing(self):
+        for bad in ("not json\n", '{"branch": "indexed-work"}\n[1, 2]\n', '{"branch": "indexed-work", "repo_dir": 3}\n'):
+            with self.subTest(bad=bad):
+                rc, out, err = self.run_main(self.air_git(), read_index=lambda path: bad)
+                self.assertEqual(rc, 1)
+                self.assertIn("warning: workspace index", out)
+                self.assertIn("    indexed-work\n", out)       # a bad index can only ADD findings
+                self.assertIn("1 task branch exempt", out)
+                self.assertNotIn("FAILED", err)
+
+    def test_unreadable_index_warns_and_exempts_nothing(self):
+        def reader(path):
+            raise PermissionError(f"{path}: permission denied")
+        rc, out, err = self.run_main(self.air_git(), read_index=reader)
+        self.assertEqual(rc, 1)
+        self.assertIn("warning: workspace index", out)
+        self.assertIn("permission denied", out)
+        self.assertIn("    indexed-work\n", out)
+
+    def test_task_branch_name_pattern(self):
+        self.assertTrue(tc.TASK_BRANCH_RE.fullmatch(TASK_BRANCH))
+        for name in ("task/t2026120112535-a7c38422", "task/t20261201125354-A7C38422", "task/t20261201125354-a7c3842",
+                     "t20261201125354-a7c38422", "tasks/t20261201125354-a7c38422", "task/t20261201125354-a7c38422x"):
+            self.assertIsNone(tc.TASK_BRANCH_RE.fullmatch(name), name)
+
+    def test_exempt_branch_named_by_an_open_issue_still_counts_for_finding_a(self):
+        # (a) is about issues naming a merged branch and is unaffected by the exemption.
+        issues = TRACKER_ONLY + [{"number": 7, "title": "t", "body": "Branch: `settled-1`"}]
+        rc, out, _ = self.run_main(self.air_git(), read_index=lambda path: index_lines(self.CLONE), issues=issues)
+        self.assertIn("#7 t — branch `settled-1`", out)
 
 
 if __name__ == "__main__":
