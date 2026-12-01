@@ -127,7 +127,9 @@ is the long form.
   The throwaway home is still the rule (the live `~/.cortados` state). The suite itself forces
   `CORTADOS_SCARCITY_REFRESH=off` and guards `pty.fork` against every vendor CLI (`tests/__init__.py`, #171), so the
   switch is no longer needed for safety; setting it in the shell as well stays recommended (it also covers ad-hoc
-  scripts run next to the suite). Baseline 2026-10-21 on the M5 Max, system Python 3.9, branch p2-codex: 334 run, OK,
+  scripts run next to the suite). The suite isolates machine-local tables/config itself in `tests/__init__.py` (#88),
+  so routing tests give a true result on a configured host (config-specific tests supply temporary fixtures).
+  Baseline 2026-10-21 on the M5 Max, system Python 3.9, branch p2-codex: 334 run, OK,
   7 skipped (Hermes integration). The README's "155 / 1 failing" is stale.
 - Provider tests alone (fakes only; no vendor CLI is opened):
   `python3 -B -m unittest tests.test_provider tests.test_provider_codex tests.test_provider_responses tests.test_provider_routing tests.test_responses_wire`
