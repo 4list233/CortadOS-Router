@@ -241,6 +241,15 @@ class GatewayTest(unittest.TestCase):
         self.assertIn("result", self.start())
         self.assertEqual(self.gw.count("refused"), 1)
 
+    def test_a_blocked_task_is_final_and_frees_its_slot(self):
+        # #166 stage B: blocked is terminal (child_tasks.TERMINAL_STATES); the gateway must not count it as running
+        self.assertIn("blocked", bg.FINAL_STATES)
+        self.gw.limits["max_concurrent"] = 1
+        self.start()
+        self.assertIn("concurrency cap", self.start()["error"]["message"])
+        self.child.states["task-0001-abcdef"] = "blocked"
+        self.assertIn("result", self.start())
+
     def test_daily_task_cap(self):
         self.gw.limits["max_tasks_per_day"] = 1
         self.start()

@@ -255,6 +255,39 @@ class CollectTest(unittest.TestCase):
         self.assertEqual((recent[LOST]["state"], recent[LOST]["phase"]), ("unknown", "no end event after 10 h"))
         self.assertNotIn(OLD, json.dumps(t))
 
+    def test_a_blocked_task_is_shown_blocked(self):
+        """#166 stage B (§3.5): `blocked` is terminal in the live view, status "blocked" (drawn like failed, labelled
+        blocked), counted beside the others, accepted from a host's heartbeat, and attention-worthy in the tree."""
+        blocked = "t20261201090000-b10cced0"
+        extra = [{"ts": NOW - 2000, "event": "started", "task_id": blocked, "host": "air", "title": "Fix the build",
+                  "orchestrator": "cortados", "permission_mode": "auto", **ORIGIN},
+                 {"ts": NOW - 1500, "event": "finished", "task_id": blocked, "host": "air", "status": "blocked",
+                  "blocked_by": "classifier_unavailable", "exit_code": 0, "duration_s": 500.0,
+                  "workspace_state": "held", "denials_by_cause": {"classifier_unavailable": 3, "policy": 0, "mode": 0,
+                                                                  "other": 0}}]
+        v = fixture_view(child_events=events() + extra)
+        t = v["tasks"]
+        self.assertEqual(t["counts"]["blocked"], 1)
+        self.assertEqual(t["counts"]["failed"], 1)                     # not folded into failed
+        rec = {x["task_id"]: x for x in t["recent"]}[blocked]
+        self.assertEqual((rec["state"], rec["workspace"], rec["elapsed_s"]), ("blocked", "held", 500.0))
+        self.assertNotIn("denials_by_cause", json.dumps(rec))          # the view carries states, not denial counts
+        self.assertIn("blocked", live._TASK_STATES)
+        self.assertEqual(live._TASK_STATUS["blocked"], "blocked")
+        self.assertIn("blocked", live.HB_TASK_STATES)
+        node = [n for g in v["orchestrators"]["items"] for n in g["tasks"] if n["task_id"] == blocked][0]
+        self.assertEqual(node["status"], "blocked")
+        group = [g for g in v["orchestrators"]["items"] if any(n["task_id"] == blocked for n in g["tasks"])][0]
+        self.assertEqual(group["counts"]["blocked"], 1)
+        self.assertGreaterEqual(group["attention"], 1)
+        # a counts dict without a blocked task does not grow a key (the pinned pulse fixture keeps its shape)
+        self.assertNotIn("blocked", fixture_view()["tasks"]["counts"])
+        # a heartbeat may say a task ended blocked
+        item = {"task_id": blocked, "state": "blocked", "started_at": NOW - 2000, "ended_at": NOW - 1500, "workspace": "held"}
+        hb, bad = live.validate_heartbeat({"host": "pro", "tasks": {"items": [item]}}, NOW)
+        self.assertIsNone(bad)
+        self.assertEqual(hb["tasks"]["items"][0]["state"], "blocked")
+
     def test_task_ended_on_its_host_without_an_end_event_is_unknown(self):
         t = fixture_view(peek=lambda tid: {"phase": None, "ended": True, "workspace": None})["tasks"]
         self.assertEqual(t["counts"]["running"], 0)

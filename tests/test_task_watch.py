@@ -86,6 +86,30 @@ class WatchTests(ChildTaskBase):
         self.assertNotIn("error", rows[0])
         self.assertNotIn("result", rows[0])                 # metadata only, as ever
 
+    def test_blocked_exits_1_with_the_cause_and_counts_only(self):
+        """#166 stage B (owner decision 4): a child whose calls the unavailable classifier denied is `blocked`, exit 1
+        (not a new code); the row carries blocked_by, needs_owner and denial counts by cause, never a denied command."""
+        os.environ["FAKE_CLAUDE_MODE"] = "stream-classifier-unavailable"
+        tid = self.start()
+        rc, rows, text = self.watch(tid)
+        self.assertEqual(rc, 1, text)
+        [row] = rows
+        self.assertEqual((row["state"], row["blocked_by"], row["needs_owner"], row["exit_code"]),
+                         ("blocked", "classifier_unavailable", False, 0))
+        self.assertEqual(row["denials"], {"total": 2, "classifier_unavailable": 2, "policy": 0, "mode": 0, "other": 0})
+        self.assertNotIn("unittest", text)                            # the denied Bash command
+        self.assertNotIn("items", text)
+        self.assertNotIn("error", row)                                # blocked is not failed
+        # the policy case: needs_owner, the count, and never the call
+        os.environ["FAKE_CLAUDE_MODE"] = "stream-policy-denied"
+        tid = self.start()
+        rc, rows, text = self.watch(tid)
+        self.assertEqual((rc, rows[0]["state"], rows[0]["blocked_by"], rows[0]["needs_owner"]), (1, "blocked", "policy", True))
+        self.assertEqual(rows[0]["denials"]["policy"], 1)
+        self.assertNotIn("owner_actions", rows[0])
+        self.assertNotIn("evil.test", text)
+        self.assertNotIn("curl", text)
+
     def test_cancelled_exits_1(self):
         tid = self.start_sleeping()
         _, c = self.call("cancel_task", task_id=tid)
@@ -496,6 +520,9 @@ class WatchTests(ChildTaskBase):
         desc = [t for t in m.CHILD_TOOLS if t["name"] == "start_task"][0]["description"]
         self.assertIn("watch_command", desc)
         self.assertIn("BACKGROUND", desc)
+        self.assertIn("1 failed/cancelled/blocked/stalled", desc)       # #166: blocked is a 1 too
+        status = [t for t in m.CHILD_TOOLS if t["name"] == "task_status"][0]["description"]
+        self.assertIn("running/succeeded/failed/cancelled/blocked", status)
 
 
 if __name__ == "__main__":

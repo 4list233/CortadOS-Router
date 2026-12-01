@@ -507,6 +507,25 @@ class ChildTaskViewTests(OfficeHarness):
         self.assertEqual((w["status"], w["tool"]), ("error", None))
         self.assertIsNotNone(w["ended_at"])
 
+    def test_a_blocked_child_is_a_blocked_worker(self):
+        """#166 stage B (§3.5): a finished event with status blocked is a new final value beside done/error (the
+        Claw3D floor may draw it as error until it learns it); it expires like the other ended workers."""
+        tid = "t20261201120000-0a1b2c3e"
+        now = time.time()
+        child_tasks.log_event("started", task_id=tid, cwd="/x/CortadOS-Router", orchestrator="cortados",
+                              permission_mode="auto", chrome=False, title="blocked job", session=SESSION,
+                              project="CortadOS-Router", device="pro")
+        child_tasks.log_event("finished", task_id=tid, session=SESSION, status="blocked", blocked_by="policy")
+        w = self.view()[0]["floors"][0]["workers"][0]
+        self.assertEqual((w["run_id"], w["status"], w["tool"]), (tid, "blocked", None))
+        self.assertIsNotNone(w["ended_at"])
+        self.assertIn("blocked", office.FINAL_STATUSES)
+        b = office.OfficeBoard()
+        evs = [{"ts": now - 10, "event": "started", "task_id": tid, "session": SESSION},
+               {"ts": now - 5, "event": "finished", "task_id": tid, "status": "blocked"}]
+        self.assertEqual(b.view(evs, now=now)["floors"][0]["workers"][0]["status"], "blocked")
+        self.assertEqual(b.view(evs, now=now + office.WORKER_KEEP_S + 10)["lobby"]["workers"], [])
+
     def test_a_record_slightly_in_the_future_still_counts(self):
         # #154: log_event rounded ts to the millisecond, up to 0.5 ms ahead of the reader's clock, and the office
         # dropped every ts > now, so a record written just before a view was read flickered out. Now ts is floored
