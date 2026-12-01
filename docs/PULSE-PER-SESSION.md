@@ -442,6 +442,11 @@ A child's own `x-cortados-session` is never used: it is the cortados-route serve
 #127 the native side hashed with the mod's store salt and child rows were grouped under that random tag, so the
 per-session join matched nothing for most sessions.
 
+These keys are recorded the same way whichever backend lane served the turn. Before #168 the anthropic-api credit
+lane's `_relay_api` never called the primitive that writes them (`_log_turn_tokens`), so a routed conversation moved
+to that lane (routing.prefer_api_credit / the #143 scored path) left `office_*` NULL on its `routes` rows and the
+join above silently dropped it. Fixed: the lane now hands its usage to the same primitive the CLI lanes use.
+
 **Local status fix.** The pane's `local: unavailable · no verified local deployment currently available` came from the
 scarcity cache's `local` lane, which `local_resources.sample` derives from the fleet config's `deployments` (Ollama-era
 readiness entries), and `pro unconfigured — free · fits 0` / `pool 0.0 GiB` from the same sample's SSH probe, where the

@@ -1656,7 +1656,10 @@ provider adds each backend turn's reported usage (Claude CLI `result.usage`, Cod
 input, output, cache read, cache write) onto the conversation's `routes` row in router.db (`core.log_tokens`; columns
 `tok_input`, `tok_output`, `tok_cache_read`, `tok_cache_write`, `tok_turns`, `office_session`, added by an additive,
 idempotent migration in `core._db`; older rows stay NULL = not recorded), tagged with the client's
-`x-cortados-session`. `GET /v1/cortados/tasks` carries per-row `tokens` and `token_totals`; the live view's
+`x-cortados-session`. The anthropic-api credit lane writes the same row through the same `_log_turn_tokens`
+primitive (#168): a routed API-lane turn's tokens and Office tags join a session's work split exactly like a
+CLI-lane turn's (the stateless `api/<model>` pin path has no conversation and so no `routes` row to tag).
+`GET /v1/cortados/tasks` carries per-row `tokens` and `token_totals`; the live view's
 `routed.totals.tokens` has them per window (24 h, 7 d), overall, by session tag and by lane/model. Orchestrator side:
 `cortados_router/orchestrator_usage.py` sums the main sessions' own `message.usage` from `~/.claude/projects/*/*.jsonl`
 and their subagents' `<session>/subagents/*.jsonl` (an Agent-tool subagent on a direct model is the main session's own
