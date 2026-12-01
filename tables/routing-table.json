@@ -1,8 +1,8 @@
 {
  "_doc": "MUTABLE routing table for Cortados. Edit freely: the router reloads this file when its mtime changes, no restart. Models, lanes and order WILL change; the six features and the band conditions come from the 2.0 scale (scale-2.0-reference.json). Validation on load: unknown lane/provider, a Fable/ceiling entry outside R4, or a non-Grok model on the cursor lane = file rejected, last good table kept.",
- "version": 24,
- "updated": "2026-11-29",
- "updated_by": "claude (v24 = v23 + scarcity v2 steps 2-3 (#147): selection.scarcity_v2, the equal-usage controller in shadow on every scored decision, its pick logged next to today's; routing by it behind selection.scarcity_v2.enabled, off. v23 = v22 + #144 PR A. v22: owner decisions 2026-11-24, scarcity v2 §9 step 4: the API credit grant is paced to its stop line by its percent used against its pace to expiry, selection.api_pacing; the 3-day expiry preference retired while it is on. v21 (#143) kept: owner decisions 2026-11-23, API credit lane competes as a scored candidate, R4/best knots at D 9/10, ceiling_underuse from D 8, ceiling_work requires a frontier model for hard planning/research/code, Fable pool size from the all-models week, Sol 6.1 an R3 reference, underused pools split in proportion to the quota each would lose. #144 PR A: R1's dead antigravity candidate Gemini 3.7 Flash (Medium) removed (no longer listed by agy 1.5.16) and inventory.antigravity refreshed from agy models on the Air 2026-11-24; no agy model placed in a band, ceiling_tokens.antigravity stays 0)",
+ "version": 25,
+ "updated": "2026-12-01",
+ "updated_by": "claude (v25 = v24 + #170 equal pace, stage 3 (docs/SCARCITY-V2.md \"Equal pace\", docs/SCARCITY-V2-EQUAL-PACE-PLAN.md): selection.scarcity_v2 cap_pct 95 replaces the owner reserve (reserve_base_pct / reserve_owner_factor), k_plan_included_usd sizes Cursor's included month, local_capacity makes a local node the overflow sink; enabled stays false. v24 = v23 +scarcity v2 steps 2-3 (#147): selection.scarcity_v2, the equal-usage controller in shadow on every scored decision, its pick logged next to today's; routing by it behind selection.scarcity_v2.enabled, off. v23 = v22 + #144 PR A. v22: owner decisions 2026-11-24, scarcity v2 §9 step 4: the API credit grant is paced to its stop line by its percent used against its pace to expiry, selection.api_pacing; the 3-day expiry preference retired while it is on. v21 (#143) kept: owner decisions 2026-11-23, API credit lane competes as a scored candidate, R4/best knots at D 9/10, ceiling_underuse from D 8, ceiling_work requires a frontier model for hard planning/research/code, Fable pool size from the all-models week, Sol 6.1 an R3 reference, underused pools split in proportion to the quota each would lose. #144 PR A: R1's dead antigravity candidate Gemini 3.7 Flash (Medium) removed (no longer listed by agy 1.5.16) and inventory.antigravity refreshed from agy models on the Air 2026-11-24; no agy model placed in a band, ceiling_tokens.antigravity stays 0)",
  "features": [
   "steps",
   "ambiguity",
@@ -698,9 +698,15 @@
     "claude:all": 12.5,
     "codex:all": 11.0
    },
-   "reserve_base_pct": 95,
-   "reserve_owner_factor": 0.5,
-   "_doc": "Scarcity v2 (docs/SCARCITY-V2.md, #147; owner decisions 2026-11-24). shadow: on every scored routing decision the equal-usage controller (cortados_router/scarcity_v2.py) computes its pick among the routes that cleared every rule, from each pool's standardized usage (cortados_router/standard_usage.py), and the routes row records it next to today's pick (router.db v2_pick, v2_shadow; scripts/scarcity_v2_shadow_report.py). It changes no decision. k_prior_eq_per_pct: each pool's size in $-eq (API list-price dollars) per 1 % of its window, owner 2026-11-24 (12.5 per Claude account, 11 for Codex); the API grant is its stop line / 100; an account's Fable week is 0.5 x its all-models K. reserve: routed work may bring a subscription to reserve_base_pct - reserve_owner_factor x the owner's own forecast use (his direct use of the login plus his routed sessions forecast over the band window's pools, owner 2026-11-24 evening item 9); a spend-down pool to its stop line."
+   "cap_pct": 95,
+   "k_plan_included_usd": {
+    "cursor": 20
+   },
+   "local_capacity": {
+    "enabled": true,
+    "overflow_only": true
+   },
+   "_doc": "Scarcity v2 (docs/SCARCITY-V2.md, #147; owner decisions 2026-11-24) under equal pace (#170, owner 2026-12-01, docs/SCARCITY-V2.md \"Equal pace\"). shadow: on every scored routing decision the equal-usage controller (cortados_router/scarcity_v2.py) computes its pick among the routes that cleared every rule, from each pool's standardized usage (cortados_router/standard_usage.py), and the routes row records it next to today's pick (router.db v2_pick, v2_shadow, reading_age_s; scripts/scarcity_v2_shadow_report.py). It changes no decision. k_prior_eq_per_pct: each pool's size in $-eq (API list-price dollars) per 1 % of its window, owner 2026-11-24 (12.5 per Claude account, 11 for Codex); the API grant is its stop line / 100; an account's Fable week is 0.5 x its all-models K; no Antigravity prior until the owner sets one ([ESCALATE E3]: its two pools stay unsized and unplanned). cap_pct: the one cap every subscription pool plans to ([ESCALATE E1], built as recommended: the provider floor's 95 % stop line); a spend-down pool plans to its stop line (100); no owner reserve: the owner's own use is in each pool's baseline. k_plan_included_usd: a plan's included API-priced dollars a month, its pool's K = dollars / 100 ([ESCALATE E2]: Cursor Pro $20, to be confirmed by the owner). local_capacity: a local node is a capacity pool that takes only the demand the subscription pools cannot absorb at their caps, and in the all-zero fallback goes first only when there is overflow or every open subscription pool is over its cap ([ESCALATE E5], built as recommended)."
   },
   "underuse_split": {
    "enabled": true,

@@ -3,7 +3,9 @@
 Design 2026-11-24 (branch `scarcity-v2-design`, on top of #143). The replay script is `scripts/scarcity_v2_replay.py`;
 it runs offline on a read-only copy of the router's state.
 
-**Build status (2026-11-29, branch `scarcity-v2-controller`, routing table v24).** Step 4 shipped earlier. Steps 1–3:
+**Build status (2026-11-29, branch `scarcity-v2-controller`, routing table v24; equal-pace stage 3 built 2026-12-01,
+branch `sv2-equal-pace-controller`, routing table v25, flag still off: see "Equal pace" → "What changes in the
+controller").** Step 4 shipped earlier. Steps 1–3:
 - **1, the metric** (`cortados_router/standard_usage.py`; `python3 -B cortados_router/core.py standard` on a copied
   home). `unitcost.learn` also learns `eq_per_pct`; `tokens_per_pct` is unchanged. Not yet in the live view or the
   dashboard (step 8).
@@ -144,6 +146,35 @@ never defaults to Claude) stay invariant; any change there is an [ESCALATE], not
    `core.resolve` sees them, so the controller never picks one. An acceptance test pins that.
 7. **The flag stays OFF** (`selection.scarcity_v2.enabled: false`) through every stage; the shadow record and
    `scripts/scarcity_v2_shadow_report.py` compare.
+
+**Built (stage 3, 2026-12-01, routing table v25; tests `tests/test_scarcity_v2_equal_pace.py`).** Items 1–4 and 6 as
+written above, with these build facts:
+- `scarcity_v2.cap_of` reads `cap_pct` (95); `reserve_base_pct` is read only when `cap_pct` is absent (one version);
+  `plan` is a confident K source. `eligible` follows standard_usage's `plannable` flag (a record without it is
+  plannable when it is a main pool, as the replay builds them).
+- `allocate` returns `overflow_eq_h` and, per capacity pool, `rate_eq_h` (its share of the overflow, at most its
+  capacity), `capacity_eq_h` and `kind: "capacity"`; every planned pool carries `age_s` and `held`. `pick` adds
+  `over_by` when it takes the least-over pool, and the flag-on rule then reads `scarcity v2: <lane>/<model> for this
+  conversation (over its cap by N points; least over)`. Only capacity pools qualifying and all full: no pick, today's
+  ranking stands.
+- The shadow record's pools are `[rate, cap, F, reading age s]` (a capacity pool `[rate, "capacity", capacity $-eq/h,
+  report age s]`) followed by `gated` / `held`, plus `overflow_eq_h`; a nine-pool record stays under `V2_SHADOW_MAX`.
+- Cursor's `info` month is promoted to the main pool `cursor` in `standard_usage` only (`scarcity.pool_for`, `_roll`
+  and `provider/usage.py` keep excluding it). Antigravity's groups are plannable when the lane has no `all` window and
+  have no K until the owner sets `k_prior_eq_per_pct["antigravity:gemini" / "antigravity:claude-gpt"]`, so today they
+  are listed as `unsized` in `excluded`.
+- The 5-hour gate is keyed by **pool id** (review round 1, E-H): a pool's gate is the higher of its lane's general
+  5-hour window and its own group's; `standard_usage.gated_lanes` returns pool ids and `core.resolve` takes a route out
+  when the pool it counts against (`route_pool`) is gated, so a gemini gate never blocks claude-gpt routes.
+- Local: `core.local_gate_reports` reads each node's in-process gate report (`provider/local_lane.gate_report`, no
+  network) and injects it into `pools_from_reading(local=...)`; tokens/s and price come from the catalogue's
+  `local_models` entry of the node's model, and today none carries them, so local pools are recorded as `unsized`
+  until a figure is published. A local route counts against `local:<node>`; local rows in the routes log count as
+  absorbing only, never flexible (E-G: no routes row carries a bind reason yet).
+- Held readings: `pools_from_reading(state=...)` takes the `reading_state` contract; `core.standard_usage_pools` passes
+  a never-held adapter over `scarcity.reading_freshness` until stage 3c wires stage 2's `reading_state`.
+- `routes.reading_age_s` (REAL, added through `core.EXTRA_COLUMNS`) is written by `log_route` from the chosen lane's
+  cached `fetched_at`; NULL for a lane without a reading.
 
 ### What changes in the readings (polling)
 

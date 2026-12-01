@@ -28,7 +28,13 @@ in one currency, $-eq (API list-price dollars), so pools of different vendors an
 
 Windows: every long window (week, month, the grant) enters only through H. A 5-hour window is a GATE, never a target
 (owner item 8): at >= 95 % used the pool takes no new conversation until it rolls.
-A stale, failed or other-login reading takes the pool out (`excluded` says why); it never gets a guessed figure.
+A stale, failed or other-login reading takes the pool out (`excluded` says why); it never gets a guessed figure. A
+HELD reading (a failed try within the hold of its last good reading, the reading_state contract) is planned on that
+reading's figures and marked `held` (#170: a failed probe never makes an account look better).
+
+Equal pace (#170, docs/SCARCITY-V2.md "Equal pace"): Cursor's included month is the lane's main pool `cursor`, sized by
+the plan's included dollars; Antigravity's two groups are planned as two pools when the lane has no main window, each
+behind its own 5-hour gate; a local node is a CAPACITY pool (capacity_pool), the overflow sink.
 """
 from __future__ import annotations
 
@@ -94,10 +100,27 @@ def _binding_long_window(wins: list[dict[str, Any]]) -> dict[str, Any] | None:
     return min(usable, key=lambda w: (100.0 - float(w["used_pct"]), float(w["reset_epoch"])))
 
 
+# Cursor's `month (included, both pools)` window is scarcity's `info` pool (scarcity.pool_for, _roll and
+# provider/usage.py keep excluding it). Equal pace (#170) promotes it to the lane's MAIN pool here, and only here: it is
+# the dollars both model sub-pools draw on, so a Cursor route counts against `cursor`.
+MAIN_INFO_LANES = ("cursor",)
+LOCAL_LANE_PREFIX = "local-"       # provider/local_lane.LANE_PREFIX: a local node's route lane is local-<node>
+LOCAL_REPORT_MAX_AGE_S = 120.0     # the polling table's local row: an older gate report sizes nothing (plan risk b)
+
+
 def pool_key(lane: str, sub: str) -> str:
-    """The pool's id: the lane itself for its general ("all") windows (claude, claude#b, codex, anthropic-api), else
-    lane:sub (claude#b:fable, cursor:cursor-models)."""
+    """The pool's id: the lane itself for its general ("all") windows (claude, claude#b, codex, anthropic-api; Cursor's
+    `info` month, #170), else lane:sub (claude#b:fable, cursor:cursor-models, antigravity:gemini)."""
+    if sub == "info" and base_lane(lane) in MAIN_INFO_LANES:
+        return lane
     return lane if sub == "all" else f"{lane}:{sub}"
+
+
+def local_pool_id(lane: str) -> str | None:
+    """The capacity pool id of a local route lane (local-pro → local:pro), None for any other lane."""
+    if lane and lane.startswith(LOCAL_LANE_PREFIX) and len(lane) > len(LOCAL_LANE_PREFIX):
+        return "local:" + lane[len(LOCAL_LANE_PREFIX):]
+    return None
 
 
 # The lane-level reasons pools_from_reading excludes a reading for: its figures (a 5-hour gate too) are not known now.
@@ -105,11 +128,13 @@ UNTRUSTED_READING = ("last reading failed", "stale reading", "reading is for ano
 
 
 def gated_lanes(pools: list[dict[str, Any]], now: float) -> dict[str, float | None]:
-    """{lane: its 5-hour window's reset epoch (None when the reading has none)} for every lane whose 5-hour window is
-    at or above FIVE_HOUR_GATE_PCT (owner item 8: it takes no new conversation until the window rolls). The gate is the
-    lane's (its general 5-hour window), so it holds for every pool of the lane. Left out: a lane whose reading is not
-    trusted (UNTRUSTED_READING: its gate is not known now, and today's availability rules judge that lane), and a gate
-    whose window has already rolled by its own reset time (it gates nothing any more)."""
+    """{POOL ID: its 5-hour gate's reset epoch (None when the reading has none)} for every pool whose 5-hour window is
+    at or above FIVE_HOUR_GATE_PCT (owner item 8: it takes no new conversation until the window rolls). Keyed by pool
+    id (review round 1 of #170, E-H): a pool's gate is the highest of the lane's general 5-hour window and its own
+    group's 5-hour window, so an account's general gate holds for its Fable sub-pool too, while Antigravity's gemini
+    gate never blocks its claude-gpt pool. (The name is kept from #147, when the gate was the lane's.) Left out: a pool
+    whose reading is not trusted (UNTRUSTED_READING: its gate is not known now, and today's availability rules judge
+    it), and a gate whose window has already rolled by its own reset time (it gates nothing any more)."""
     out: dict[str, float | None] = {}
     for r in pools:
         g = r.get("gate") or {}
@@ -117,20 +142,28 @@ def gated_lanes(pools: list[dict[str, Any]], now: float) -> dict[str, float | No
             continue
         if g.get("reset_epoch") is not None and float(g["reset_epoch"]) <= now:
             continue
-        out[r["lane"]] = g.get("reset_epoch")
+        out[r["pool"]] = g.get("reset_epoch")
     return out
+
+
+gated_pools = gated_lanes
 
 
 def route_pool(lane: str, sub: str | None, planned: Any) -> str:
     """The pool id a ROUTE on `lane` drawing on sub-pool `sub` (a candidate's `pool`: fable, other-models; None or
     "all" for the lane's general windows) counts against in the controller's allocation (`planned`: the allocation's
     pool ids). Review round 2 of #147: routes are keyed by pool id, never by bare lane.
+      - a local node's route (lane local-<node>): its capacity pool, local:<node>;
       - its own pool (pool_key(lane, sub)) when the allocation plans it;
       - else the lane's main pool (pool_key(lane, "all")) when planned: a sub-pool route also draws on its account's
         general windows, and the Fable week never takes a share on its own (docs/SCARCITY-V2.md §2.3: Fable is a
-        model choice inside the account), so R4's Fable on claude#b is claude#b's;
+        model choice inside the account), so R4's Fable on claude#b is claude#b's; a Cursor route on either model
+        sub-pool is `cursor`'s (#170: its included month is the lane's main pool);
       - else its own pool id, which the allocation does not hold: the controller has no rate for it and pick() leaves
-        it out (a Cursor route on cursor:other-models stays apart from one on cursor:cursor-models, never merged)."""
+        it out (Antigravity's groups stay apart: gemini and claude-gpt are two pools, never merged)."""
+    loc = local_pool_id(lane)
+    if loc:
+        return loc
     own = pool_key(lane, sub or "all")
     if own in planned:
         return own
@@ -155,7 +188,11 @@ def pool_size(lane: str, sub: str, reading: dict[str, Any], unit_costs: dict[str
         if not stop or float(stop) <= 0:
             return {"K": None, "source": "none", "confidence": "none"}
         return {"K": float(stop) / 100.0, "source": "grant", "confidence": "exact"}
-    priors = {**DEFAULT_K_PRIOR, **(cfg.get("k_prior_eq_per_pct") or {})}
+    plan_usd = (cfg.get("k_plan_included_usd") or {}).get(base_lane(lane)) if sub == "all" else None
+    if isinstance(plan_usd, (int, float)) and not isinstance(plan_usd, bool) and plan_usd > 0:
+        # #170 E2: a plan that includes API-priced dollars a month (Cursor Pro: $20) is sized by them, 1 % = $/100.
+        return {"K": float(plan_usd) / 100.0, "source": "plan", "confidence": "plan"}
+    priors ={**DEFAULT_K_PRIOR, **(cfg.get("k_prior_eq_per_pct") or {})}
     derive = (cfg.get("k_from_pool") or {"claude:fable": {"of": "all", "ratio": 0.5}})
     own, base = _unit_key(lane, sub)
     rec = (unit_costs.get(own) or unit_costs.get(base) or {}) if isinstance(unit_costs, dict) else {}
@@ -185,8 +222,9 @@ def pools_from_reading(reading: dict[str, Any], now: float, *, unit_costs: dict[
                        owner_band_eq_h: float = 0.0, forced_eq_h: dict[str, float] | None = None,
                        absorbing_eq_h: dict[str, float] | None = None,
                        flex_absorbing_eq_h: dict[str, float] | None = None,
-                       freshness: Callable[[str, dict[str, Any]], tuple[bool, bool]] | None = None,
-                       other_login: set[str] | frozenset[str] = frozenset()) -> list[dict[str, Any]]:
+                       state: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
+                       other_login: set[str] | frozenset[str] = frozenset(),
+                       local: Callable[[], list[dict[str, Any]]] | None = None) -> list[dict[str, Any]]:
     """Every pool of a scarcity reading (scarcity.current()'s shape) as one standardized record, in lane order.
 
     owner_pct_h      per pool id, the owner's DIRECT use in % of the window per hour (owner_direct_rates);
@@ -197,8 +235,16 @@ def pools_from_reading(reading: dict[str, Any], now: float, *, unit_costs: dict[
     absorbing_eq_h   per pool id, $-eq per hour actually routed onto it over the last DEMAND_HOURS (all of it; shown);
     flex_absorbing_eq_h  per pool id, the flexible part of that (demand_from_routes' split): the only part projected_pct
                      adds to f, because the owner's routed sessions and the forced work are already in o and g;
-    freshness        scarcity.reading_freshness (fresh, failed); None treats every reading as fresh (tests);
-    other_login      lanes whose cached reading was sampled from a different login than the configured account."""
+    state            the reading_state contract (docs/SCARCITY-V2-EQUAL-PACE-PLAN.md): state(lane, v) -> {fresh,
+                     failed, held, age_s, fetched_at, spent_hold}. A HELD reading (its last try failed, its last good
+                     reading still young enough) is planned on its figures and marked `held`; otherwise a failed one is
+                     excluded `last reading failed` and a stale one `stale reading`. None: every reading fresh, its age
+                     from the lane's own fetched_at (tests, and the replay);
+    other_login      lanes whose cached reading was sampled from a different login than the configured account;
+    local            a callable returning the local nodes' gate reports (core.local_gate_reports; capacity_pool's
+                     input), injected so this function stays pure. None: no capacity pools.
+    Every record carries `plannable` (a pool the controller may plan: a main pool, a sub-pool of a lane with no main
+    window such as Antigravity's two groups, a capacity pool), `age_s` (None without a reading) and `held`."""
     cfg = cfg or {}
     unit_costs = unit_costs or {}
     owner_pct_h = owner_pct_h or {}
@@ -212,27 +258,41 @@ def pools_from_reading(reading: dict[str, Any], now: float, *, unit_costs: dict[
         if not isinstance(v, dict) or lane == "local":
             continue
         wins = [w for w in (v.get("windows") or []) if isinstance(w, dict)]
+        if base_lane(lane) in MAIN_INFO_LANES:
+            wins = [{**w, "pool": "all"} if w.get("pool") == "info" else w for w in wins]
         if not wins:
             continue
         excluded = None
-        if freshness is not None:
-            fresh, failed = freshness(lane, v)
-            if failed:
+        held = False
+        if state is not None:
+            st = state(lane, v) or {}
+            age_s = st.get("age_s")
+            held = bool(st.get("held"))
+            if not held and st.get("failed"):
                 excluded = "last reading failed"
-            elif not fresh:
+            elif not held and not st.get("fresh"):
                 excluded = "stale reading"
+        else:
+            fa = v.get("fetched_at")
+            age_s = round(max(0.0, now - float(fa)), 1) if isinstance(fa, (int, float)) and not isinstance(fa, bool) \
+                else None
         if excluded is None and lane in other_login:
             excluded = "reading is for another login"
-        if excluded is None and v.get("error"):
+        if excluded is None and v.get("error") and not held:
             excluded = "reading carries an error"
-        five = [w for w in wins if is_five_hour(w) and w.get("pool", "all") == "all" and w.get("used_pct") is not None]
-        gate = max(five, key=lambda w: float(w["used_pct"]), default=None)
-        for sub in sorted({w.get("pool", "all") for w in wins} - {"info"}, key=lambda s: (s != "all", s)):
+        subs = {w.get("pool", "all") for w in wins} - {"info"}
+        has_main = "all" in subs
+        for sub in sorted(subs, key=lambda s: (s != "all", s)):
             mine = [w for w in wins if w.get("pool", "all") == sub]
             bw = _binding_long_window(mine)
             pid = pool_key(lane, sub)
+            # A pool's 5-hour gate: the highest of the lane's general 5-hour window and its own group's (E-H).
+            five = [w for w in wins if is_five_hour(w) and w.get("pool", "all") in ("all", sub)
+                    and w.get("used_pct") is not None]
+            gate = max(five, key=lambda w: float(w["used_pct"]), default=None)
             rec: dict[str, Any] = {"pool": pid, "lane": lane, "sub": sub, "excluded": excluded,
-                                   "spend_down": base_lane(lane) in SPEND_DOWN_LANES and sub == "all"}
+                                   "spend_down": base_lane(lane) in SPEND_DOWN_LANES and sub == "all",
+                                   "plannable": sub == "all" or not has_main, "age_s": age_s, "held": held}
             if gate is not None:
                 rec["gate"] = {"window": gate.get("window"), "used_pct": float(gate["used_pct"]),
                                "gated": float(gate["used_pct"]) >= FIVE_HOUR_GATE_PCT,
@@ -279,7 +339,50 @@ def pools_from_reading(reading: dict[str, Any], now: float, *, unit_costs: dict[
         r.update(owner_pct=round(o, 2), forced_pct=round(g, 2), baseline_pct=round(f, 2),
                  absorbing_eq_h=round(got, 3), flex_absorbing_eq_h=round(flex_got, 3),
                  projected_pct=round(min(100.0, f + flex_got * H / K), 2))
+    if local is not None:
+        try:
+            reports = list(local() or [])
+        except Exception:                        # a reader that fails gives no capacity pools, never a guessed one
+            reports = []
+        for rep in reports:
+            if isinstance(rep, dict) and rep.get("node"):
+                rec = capacity_pool(rep)
+                rec["absorbing_eq_h"] = round(max(0.0, float(absorbing_eq_h.get(rec["pool"], 0.0))), 3)
+                out.append(rec)
     return out
+
+
+def _num(v: Any) -> float | None:
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def capacity_pool(report: dict[str, Any]) -> dict[str, Any]:
+    """One local node as a CAPACITY pool (#170 item 4, E5: the overflow sink): no window, no used %, no reset; its size
+    is what the node can absorb now, in $-eq per hour:
+        capacity_eq_h = (limit − inflight) × tokens_per_s × 3600 / 1e6 × blended $/1M ÷ 2
+    `report`: {node, limit, inflight (the gate's capacity report), tokens_per_s (the deployment's measured figure, else
+    the model's catalogue figure), price (blended $/1M), age_s (of the gate report)}. No limit (no governor), no
+    tokens/s or no price → unsized (excluded, never a guessed capacity); a report older than LOCAL_REPORT_MAX_AGE_S
+    sizes nothing for this sample. A full node (inflight ≥ limit) has capacity 0."""
+    node = str(report["node"])
+    limit, inflight = report.get("limit"), report.get("inflight")
+    tps, price, age = _num(report.get("tokens_per_s")), _num(report.get("price")), _num(report.get("age_s"))
+    rec: dict[str, Any] = {"pool": f"local:{node}", "lane": LOCAL_LANE_PREFIX + node, "sub": "all", "kind": "capacity",
+                           "plannable": True, "spend_down": False, "excluded": None, "held": False,
+                           "age_s": round(age, 1) if age is not None else None, "limit": limit, "inflight": inflight,
+                           "tokens_per_s": tps, "price": price}
+    if age is None or age > LOCAL_REPORT_MAX_AGE_S:
+        rec["excluded"] = "stale gate report"
+    elif _num(limit) is None or _num(inflight) is None:
+        rec["excluded"] = "unsized: the gate reports no admission limit"
+    elif tps is None or tps <= 0:
+        rec["excluded"] = "unsized: no tokens/s figure"
+    elif price is None or price <= 0:
+        rec["excluded"] = "unsized: no price"
+    else:
+        spare = max(0.0, float(limit) - float(inflight))
+        rec["capacity_eq_h"] = round(spare * tps * 3600.0 / 1e6 * price / 2.0, 6)
+    return rec
 
 
 def prices_from_scores(ms: dict[str, Any] | None) -> dict[str, float]:
@@ -363,10 +466,19 @@ def demand_from_routes(rows: list[dict[str, Any]], prices: dict[str, float], now
         if ts is None or not since <= float(ts) <= now:
             continue
         lane, model = r.get("lane"), r.get("model")
-        if not lane or lane == "local" or base_lane(lane) == "local-pro":
+        if not lane:
             continue
         w = weighted_tokens(r.get("tok_input"), r.get("tok_output"), r.get("tok_cache_read"), r.get("tok_cache_write"))
         if w <= 0:
+            continue
+        loc = local_pool_id(lane) or ("local" if lane == "local" else None)
+        if loc:
+            # Review round 1, E-G: a local row counts as ABSORBING only (what local took, for the shadow report),
+            # never as flexible, forced or owner demand: no routes row carries its bind reason yet (sensitive /
+            # prefer / auto), and a sensitive turn could never have gone to a subscription pool. Outside rows/unpriced.
+            e = eq_usd(prices.get(str(model or "")), w)
+            if e is not None:
+                absorbing[loc] = absorbing.get(loc, 0.0) + e
             continue
         e = eq_usd(prices.get(str(model or "")), w)
         n += 1
@@ -523,8 +635,10 @@ def table_lines(pools: list[dict[str, Any]]) -> list[str]:
     out = [head]
     for r in pools:
         if "H" not in r:
+            note = r.get("excluded") or (f"capacity {r['capacity_eq_h']:g} $-eq/h" if r.get("kind") == "capacity"
+                                         else "")
             out.append(f"{r['pool']:24s} {'-':22s} {'':>6s} {'':>7s} {'':>7s} {'':14s} {'':>6s} {'':>6s} {'':>6s} {'':>6s}  "
-                       f"{r.get('excluded') or ''}")
+                       f"{note}")
             continue
         k = f"{r['K']:.2f}" if r.get("K") else "?"
         note = [r["excluded"]] if r.get("excluded") else []
