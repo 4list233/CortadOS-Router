@@ -1196,5 +1196,83 @@ class SideQueryTests(unittest.TestCase):
             self.choose(self.classifier(), route_pick=pick)
 
 
+class NoApiLaneFlagTests(unittest.TestCase):
+    """#179: a conversation moved off the API credit lane (a later turn no longer passed its continuation gate) is routed
+    again from its history with routing.NO_API_LANE_KEY in the routing body, and the lane must never take that re-open:
+    not offered as a scored candidate (api_lane_pairs), a selection naming it anyway routed again without it (the same
+    routes row, as a detector mark after routing is), and the expiry preference (prefer_api_credit) left out."""
+
+    BODY = {"model": "cortados", "max_tokens": 1000, "messages": [{"role": "user", "content": "rename a variable"}]}
+    ON = {"on": True, "expiring_soon": True, "headroom_usd": 150.0, "prefer_within_days": 3.0,
+          "grant": {"expires_at": 4e9}}
+
+    def run_choose(self, body, api_anyway=False):
+        routes = []
+
+        def select(core_, **kw):
+            allowed = kw["constraints"]["allowed_routes"]
+            routes.append(list(allowed))
+            api = (api_anyway and len(routes) == 1) or any(p[0] == routing.API_PROVIDER for p in allowed)
+            provider, model_ = (routing.API_PROVIDER, "claude-opus-5-5") if api else ("codex-cli", "gpt-6.1-sol")
+            return {"router": "t", "provider": provider, "model": model_, "route_id": kw.get("route_id") or "rid-1",
+                    "band": "R2", "degraded": False, "decision": {"degraded": False, "answers": dict(EASY)},
+                    "route": {"chosen": {"lane": provider, "provider": provider, "model": model_}}}
+        with mock.patch.object(routing.execution_routing, "select", side_effect=select), \
+                mock.patch.object(routing, "served_routes", return_value=(("claude-cli", "claude-opus-5-5"),
+                                                                          ("codex-cli", "gpt-6.1-sol"))), \
+                mock.patch("cortados_router.api_credits.state", return_value=self.ON), \
+                mock.patch.object(routing, "request_sensitivity", return_value=None), \
+                mock.patch.object(routing, "sensitive_local", side_effect=lambda core_, body_, r, **kw: r), \
+                mock.patch.object(routing, "auto_local", side_effect=lambda core_, body_, r, **kw: r):
+            routing.forget_routes()
+            try:
+                return routing.choose(object(), body, client="t", conversation_id="c1"), routes
+            finally:
+                routing.forget_routes()
+
+    def test_without_the_flag_the_lane_is_offered_and_wins(self):
+        out, routes = self.run_choose(self.BODY)
+        self.assertEqual((out["provider"], out["bind_reason"]), (routing.API_PROVIDER, routing.API_SCORED_REASON))
+        self.assertTrue(any(p[0] == routing.API_PROVIDER for p in routes[0]))
+
+    def test_the_flag_keeps_the_lane_out_of_the_scored_candidates(self):
+        out, routes = self.run_choose({**self.BODY, routing.NO_API_LANE_KEY: True})
+        self.assertEqual(len(routes), 1)
+        self.assertFalse(any(p[0] == routing.API_PROVIDER for p in routes[0]))
+        self.assertEqual(out["provider"], "codex-cli")
+        self.assertNotIn("bind_reason", out)
+
+    def test_a_selection_naming_the_lane_under_the_flag_is_routed_again_without_it(self):
+        out, routes = self.run_choose({**self.BODY, routing.NO_API_LANE_KEY: True}, api_anyway=True)
+        self.assertEqual(len(routes), 2)
+        self.assertFalse(any(p[0] == routing.API_PROVIDER for p in routes[1]))
+        self.assertEqual((out["provider"], out["route_id"]), ("codex-cli", "rid-1"))   # the same routes row
+        self.assertNotIn("bind_reason", out)
+
+    def test_the_flag_keeps_the_expiry_preference_off_a_local_route(self):
+        local = {"router": "t", "provider": "local", "model": "qwen", "route_id": "r1", "band": "R2", "degraded": False,
+                 "decision": {"degraded": False, "answers": {"outward": False, "blast_radius": 0}},
+                 "route": {"chosen": {"lane": "local", "provider": "local", "model": "qwen"},
+                           "runner_up": {"lane": "claude", "provider": "claude-cli", "model": "claude-sonnet-5"},
+                           "hard_rules": []},
+                 "local": {"node": {}, "model": {}}, "bind_reason": "auto_route", routing.CLOUD_REROUTE_OK: True}
+        logged = []
+
+        class Core:
+            def table(self):
+                return {"candidates": {}}
+
+            def log_route(self, rid, meta, decision, route):
+                logged.append(rid)
+                return True
+        with mock.patch("cortados_router.api_credits.state", return_value=self.ON):
+            moved = routing.prefer_api_credit(Core(), self.BODY, local, client="t", conversation_id="c")
+            self.assertEqual(moved["provider"], routing.API_PROVIDER)          # the preference applies without the flag
+            kept = routing.prefer_api_credit(Core(), {**self.BODY, routing.NO_API_LANE_KEY: True}, local,
+                                             client="t", conversation_id="c")
+        self.assertIs(kept, local)
+        self.assertEqual(logged, ["r1"])                                          # only the unflagged move was logged
+
+
 if __name__ == "__main__":
     unittest.main()
