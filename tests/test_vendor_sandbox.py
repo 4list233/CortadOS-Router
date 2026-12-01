@@ -210,3 +210,90 @@ class ProfileR2Tests(unittest.TestCase):
             line = '(deny network-outbound (remote ip "localhost:%d"))' % port
             self.assertIn(line, p)
             self.assertGreater(p.index(line), allow)
+
+
+# ---- Follow-ups (#175) ----
+import json
+from cortados_router import local_backend
+
+
+class ProfileFollowUpTests(unittest.TestCase):
+    """#175 finding 2: the loopback deny list covers this repo's own vllm-mlx backend (local_backend.py, default serve
+    port 8000, configurable via vllm_mlx.serve.port), which sits behind the gate's token and governor. The port is read
+    through local_backend's own reader; a missing or invalid config denies the default and never fails the profile open."""
+    USER = "/private/var/folders/ab/abcdef0123"
+    EXAMPLE = Path(__file__).resolve().parent.parent / "tables" / "local-backend.example.json"
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.cfg = Path(self.temp.name) / "local-backend.json"
+        env = patch.dict(os.environ, {local_backend.CONFIG_ENV: str(self.cfg)})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def profile(self, loopback=True):
+        return s.build_profile(s.SandboxSpec("/bin/echo", loopback=loopback),
+                               workdir=self.USER + "/T/cortados-vendor-1", home="/Users/test", user_temp=self.USER)
+
+    def denied(self, p):
+        """The loopback ports denied AFTER the loopback allow, in profile order."""
+        allow = p.index('(allow network-outbound (remote ip "localhost:*"))')
+        return [int(m) for m in re.findall(r'\(deny network-outbound \(remote ip "localhost:(\d+)"\)\)', p[allow:])]
+
+    def example(self, **changes):
+        data = json.loads(self.EXAMPLE.read_text())
+        data.update(changes)
+        return data
+
+    def test_default_port_denied_without_a_backend_config(self):
+        # No file at the default path (HOME patched to an empty dir, the override removed): Ollama, no vllm-mlx.
+        with patch.dict(os.environ, {"HOME": self.temp.name}):
+            os.environ.pop(local_backend.CONFIG_ENV)
+            ports = self.denied(self.profile())
+        self.assertIn(8000, ports)
+        for port in (8431, 8432, 11434, 11435):
+            self.assertIn(port, ports)
+
+    def test_configured_serve_port_denied_with_the_default(self):
+        data = self.example()
+        data["vllm_mlx"]["serve"]["port"] = 9123
+        self.cfg.write_text(json.dumps(data))
+        ports = self.denied(self.profile())
+        self.assertIn(9123, ports)
+        self.assertIn(8000, ports)
+        self.assertEqual(len(ports), len(set(ports)))
+
+    def test_upstream_port_denied(self):
+        self.cfg.write_text(json.dumps(self.example(upstream="http://127.0.0.1:9124")))
+        ports = self.denied(self.profile())
+        self.assertIn(9124, ports)
+        self.assertIn(8000, ports)
+
+    def test_example_config_adds_no_duplicate(self):
+        self.cfg.write_text(self.EXAMPLE.read_text())
+        ports = self.denied(self.profile())
+        self.assertEqual(ports.count(8000), 1)
+
+    def test_invalid_or_missing_config_denies_default_and_never_fails_open(self):
+        for content in (None, "not json", '{"backend": "vllm-mlx"}', '{"backend": "nope"}'):
+            with self.subTest(content=content):
+                if content is None:
+                    if self.cfg.exists():
+                        self.cfg.unlink()
+                else:
+                    self.cfg.write_text(content)
+                p = self.profile()
+                self.assertIn('(deny network-outbound (remote ip "localhost:8000"))', p)
+                self.assertIn('(allow network-outbound (remote ip "localhost:*"))', p)
+
+    def test_reader_failure_denies_default(self):
+        with patch.object(local_backend, "load", side_effect=RuntimeError("PRIVATE")):
+            ports = self.denied(self.profile())
+        self.assertIn(8000, ports)
+
+    def test_no_loopback_reads_no_backend_config(self):
+        with patch.object(local_backend, "load") as load:
+            p = self.profile(loopback=False)
+        load.assert_not_called()
+        self.assertNotIn("localhost", p)
