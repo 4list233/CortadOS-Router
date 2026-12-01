@@ -607,7 +607,11 @@ longer holds a counting grant's days, and a second key (`CORTADOS_ANTHROPIC_API_
 turn the lane off. So does the API rejecting the key: an HTTP 401 for the credit key is never relayed (the client
 would take it for its own credential: Claude Code's "Invalid API key", 2026-11-29); the client gets a retryable 503
 naming the lane, and the lane is off for 15 minutes in that provider process (`api_credits.KEY_REJECTED_HOLD_S`, by the
-key's sha256), so a routed retry goes to another lane; the reason names the key's 8-hex fingerprint only.
+key's sha256), so a routed retry goes to another lane; the reason names the key's 8-hex fingerprint only. An
+established conversation's retry is moved (`server.Handler._move_off_api`): routed afresh from the history it carries,
+the old binding dropped the moment the new conversation is published and the move recorded on the new routes row only
+after that drop; a duplicate request arriving in that moment, with or without a conversation identity, is told busy
+(529) and its retry finds the move done, never refused terminally (#169).
 `python3 -m cortados_router.api_credits status` prints the state (metadata only).
 
 **Where it is used.** An `api/<model>` pin, as before; as a paced scored candidate (below, table v22); and, only while
