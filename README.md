@@ -1365,7 +1365,10 @@ credentials, query or fragment (anything else is refused). Rerun `plist` and `lo
 `--children-run-as-me` (the gateway binds loopback, so it does not need it). Since #86 the gateway starts children as
 the owner on Grok Bot's behalf: tasks run on the Air's configured execution host (`~/.config/cortados/exec-hosts.json`
 there) in `CortadOS/active/<task_id>` workspaces or any existing folder the bot names, with the caps and the
-owner-approval rule described in `docs/GROKBOT-BRIDGE.md` section 0. A plist written before #86 carries
+owner-approval rule described in `docs/GROKBOT-BRIDGE.md` section 0. Every `start_task` field the bot is offered is
+forwarded as sent (`local` and `parent_task_id` included, checked by `child_tasks` as for the owner, #163) except
+`delegate`, which is not in the bot's schema and is refused if sent (a bot-started sub-orchestrator is not a capability
+the owner has decided for the bot; `bot_gateway.START_REFUSED`). A plist written before #86 carries
 `--workspace-root`, which the gateway now ignores (it says so on stderr); rerun `plist` and `load` to drop it. The plist
 holds no secret values.
 

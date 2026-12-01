@@ -53,16 +53,29 @@ from cortados_router import child_tasks, http_body, paths, subagent_mcp
 CLIENT = child_tasks.BOT_ORIGIN          # "grokbot", fixed: one shared token means one attributable client (owner decision)
 EXPOSED = ("start_task", "wait_task", "task_status", "list_tasks", "cancel_task", "route_task")
 # start_task arguments forwarded to child_tasks as the bot sent them (#86: the owner's agent gets the owner's surface).
-# `task` is not in this list: the gateway builds the child's prompt (APPROVAL_DIRECTIVE + task). Anything else a bot
-# sends is dropped: child_tasks would ignore it anyway, and an unknown key is not a capability.
+# `task` is not in this list: the gateway builds the child's prompt (APPROVAL_DIRECTIVE + task). A key the owner's
+# schema does not know is dropped: child_tasks would ignore it anyway, and an unknown key is not a capability. But
+# every field the bot's schema ADVERTISES is either here or in START_REFUSED (a test holds the three sets together,
+# #163): an advertised field that is accepted and dropped changes the bot's request without telling it.
 # profile/playbook/role/overlay (#133): a bot naming a Stack profile gets a Stack-governed child, or child_tasks's own
 # refusal; dropping them would start the same task ungoverned (review of #133 stage 1, finding 1).
 # review_of/exclude_models (#95): dropping them would route a bot's review freely, onto its builder's model too.
 # acceptance/owned_paths/acceptance_paths (#161): the Stack task file's fields; dropped, a bot's Stack worker would be
 # BLOCKED at every Stop and could write anywhere in its project.
+# local/parent_task_id (#163): forwarded as sent. child_tasks applies the owner's own checks (`local` must be one of
+# session.LOCAL_MODES and not with chrome; parent_task_id must be a task id), so the bot gains nothing the owner has
+# not; dropped, a task the bot marked sensitive would run on cloud models, and a bot's run export would show no parent.
 START_PASSTHROUGH = ("cwd", "repo", "branch", "host", "title", "orchestrator", "permission_mode", "chrome",
                      "connectors", "allowed_tools", "profile", "playbook", "role", "overlay", "review_of",
-                     "exclude_models", "acceptance", "owned_paths", "acceptance_paths")
+                     "exclude_models", "acceptance", "owned_paths", "acceptance_paths", "local", "parent_task_id")
+# start_task arguments of the owner's schema the bot may NOT use: left out of the bot's copy of the schema (tool_list)
+# and, when a bot sends one anyway, the call is REFUSED naming the field, never started with the field dropped.
+# delegate (#163): a sub-orchestrator starts its own tasks (docs/NESTED-TASKS.md). #86 gave the bot the owner's START
+# surface, not nested orchestration, and the owner has not decided that a bot may hold a 6 h child that spawns more
+# children unattended. Refusing is the reversible choice: a bot that needs several pieces starts several plain tasks.
+# Both true and false are refused: a bot sending the field relies on a contract the gateway does not carry.
+START_REFUSED = ("delegate",)
+START_REFUSED_REASON = "{field} is not available through the bot gateway; start a plain task (#163)"
 # --- owner-approval rule (owner decision #86) -------------------------------------------------------------------------
 # The gateway sees a task before it starts and never again (the child runs on the execution host through the provider),
 # so the rule is enforced at the only point it can be: the prompt every child gets, and the one structured channel an
@@ -494,6 +507,10 @@ class Gateway:
         return res
 
     def _start(self, a: dict) -> dict:
+        # Before any accounting: a refused field costs the bot no daily-cap count and no slot (#163).
+        for field in START_REFUSED:
+            if field in a:
+                self._refuse("start_task", START_REFUSED_REASON.format(field=field))
         prompt, approval = self.child_prompt(a)
         self._refresh_running()
         # pid + thread + clock: unique across restarts too, since reservations are persisted.
@@ -624,14 +641,16 @@ def _text(res) -> str:
 
 
 def tool_list() -> list:
-    """The six tools with the owner's full schemas (#86); start_task gains the gateway's `owner_approval` argument.
-    The shared schema objects are copied, never mutated."""
+    """The six tools with the owner's full schemas (#86); start_task gains the gateway's `owner_approval` argument and
+    loses START_REFUSED (#163). The shared schema objects are copied, never mutated."""
     out = []
     for t in [subagent_mcp.TOOL] + subagent_mcp._child_tools():
         if t["name"] not in EXPOSED:
             continue
         if t["name"] == "start_task":
             t = json.loads(json.dumps(t))
+            for field in START_REFUSED:
+                t["inputSchema"]["properties"].pop(field, None)
             t["inputSchema"]["properties"][APPROVAL_ARG] = {
                 "type": "string",
                 "description": ("The owner's approval for any action in this task that pays, posts, sends, publishes, "
