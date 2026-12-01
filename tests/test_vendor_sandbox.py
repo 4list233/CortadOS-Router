@@ -1,3 +1,4 @@
+import json
 import unittest
 import os
 from pathlib import Path
@@ -6,6 +7,7 @@ import sys
 import tempfile
 import time
 from unittest.mock import patch
+from cortados_router import local_backend
 from cortados_router.provider import vendor_sandbox as s
 
 
@@ -204,7 +206,9 @@ class ProfileR2Tests(unittest.TestCase):
             self.assertEqual(s.user_temp_root(), "/private/var/folders/ab/abcdef0123")
 
     def test_finding2_loopback_denies_known_local_services_after_allow(self):
-        p = self.profile(loopback=True)
+        # The backend config override points at a missing file: never the node's own ~/.config (#175 finding 2).
+        with patch.dict(os.environ, {local_backend.CONFIG_ENV: os.path.join(tempfile.mkdtemp(), "none.json")}):
+            p = self.profile(loopback=True)
         allow = p.index('(allow network-outbound (remote ip "localhost:*"))')
         for port in (8431, 8432, 11434, 11435):
             line = '(deny network-outbound (remote ip "localhost:%d"))' % port
@@ -213,10 +217,6 @@ class ProfileR2Tests(unittest.TestCase):
 
 
 # ---- Follow-ups (#175) ----
-import json
-from cortados_router import local_backend
-
-
 class ProfileFollowUpTests(unittest.TestCase):
     """#175 finding 2: the loopback deny list covers this repo's own vllm-mlx backend (local_backend.py, default serve
     port 8000, configurable via vllm_mlx.serve.port), which sits behind the gate's token and governor. The port is read
