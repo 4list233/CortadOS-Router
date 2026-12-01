@@ -29,12 +29,15 @@ NOTE = "Use the blue config file, not the red one.\n\tThen stop after step 2."
 STEER_FAKE = textwrap.dedent('''\
     #!{py}
     import json, os, subprocess, sys, time
+    sys.path.insert(0, {fixture_dir!r})
+    from fake_output import atomic_output
     prompt = sys.stdin.read()
     argv = sys.argv[1:]
     cwd = os.getcwd()
     settings = json.load(open(argv[argv.index("--settings") + 1]))
     hooks = settings.get("hooks", {{}})
-    json.dump({{"argv": argv, "hooks": hooks}}, open(os.path.join(cwd, "fake-argv.json"), "w"))
+    with atomic_output(os.path.join(cwd, "fake-argv.json")) as f:
+        json.dump({{"argv": argv, "hooks": hooks}}, f)
 
     def run_hook(event, extra):
         outs = []
@@ -50,7 +53,8 @@ STEER_FAKE = textwrap.dedent('''\
                 "print(json.dumps(m.call_child_tool('steer_task', {{'task_id': sys.argv[2], 'message': 'x'}}, {{}})))")
         p = subprocess.run([sys.executable, "-B", "-c", code, os.environ["FAKE_REPO"], os.environ["CORTADOS_TASK_ID"]],
                            capture_output=True, text=True, timeout=60)
-        json.dump({{"stdout": p.stdout, "stderr": p.stderr[-2000:]}}, open(os.path.join(cwd, "self-steer.json"), "w"))
+        with atomic_output(os.path.join(cwd, "self-steer.json")) as f:
+            json.dump({{"stdout": p.stdout, "stderr": p.stderr[-2000:]}}, f)
     open(os.path.join(cwd, "ready"), "w").close()
     deadline = time.time() + 90
     while not os.path.exists(os.path.join(cwd, "go")) and time.time() < deadline:
@@ -58,9 +62,8 @@ STEER_FAKE = textwrap.dedent('''\
     calls = {{"subagent": run_hook("PostToolUse", {{"agent_id": "a-sub-1"}}),
              "first": run_hook("PostToolUse", {{}}),
              "second": run_hook("PostToolUseFailure", {{}})}}
-    tmp = os.path.join(cwd, "hook-calls.tmp")
-    json.dump(calls, open(tmp, "w"))
-    os.rename(tmp, os.path.join(cwd, "hook-calls.json"))
+    with atomic_output(os.path.join(cwd, "hook-calls.json")) as f:
+        json.dump(calls, f)
     while not os.path.exists(os.path.join(cwd, "end")) and time.time() < deadline:
         time.sleep(0.05)
     print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "result": "steered"}}))
@@ -88,7 +91,8 @@ class SteerBase(ChildTaskBase):
         super().setUp()
         fake = os.path.join(self.tmp, "fake-steer-claude")
         with open(fake, "w") as f:
-            f.write(STEER_FAKE.format(py=sys.executable))
+            f.write(STEER_FAKE.format(py=sys.executable,
+                                      fixture_dir=os.path.join(os.path.dirname(__file__), "fixtures")))
         os.chmod(fake, 0o755)
         os.environ["CORTADOS_CHILD_CLAUDE_BIN"] = fake       # restored by ChildTaskBase's patch.dict
         os.environ["FAKE_REPO"] = str(ct.REPO_ROOT)
