@@ -320,11 +320,23 @@ class VendorEndpointR2Tests(VendorEndpointBase):
     def vendor_sessions(self):
         return [x for x in self.reg.sessions.values() if isinstance(x, provider_server.VendorSession)]
 
+    def reap_all(self):
+        """Reap every conversation. The client gets its reply before the server thread releases the turn lock, and
+        reap() skips a conversation whose lock it cannot take, so a reap right after post() can lose that race under
+        load (seen once in the stop gate's run): reap until the registry is empty, bounded, then assert it is."""
+        import time
+        for _ in range(500):
+            self.reg.reap(-1)
+            if not self.reg.sessions:
+                break
+            time.sleep(0.01)
+        self.assertEqual(self.reg.sessions, {})
+
     def test_finding3_reaped_auto_conversation_reroutes_when_switch_off(self):
         body = dict(self.body, model="cortados", tools=[{"name": "Read", "input_schema": {"type": "object"}}])
         self.post(body)
         self.assertEqual(self.complete.call_count, 1)
-        self.reg.reap(-1)
+        self.reap_all()
         self.assertEqual(self.reg.sessions, {})
         self.path.write_text("{}")
         later = dict(body, messages=body["messages"] + [{"role": "assistant", "content": self.reply["content"]},
@@ -341,7 +353,7 @@ class VendorEndpointR2Tests(VendorEndpointBase):
         # session gets (settings-refused is permanent for a pin), never a retryable 503 the client backs off on.
         body = dict(self.body, tools=[{"name": "Read", "input_schema": {"type": "object"}}])
         self.post(body)
-        self.reg.reap(-1)
+        self.reap_all()
         self.path.write_text("{}")
         later = dict(body, messages=body["messages"] + [
             {"role": "assistant", "content": self.reply["content"]}, {"role": "user", "content": "again"}])
@@ -357,7 +369,7 @@ class VendorEndpointR2Tests(VendorEndpointBase):
         # tool-less request is a one-shot, never kept, so there would be nothing to reap and rebuild.)
         body = dict(self.body, tools=[{"name": "Read", "input_schema": {"type": "object"}}])
         self.post(body)
-        self.reg.reap(-1)
+        self.reap_all()
         self.assertEqual(self.reg.sessions, {})
         self.path.write_text("not json")
         later = dict(body, messages=body["messages"] + [
@@ -369,7 +381,7 @@ class VendorEndpointR2Tests(VendorEndpointBase):
         # The guard is only for a switched-off pin: a reaped pin whose lane is still on continues as before.
         body = dict(self.body, tools=[{"name": "Read", "input_schema": {"type": "object"}}])
         self.post(body)
-        self.reg.reap(-1)
+        self.reap_all()
         self.assertEqual(self.reg.sessions, {})
         later = dict(body, messages=body["messages"] + [
             {"role": "assistant", "content": self.reply["content"]}, {"role": "user", "content": "again"}])
