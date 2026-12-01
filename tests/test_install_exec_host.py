@@ -124,6 +124,57 @@ class InstallExecHostTest(unittest.TestCase):
         self.assertIn("unchanged", p.stdout)
         self.assertEqual(len([c for c in self.calls() if c.startswith("bootstrap")]), before)
 
+    def test_hosts_file_root_is_used_and_reported(self):
+        self.add_claude()
+        self.add_provider_files()
+        custom = self.home / "custom-tasks"
+        self.add_hosts_file(["Forests-MacBook-Pro"])
+        hosts = self.conf / "exec-hosts.json"
+        data = json.loads(hosts.read_text())
+        data["hosts"]["pro"]["root"] = str(custom)
+        hosts.write_text(json.dumps(data))
+        p = self.install("pro")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn(f"task root: {custom} (from exec-hosts.json entry 'pro')", p.stdout)
+        for sub in ("active", "archive", "held"):
+            self.assertTrue((custom / sub).is_dir())
+
+    def test_root_option_and_conflict(self):
+        self.add_claude(); self.add_provider_files()
+        custom = self.home / "explicit"
+        p = self.install("pro", "--root", str(custom), "--dry-run")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn(f"task root: {custom} (from --root)", p.stdout)
+        self.assertFalse(custom.exists())
+        self.add_hosts_file(["Forests-MacBook-Pro"])
+        other = self.home / "other"
+        p = self.install("pro", "--root", str(other))
+        self.assertEqual(p.returncode, 2)
+        self.assertIn(str(other), p.stderr); self.assertIn(str(self.home / "CortadOS"), p.stderr)
+        self.assertFalse(other.exists()); self.assertFalse(self.plist.exists()); self.assertEqual(self.calls(), [])
+
+    def test_relative_root_is_absolute_and_equal_root_is_allowed(self):
+        self.add_claude(); self.add_provider_files()
+        custom = self.home / "relative"
+        p = self.install("pro", "--root", "relative", "--dry-run", cwd=str(self.home))
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn(f"task root: {custom} (from --root)", p.stdout)
+        self.add_hosts_file(["Forests-MacBook-Pro"])
+        data = json.loads((self.conf / "exec-hosts.json").read_text())
+        data["hosts"]["pro"]["root"] = str(custom)
+        (self.conf / "exec-hosts.json").write_text(json.dumps(data))
+        p = self.install("pro", "--root", str(custom))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+    def test_no_gui_provider_allows_unlogged_claude_but_gui_does_not(self):
+        self.add_claude(); self.add_provider_files(); self.add_hosts_file(["Forests-MacBook-Pro"])
+        p = self.install("pro", "--no-gui", logged_in="false")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("not logged in; provider", p.stdout)
+        p = self.install("pro", "--gui", logged_in="false")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("TODO: log the claude CLI in", p.stdout)
+
     def test_missing_pieces_are_listed_as_todos(self):
         p = self.install("studio", "--ssh", "studio", "--no-gui", "--dry-run")
         self.assertEqual(p.returncode, 1)
