@@ -41,7 +41,10 @@ Both arm64 and amd64 use the same Dockerfile. Build on the target host; Node's D
   now document a **signed apt repository**. We use that, **not npm**.
   The signing key fingerprint is pinned and checked before apt trusts it:
   `31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE`.
-  The exact Debian package revision is **2.1.333-1**, independently confirmed in\n  both [arm64](https://downloads.claude.ai/claude-code/apt/latest/dists/latest/main/binary-arm64/Packages)\n  and [amd64](https://downloads.claude.ai/claude-code/apt/latest/dists/latest/main/binary-amd64/Packages) catalogs.\n  Apt verifies the repository and the exact version is required; an unavailable
+  The exact Debian package revision is **2.1.333-1**, independently confirmed in
+  both [arm64](https://downloads.claude.ai/claude-code/apt/latest/dists/latest/main/binary-arm64/Packages)
+  and [amd64](https://downloads.claude.ai/claude-code/apt/latest/dists/latest/main/binary-amd64/Packages) catalogs.
+  Apt verifies the repository and the exact version is required; an unavailable
   historical version fails the build, never falls back to latest.
 - Direct Debian package versions came from the signed bookworm main catalog,
   [arm64 Packages](https://deb.debian.org/debian/dists/bookworm/main/binary-arm64/Packages.xz),

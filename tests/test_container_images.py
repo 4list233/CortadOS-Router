@@ -72,7 +72,11 @@ class ContainerImagesTests(unittest.TestCase):
 
     def test_scripts_and_dockerfile(self):
         for name in ("container_image.sh", "container_spike.sh"):
-            subprocess.run(["bash", "-n", str(ROOT / "scripts" / name)], check=True)
+            script = ROOT / "scripts" / name
+            subprocess.run(["bash", "-n", str(script)], check=True)
+            import re
+            for source in re.findall(r"python3(?: -B)? -c '([^']+)'", script.read_text()):
+                compile(source, name + "-python", "exec")
         text = (ROOT / "integrations/container/Dockerfile").read_text()
         self.assertNotRegex(text, r"\bgh\b")
         self.assertRegex(text, r"(?m)^USER ")

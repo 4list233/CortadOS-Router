@@ -81,7 +81,7 @@ python3 -c 'import os,sys; s=os.stat(sys.argv[1]); print("mount_file_uid="+str(s
 # cgroup peak is authoritative; stats is a single instantaneous RSS-like sample.
 docker stats --no-stream "$name"
 docker exec "$name" sh -c 'cat /sys/fs/cgroup/memory.peak'
-docker exec "$name" python3 -c 'import pathlib,sys; pid=pathlib.Path(sys.argv[1]).read_text().strip(); command=(pathlib.Path("/proc")/pid/"cmdline").read_bytes().rstrip(b"\\0").replace(b"\\0",b" "); assert command == b"sleep 100000", "orphan was not running"; print("detached-orphan-alive=PASS")' "$task/orphan.pid"
+docker exec "$name" python3 -c 'import pathlib,sys; pid=pathlib.Path(sys.argv[1]).read_text().strip(); command=(pathlib.Path("/proc")/pid/"cmdline").read_bytes().replace(bytes([0]), b" ").strip(); assert command == b"sleep 100000", "orphan was not running"; print("detached-orphan-alive=PASS")' "$task/orphan.pid"
 docker network inspect --format '{{.Internal}}' "$network" | python3 -c 'import sys; assert sys.stdin.read().strip()=="true"; print("internal-network=PASS")'
 docker kill "$name"
 docker rm "$name"
