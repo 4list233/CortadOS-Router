@@ -44,6 +44,16 @@ audit contract. §6.1 now specifies write-ahead, redacted, chained audit events;
 recovery; §12 adds fixed failures, §13 names acceptance tests, and §14 records the authorized choices. The three
 earlier repairs above are unchanged.
 
+**Round 4 repair** (reviewer `t20261201184325-8b446617`): one blocker — §6.2's "missing segment" refusal, read
+literally, treated a brand-new install that has never written an audit log the same as one whose log disappeared
+after it existed, so a fresh install could never start. §6.1 and §11.3 now define a durable **genesis** record that
+**installation**, never the daemon, writes once (with its root checkpoint) before any socket ever binds; §6.2 now
+refuses on two distinct, non-overlapping conditions instead of one: no checkpoint at all → `audit_not_initialized`
+(never installed; §12), a checkpoint present but the chain it anchors gone or broken → `audit_corrupt` (tamper or
+loss, unchanged meaning). The daemon never creates, repairs or reinitializes a genesis, on a crash or otherwise, so
+no boot path can mistake "deleted" for "blank slate." §13 adds `test_fresh_install_starts` and
+`test_no_genesis_refuses` and tightens `test_corrupt_start`; §14 adds D-B27. Rounds 1–3 above are unchanged.
+
 ## 1. What exists today
 
 | Piece | Where | What it does now | The gap |
@@ -302,6 +312,17 @@ failure cannot leave a usable token: the latch blocks all calls. Already-dispatc
 their outcomes remain uncertain until recovery. Error reporting is a fixed reason only, never the failed payload;
 an unavailable audit cannot record its own failure, so stderr/health reports that reason without claiming durability.
 
+**Genesis, not an empty startup state.** `audit.jsonl` and its root checkpoint are never created by the daemon.
+The install script (§11.3 step 8) durably writes one genesis record (`event: audit_genesis`, `seq: 0`, the host's
+epoch 0) and the matching root checkpoint, atomically and idempotently, before any socket is ever bound on that
+host. A host that was never installed therefore has no checkpoint at all, and the daemon refuses to start with
+`audit_not_initialized` (owner: run the install step) rather than writing its own genesis. Once a checkpoint
+exists, the chain it anchors must be present and verify every time the daemon starts; its absence or breakage —
+including the whole file having disappeared — is `audit_corrupt` (§6.2), never read as a fresh start. This is the
+one secure initial-state distinction the design draws: "no genesis yet" (install's job, explicit and one-time) and
+"genesis existed, now gone or broken" (always abnormal) are disjoint, so the daemon itself needs no case that
+treats a missing log as normal.
+
 Closed record schema (non-applicable fields are null, never arbitrary caller strings):
 
 | Fields | Meaning |
@@ -312,10 +333,11 @@ Closed record schema (non-applicable fields are null, never arbitrary caller str
 | `decision, reason, approving_principal, approved_at` | Allowlisted decision and fixed reason code; authenticated `cortadosadmin` identity and grant time on grant/consume and linked decisions, never a caller's claim |
 | `secret_name, operation_id, prev_hash, record_hash` | Validated profile/name only for secret changes; generated operation id; previous record hash; SHA-256 of canonical record excluding `record_hash` |
 
-Event vocabulary: `token_minted`, `token_revoked`, `token_expired`, `approval_requested`, `approval_granted`,
-`approval_denied`, `approval_consumed`, `approval_expired`, `call_decision`, `call_outcome`, `secret_set`,
-`secret_removed`, `secret_outcome`, `broker_start`, `broker_stop`, `broker_recovered`, `audit_rotated`,
-`audit_retained`. Token mint events include validated scope/tier/expiry metadata, never a token. Revocations
+Event vocabulary: `audit_genesis`, `token_minted`, `token_revoked`, `token_expired`, `approval_requested`,
+`approval_granted`, `approval_denied`, `approval_consumed`, `approval_expired`, `call_decision`, `call_outcome`,
+`secret_set`, `secret_removed`, `secret_outcome`, `broker_start`, `broker_stop`, `broker_recovered`, `audit_rotated`,
+`audit_retained`. `audit_genesis` is written exactly once, by install (§11.3 step 8), never by the daemon; it
+carries no other fields. Token mint events include validated scope/tier/expiry metadata, never a token. Revocations
 carry one of `task_end|cancel|cap|owner|expiry|restart`; expiry records `token_expired` then `token_revoked`
 before acknowledging refusal. Approval reasons are `requested|owner|consumed|expiry|task_end|restart` or a fixed
 policy refusal from §12; admin denial text is not logged. Call decisions are `allowed|ask|denied`, outcomes
@@ -356,11 +378,19 @@ Persisted: the audit chain/checkpoints, secret store, validated configuration, d
 transient private ask files. Not persisted as authority: live token acceptance, grants, upstream sessions,
 in-flight execution or taint state. Audit replay is recovery/accounting only, **never** an approval loader.
 
-Before binding HTTP or admin/mint sockets, verify the whole retained chain and anchor/checkpoint. Corrupt JSON,
-partial final line, missing segment, broken hash/seq, or checkpoint mismatch → `audit_corrupt`, refuse to serve.
-There is no automatic repair/truncation. The owner inspects and archives the evidence under sudo; an explicit
-owner-authorized new genesis references the archived terminal checkpoint, never silently discards history.
-Write `broker_start`, then replay and durably reconcile:
+Before binding HTTP or admin/mint sockets, verify the whole retained chain and anchor/checkpoint, starting from the
+install-created genesis (§6.1, §11.3). No root checkpoint at all → `audit_not_initialized`, refuse to serve: this
+host's install step (§11.3) never ran, or its state was removed before any genesis existed; the daemon does not
+create one itself, so there is nothing to "resume" and nothing to lose by refusing. A root checkpoint present but
+the chain it anchors is gone or broken — corrupt JSON, partial final line, a missing segment (including the whole
+file having disappeared), broken hash/seq, or a checkpoint mismatch — → `audit_corrupt`, refuse to serve: once a
+genesis has been durably recorded, its disappearance is never again read as "nothing written yet." Neither refusal
+repairs, truncates or reinitializes anything automatically, on a crash or otherwise: the daemon has no code path
+that writes a genesis record, so a crash cannot leave it inferring "no genesis yet" about a host that already had
+one, and the replay below (reached only once the chain verifies) never runs ahead of that check. The owner inspects
+and archives the evidence under sudo; an explicit owner-authorized new genesis references the archived terminal
+checkpoint, never silently discards history, and is itself run as an install-time step (§11.3), never a side effect
+of starting the daemon. Write `broker_start`, then replay and durably reconcile:
 
 1. Every minted token without a revocation receives `token_revoked` reason `restart`, including expired ones
    (also `token_expired` if due). Token files cannot override replay. Retain fingerprints/tombstones for their
@@ -694,6 +724,17 @@ Prints every step, then with `--apply` under sudo performs, idempotently, never 
    `visudo -cf` before install; no NOPASSWD. Recommends (prints, does not edit) `pam_tid` for Touch ID.
 7. Configs: broker config with `store` **unset** (the owner sets it after the keychain spike), runner principal config,
    `gh-read.json` with an empty `allowed_repos` (the owner fills it), and the switch file at `enabled: false`.
+8. Audit genesis (§6.1): if the root checkpoint already references a valid lone genesis record, no-op (idempotent
+   rerun; nothing is overwritten). Otherwise, atomically and in this order: write `audit.jsonl`'s first record
+   (`audit_genesis`, `seq: 0`, epoch 0) with `O_APPEND`, flush, `fsync`, then directory-`fsync` (§6.1); only then
+   have the root-owned checkpoint helper atomically create (temp file + rename + fsync) the checkpoint referencing
+   that record's hash. A crash between the two steps leaves at most an `audit.jsonl` holding a genesis record with
+   no checkpoint yet pointing at it — never a checkpoint pointing at a record that was never written. A rerun
+   finding that exact half-written state does not touch `audit.jsonl`: it verifies the one existing record is a
+   well-formed genesis and only completes the missing checkpoint. A rerun finding `audit.jsonl` present but not a
+   single valid genesis record aborts (`audit_corrupt`) and tells the owner to inspect/archive under sudo, exactly
+   as a live daemon's startup verify would (§6.2); install never truncates or replaces an existing file to
+   "start fresh," and no step here is reachable from the daemon's own startup path.
 
 Never: `gh auth …`, creating any PAT or token, reading `hosts.yml` or the Keychain, `secrets set`, signing in, starting a
 task, flipping the switch. The owner flips the switch after the live evidence of §13 stage 4.
@@ -718,7 +759,8 @@ task, flipping the switch. The owner flips the switch after the live evidence of
 | `upstream_timeout` / `upstream_error` / `result_truncated` | adapter | tool error / marked result |
 | `token_expired` / `token_revoked` / `relay_stamp_mismatch` | token after its life / missing or wrong stamp | 401 / 403 |
 | `audit_write_failed` | append, flush, fsync, rotation or checkpoint failure | refuse action; latch all serving unavailable; fixed health/stderr reason if audit cannot be written |
-| `audit_corrupt` | startup or verify detects corrupt/partial/broken/missing audit or checkpoint | refuse start; owner inspect/archive, no silent repair |
+| `audit_not_initialized` | startup finds no root checkpoint at all (install's genesis step, §11.3, never ran or its state was removed before any genesis existed) | refuse start; owner runs the install step; never self-created by the daemon |
+| `audit_corrupt` | startup or verify finds a root checkpoint whose chain is corrupt/partial/broken/missing (including the whole file gone) once a genesis was durably recorded | refuse start; owner inspect/archive, no silent repair, no reinitialization |
 | `broker_restarted` | old token or unresolved dispatched call after recovery | 401; task fails, no automatic re-mint; call outcome unknown, no retry |
 | `clock_untrusted` | wall rollback across persisted audit time | no new mints/grants until owner correction; no expiry extension |
 | `secret_state_unknown` | uncompleted secret operation at crash or uncertain CLI outcome | no injection of affected name; explicit owner reconciliation |
@@ -769,7 +811,9 @@ Every test uses throwaway state and fakes; clocks, crash points, audit writer an
 - `test_restart_tokens`: multiple minted/live/expired tokens and forged token metadata -> every unrevoked mint revoked with restart reason before serving; old tokens get `broker_restarted`.
 - `test_restart_approvals`: pending, granted-unconsumed and consumed asks at crash -> first two expired with restart reason, private files removed, consumed never reused.
 - `test_mid_call_crash`: crash after allowed record, before/after fake dispatch, before outcome -> `call_outcome: unknown`, zero recovery dispatches; second recovery adds no duplicate outcome.
-- `test_corrupt_start`: bad JSON/chain, missing file or torn last line -> `audit_corrupt`, no bound serving sockets and no silent truncation.
+- `test_fresh_install_starts`: install's genesis record + matching checkpoint (§11.3) and nothing else -> startup verifies, binds sockets, serves; no `audit_corrupt`, no `audit_not_initialized`.
+- `test_no_genesis_refuses`: no root checkpoint at all (install's genesis step never ran) -> `audit_not_initialized`, refuse to serve, no sockets bound, no genesis or checkpoint written by the daemon itself.
+- `test_corrupt_start`: a genesis/checkpoint already exists, then bad JSON/chain, a broken checkpoint, a torn last line, or the whole file missing -> `audit_corrupt` (never `audit_not_initialized`), no bound serving sockets, no silent truncation and no reinitialization.
 - `test_exact_single_use`: approved call with changed task/server/tool/args/class or two concurrent consumers -> mismatch refused; only one identical authorized dispatch with linked approver/time.
 - `test_unknown_outward`: unknown tool and read-tier task -> outward ask, never silent allow.
 - `test_child_socket_boundary`: fake owner-uid child and sandbox route table -> mint/approve sockets unreachable/refused; runner cannot approve, admin cannot mint.
@@ -807,7 +851,7 @@ test -s docs/runbooks/BROKER-KEYCHAIN-SPIKE.md && test -s docs/runbooks/BROKER-R
 - `test_broker_down`: sessions/relay/runner lose broker or revoke connection -> fail closed with fixed reason, pending revoke retried only, no vendor credential/legacy fallback.
 - `test_relay_boundary`: sandbox requests mint/admin path or forges task stamp -> refused or stamp replaced; only allowed MCP route reaches broker.
 - `test_install_dry_run`: install print mode with fake dscl/sysadminctl/dseditgroup/launchctl/sudo/visudo/security and temporary filesystem root -> plan only, no mutating fake calls, zero real host paths/users/jobs touched.
-- `test_install_fake_apply`: apply against fake filesystem and command allowlist -> correct principals/modes, root-owned checkpoint/anchor helper, OFF config, no auth/token/secret read; rerun idempotent.
+- `test_install_fake_apply`: apply against fake filesystem and command allowlist -> correct principals/modes, root-owned checkpoint/anchor helper, OFF config, no auth/token/secret read; rerun idempotent; includes the atomic genesis record + checkpoint pair (step 8) — a fresh apply creates both, a rerun no-ops, a fault injected between the two leaves the half-written state and a further rerun completes only the checkpoint without touching the existing record, and a corrupted existing record aborts `audit_corrupt` rather than being overwritten.
 - `test_install_no_privilege_bypass`: fake NOPASSWD rule or invalid sudoers -> abort before changes; checkpoint helper cannot mint/approve and refuses wrong peer.
 
 Stage 4 acceptance command (install script written/tested with fakes, **NOT run on the host**):
@@ -856,6 +900,7 @@ the full suite and future test modules are not claimed as executed here.
 | D-B24 | Uncertain effects | Unknown call/secret outcome, no automatic call retry; owner reconciles secret name before injection | Infer success from intent or retry outward calls | A write-ahead intent cannot prove an external effect happened; prevent duplicates and false success |
 | D-B25 | Audit/clock failure | Refuse serving on audit failure/corruption; rollback blocks new grants/mints, never extends TTL | Best-effort audit or wall-only expiry | An unaudited effect or extended grant defeats accountability and bounded life |
 | D-B26 | Approval lifetime | 15 min capped by task/token end; monotonic deadline, no replay authority | Task-long grants restored after restart | Bounds stale approval use while allowing the owner's exact-call interaction |
+| D-B27 | Audit genesis vs. "missing" (**repaired**, round 4) | Installation durably writes one genesis record + root checkpoint, atomically and idempotently, before any socket binds (§6.1, §11.3); the daemon never creates, repairs or reinitializes a genesis. No checkpoint at all → `audit_not_initialized` (never installed); a checkpoint whose chain is gone or broken → `audit_corrupt` (tamper or loss) | The daemon writes its own genesis on first boot whenever `audit.jsonl` is absent (candidate; this is exactly what let a disappeared log restart as a blank slate) | A boot-time "if missing, create" rule cannot tell "never installed" from "installed, then deleted"; moving genesis to a one-time, atomic, owner-run install step makes every later absence abnormal, so `audit_corrupt` keeps meaning tamper/loss rather than a routine, exploitable startup path |
 
 ## 15. Downstream interfaces (for other tasks; reported, not edited here)
 
