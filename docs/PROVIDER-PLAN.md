@@ -46,7 +46,14 @@ Stateless vendor lanes: Messages-only wiring, default-off auto/pin switches and 
   reply of a reaped conversation, an identity-less request, another client or identity, another wire, a return past
   the window, and every conversation closed for any other reason (failed, exited, dropped, rebuilt) stay `no_writer`.
   The route's eligibility is rechecked as on any continuation (the quota floor, the local continuation re-check, a
-  backend this endpoint no longer serves is a 503); there is no mid-conversation re-route (SEAM #43). Log line:
+  backend this endpoint no longer serves is a 503); there is no mid-conversation re-route (SEAM #43), with the API
+  credit lane's exception: a later turn of a conversation routing bound to that lane which no longer passes the lane's
+  continuation gate (`routing.api_continuation_admission`: S1 degraded or not admitting it, the lane off, a grant out
+  of its window, a detector mark, an `x-cortados-local` header, no re-check), or that meets the lane's key hold after an
+  HTTP 401, is MOVED (#179, owner 2026-12-01; `server.Handler._move_off_api`): routed again as an opening would be from
+  the history the request carries, with the lane kept out of that re-open (`routing.NO_API_LANE_KEY`), the old binding
+  dropped (`moved`) and the new routes row noted with the gate's metadata reason (`moved off anthropic-api: ...`); a
+  re-open the router refuses keeps the binding; a malformed `x-cortados-local` header stays a terminal 400. Log line:
   `conversation <old> recovered as <new> after its idle reap <n>s ago (rebuild n of 5; ...)`.
 - `CORTADOS_PROVIDER_MAX_SESSIONS` (128): bound held conversations/processes and their replay memory (at most
   1 MiB of replay per session). Capacity pressure (#132 item 6, review round 1): when one more conversation (a new
