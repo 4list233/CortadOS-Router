@@ -6,9 +6,10 @@ uuid as a model name, so every sample became its own pool; the reset, now writte
 read, so the week always looked under a day from its reset.
 
 Rules: an unknown label, unreadable or leftover reset text, a reset outside its window, or a CLI version this parser
-was not verified against fails loudly, and the sample is then stale, never fresh. Nothing is guessed. Every pinned
+was not verified against fails loudly, and the sample is then stale, never fresh. Nothing is guessed. Every verified
 version has its real redacted screen in tests/fixtures/codex-status-<version>.txt.
-Loaded by path from scarcity.py (this plugin is not a package); it imports nothing from there.
+The supported version range is shared with the app-server bridge. This plugin is loaded by path from scarcity.py (it is
+not a package), so it imports the shared sibling by package when available and by path otherwise.
 """
 from __future__ import annotations
 
@@ -16,8 +17,18 @@ import re
 import time
 from datetime import datetime, timedelta
 
-PINNED_VERSIONS = ("0.163.0", "0.164.0", "0.166.0")                # screen layouts verified against a real capture
-VERSION = re.compile(r"OpenAI Codex \(v(\d+\.\d+\.\d+)\)")
+try:
+    from cortados_router.codex_cli_version import check as check_cli_version
+except ImportError:  # scarcity.py loads this plugin by path without a package import path
+    import importlib.util as _importlib_util
+    from pathlib import Path as _Path
+    _version_path = _Path(__file__).with_name("codex_cli_version.py")
+    _version_spec = _importlib_util.spec_from_file_location("cortados_codex_cli_version", _version_path)
+    _version_module = _importlib_util.module_from_spec(_version_spec)
+    _version_spec.loader.exec_module(_version_module)
+    check_cli_version = _version_module.check
+
+VERSION = re.compile(r"OpenAI Codex \(v([^)]*)\)")
 LABEL = re.compile(r"^(?:(GPT-\d+(?:\.\d+)*(?:-[A-Za-z][A-Za-z0-9]*)*) )?(5h|Weekly)$")
 LIMIT_LINE = re.compile(r"^[\s│|]*(?P<label>[^\[\]]*?) limit: \[[^\]]*\](?P<rest>.*)$")
 ENTRY = re.compile(r"^(\d{1,3})% left(?: \(resets (?P<when>[^()]+)\))?$")   # the whole entry: nothing missing, nothing trailing, "(resets )" is not "no reset"
@@ -31,11 +42,7 @@ TAIL_LINES = 4              # a wrapped entry ("…]", "100%", "left (resets …
 
 def version(text: str) -> str:
     m = VERSION.search(text)
-    if not m:
-        raise ValueError("Codex /status screen shows no 'OpenAI Codex (vX.Y.Z)' line")
-    if m.group(1) not in PINNED_VERSIONS:
-        raise ValueError(f"Codex CLI v{m.group(1)} is not one this parser was verified against {PINNED_VERSIONS}; sample refused")
-    return m.group(1)
+    return check_cli_version(m.group(1) if m else None, "Codex /status parser")
 
 
 def reset_time(when: str | None, span: str, left: int, now: float) -> float | None:
