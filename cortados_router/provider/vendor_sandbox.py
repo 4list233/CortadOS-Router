@@ -209,7 +209,11 @@ def build_profile(spec, *, workdir, home, user_temp=None):
 
 
 def run(argv, *, spec, env, timeout_s, refusal_patterns=(), stdin_text=None,
-        tmp_root=None, sandbox_exec='/usr/bin/sandbox-exec', max_output_bytes=4_000_000):
+        tmp_root=None, sandbox_exec='/usr/bin/sandbox-exec', max_output_bytes=4_000_000, before_start=None):
+    """One sandboxed vendor process (contract: docs/STATELESS-VENDOR-LANES.md "Build contract" 2). `before_start`
+    (#175 finding 3), when given, is called with the fresh workdir's path once it exists and before the process
+    starts: the driver's per-turn check on the actual directory (agy's dotenv guard). Whatever it raises ends the run
+    as the runner's own failures do: nothing was started, the workdir and profile are removed, `.workdir` is set."""
     if not argv or argv[0] != spec.binary:
         raise ValueError('binary mismatch')
     if timeout_s <= 0 or max_output_bytes < 0:
@@ -294,6 +298,8 @@ def run(argv, *, spec, env, timeout_s, refusal_patterns=(), stdin_text=None,
         content = build_profile(spec, workdir=workdir, home=env.get('HOME', os.path.expanduser('~')))
         with os.fdopen(os.open(profile, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as f:
             f.write(content)
+        if before_start is not None:
+            before_start(workdir)                    # the turn's own fresh directory, checked, not assumed (#175)
         try:
             proc = subprocess.Popen([sandbox_exec, '-f', profile, *argv], cwd=workdir, env=env,
                                     start_new_session=True,
