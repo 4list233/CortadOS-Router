@@ -515,6 +515,32 @@ class RoutedConversationTests(LaneHarness):
         self.assertEqual(len(FakeAPI.seen), 2)
         self.assertEqual(self.rechecks, [self.routed[0]])
 
+    def test_each_turn_is_logged_with_office_tags_like_the_cli_lanes(self):
+        # #168: the API lane's routes rows must carry the same Office columns (office_session/_run/_origin/_via) and
+        # tok_* counts a CLI-lane turn gets — this is the API-lane twin of test_provider.py TokenLogTests
+        # (test_each_turn_is_logged_on_its_route_with_the_session_tag / test_the_work_split_keys_are_the_ones_the_
+        # provider_observed). On the unfixed code _relay_api never calls _log_turn_tokens at all, so `logged` stays
+        # empty and the `done` wait below times out.
+        logged: list = []
+        done = threading.Semaphore(0)
+
+        def record(route_id, usage, tag, **keys):
+            logged.append((route_id, usage, tag, keys))
+            done.release()
+        self.reg.log_tokens = record
+        first = self.opener()
+        headers = {"x-cortados-session": "c0ffeec0ffee0001", "x-cortados-origin": "aaaaaaaaaaaaaaa1",
+                   "x-cortados-run-id": "t20261116160946-4437347b", "x-cortados-via": "route_task"}
+        self.post(first, headers=headers)
+        self.assertTrue(done.acquire(timeout=10), "the API lane's turn tokens were never logged")
+        route_id, usage, tag, keys = logged[0]
+        self.assertEqual(route_id, self.routed[0])
+        self.assertEqual(tag, "c0ffeec0ffee0001")
+        self.assertEqual(keys, {"office_origin": "aaaaaaaaaaaaaaa1", "office_run": "t20261116160946-4437347b",
+                                "office_via": "route_task"})
+        self.assertEqual(usage.get("input_tokens"), FakeAPI.usage["input_tokens"])
+        self.assertEqual(usage.get("output_tokens"), FakeAPI.usage["output_tokens"])
+
 
 class ScoredConversationTests(RoutedConversationTests):
     """#143: a conversation the lane WON as a scored candidate (bind API_SCORED_REASON) runs and continues on the API
