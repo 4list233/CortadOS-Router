@@ -265,8 +265,9 @@ class CollectTest(unittest.TestCase):
                   "blocked_by": "classifier_unavailable", "exit_code": 0, "duration_s": 500.0,
                   "workspace_state": "held", "denials_by_cause": {"classifier_unavailable": 3, "policy": 0, "mode": 0,
                                                                   "other": 0}}]
-        v = fixture_view(child_events=events() + extra)
+        v = fixture_view(child_events=lambda: events() + extra)
         t = v["tasks"]
+        self.assertEqual(t["status"], "ok", t)
         self.assertEqual(t["counts"]["blocked"], 1)
         self.assertEqual(t["counts"]["failed"], 1)                     # not folded into failed
         rec = {x["task_id"]: x for x in t["recent"]}[blocked]

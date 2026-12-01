@@ -208,7 +208,14 @@ WATCH_STALL_S = 30 * 60
 # one interval apart, before the watch reports that it cannot watch it (exit 2): a typo or a down host should fail in
 # about a minute, not after the stall window.
 WATCH_CONNECT_ATTEMPTS = 3
-TERMINAL_STATES = ("succeeded", "failed", "cancelled", "start_failed")   # start_failed: a remote stub, START_FAILED
+# blocked (#166, docs/proposals/166-BLOCKED-STATE.md §3): the child's denied tool calls mean its work was not done
+# (blocked_by: classifier_unavailable | policy | mode); terminal like failed, --watch exits 1 for it.
+# start_failed: a remote stub, START_FAILED.
+TERMINAL_STATES = ("succeeded", "failed", "cancelled", "blocked", "start_failed")
+BLOCKED_CAUSES = ("classifier_unavailable", "policy", "mode")
+OWNER_ACTIONS_FILE = "owner-actions.json"   # in the task dir: the §5.1 record of each policy-denied call (0600)
+OWNER_ACTIONS_SHOWN = 10                    # task_status shows at most this many; the file and result.json hold all
+OWNER_ACTION_INPUT_CHARS = 4000             # each string of a recorded tool input is capped at this
 # The Office view (provider/office.py): a child's title and its orchestrator's session tag ride on its requests as
 # headers and on its events. A title is the orchestrator's short label (the owner's cap: 80 printable ASCII chars; a
 # longer or odd one is refused, not cut, so the caller sees why). The tag is an opaque hash (16-64 hex). Project and
@@ -2983,10 +2990,53 @@ def classify(res: dict) -> str:
         # the stream showing it was the CLI's own message): the child's last request failed, whatever is_error and
         # the exit status say.
         return "failed"
+    if blocked_cause(res) is not None:
+        # #166 §3.1: the denied calls mean the work was not done (the classifier gave no verdict, gave a policy
+        # verdict, or the mode refused every call): read from the stream, never from the result text
+        return "blocked"
     if (res.get("exit_code") == 0 and isinstance(out, dict) and out.get("type") == "result"
             and out.get("is_error") is False and isinstance(out.get("result"), str)):
         return "succeeded"
     return "failed"
+
+
+def blocked_cause(res: dict):
+    """Why a result record's denials mean its work was not done (#166, docs/proposals/166-BLOCKED-STATE.md §3.1), or
+    None: `policy` when any denial is a classifier verdict (the owner must see it, whatever else was denied), else
+    `classifier_unavailable` when any denial got no verdict (the synthetic stopped_by_permission_check entry included),
+    else `mode` when EVERY tool call was denied by the permission mode (the #140 case; a partial mode denial is a
+    warning, as before). `other` denials alone never block: they are reported, warned about and logged. Read on any
+    record, also one whose state is failed or cancelled (classify's precedence): the cause is still worth recording."""
+    act = res.get("activity") if isinstance(res, dict) else None
+    if not isinstance(act, dict) or not isinstance(act.get("denials"), list):
+        return None
+    causes = [d.get("cause") for d in act["denials"] if isinstance(d, dict)]
+    if not causes:
+        return None
+    if "policy" in causes:
+        return "policy"
+    if "classifier_unavailable" in causes:
+        return "classifier_unavailable"
+    uses = act.get("tool_uses") if isinstance(act.get("tool_uses"), dict) else {}
+    calls = sum(n for n in uses.values() if isinstance(n, int) and n > 0)
+    if calls and all(c == "mode" for c in causes) and len(causes) >= calls:
+        return "mode"
+    return None
+
+
+def _blocked_fields(res) -> dict:
+    """The #166 fields a row with a state carries beside it: blocked_by and needs_owner when the record has a cause
+    (recorded by the runner, else read from its denials), plus owner_actions_count when the owner is needed."""
+    if not isinstance(res, dict):
+        return {}
+    cause = res.get("blocked_by") if res.get("blocked_by") in BLOCKED_CAUSES else blocked_cause(res)
+    if not cause:
+        return {}
+    needs = bool(res.get("needs_owner")) if "needs_owner" in res else cause == "policy"
+    out = {"blocked_by": cause, "needs_owner": needs}
+    if needs:
+        out["owner_actions_count"] = len(res["owner_actions"]) if isinstance(res.get("owner_actions"), list) else 0
+    return out
 
 
 def _recover(d: str, meta: dict):
@@ -3185,7 +3235,8 @@ def status(task_id, red=None, provider_url="", token="", deadline=None) -> dict:
         if len(shown) > CHILDREN_SHOWN:
             out["children_total"] = len(shown)
             out["children_note"] = f"the first {CHILDREN_SHOWN} of {len(shown)} children are shown"
-    for k in ("outcome", "children_running", "children_cancelled", "children_unreachable"):
+    for k in ("outcome", "children_running", "children_cancelled", "children_unreachable", "children_blocked",
+              "children_needs_owner"):
         if (res or {}).get(k):
             v = res[k]
             out[k] = v[:CHILDREN_SHOWN] if isinstance(v, list) else v
@@ -3195,6 +3246,16 @@ def status(task_id, red=None, provider_url="", token="", deadline=None) -> dict:
         if res.get("timed_out"):
             out["timed_out"] = True
         out["settings_removed"] = bool(res.get("settings_removed"))
+        blocked = _blocked_fields(res)
+        if blocked:
+            # #166 §3.2: the cause, whatever the state (a failed run keeps failed, the cause is still said), and the
+            # exact policy-denied calls (bounded; the task dir's OWNER_ACTIONS_FILE has them all)
+            out["blocked_by"], out["needs_owner"] = blocked["blocked_by"], blocked["needs_owner"]
+            oa = res.get("owner_actions")
+            if isinstance(oa, list) and oa:
+                out["owner_actions"] = oa[:OWNER_ACTIONS_SHOWN]
+                if len(oa) > OWNER_ACTIONS_SHOWN:
+                    out["owner_actions_total"] = len(oa)
         if o:
             text = o.get("result")
             text = text if isinstance(text, str) else ""
@@ -3211,7 +3272,7 @@ def status(task_id, red=None, provider_url="", token="", deadline=None) -> dict:
                 if k in o:
                     out[k] = o[k]
         warnings = ([meta["launch_warning"]] if meta.get("launch_warning") else []) + \
-            _activity(out, o, res.get("activity"), meta) + \
+            _activity(out, o, res.get("activity"), meta, state) + \
             ([res["children_warning"]] if isinstance(res.get("children_warning"), str) else [])
         if warnings:
             out["warnings"] = warnings
@@ -3270,10 +3331,10 @@ def status(task_id, red=None, provider_url="", token="", deadline=None) -> dict:
     return out
 
 
-def _activity(out: dict, o: dict, act, meta: dict) -> list:
+def _activity(out: dict, o: dict, act, meta: dict, state=None) -> list:
     """Copy what the child really did into the status `out`, and return the warnings a caller must not miss: a
     "succeeded" child whose result text is only the model's claim (denied tools, no file written where it said, a
-    different permission mode)."""
+    different permission mode). `state`: the task's state, when known (a blocked task's owner warning comes first)."""
     warnings = []
     denials = o.get("permission_denials") if isinstance(o, dict) else None
     if isinstance(denials, list) and denials:
@@ -3323,6 +3384,12 @@ def _activity(out: dict, o: dict, act, meta: dict) -> list:
                 warnings.insert(0, f"all {calls} tool calls were denied by the permission mode "
                                    f"({meta.get('permission_mode')!r}): the child did no work through a tool. Use "
                                    "permission_mode 'auto' (the default) or pass allowed_tools")
+        if state == "blocked" and by.get("policy"):
+            # #166 §5.1: first, so a caller reading one warning reads this one; the call itself is in owner_actions
+            cats = sorted({d["category"] for d in dn if isinstance(d, dict) and d.get("cause") == "policy" and d.get("category")})
+            warnings.insert(0, f"the task is blocked for the owner: {by['policy']} tool call(s) were denied by a "
+                               f"safety-classifier policy verdict ({', '.join(cats) or 'no category'}); the exact "
+                               "call(s) are in owner_actions: put them to the owner verbatim and never run them yourself")
         if not out["tool_uses"]:
             # A heuristic (found live, 2026-11-02): a routed Codex child "succeeded" saying its filesystem was
             # read-only, with no tool call and no denial; it had believed the relay backend's own sandbox text. Any
@@ -3461,6 +3528,9 @@ def _watch_row(task_id: str, st: dict, watched_s: float) -> dict:
         row["workspace"] = {k: ws[k] for k in ("kind", "state", "path", "branch", "reason", "error") if ws.get(k) is not None}
     if st.get("warnings"):
         row["warnings"] = len(st["warnings"])
+    for k in ("blocked_by", "needs_owner"):      # #166: the cause and the flag; the calls themselves never
+        if st.get(k) is not None:
+            row[k] = st[k]
     dn = st.get("denials")
     if isinstance(dn, dict) and isinstance(dn.get("by_cause"), dict):
         # #166: counts only (a denied Bash command can hold a secret); the items are task_status's
@@ -3837,6 +3907,7 @@ def list_recent(n=20, ids=None) -> list:
             continue
         rows.append({"task_id": tid, "state": state, "cwd": meta.get("cwd"), "orchestrator": meta.get("orchestrator"),
                      **({"tombstone": True} if (res or {}).get("tombstone") is True else {}),
+                     **(_blocked_fields(res) if state == "blocked" else {}),      # #166: why, and for whom
                      "task_preview": meta.get("task_preview"), "host": meta.get("host"),
                      **({"workspace": meta["workspace"]} if meta.get("workspace") else {}),
                      **({"stack": stack_summary(meta["stack"])} if isinstance(meta.get("stack"), dict) else {}),
@@ -4208,7 +4279,7 @@ def _children_states(kids: list) -> dict:
             rows[k] = {"task_id": k, "state": "unknown", "error": "no record on this host"}
             continue
         try:
-            state, meta, _ = _state(d)
+            state, meta, res = _state(d)
         except TaskError as exc:
             rows[k] = {"task_id": k, "state": "unknown", "error": str(exc)}
             continue
@@ -4221,7 +4292,8 @@ def _children_states(kids: list) -> dict:
             by_host.setdefault(meta["host"], []).append(k)
             rows[k] = {"task_id": k, "state": "unknown", "host": meta["host"]}
         else:
-            rows[k] = {"task_id": k, "state": state, **({"host": meta["host"]} if meta.get("host") else {})}
+            rows[k] = {"task_id": k, "state": state, **({"host": meta["host"]} if meta.get("host") else {}),
+                       **(_blocked_fields(res) if state == "blocked" else {})}
     for host, ids in by_host.items():
         for i in range(0, len(ids), CHILDREN_LIST_BATCH):
             batch = ids[i:i + CHILDREN_LIST_BATCH]
@@ -4236,6 +4308,10 @@ def _children_states(kids: list) -> dict:
                 st = (found.get(k) or {}).get("state")
                 if isinstance(st, str) and st in TERMINAL_STATES + ("running",):
                     rows[k]["state"] = st
+                    if st == "blocked":         # #166: the host's row says why (list_recent carries the fields)
+                        for f in ("blocked_by", "needs_owner", "owner_actions_count"):
+                            if f in found[k]:
+                                rows[k][f] = found[k][f]
                 else:
                     rows[k]["error"] = (f"not listed by execution host '{host}'" if st is None
                                         else f"execution host '{host}' lists it as {st}")
@@ -4342,6 +4418,19 @@ def _children_report(d: str, result: dict) -> None:
         result["children_error"] = f"could not read the children's states: {type(exc).__name__}"
         rows = {k: {"task_id": k, "state": "unknown"} for k in kids}
     result["children"] = [rows[k] for k in kids]
+    # #166 §3.4: a blocked worker is terminal (neither cancelled nor a handoff); named here so the main session sees
+    # it in one place, and the ones needing the owner with a warning
+    blocked = [k for k in kids if rows[k]["state"] == "blocked"]
+    if blocked:
+        result["children_blocked"] = blocked
+        needs = [{"task_id": k, "owner_actions_count": int(rows[k].get("owner_actions_count") or 0)}
+                 for k in blocked if rows[k].get("needs_owner")]
+        if needs:
+            result["children_needs_owner"] = needs
+            result["children_warning"] = (f"{len(needs)} worker(s) ended blocked by a safety-classifier policy verdict "
+                                          f"and each needs the owner ({', '.join(n['task_id'] for n in needs)}): the "
+                                          "exact denied call is in its task_status owner_actions; put it to the owner "
+                                          "verbatim, never run it")
     open_ = [k for k in kids if rows[k]["state"] not in TERMINAL_STATES]       # running, unknown, unreachable
     if not open_:
         return
@@ -4368,10 +4457,12 @@ def _children_report(d: str, result: dict) -> None:
         result["children_cancelled"] = cancelled
     if unreachable:
         result["children_unreachable"] = unreachable
-        result["children_warning"] = (f"{len(unreachable)} child task(s) could not be cancelled when the "
-                                      f"sub-orchestrator ended ({', '.join(u['task_id'] for u in unreachable)}): "
-                                      "their host did not answer; check them (task_status) and cancel them "
-                                      "(cancel_task)")
+        note = (f"{len(unreachable)} child task(s) could not be cancelled when the "
+                f"sub-orchestrator ended ({', '.join(u['task_id'] for u in unreachable)}): "
+                "their host did not answer; check them (task_status) and cancel them "
+                "(cancel_task)")
+        prior = result.get("children_warning")
+        result["children_warning"] = f"{prior}; {note}" if isinstance(prior, str) and prior else note
     if ended_ok and to_cancel:
         result["outcome"] = OUTCOME_INCOMPLETE
         result["error"] = (f"incomplete: the sub-orchestrator ended with {len(to_cancel)} worker(s) not finished "
@@ -4947,9 +5038,12 @@ def build_export_record(d: str, meta: dict, res: dict, red: "Redactor", router_r
         # the CortadOS Stack bundle the task ran under (#133); absent for a task without a profile
         **({"stack": stack_summary(meta["stack"])} if isinstance(meta.get("stack"), dict) else {}),
         # #166: every denied call by cause (the items' text fields were redacted with result.json and are scrubbed
-        # and capped below with the rest of the head); absent when nothing was denied
+        # and capped below with the rest of the head); absent when nothing was denied. The cause and the owner's
+        # calls always present (schema cortados.task-run/2: `state` gained the value blocked).
         **({"denials": {**denial_counts(act["denials"]), "items": act["denials"]}}
            if isinstance(act.get("denials"), list) and act["denials"] else {}),
+        "blocked_by": _blocked_fields(res).get("blocked_by"), "needs_owner": bool(_blocked_fields(res).get("needs_owner")),
+        "owner_actions": res["owner_actions"] if isinstance(res.get("owner_actions"), list) else [],
     }
     error = res.get("error") or res.get("output_error") or res.get("redact_error")
     if isinstance(error, str):
@@ -5737,6 +5831,35 @@ def _sort_denials(record, events, results, inputs, names, sub_ids) -> list:
     return out
 
 
+def _cap_strings(value, n: int):
+    """`value` with every string in it (at any depth) cut to n characters: an owner-actions input stays readable."""
+    if isinstance(value, str):
+        return value[:n]
+    if isinstance(value, list):
+        return [_cap_strings(v, n) for v in value]
+    if isinstance(value, dict):
+        return {str(k)[:n]: _cap_strings(v, n) for k, v in value.items()}
+    return value
+
+
+def _owner_actions(d: str, denials, inputs, cwd, red: "Redactor") -> list:
+    """The §5.1 record of each policy-denied call, written to <task dir>/OWNER_ACTIONS_FILE (0600: _write_json's temp
+    file) and returned: id (8 hex), tool, tool_use_id, the FULL tool input (redacted again here, each string capped),
+    cwd, category, reason, attempt, decision null (stage D decides). The owner approves or rejects exactly these."""
+    out = []
+    for dn in denials or []:
+        if not isinstance(dn, dict) or dn.get("cause") != "policy":
+            continue
+        tid = dn.get("tool_use_id")
+        inp = (inputs or {}).get(tid) if isinstance(inputs, dict) else None
+        out.append({"id": uuid.uuid4().hex[:8], "tool": dn.get("tool"), "tool_use_id": tid,
+                    "input": red.deep(_cap_strings(inp, OWNER_ACTION_INPUT_CHARS)), "cwd": cwd,
+                    "category": dn.get("category"), "reason": dn.get("reason"), "attempt": dn.get("attempt", 1),
+                    "decision": None})
+    _write_json(os.path.join(d, OWNER_ACTIONS_FILE), out)
+    return out
+
+
 def _result_text(block: dict) -> str:
     """The text of a tool_result block: a plain string, or the text parts of a content list."""
     c = block.get("content")
@@ -5927,6 +6050,15 @@ def summarize_stream(path: str, cwd: str) -> dict:
     denials = _sort_denials(record, denied_events, results, inputs, names, sub_ids)
     if denials:
         out["denials"] = denials                     # present only when seen (#166): status, warnings, the export
+        rec_inputs = {x.get("tool_use_id"): x.get("tool_input") for x in
+                      ((record or {}).get("permission_denials") if isinstance((record or {}).get("permission_denials"), list) else [])
+                      if isinstance(x, dict)}
+        policy = {d["tool_use_id"]: inputs.get(d["tool_use_id"], rec_inputs.get(d["tool_use_id"]))
+                  for d in denials if d.get("cause") == "policy" and isinstance(d.get("tool_use_id"), str)}
+        if policy:
+            # the FULL inputs of the policy-denied calls, for the runner's owner-actions record (§5.1); the runner
+            # pops this before the activity is published (it is redacted with the rest of the activity first)
+            out["policy_inputs"] = policy
     return out
 
 
@@ -6138,10 +6270,13 @@ def _run(d: str, lock_fd=None) -> int:
             result["redact_unparsed_lines"] = result.get("redact_unparsed_lines", 0) + n
     if err:
         result["output_error"] = err
+    policy_inputs = None
     try:
         result["activity"], n = red.deep_count(summarize_stream(os.path.join(d, "stdout.log"), spec.get("cwd") or d))
         if n:
             result["redact_unparsed_lines"] = result.get("redact_unparsed_lines", 0) + n
+        if isinstance(result["activity"], dict):
+            policy_inputs = result["activity"].pop("policy_inputs", None)    # redacted above; kept out of the activity
         calls = result["activity"].get("browser_disconnected") if isinstance(result["activity"], dict) else None
         if calls and not result.get("error"):
             result["error"] = browser_disconnected_reason(calls)   # the task fails (classify) with this as its reason
@@ -6191,12 +6326,25 @@ def _run(d: str, lock_fd=None) -> int:
     if isinstance(result.get("workspace"), dict):
         result["workspace"] = red.tree(result["workspace"])
     result["ended_at"] = time.time()
+    denials = result["activity"].get("denials") if isinstance(result.get("activity"), dict) else None
+    cause = blocked_cause(result)
+    if cause:
+        # #166 §3.1 / §5.1: recorded whatever the final state (a failed run stays failed, the cause is still said);
+        # a policy verdict's exact calls go to the owner-actions record, for the owner
+        result["blocked_by"] = cause
+        result["needs_owner"] = cause == "policy"
+        try:
+            result["owner_actions"] = (_owner_actions(d, denials, policy_inputs, spec.get("cwd"), red)
+                                       if cause == "policy" else [])
+        except OSError as exc:
+            result["owner_actions"] = []
+            result["owner_actions_error"] = f"could not write {OWNER_ACTIONS_FILE}: {type(exc).__name__}"
     final = classify(result)
     started = spec.get("started_at")
-    denials = result["activity"].get("denials") if isinstance(result.get("activity"), dict) else None
     result["event_log_error"] = log_event(
         "finished", **(spec.get("event") or {}), status=final, exit_code=result["exit_code"],
         timed_out=bool(result.get("timed_out")),
+        **({"blocked_by": cause, "needs_owner": result["needs_owner"]} if cause else {}),
         **({"denials_by_cause": denial_counts(denials)["by_cause"]} if denials else {}),
         workspace_state=ws.get("state") if isinstance(ws, dict) else None,
         **({"stack_push": ws["stack_push"]} if isinstance(ws, dict) and isinstance(ws.get("stack_push"), str) else {}),

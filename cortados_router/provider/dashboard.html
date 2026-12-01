@@ -296,6 +296,7 @@ const STATES = {
   running: ["●", "run", "running"], working: ["●", "run", "working"], queued: ["◷", "", "queued"], idle: ["○", "", "idle"],
   succeeded: ["✓", "ok", "succeeded"], ok: ["✓", "ok", "ok"], up: ["✓", "ok", "up"], fresh: ["✓", "ok", "heartbeat"],
   failed: ["✕", "bad", "failed"], down: ["✕", "bad", "down"], error: ["✕", "bad", "error"],
+  blocked: ["⊠", "bad", "blocked"],   // #166: the child's denied tool calls mean its work was not done
   cancelled: ["⊘", "", "cancelled"], stopped: ["■", "", "stopped"], scheduled: ["◷", "", "scheduled"],
   unknown: ["?", "warn", "unknown"], stale: ["!", "warn", "stale heartbeat"], none: ["–", "", "no heartbeat yet"],
   partial: ["!", "warn", "partial"],
@@ -382,7 +383,7 @@ function renderTasksPanel(box, s, now, host, conv) {
   const P = panel("p-tasks", "Tasks", "span-8");
   const c = s.counts || {};
   P.meta.textContent = join([s.counts ? join([(c.running || 0) + " running", (c.queued || 0) + " queued",
-    "24 h: " + (c.succeeded || 0) + " ✓ " + (c.failed || 0) + " ✕ " + (c.cancelled || 0) + " ⊘" + (c.unknown ? " " + c.unknown + " ?" : "")]) : null,
+    "24 h: " + (c.succeeded || 0) + " ✓ " + (c.failed || 0) + " ✕ " + (c.cancelled || 0) + " ⊘" + (c.blocked ? " " + c.blocked + " ⊠" : "") + (c.unknown ? " " + c.unknown + " ?" : "")]) : null,
     scopeText(s, host)]);
   secErrors(P.body, s);
   const active = (s.running || []).concat(s.queued || []);
@@ -481,6 +482,7 @@ function counts(c) {
   c = c || {};
   return join([c.running ? "● " + c.running + " running" : null, c.waiting ? "◷ " + c.waiting + " waiting" : null,
     c.done ? "✓ " + c.done + " done" : null, c.failed ? "✕ " + c.failed + " failed" : null,
+    c.blocked ? "⊠ " + c.blocked + " blocked" : null,
     c.unknown ? "? " + c.unknown + " unknown" : null]) || "no tasks in 24 h";
 }
 function tokText(t) { return t && isNum(t.fresh) ? tok(t.fresh) + " tok" + (t.cache_read ? " (+" + tok(t.cache_read) + " cached)" : "") : null; }
@@ -501,7 +503,7 @@ function subRow(x, last, now) {
   return add(r, w, elapsedCell(x, now));
 }
 function taskNode(t, now) {
-  const bad = t.status === "failed" || t.status === "unknown";
+  const bad = t.status === "failed" || t.status === "unknown" || t.status === "blocked";
   const subFailed = bad ? 0 : Math.max(0, t.sub_sessions_failed || 0);   // listed or not (live.orchestrators_section)
   const attn = bad || subFailed > 0;
   const head = (box) => {
