@@ -25,6 +25,7 @@ FAKE_CLAUDE = """#!/bin/sh
 echo "$*" >> "$FAKE_CLAUDE_LOG"
 [ "$1 $2" = "auth status" ] || exit 9
 printf '{"loggedIn": %s, "authMethod": "claude.ai"}\\n' "$FAKE_LOGGED_IN"
+exit "${FAKE_CLAUDE_EXIT:-0}"
 """
 
 
@@ -58,11 +59,11 @@ class InstallExecHostTest(unittest.TestCase):
             "air": {"ssh": "air", "router": "/r", "hostnames": ["forests-macbook-air"], "root": "/w"},
             "pro": {"hostnames": hostnames, "root": str(self.home / "CortadOS")}}}))
 
-    def install(self, *args, logged_in="true", cwd=None, home=None):
+    def install(self, *args, logged_in="true", claude_exit="0", cwd=None, home=None):
         env = {"HOME": home or str(self.home), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
                "CORTADOS_LAUNCHCTL": str(self.fake),
                "FAKE_LOG": str(self.log), "FAKE_CLAUDE_LOG": str(self.claude_log), "FAKE_LOGGED_IN": logged_in,
-               "CORTADOS_INSTALL_HOSTNAME": "Forests-MacBook-Pro"}
+               "CORTADOS_INSTALL_HOSTNAME": "Forests-MacBook-Pro", "FAKE_CLAUDE_EXIT": claude_exit}
         p = subprocess.run(["/bin/bash", str(INSTALL), *args], capture_output=True, text=True, env=env, timeout=60,
                            cwd=cwd)
         self.assertNotIn(SECRET, p.stdout + p.stderr)
@@ -135,16 +136,22 @@ class InstallExecHostTest(unittest.TestCase):
         hosts.write_text(json.dumps(data))
         p = self.install("pro")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertIn(f"task root: {custom} (from exec-hosts.json entry 'pro')", p.stdout)
+        self.assertIn(f"task root: {custom} (exec-hosts.json entry 'pro')", p.stdout)
         for sub in ("active", "archive", "held"):
             self.assertTrue((custom / sub).is_dir())
+        self.assertEqual(self.entry(p.stdout[p.stdout.index("this machine's entry"):])["pro"]["root"], str(custom))
+        with open(self.plist, "rb") as f:
+            pl = plistlib.load(f)
+        self.assertEqual(pl["ProgramArguments"],
+                         ["/usr/bin/python3", "-B", str(REPO / "cortados_router" / "child_tasks.py"), "--cleanup-archive"])
 
     def test_root_option_and_conflict(self):
         self.add_claude(); self.add_provider_files()
         custom = self.home / "explicit"
         p = self.install("pro", "--root", str(custom), "--dry-run")
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
-        self.assertIn("task root:", p.stdout); self.assertIn("(from --root)", p.stdout)
+        self.assertIn("task root:", p.stdout); self.assertIn("(--root)", p.stdout)
+        self.assertIn(f"task root: {custom} (--root)", p.stdout)
         self.assertFalse(custom.exists())
         self.add_hosts_file(["Forests-MacBook-Pro"])
         other = self.home / "other"
@@ -159,7 +166,8 @@ class InstallExecHostTest(unittest.TestCase):
         custom = self.home / "relative"
         p = self.install("pro", "--root", "relative", "--dry-run", cwd=str(self.home))
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
-        self.assertIn("task root:", p.stdout); self.assertIn("(from --root)", p.stdout)
+        self.assertIn("task root:", p.stdout); self.assertIn("(--root)", p.stdout)
+        self.assertIn(f"task root: {custom} (--root)", p.stdout)
         self.add_hosts_file(["Forests-MacBook-Pro"])
         data = json.loads((self.conf / "exec-hosts.json").read_text())
         data["hosts"]["pro"]["root"] = str(custom)
@@ -167,12 +175,14 @@ class InstallExecHostTest(unittest.TestCase):
         p = self.install("pro", "--root", str(custom))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
 
-    def test_no_gui_provider_allows_unlogged_claude_but_gui_does_not(self):
+    def test_no_gui_provider_allows_unlogged_claude_even_when_status_exits_one(self):
         self.add_claude(); self.add_provider_files(); self.add_hosts_file(["Forests-MacBook-Pro"])
-        p = self.install("pro", "--no-gui", logged_in="false")
+        provider_url = "https://explicit.example.ts.net:8444"
+        p = self.install("pro", "--no-gui", "--provider-url", provider_url, logged_in="false", claude_exit="1")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn("not logged in; provider", p.stdout)
-        p = self.install("pro", "--gui", logged_in="false")
+        self.assertNotIn("TODO: log the claude CLI in", p.stdout)
+        p = self.install("pro", "--gui", logged_in="false", claude_exit="1")
         self.assertEqual(p.returncode, 1)
         self.assertIn("TODO: log the claude CLI in", p.stdout)
 
