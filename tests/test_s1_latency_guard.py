@@ -1144,7 +1144,7 @@ class StopForDay(unittest.TestCase):
         g.tick(100)                                                # stopped: no further pause, release or reading
         self.assertEqual(sig, [(100, signal.SIGSTOP)])
 
-    def test_within_budget_at_the_pause_limit_is_still_the_forced_release(self):
+    def test_unreadable_at_the_pause_limit_is_neither_a_day_stop_nor_a_release(self):
         it = iter([9.0] + [None] * 10)
         sig = []
         clock = Clock(0.0)
@@ -1153,7 +1153,22 @@ class StopForDay(unittest.TestCase):
         clock.t = 61.0
         g.tick(100)                                                # unreadable at the limit: not evidence of over budget
         self.assertFalse(g.stop_requested)
+        # nor evidence of a met budget (review t20261201173114-f2e3b435 finding 2): stays paused, no forced release
+        self.assertTrue(g.paused)
+        self.assertEqual(sig, [(100, signal.SIGSTOP)])
+        self.assertEqual(alerts, [])
+
+    def test_low_memory_with_a_readable_in_budget_scorer_at_the_limit_is_still_the_forced_release(self):
+        sig = []
+        clock = Clock(0.0)
+        g, alerts = self.mkday(lambda: 4.8, clock, sig=sig)
+        g.memory = lambda: 1.0
+        g.tick(100)
+        clock.t = 61.0
+        g.tick(100)
+        self.assertFalse(g.stop_requested)
         self.assertEqual(alerts, ["guard_forced_resume"])
+        self.assertEqual(sig, [(100, signal.SIGSTOP), (100, signal.SIGCONT)])
 
     def test_run_cycle_ends_the_cycle_with_the_graceful_stop_so_the_trainer_checkpoints(self):
         with tempfile.TemporaryDirectory() as tmp:

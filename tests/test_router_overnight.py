@@ -262,15 +262,15 @@ class ReviewFixes(unittest.TestCase):
                         alerter=lambda n, d: alerts.append((n, d)))
         return g, sig, logs, alerts, t
 
-    def test_unreachable_scorer_pause_released_by_unreadable_count(self):
+    def test_unreachable_scorer_pause_stays_paused_and_alerts_once(self):
+        # Review t20261201173114-f2e3b435 finding 2 (formerly a forced release): no reading is no evidence of a met budget.
         g, sig, logs, alerts, t = self.mkguard(lambda: None)
-        for _ in range(night.Guard.MAX_UNREADABLE + 1):
+        for _ in range(night.Guard.MAX_UNREADABLE * 3):
             t[0] += 30; g.tick(4242)
-        self.assertEqual(sig, [signal.SIGSTOP, signal.SIGCONT]); self.assertFalse(g.paused)
-        self.assertTrue(any('FORCED RESUME' in m for m in logs)); self.assertEqual(alerts[0][0], 'guard_forced_resume')
-        for _ in range(5):
-            t[0] += 30; g.tick(4242)
-        self.assertEqual(sig, [signal.SIGSTOP, signal.SIGCONT])   # blind after a forced release: no re-pause on no data
+        self.assertEqual(sig, [signal.SIGSTOP]); self.assertTrue(g.paused)
+        self.assertFalse(any('FORCED RESUME' in m for m in logs))
+        self.assertTrue(any('SCORER UNREADABLE' in m for m in logs))
+        self.assertEqual([a[0] for a in alerts], ['guard_scorer_unreadable'])
 
     def test_over_budget_pause_stops_training_after_max_pause(self):
         lats = iter([1.0] + [9.0] * 100)

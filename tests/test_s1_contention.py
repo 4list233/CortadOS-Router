@@ -97,14 +97,6 @@ class BaselineRobustness(unittest.TestCase):
         # normal latency is in budget, so labelling/training is not held after contention clears
         self.assertIsNone(g._over_budget(night.Reading(1.1, 1.1, 3, 0, 'scorer'), None))
 
-    def test_one_fast_reading_cannot_lower_an_unanchored_baseline(self):
-        with patch.dict(os.environ, {}, clear=True):
-            g = guard(lambda: 1.1)
-        g._record_baseline(night.Reading(0.05, 0.05, 3, 0, 'scorer'))
-        for _ in range(10):
-            g._record_baseline(night.Reading(1.1, 1.1, 3, 0, 'scorer'))
-        self.assertEqual((g.baseline, g.baseline_p90), (1.1, 1.1))
-
     def test_the_anchor_is_a_floor_too(self):
         with patch.dict(os.environ, {'CORTADOS_S1_BASELINE_S': '1.1'}):
             g = guard(lambda: 1.1)
@@ -112,6 +104,15 @@ class BaselineRobustness(unittest.TestCase):
             g._record_baseline(night.Reading(0.05, 0.08, 3, 0, 'scorer'))
         floor = 1.1 * night.Guard.BASELINE_FLOOR_FRACTION
         self.assertEqual((g.baseline, g.baseline_p90), (floor, floor))
+
+    def test_an_anchored_low_water_mark_never_rises(self):
+        with patch.dict(os.environ, {'CORTADOS_S1_BASELINE_S': '1.1'}):
+            g = guard(lambda: 1.1)
+        for _ in range(night.Guard.BASELINE_SAMPLES):
+            g._record_baseline(night.Reading(0.9, 1.0, 3, 0, 'scorer'))
+        for _ in range(20):
+            g._record_baseline(night.Reading(5.7, 8.3, 3, 0, 'scorer'))
+        self.assertEqual((g.baseline, g.baseline_p90), (0.9, 1.0))
 
     def test_a_full_window_of_clean_readings_still_lowers_the_baseline(self):
         with patch.dict(os.environ, {'CORTADOS_S1_BASELINE_S': '1.1'}):
