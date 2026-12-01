@@ -20,7 +20,7 @@ the results fails every outstanding call to Codex and starts no follow-up. A sta
 message naming a turn this session never started, a turn that ended with a delivered result unread) is a BridgeError.
 
 Verified against Codex CLI 0.163.0 (docs/PROVIDER-PLAN.md, P2). The app-server API is experimental, so the CLI
-version is pinned (SUPPORTED_CLI_VERSIONS). What the child is started with and what its config and login must show
+version is checked against the shared supported range. What the child is started with and what its config and login must show
 is codex_isolation's; this module drives the protocol. The child runs on the user's real CODEX_HOME unless
 `codex_home` names a dedicated, logged-in one. With the real home its AGENTS.md and skills still reach the thread;
 that is logged (instructionSources), not hidden.
