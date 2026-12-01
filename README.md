@@ -1217,7 +1217,7 @@ Each finished child task (any terminal state) is exported as one JSON line for a
 - Path: `$CORTADOS_HOME/exports/task-runs.jsonl` on the execution host the task ran on (dir 0700, file 0600), or the
   file named by `CORTADOS_TASK_EXPORT`. A remote task is exported on its host; `task_status` shows its `export`
   field. There is no network handoff: Grounds reads the file.
-- Schema `cortados.task-run/1`, one object per line: `task_id`, `parent_task_id` plus `parent` (`known`, or the
+- Schema `cortados.task-run/2`, one object per line: `task_id`, `parent_task_id` plus `parent` (`known`, or the
   explicit marker `missing` when no parent is known; the parent comes from `start_task`'s optional `parent_task_id`, else
   `CORTADOS_PARENT_TASK_ID` in the launching session, validated as a task id), `title`, `host`, `client`, `state`,
   `exit_code`, `cancelled`, `timed_out`, `started_at` / `ended_at` / `elapsed_s`, `cwd` (home shown as `~`),
@@ -1237,10 +1237,8 @@ Each finished child task (any terminal state) is exported as one JSON line for a
   withheld), `withheld_fields` (only when caller fields are, below), `exported_at`.
 - Schema version note (#166, owner 2026-12-01): `state` gained the value `blocked` and the record the fields
   `blocked_by`, `needs_owner`, `owner_actions` and `denials`. A new `state` value breaks a reader that switches on it,
-  so the owner chose a bump to `cortados.task-run/2` over additive fields under `/1`. The version string written by
-  `EXPORT_SCHEMA` is still `/1` on the branch that built the state: its pin in `tests/test_task_export.py` is outside
-  that task's owned paths, so the one-line bump (constant and pin) is handed to the integrator and lands together; a
-  reader should accept both strings and switch on `state` with `blocked` in mind from now on.
+  so the export now writes `cortados.task-run/2`. Readers of historical `/1` records should accept both versions
+  and include `blocked` when switching on the `/2` state.
 - Finalized and redacted: the line is written only after the run's logs were redacted and `result.json` is final.
   The runner redacts `stdout.log`, `stderr.log` and `prompt.txt` in place (temp file 0600, atomic rename) with the
   exact launch credentials before it writes the final `result.json`, and records `logs_redacted` / `prompt_redacted`
@@ -1327,7 +1325,7 @@ files only: CortadOS never syncs or uploads them, and nothing in this repo delet
 | - | - | - | - | - |
 | Codex (`codex-cli` routes) | `$CORTADOS_HOME/transcripts/codex/<UTC day the conversation opened>/<conversation id>.jsonl` | the provider (`cortados_router/provider/transcripts.py`), one line per turn | first line: the conversation header with `"schema": "cortados.codex-transcript/1"` (route, model, lane, band, account, opened time, system prompt, tool names); then `{"kind": "turn", "n", "started_at", "ended_at", "route", "run_id", "session", "client", "rebuilt", "user", "tool_results", "assistant", "stop", "usage", "redaction"}` | never by CortadOS |
 | Claude (`claude-cli` routes, the bridge) | `<CLAUDE_CONFIG_DIR of the routed account>/projects/<scratch-dir path>/<session>.jsonl` | Claude Code itself (the headless CLI the bridge runs; its scratch dir is deleted, the transcript is not) | Claude Code's own session transcript | by Claude Code's retention sweep, see below |
-| Child tasks | `$CORTADOS_HOME/exports/task-runs.jsonl` | the child runner (see "Task run export") | `cortados.task-run/1` | never by CortadOS |
+| Child tasks | `$CORTADOS_HOME/exports/task-runs.jsonl` | the child runner (see "Task run export") | `cortados.task-run/2` | never by CortadOS |
 
 **Codex transcripts.** The Codex backend keeps its app-server threads `ephemeral` on purpose: a persistent thread in
 `CODEX_HOME` could be picked up by Codex's own memories / resume features and carry one conversation's context into

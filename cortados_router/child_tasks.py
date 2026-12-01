@@ -3010,7 +3010,8 @@ def blocked_cause(res: dict):
     act = res.get("activity") if isinstance(res, dict) else None
     if not isinstance(act, dict) or not isinstance(act.get("denials"), list):
         return None
-    causes = [d.get("cause") for d in act["denials"] if isinstance(d, dict)]
+    counts = act.get("denial_counts") or denial_counts(act["denials"])
+    causes = [c for c, n in counts["by_cause"].items() if n]
     if not causes:
         return None
     if "policy" in causes:
@@ -3019,7 +3020,7 @@ def blocked_cause(res: dict):
         return "classifier_unavailable"
     uses = act.get("tool_uses") if isinstance(act.get("tool_uses"), dict) else {}
     calls = sum(n for n in uses.values() if isinstance(n, int) and n > 0)
-    if calls and all(c == "mode" for c in causes) and len(causes) >= calls:
+    if calls and all(c == "mode" for c in causes) and counts["total"] >= calls:
         return "mode"
     return None
 
@@ -3348,11 +3349,12 @@ def _activity(out: dict, o: dict, act, meta: dict, state=None) -> list:
         calls = sum(n for n in out["tool_uses"].values() if isinstance(n, int) and n > 0)
         denied = len(out.get("permission_denials") or [])
         dn = act.get("denials") if isinstance(act.get("denials"), list) else []
-        by = denial_counts(dn)["by_cause"] if dn else {}
+        counts = act.get("denial_counts") or denial_counts(dn)
+        by = counts["by_cause"] if dn else {}
         if dn:
             # #166 (docs/proposals/166-BLOCKED-STATE.md §2, §3.2): the denials by cause, items bounded for a tool result
-            out["denials"] = {**denial_counts(dn), "items": dn[:MAX_ACTIVITY_PATHS],
-                              **({"items_shown": MAX_ACTIVITY_PATHS} if len(dn) > MAX_ACTIVITY_PATHS else {})}
+            out["denials"] = {**counts, "items": dn[:MAX_ACTIVITY_PATHS],
+                              **({"items_shown": MAX_ACTIVITY_PATHS} if counts["total"] > MAX_ACTIVITY_PATHS else {})}
             cats = sorted({d["category"] for d in dn if isinstance(d, dict) and d.get("cause") == "policy" and d.get("category")})
             if by["classifier_unavailable"] and not (calls and denied >= calls):
                 warnings.append(f"{by['classifier_unavailable']} tool call(s) were denied because the auto-mode safety "
@@ -4582,7 +4584,7 @@ def _settle_workspace(d: str, push_url=None):
 # in the record went through the same Redactor that produced result.json, redacted BEFORE it was capped; the raw
 # stdout.log content is never written. A task dir whose export has not succeeded is never pruned (it is reported).
 
-EXPORT_SCHEMA = "cortados.task-run/1"
+EXPORT_SCHEMA = "cortados.task-run/2"
 EXPORT_ENV = "CORTADOS_TASK_EXPORT"         # a file path; unset: paths.state_dir()/EXPORT_FILE
 EXPORT_FILE = os.path.join("exports", "task-runs.jsonl")
 PARENT_ENV = "CORTADOS_PARENT_TASK_ID"      # set by a launching session that is itself a task (start_task arg wins)
@@ -5012,6 +5014,16 @@ def build_export_record(d: str, meta: dict, res: dict, red: "Redactor", router_r
         if not isinstance(ws, dict):
             ws = meta.get("workspace") if isinstance(meta.get("workspace"), dict) else None
     act = res.get("activity") if isinstance(res.get("activity"), dict) else {}
+    # A prune/recovery export reads the bounded result projection. Rebuild only from launch-redacted logs;
+    # fail the export (and retain the task for retry) rather than publish an incomplete denial record.
+    counts = act.get("denial_counts") or denial_counts(act.get("denials"))
+    if counts["total"] > len(act.get("denials") or []):
+        if not logs:
+            raise ValueError("complete denial export requires redacted logs")
+        full = summarize_stream(os.path.join(d, "stdout.log"), meta.get("cwd") or d).get("denials") or []
+        if denial_counts(full) != counts:
+            raise ValueError("denial export counts do not match the retained stream")
+        act = {**act, "denials": full}
     # Metadata: ids, names, flags and the provider's run record; redacted as text (a title such as "[WIP] x" is not
     # JSON to decode), never capped.
     head = {
@@ -5704,7 +5716,7 @@ MODE_DENIAL_TEXTS = (
 DENIAL_REASON_CHARS = 200                  # of the reason text kept per denial (status, result.json, export)
 DENIAL_INPUT_CHARS = 200                   # of a Bash command kept as the denial's input summary
 DENIAL_LOG_REASON_CHARS = 80               # of the reason in a denial_unclassified event
-MAX_DENIALS = 500                          # denials kept in result.json (status shows MAX_ACTIVITY_PATHS); a bound, not a cap in practice
+# Result activity keeps MAX_ACTIVITY_PATHS denial items (§3.1); the in-memory summary and export keep all.
 SYNTHETIC_DENIAL_CODE = "stopped_by_permission_check"
 # A policy verdict's category: the reason's leading `Title Case Words:` or `[category]`, else its first line.
 _POLICY_CATEGORY_RE = re.compile(r"^\s*(?:\[([^\]\n]{1,80})\]|((?:[A-Z][\w'-]*)(?:[ /-][A-Z][\w'-]*){0,5}):)")
@@ -5810,7 +5822,7 @@ def _sort_denials(record, events, results, inputs, names, sub_ids) -> list:
             order.append(tid)
     stopped = record.get("stopped_by_permission_check") is True
     out = []
-    for tid in order[:MAX_DENIALS]:
+    for tid in order:
         row, ev = rec_rows.get(tid, {}), events.get(tid)
         tool = names.get(tid) or row.get("tool_name") or (ev or {}).get("tool_name")
         tool = str(tool) if tool is not None else None
@@ -6349,13 +6361,19 @@ def _run(d: str, lock_fd=None) -> int:
         workspace_state=ws.get("state") if isinstance(ws, dict) else None,
         **({"stack_push": ws["stack_push"]} if isinstance(ws, dict) and isinstance(ws.get("stack_push"), str) else {}),
         duration_s=round(result["ended_at"] - started, 1) if isinstance(started, (int, float)) else None)
-    _write_json(os.path.join(d, "result.json"), result)
+    # Keep all redacted denials in memory for the export; bound only the result projection (§3.1).
+    activity = result.get("activity")
+    if isinstance(activity, dict) and denials:
+        activity["denial_counts"] = denial_counts(denials)
+    disk_result = {**result, **({"activity": {**activity, "denials": denials[:MAX_ACTIVITY_PATHS]}}
+                              if isinstance(activity, dict) and denials else {})}
+    _write_json(os.path.join(d, "result.json"), disk_result)
     # The run export (#91): only now, with the logs redacted and result.json final, and still under the task lock (so
     # no status call or prune exports it in parallel). Its outcome is added to result.json; a failure is retried by
     # prune, which never deletes an unexported task.
     result["export"] = _export_task(d, meta, result, red, router_run)
     try:
-        _write_json(os.path.join(d, "result.json"), result)
+        _write_json(os.path.join(d, "result.json"), {**disk_result, "export": result["export"]})
     except OSError:
         pass                                    # the export line stands; prune finds it by id and marks it then
     os.close(lock_fd)                           # release only after result.json exists

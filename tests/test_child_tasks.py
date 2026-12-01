@@ -4350,6 +4350,12 @@ class DenialCauseTests(_DenialHelpers, ChildTaskBase):
     calls the result record or a permission_denied event names. Fake claude only; the texts come from the fixture."""
 
     # ---- the pinned table and the installed CLI's shapes
+    def test_summary_keeps_more_than_the_old_five_hundred_denial_limit(self):
+        rows = [{"tool_use_id": "denied_%d" % i, "tool_name": "Read"} for i in range(601)]
+        denials = ct._sort_denials({"permission_denials": rows}, {}, {}, {}, {}, set())
+        self.assertEqual(len(denials), 601)
+        self.assertEqual(ct.denial_counts(denials)["total"], 601)
+
     def test_denial_text_table_matches_the_fixture_and_names_its_version(self):
         fx = json.loads(DENIAL_FIXTURE.read_text())
         self.assertEqual(ct.CLAUDE_DENIAL_TEXTS_VERSION, fx["claude_code_version"])

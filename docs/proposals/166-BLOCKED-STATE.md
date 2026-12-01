@@ -103,8 +103,12 @@ Done in `summarize_stream()` (it already walks every event and keys tool results
      `classifier_unavailable`.
    - `decision_reason_type == "classifier"` and `decision_reason_code == classifier_transcript_too_long` →
      `mode` (deterministic: a retry reproduces it; the warning names the code so the orchestrator shortens the task).
-   - `decision_reason_type == "classifier"` and no code: a verdict was given → `policy`, `category` = the reason text's
+   - `decision_reason_type == "classifier"` and no code: a verdict was given → `policy`, UNLESS its own
+     `decision_reason`/`message` text matches one of the pinned unavailability texts (`CLASSIFIER_UNAVAILABLE_TEXTS`),
+     in which case → `classifier_unavailable` (no verdict was given: §1.1). For `policy`, `category` is the reason text\'s
      leading category when it has the shape `<Title Case words>:` or `[<category>]`, else the first line.
+     **2026-12-01 amendment (owner to confirm):** distinguish the single no-code outage refusal documented in §1.1
+     from a policy verdict; this documents the existing implementation, not a code behavior change.
    - `decision_reason_type` in `{mode, rule, hook, asyncAgent}` or any other value → `mode`.
 2. **Text fallback** (no structured event for that id: an older CLI): the denied call's **own `tool_result` text**
    (`is_error` true, matched whole or by prefix against `CLASSIFIER_UNAVAILABLE_TEXTS`, a table pinned per Claude Code
@@ -149,7 +153,10 @@ learns **one** new value, and the owner path is a flag on it. **[ESCALATE 1]** n
 
 `blocked` is in `TERMINAL_STATES`. `result.json` gets `blocked_by`, `denials` (the §2 list, capped at 50 like
 `MAX_ACTIVITY_PATHS`; the export carries them all), `needs_owner`, `owner_actions` (§5), `requeue` (§4). The `finished`
-event gets `status: blocked`, `blocked_by` and `denials_by_cause` counts.
+event gets `status: blocked`, `blocked_by` and `denials_by_cause` counts. The result projection stores
+`activity.denials` (at most 50 items) alongside `activity.denial_counts: {total, by_cause}`, counted over ALL denials;
+status and classification use those full counts. The runner exports its full redacted in-memory list; a later export
+rebuilds it from the retained redacted stream and checks its counts before publishing.
 
 ### 3.2 `task_status`
 

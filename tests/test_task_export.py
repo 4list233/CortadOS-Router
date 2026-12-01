@@ -67,6 +67,13 @@ class TaskExportTests(ChildTaskBase):
         self.assertEqual(len(rec["denials"]["items"]), 60)
         self.assertEqual(rec["denials"]["total"], 60)
         self.assertEqual(rec["blocked_by"], "policy")
+        # A later prune/recovery export has only the capped result, but the redacted stream is retained.
+        rebuilt = ct.build_export_record(d, _load(os.path.join(d, "meta.json")), res, ct.Redactor([TOKEN]), None)
+        self.assertEqual(len(rebuilt["denials"]["items"]), 60)
+        self.assertEqual(rebuilt["denials"]["by_cause"], rec["denials"]["by_cause"])
+        with mock.patch.object(ct, "summarize_stream", return_value={"denials": []}):
+            with self.assertRaises(ValueError):
+                ct.build_export_record(d, {}, res, ct.Redactor([TOKEN]), None)
 
     def export_file(self):
         return os.path.join(os.environ["CORTADOS_HOME"], "exports", "task-runs.jsonl")

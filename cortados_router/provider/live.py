@@ -176,9 +176,6 @@ TREE_INPUT_MAX = 2000
 # or on another host).
 _TASK_STATUS = {"running": "running", "queued": "waiting", "succeeded": "done", "cancelled": "done",
                 "failed": "failed", "blocked": "blocked", "unknown": "unknown", "elsewhere": "unknown"}
-# A count the sections publish only when it is not zero: `blocked` (#166) joined after the live view's shape was
-# pinned by the pulse mod's fixture, so a view without a blocked task keeps its exact shape.
-_OPTIONAL_COUNTS = ("blocked",)
 MEMO_KEYS = 16              # live.Memo: the fleet view plus this many-1 session views memoised side by side
 ORIGINS_MAX = 32            # origin groups listed (sessions with a task in the window); the rest flagged truncated
 ORIGIN_IDS_MAX = 20         # task ids per origin group and per orchestrator item, newest first
@@ -1020,9 +1017,9 @@ def tasks_section(events: list[dict[str, Any]], office_view: dict[str, Any] | No
         })
     if rows_out is not None:
         rows_out.extend(rows)
-    counts = {k: 0 for k in ("running", "queued", "succeeded", "failed", "cancelled", "unknown")}
+    counts = {k: 0 for k in ("running", "queued", "succeeded", "failed", "cancelled", "blocked", "unknown")}
     for r in rows:
-        counts[r["state"]] = counts.get(r["state"], 0) + 1          # blocked (#166) appears only when counted
+        counts[r["state"]] = counts.get(r["state"], 0) + 1
     listed = rows if session is None else [r for r in rows if r.get("origin_session") == session]
     running = sorted([r for r in listed if r["state"] == "running"], key=lambda r: -(r["started_at"] or 0))
     queued = sorted([r for r in listed if r["state"] == "queued"], key=lambda r: r["started_at"] or 0)
@@ -1400,8 +1397,7 @@ def orchestrators_section(rows: list[dict[str, Any]], elsewhere: list[dict[str, 
             **_pick_fields(o),
             "client": client, "client_source": client_source,
             "last_activity": _r(newest, 3) if newest else None,
-            "counts": {**{k: counts.get(k, 0) for k in ("running", "waiting", "done", "failed", "unknown")},
-                       **{k: counts[k] for k in _OPTIONAL_COUNTS if counts.get(k)}},
+            "counts": {k: counts.get(k, 0) for k in ("running", "waiting", "done", "failed", "blocked", "unknown")},
             "attention": counts.get("_attention", 0),
             "tasks": top[:ORCH_TASKS_MAX], "tasks_hidden": max(0, len(top) - ORCH_TASKS_MAX),
             "routed": rs[:ORCH_ROUTED_MAX], "routed_hidden": max(0, len(rs) - ORCH_ROUTED_MAX)})
