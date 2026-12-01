@@ -117,6 +117,9 @@ def docker_bin(block=None, environ=None) -> str:
                                  f"the temp dir while unittest runs (got {override!r}); no test runs a real docker")
         return override
     if override:
+        if not os.path.isabs(override):
+            # a bare name would be looked up on whatever PATH the runner has: only an exact binary is run
+            raise IsolationError(CONTAINER_RUNTIME_UNAVAILABLE, f"{DOCKER_BIN_ENV} must be an absolute path")
         return override
     block = getattr(block, "container", block)
     if block is None or not getattr(block, "docker", None):

@@ -72,6 +72,10 @@ class DockerBinTests(FakeDockerBase):
             with self.assertRaises(iso.IsolationError) as cm:
                 iso.docker_bin(None)
             self.assertEqual(cm.exception.reason, iso.CONTAINER_DISABLED)
+            os.environ["CORTADOS_DOCKER_BIN"] = "docker"           # an override must be an exact binary
+            with self.assertRaises(iso.IsolationError) as cm:
+                iso.docker_bin(self.cfg)
+            self.assertEqual(cm.exception.reason, iso.CONTAINER_RUNTIME_UNAVAILABLE)
 
     def test_every_call_went_to_the_fake(self):
         self.set_state(server_version="27.3.1")
