@@ -273,6 +273,12 @@ class UsageScreens(unittest.TestCase):
         self.assertEqual(w[0]["resets_at"], "2026-11-11 10:34")
         self.assertAlmostEqual(w[0]["resets_in_h"], 108.5)                                      # dated reset remains inside the week
 
+    def test_unsupported_codex_status_versions_name_version_and_range(self):
+        for version in ("0.167.0", "0.162.9"):
+            with self.subTest(version=version), self.assertRaisesRegex(ValueError, version) as caught:
+                self.sc.parse_codex_status(f">_ OpenAI Codex (v{version})\\n", now=self.FROZEN)
+            self.assertIn("0.163.0-0.166.0", str(caught.exception))
+
     def test_codex_screen_is_never_guessed(self):
         head = ">_ OpenAI Codex (v0.163.0)\n"
         for screen, why in ((head + " 01a10000-0000-7000-8000-000000000000 Weekly limit: [█]\n100%\nleft", "unknown limit label"),
