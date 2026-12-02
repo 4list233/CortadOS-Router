@@ -182,7 +182,7 @@ written above, with these build facts:
 ### What changes in the readings (polling)
 
 The provider now owns a 60-second timer (`scarcity_poll.Scheduler`) independent of routing decisions. Cadences:
-Claude A/B and Codex 20 min (start offsets A +0, B +10, Codex +5 min), Cursor 35 min (+15), Antigravity 35 min
+Claude A/B and Codex 16 min (20 until 2026-12-02; start offsets A +0, B +10, Codex +5 min), Cursor 35 min (+15), Antigravity 35 min
 (+25), API 5 min, local telemetry 60 s unchanged. `tables/budgets.json` `lanes.<lane>.poll_interval_s` tunes
 these values; loading a value below `MIN_INTERVAL` raises. The provider needs **one owner-run restart** to start
 the scheduler; until then the lazy path continues. Fixed-model providers start no scheduler.
@@ -210,7 +210,7 @@ the scheduler; until then the lazy path continues. Fixed-model providers start n
    safe lower bound for however long that takes, not for a fixed age. While held, the gates and the ranking
    (`scarcity`, `tightest`, `refusing`, `pools`) use the held figures, the expiring credit is 0 (a credit would
    improve it), and `standard_usage` plans the pool on them (`held: true`, `age_s` in its record) instead of
-   excluding it. A separate, purely cosmetic `stale` flag (age ≥ 3 × `POLL_INTERVAL`: Claude/Codex 60 min, Cursor/agy
+   excluding it. A separate, purely cosmetic `stale` flag (age ≥ 3 × `POLL_INTERVAL`: Claude/Codex 48 min, Cursor/agy
    105 min, API 15 min) marks the display state only — a reading can be both `held: true` and `stale: true` at once
    (old, but its window has not reset yet); `stale` never clears a hold on its own. Only the reset passing does: past
    it, `scarcity` goes `None`, the pool is excluded as `stale reading`, exactly as before this change. Managed local
@@ -249,6 +249,40 @@ the scheduler; until then the lazy path continues. Fixed-model providers start n
    2026-10-30 (last history line with `5-hour session`; `cachedUsageUtilization.utilization.five_hour` is null). §2.3's
    gate stays for the day it returns; the Codex reading today also carries only `week`. Antigravity's groups do
    carry a five-hour window, so the gate is live there once the lane is planned.
+
+#### Vendor limits and the chosen intervals (2026-12-02)
+
+| Lane | Vendor limit (source) | Interval | Reason |
+|---|---|---|---|
+| claude, claude#b | **No documented interval.** The [docs](https://code.claude.com/docs/en/costs) say the usage endpoint can be rate limited; `/usage` then shows bars up to 60 min old. Community reports, not vendor statements: about 5 requests per access token before 429 and lasting 429s at 10-min polling; one tool settled on a jittered 15 min ([#31637](https://github.com/anthropics/claude-code/issues/31637)); 30/60/120 s always 429 ([#30930](https://github.com/anthropics/claude-code/issues/30930)). The CLI's own cache is 60 s (plan, binary scan) | **16 min** per account (was 20) | just behind 15 min, the shortest interval a source reports working. Unproven here: the owner's own sessions share the token. Backoff covers a wrong guess |
+| codex | `/status` reads live. The CLI itself re-reads every **60 s** (30/15/5 s at 75/90/99 % used): [`rate_limits.rs`](https://raw.githubusercontent.com/openai/codex/main/codex-rs/tui/src/chatwidget/rate_limits.rs). No server-side limit found | **16 min** (was 20) | **floor-bound, not vendor-bound**: `MIN_INTERVAL` 900 s plus a margin. About 65 s would be just behind the CLI's cadence; lowering the floor is an owner decision (one CLI at a time on the 16 GB Air) |
+| cursor | **Unknown** for `cursor-agent /usage`. The team Admin API reportedly asks for at most one poll per hour; that is a different endpoint, seen only in a search summary ([page](https://cursor.com/docs/account/teams/admin-api) redirects off-site, not followed) | 35 min (unchanged) | assumed 30-min refresh (E9). No rate-limit text in the log |
+| antigravity | **Unknown.** Opening `/usage` triggers a fresh backend check ([docs](https://www.antigravity.google/docs/cli/commands/usage)); no limit stated | 35 min (unchanged) | assumed (E9); no successful reading to measure from in the log |
+| anthropic-api | None: a local ledger, no endpoint is called. (The [Usage and Cost API](https://platform.claude.com/docs/en/manage-claude/usage-cost-api), not used here: one poll a minute, data about 30 min behind) | 5 min (unchanged) | own ledger |
+| local | None (node telemetry) | 60 s (unchanged) | |
+
+**Why probes failed** (`provider.out`, 2026-11-08 22:27 to 2026-12-02 15:16). 147 failure lines: local 88 (all "Too many
+open files", 11-24, #146), cursor 28, antigravity 18, codex 8, claude 3, claude#b 2. A line is written only when a lane's
+failure *kind changes*, and successes are not written at all, so these are lower bounds and no success rate can be
+computed from this log. (Two lines of one kind in a row for a lane do imply a success between them.)
+None of the 147 lines carries 429, "rate limit" or "try again" text, so the log shows no vendor rate limit; it cannot
+exclude one (a screen tail is cut to 200 characters, and last-known bars used to count as a good reading). What the
+Cursor tails show: empty 11; `/usage` left or doubled in the composer 7 (including `/usage ^[/usage`, a terminal still
+echoing); a selector, key prompt or command approval 6; a model answering the text 3; a menu still loading 1. Claude:
+"pasted twice" and "type /usage by itself". Codex: half-painted `Weekly limit:` 3, empty boot 2, reset text 2, no version
+line 1. The doubled and answered cases are explained by the code: the probe typed before the CLI read input, then typed
+the command again on top, which becomes a prompt and spends quota. The empty and half-painted ones fit an early read but
+the log cannot prove it.
+
+**Design.** (1) claude, codex and cursor type nothing until the CLI's terminal is in raw mode, no key dialog is the
+latest thing on screen and painting has paused; the read ends on its end marker plus a stable screen (at most 6 s more).
+The command is never typed twice. (2) An incomplete screen gets one retry per poll with a fresh CLI, 5 s later, inside
+one deadline (watchdog 150 s less 15 s to close). Rate limits, unsupported versions and auth/config/exec exits are not
+retried. The Claude `r` press is one, none on the retry. agy keeps its own in-session repeat and deny-all rules, and gets
+no second start. (3) Failures back off per lane: interval, then 2 x interval (the cap), reset by a success
+(`failures` in the record, `scarcity.next_poll_s`, used by the scheduler and by `sample`). The hold is unchanged. Claude's
+last-known bars count as `rate-limited`, not as a fresh reading. (4) Each vendor probe logs one
+`usage probe lane=… result=…` line, so success rates can be counted from now on.
 
 ### Superseded passages (kept as history, each marked below)
 

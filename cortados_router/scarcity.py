@@ -50,13 +50,19 @@ CACHE = STATE / "scarcity.json"
 HISTORY = STATE / "scarcity-history.jsonl"   # one line per sample: the series the unit-cost learner and the crons read
 PROBE_DIR = STATE / "usage-probe"            # empty folder the interactive CLIs are opened in
 MIN_INTERVAL = {"claude": 900, "codex": 900, "cursor": 1800, "antigravity": 1800, "local": 60, "anthropic-api": 300}
-POLL_DEFAULTS = {"claude": 1200, "codex": 1200, "cursor": 2100, "antigravity": 2100, "local": 60, "anthropic-api": 300}
+POLL_DEFAULTS = {"claude": 960, "codex": 960, "cursor": 2100, "antigravity": 2100, "local": 60, "anthropic-api": 300}
 POLL_OFFSET = {"claude": 0, "codex": 300, "claude#b": 600, "cursor": 900, "antigravity": 1500}
 HOLD_MAX_AGE_FACTOR = 3
 # Outer watchdogs include the PTY's boot, read and retry budgets. A timed-out
 # thread is quarantined under scarcity.lock until it exits: no overlapping probe.
-PROBE_TIMEOUT_S = {"claude": 120, "codex": 90, "cursor": 60, "antigravity": 120, "local": 30, "anthropic-api": 30}
+PROBE_TIMEOUT_S = {"claude": 150, "codex": 150, "cursor": 150, "antigravity": 120, "local": 30, "anthropic-api": 30}
 _pending_probes: list[threading.Thread] = []
+# A poll is at most two CLI starts: one retry, with a fresh CLI, after RETRY_DELAY_S, only when RETRY_MIN_S of the lane's
+# watchdog is left; the capture ends PROBE_REAP_S before the watchdog, so closing the CLI fits too.
+RETRY_DELAY_S = 5.0
+RETRY_MIN_S = 30.0
+PROBE_REAP_S = 15.0
+BACKOFF_MAX_FACTOR = 2.0
 
 
 def load_poll_intervals(path: Path | None = None) -> dict[str, float]:
@@ -83,6 +89,26 @@ POLL_INTERVAL = load_poll_intervals()
 
 def poll_interval_s(lane: str) -> float:
     return POLL_INTERVAL.get(lane, POLL_INTERVAL.get(lane.split("#", 1)[0], 900))
+
+
+def next_poll_s(lane: str, rec: dict[str, Any] | None) -> float:
+    """How long after a lane's last try the next one is due: its interval; after consecutive failures interval,
+    2 x interval, ... capped at BACKOFF_MAX_FACTOR x interval. A success drops the count. Never below MIN_INTERVAL
+    (load_poll_intervals refuses such an interval)."""
+    base = poll_interval_s(lane)
+    rec = rec or {}
+    if not rec.get("error"):
+        return base
+    return base * min(BACKOFF_MAX_FACTOR, 2.0 ** min(failure_count(rec) - 1, 16))
+
+
+def failure_count(rec: dict[str, Any] | None) -> int:
+    """Consecutive failed tries of a cached record: 0 after a success, at least 1 while it carries an error."""
+    rec = rec or {}
+    if not rec.get("error"):
+        return 0
+    n = rec.get("failures")
+    return n if isinstance(n, int) and not isinstance(n, bool) and n >= 1 else 1
 
 
 H5, D7 = 5 * 3600.0, 7 * 86400.0
@@ -188,6 +214,51 @@ class ProbePartialReading(RuntimeError):
     kind = "partial-reading"
 
 
+class ProbeNotReady(RuntimeError):
+    """The CLI never became ready for input (line mode, or a dialog on screen): the command was not typed."""
+    kind = "cli-not-ready"
+    retryable = True
+
+
+class ProbeRateLimited(RuntimeError):
+    """The vendor's usage endpoint refused the read. Never retried within the poll: the lane backs off."""
+    kind = "rate-limited"
+
+
+# Narrow on purpose: Codex's panel always says "up-to-date information on rate limits and credits".
+_RATE_LIMITED = re.compile(r"(?:http|status|error|code)\W{0,3}429\b|\b429\W{0,3}too many|too many requests|"
+                           r"rate[- ]?limited|rate limit (?:reached|exceeded|hit|error)|rate_limit_error|"
+                           r"try again (?:later|in\b|at\b|after)", re.I)
+
+
+def rate_limited(text: str) -> bool:
+    return bool(_RATE_LIMITED.search(text))
+
+
+def _retryable(exc: BaseException) -> bool:
+    return bool(getattr(exc, "retryable", False))
+
+
+def _incomplete(exc: Exception) -> Exception:
+    """Mark a parse failure as worth the poll's one retry (a screen read before it was complete)."""
+    exc.retryable = True
+    return exc
+
+
+def _with_retry(lane: str, once: Callable[[int, float], dict[str, Any]]) -> dict[str, Any]:
+    """One poll: once(attempt, deadline), and once more with a fresh CLI after a retryable failure while time is left."""
+    deadline = time.monotonic() + PROBE_TIMEOUT_S[lane] - PROBE_REAP_S
+    for attempt in (0, 1):
+        try:
+            return {**once(attempt, deadline), "attempts": attempt + 1}
+        except Exception as exc:
+            if attempt or not _retryable(exc) or deadline - time.monotonic() < RETRY_DELAY_S + RETRY_MIN_S:
+                raise
+            logging.getLogger("cortados.scarcity").info("%s probe incomplete (%s); one retry", lane, type(exc).__name__)
+        time.sleep(RETRY_DELAY_S)
+    raise AssertionError("unreachable")
+
+
 class ProbeRefused(RuntimeError):
     """The CLI showed a screen the probe never answers (a login, a first-run choice). The probe stopped at once, before
     its next write; `typed` is what it had sent before the screen appeared (named keys, never terminal replies)."""
@@ -217,7 +288,9 @@ def tui_capture(argv: list[str], command: str, done: str, env: dict[str, str], b
                 refusal_facts: Callable[[str], dict[str, Any]] | None = None,
                 settling: tuple[str, Callable[[str], bool], float] | None = None,
                 answer_trust: bool = True, workdir: Path | None = None, workdir_fd: int | None = None,
-                on_spawn: Callable[[int], None] | None = None, on_reaped: Callable[[int], None] | None = None) -> str:
+                on_spawn: Callable[[int], None] | None = None, on_reaped: Callable[[int], None] | None = None,
+                wait_input: bool = False, dialog: str | None = None, retype: bool = True,
+                deadline: float | None = None) -> str:
     """Open the CLI in a PTY, accept a folder-trust prompt for our own empty probe folder if shown (answer_trust), type
     `command`, return the screen text.
 
@@ -253,6 +326,11 @@ def tui_capture(argv: list[str], command: str, done: str, env: dict[str, str], b
     its saved login), the read goes on, still typing nothing, until `ready` appears, the screen stops settling (a
     prompt that `refuse` refuses mid-read, or anything else, judged as usual) or `allowance_s` seconds have passed since
     the CLI first painted; then it refuses `kind` (check "settling"). `refuse` keeps being checked on every read.
+    `wait_input` (claude / codex / cursor): type nothing before the CLI reads input, i.e. until its terminal is in raw
+    mode, no `dialog` text is the latest thing on screen and the screen has paused; else ProbeNotReady. A command
+    typed into a CLI still in line mode is lost, and typing it again makes "/usage /usage", a prompt that spends quota.
+    It also makes a read end only when the screen is stable after its end marker. `retype=False`: never type the command
+    a second time (the caller retries with a fresh CLI). `deadline` (time.monotonic()) bounds every read and wait.
     A ProbeRefused carries `facts`: fixed names and numbers only (which check, mid-read or about to act, ready seen,
     seconds since start, trust_prompt_seen), plus `refusal_facts(screen)` when given; never screen text."""
     if workdir is None:
@@ -343,6 +421,8 @@ def tui_capture(argv: list[str], command: str, done: str, env: dict[str, str], b
     def pump(max_s: float, quiet_s: float = 1.5, until: str | Callable[[str], bool] | None = None, mark: int = 0) -> None:
         """Read until the screen goes quiet, or (with `until`) until that text is on screen and has had a moment to finish painting."""
         nonlocal buf, eof
+        if deadline is not None:
+            max_s = min(max_s, deadline - time.monotonic())
         end, last, hit = time.time() + max_s, time.time(), 0.0
         while time.time() < end:
             r, _, _ = select.select([fd], [], [], 0.25)
@@ -367,10 +447,37 @@ def tui_capture(argv: list[str], command: str, done: str, env: dict[str, str], b
             if until:
                 if not hit and len(buf) > mark and _screen_has(until, _plain(buf[mark:])):
                     hit = time.time()
-                if hit and time.time() - hit > 1.5:
+                # wait_input lanes: also until the screen is stable, at most 6 s past the marker (a spinner never stops)
+                if hit and time.time() - hit > 1.5 and (not wait_input or time.time() - last > 0.75
+                                                        or time.time() - hit > 6):
                     return
             elif len(buf) > mark and time.time() - last > quiet_s:
                 return
+
+    def reads_input() -> bool:
+        """The CLI took the terminal out of line mode (a PTY master reports its slave's settings)."""
+        try:
+            return not termios.tcgetattr(fd)[3] & termios.ICANON
+        except (termios.error, OSError):
+            return True                                  # unknown: the read decides
+
+    def dialog_shown() -> bool:
+        """A `dialog` is on screen and nothing `ready` was painted after it."""
+        shown = _plain(buf)
+        hits = list(re.finditer(dialog, shown, re.I)) if dialog else []
+        return bool(hits) and not (isinstance(ready, str) and re.search(ready, shown[hits[-1].end():]))
+
+    def wait_until(test: Callable[[], bool]) -> bool:
+        end = time.monotonic() + boot_s
+        if deadline is not None:
+            end = min(end, deadline)
+        while not eof:
+            pump(2, quiet_s=0.75, mark=-1)
+            if test():
+                return True
+            if time.monotonic() >= end:
+                return False
+        return False
     mark = 0
     # The boot window starts when the CLI first paints: its own
     # start-up (a cold binary, an interpreter on a loaded machine) is waited for separately, up to boot_s, so it never
@@ -384,7 +491,8 @@ def tui_capture(argv: list[str], command: str, done: str, env: dict[str, str], b
     try:
         if on_spawn is not None:
             on_spawn(pid)
-        first_paint, _, _ = select.select([fd], [], [], boot_s)
+        first_paint, _, _ = select.select([fd], [], [], boot_s if deadline is None
+                                          else max(0.0, min(boot_s, deadline - time.monotonic())))
         painted_at = time.time()
         boot_end = painted_at + (boot_s if first_paint else 0.0)
         pump(boot_left(), until=ready)
@@ -414,6 +522,8 @@ def tui_capture(argv: list[str], command: str, done: str, env: dict[str, str], b
             return ""
         if answer_trust and trust_seen():
             stage = "trust"
+            if wait_input and not wait_until(reads_input) and not eof:
+                raise ProbeNotReady("the CLI never read input at its trust prompt; nothing was typed")
             send(b"\r", "Enter (workspace trust)")
             pump(boot_s, until=ready, mark=len(buf))      # a fresh window, as on main (#144 fix round 6)
             startup_chars = len(_plain(buf))
@@ -422,6 +532,21 @@ def tui_capture(argv: list[str], command: str, done: str, env: dict[str, str], b
             if eof:
                 mark = len(buf)
                 return ""
+        if wait_input:
+            answered = stage == "trust"
+
+            def composer() -> bool:
+                return reads_input() and not dialog_shown() and (answered or not trust_seen())
+            ok = wait_until(composer)
+            if not ok and not eof and answer_trust and not answered and trust_seen() and reads_input():
+                stage, answered = "trust", True          # painted only after the boot read: answered once, here
+                send(b"\r", "Enter (workspace trust)")
+                ok = wait_until(composer)
+            if eof:
+                mark = len(buf)
+                return ""
+            if not ok:
+                raise ProbeNotReady("the CLI was not ready for input; the command was not typed")
         mark = len(buf)
         if on_boot is not None:
             on_boot(_plain(buf))
@@ -430,7 +555,7 @@ def tui_capture(argv: list[str], command: str, done: str, env: dict[str, str], b
         pump(3, quiet_s=1.0, mark=mark)
         send(b"\r", "Enter")
         pump(run_s, until=done, mark=mark)
-        if not eof and not re.search(done, _plain(buf[mark:])):      # some screens answer "refreshing, ask again": ask once more
+        if retype and not eof and not re.search(done, _plain(buf[mark:])):      # some screens answer "refreshing, ask again": ask once more
             stage = "retry"
             send(b"\x1b", "Esc")
             time.sleep(3)
@@ -455,6 +580,8 @@ def tui_capture(argv: list[str], command: str, done: str, env: dict[str, str], b
             for _ in range(presses):
                 shown = _plain(buf[mark:])
                 if re.search(want, shown) or not re.search(blocked, shown):
+                    break
+                if deadline is not None and deadline - time.monotonic() < wait_s + 2:
                     break
                 time.sleep(wait_s)
                 mark2 = len(buf)
@@ -721,20 +848,35 @@ def _ensure_trust(config_dir: str) -> None:
 
 
 def _claude(prev: dict[str, Any] | None = None, config_dir: str | None = None) -> dict[str, Any]:
-    # the per-model weeks (Fable, Opus, …) load from a rate-limited endpoint; the screen offers "r to retry". Two gentle presses, never more.
+    # the per-model weeks (Fable, Opus, …) load from a rate-limited endpoint; the screen offers "r to retry": one press,
+    # none on the poll's retry (the endpoint answers 429 after about five requests; docs/SCARCITY-V2.md vendor limits).
     env = _cli_env()
     if config_dir:                                             # a named account: read THIS login's usage, not the default
         env["CLAUDE_CONFIG_DIR"] = config_dir
         env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)               # an inherited ambient token would override the account's stored login
         _ensure_trust(config_dir)
-    text = tui_capture(["claude", "--strict-mcp-config"], "/usage", r"% used[\s\S]*% used", env, run_s=25,
-                       nudge=(r"Current week \((?!all models)[^)]+\)\D{0,160}?\d+\s*% used", r"breakdown unavailable", b"r", 2, 8.0))
-    wins = parse_claude_usage(text)
-    if not wins:
-        raise RuntimeError("no '% used' lines on the /usage screen: " + text[-200:].replace("\n", " "))
+    nudge = (r"Current week \((?!all models)[^)]+\)\D{0,160}?\d+\s*% used", r"breakdown unavailable", b"r", 1, 8.0)
+
+    def once(attempt: int, deadline: float) -> dict[str, Any]:
+        text = tui_capture(["claude", "--strict-mcp-config"], "/usage", r"% used[\s\S]*% used", env, run_s=25,
+                           nudge=None if attempt else nudge, wait_input=True, retype=False, deadline=deadline)
+        # bars up to an hour old, shown because the endpoint refused this read: not a fresh reading
+        if re.search(r"last-known\s+usage", text, re.I):
+            raise ProbeRateLimited("claude /usage shows last-known figures only")
+        got = parse_claude_usage(text)
+        if not got:
+            if rate_limited(text):
+                raise ProbeRateLimited("claude /usage endpoint is rate limited")
+            raise _incomplete(RuntimeError("no '% used' lines on the /usage screen: " + text[-200:].replace("\n", " ")))
+        if not any(w["window"].startswith("week") for w in got):
+            raise _incomplete(ProbePartialReading("claude /usage read only in part: no week window"))
+        return {"windows": got}
+    read = _with_retry("claude", once)
+    wins = read["windows"]
     # `login`: the login this CLI EFFECTIVELY ran on (its env, not just the explicit config_dir arg, which is None both
     # for "the default login" and for an inherited CLAUDE_CONFIG_DIR): what a reader confirms before showing the %.
-    out: dict[str, Any] = {"source": "claude /usage (pty)", "config_dir": config_dir, "login": claude_login_identity(env)}
+    out: dict[str, Any] = {"source": "claude /usage (pty)", "config_dir": config_dir, "login": claude_login_identity(env),
+                           "attempts": read["attempts"]}
     if not any(w["pool"] != "all" for w in wins) and (prev or {}).get("config_dir") == config_dir:
         # carry the last per-model reading forward only when it was sampled for THIS same account (config_dir): after a
         # reorder, the positional lane key may now point to a different login, and its old windows must not cross over.
@@ -906,6 +1048,8 @@ LANE_STATE_TEXT = {
     "settings-refused": "refused: unsafe agy settings",
     "subscription-unproven": "refused: subscription login not proven",
     "partial-reading": "quota screen read only in part",
+    "cli-not-ready": "CLI not ready for input",
+    "rate-limited": "vendor usage endpoint rate limited",
     "workspace_not_trusted": "refused: probe folder not trusted in agy (one-time owner step, docs/AGY-LANE.md)",
     "probe_folder_not_clean": "refused: probe folder not empty",
     "probe_folder_unsafe": "refused: probe folder not private",
@@ -1493,7 +1637,9 @@ def _failed_record(lane: str, old: dict[str, Any] | None, exc: BaseException) ->
     # a probe that knows its cause names it (#144: binary-missing, exec-failed, not-logged-in, ...); else the slug
     own = getattr(exc, "kind", None)
     kind = own if isinstance(own, str) and own else failure_kind(err)
-    rec = {**old, "tried_at": time.time(), "error": err, "error_kind": kind}
+    if not (isinstance(own, str) and own) and rate_limited(err):
+        kind = "rate-limited"
+    rec = {**old, "tried_at": time.time(), "error": err, "error_kind": kind, "failures": failure_count(old) + 1}
     rec.pop("state", None)            # a "not configured" record is not carried into a failure: the failure is the state now
     rec.pop("last_skip", None)        # nor a skip
     rec.pop("note", None)
@@ -1564,7 +1710,8 @@ def _codex() -> dict[str, Any]:
 def _codex_probe(env: dict[str, str], binary: str, missing_bin: str | None, notes: list[str],
                  login: str | None = None) -> dict[str, Any]:
     retries: list[dict] = []
-    for attempt in range(2):
+
+    def once(attempt: int, deadline: float) -> dict[str, Any]:
         diagnostic: dict = {}
         # The screen prints "Model:" (0.163); the old lowercase pattern never matched, so every probe sat out the full
         # boot wait and retried (67 s a sample on 2026-10-21). The entry's "% left" may wrap onto its own line.
@@ -1574,24 +1721,36 @@ def _codex_probe(env: dict[str, str], binary: str, missing_bin: str | None, note
         if Path(binary).with_name("codex-code-mode-host").is_file():
             args.append("--no-daemon")
         text = tui_capture(args, "/status", r"limit: \[[^\]]*\]\s+\d+%\s+left", env, boot_s=20,
-                           ready=r"(?i)model: +(?!loading)\S+", diagnostics=diagnostic)
-        if text.strip():
-            break
-        if (attempt == 0 and diagnostic.get("eof") and diagnostic.get("stage") in {"boot", "trust"}
-                and diagnostic.get("boot_failure") not in {"auth", "config", "exec"}):
-            # The old PTY has already been reaped. One new CLI can recover a
-            # transient startup exit; never retry malformed panels or change auth.
-            retries.append(dict(diagnostic))
-            continue
-        break
-    if not text.strip():
-        # Metadata only: distinguish startup exit from an unresponsive TUI
-        # without persisting boot screens, credentials or prompt contents.
-        raise RuntimeError(f"Codex /status empty (attempts={1 + len(retries)}): " + ", ".join(f"{k}={v}" for k, v in diagnostic.items()))
-    wins = parse_codex_status(text)       # an unreadable screen raises: the sample is then stale, never fresh-and-wrong
+                           ready=r"(?i)model: +(?!loading)\S+", diagnostics=diagnostic,
+                           wait_input=True, retype=False, deadline=deadline)
+        if not text.strip():
+            # Metadata only: distinguish startup exit from an unresponsive TUI
+            # without persisting boot screens, credentials or prompt contents.
+            exc = RuntimeError(f"Codex /status empty (attempts={1 + attempt}): "
+                               + ", ".join(f"{k}={v}" for k, v in diagnostic.items()))
+            # The old PTY has already been reaped. One new CLI can recover a transient startup exit; never change auth.
+            if diagnostic.get("boot_failure") not in {"auth", "config", "exec"}:
+                retries.append(dict(diagnostic))
+                exc.retryable = True
+            raise exc
+        try:
+            return {"text": text, "windows": parse_codex_status(text)}   # an unreadable screen raises: stale, never fresh-and-wrong
+        except ValueError as exc:
+            if rate_limited(text):
+                raise ProbeRateLimited("codex /status reports a rate limit") from exc
+            shown = codex_screen.VERSION.search(text)
+            try:
+                codex_screen.version(text)
+            except ValueError:
+                if shown:                                # a whole version line, not a supported one: a retry reads the same
+                    raise exc
+            raise _incomplete(exc)
+    read = _with_retry("codex", once)
+    text, wins = read["text"], read["windows"]
     # `login`: the canonical CODEX_HOME this sampler's CLI was started on, frozen by _codex before the launch (metadata
     # only), so a reading can be proven to belong to the login a consumer executes on (provider/floor.py).
-    return {"source": "codex /status (pty)", "windows": wins, "startup_retries": retries, "cli_version": codex_screen.version(text),
+    return {"source": "codex /status (pty)", "windows": wins, "startup_retries": retries,
+            "attempts": read["attempts"], "cli_version": codex_screen.version(text),
             "login": login,
             "binary": binary, "discovery_notes": notes,
             **({"configured_binary_missing": missing_bin} if missing_bin else {})}
@@ -1618,11 +1777,21 @@ def parse_cursor_usage(text: str) -> list[dict[str, Any]]:
 
 def _cursor() -> dict[str, Any]:
     env = {**_cli_env(), "AGENT_CLI_CREDENTIAL_STORE": "file"}
-    text = tui_capture(["cursor-agent"], "/usage", r"Included \d+% used[\s\S]*Esc to close", env, boot_s=15, ready=r"Cursor Agent")
-    wins = parse_cursor_usage(text)
-    if not wins:
-        raise RuntimeError("no '% used' lines on the /usage screen: " + re.sub(r"\s+", " ", text)[-200:])
-    return {"source": "cursor-agent /usage (pty)", "windows": wins}
+    done = r"Included \d+% used[\s\S]*Esc to close"
+
+    def once(attempt: int, deadline: float) -> dict[str, Any]:
+        # ready: the composer's arrow line, not the banner, which is painted before the CLI reads input
+        text = tui_capture(["cursor-agent"], "/usage", done, env, boot_s=15, ready=r"→ +\S",
+                           wait_input=True, dialog=r"press the key shown", retype=False, deadline=deadline)
+        wins = parse_cursor_usage(text)
+        if not wins:
+            if rate_limited(text):
+                raise ProbeRateLimited("cursor /usage reports a rate limit")
+            raise _incomplete(RuntimeError("no '% used' lines on the /usage screen: " + re.sub(r"\s+", " ", text)[-200:]))
+        if not re.search(done, text) and not any(w["pool"] == "cursor-models" for w in wins):
+            raise _incomplete(ProbePartialReading("cursor /usage read only in part: no Cursor-models window"))
+        return {"source": "cursor-agent /usage (pty)", "windows": wins}
+    return _with_retry("cursor", once)
 
 
 def _local() -> dict[str, Any]:
@@ -1876,7 +2045,7 @@ def _sample_locked(force: bool = False, only: list[str] | None = None, *, serial
             return lane.split("#", 1)[0]
 
         def _interval(lane: str) -> float:
-            return (MIN_INTERVAL.get(lane) or MIN_INTERVAL.get(_base(lane), 900)) if force else poll_interval_s(lane)
+            return (MIN_INTERVAL.get(lane) or MIN_INTERVAL.get(_base(lane), 900)) if force else next_poll_s(lane, lanes.get(lane))
 
         def _wanted(lane: str) -> bool:
             return not only or lane in only or (not serial and _base(lane) in only)
@@ -1952,6 +2121,11 @@ def _sample_locked(force: bool = False, only: list[str] | None = None, *, serial
     for lane in timed_out:
         results[lane] = _failed_record(lane, lanes.get(lane), TimeoutError("usage probe deadline exceeded"))
     for lane, v in results.items():
+        if lane != "local" and lane not in skipped:
+            logging.getLogger("cortados.scarcity").info(
+                "usage probe lane=%s result=%s attempts=%s failures=%s next_poll_s=%.0f", lane,
+                v.get("error_kind") or v.get("state") or "ok", "-" if v.get("error") else v.get("attempts", 1),
+                failure_count(v), next_poll_s(lane, v))
         v["plan"] = plans.get(lane) or plans.get(_base(lane)) or v.get("plan")   # account lanes inherit the vendor's plan
         lanes[lane] = v
     # The top-level stamp means "last sample that covered the subscription lanes": a partial run (e.g. the 60-second

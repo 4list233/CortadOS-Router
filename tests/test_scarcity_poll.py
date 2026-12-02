@@ -110,7 +110,8 @@ class PollTests(unittest.TestCase):
 
     def test_force_bypasses_poll_but_not_min_interval(self):
         probe = Mock(return_value={"windows": []})
-        self.cache["lanes"] = {"codex": {"tried_at": time.time() - 1000}}
+        # past the floor, short of the cadence
+        self.cache["lanes"] = {"codex": {"tried_at": time.time() - (sc.MIN_INTERVAL["codex"] + sc.poll_interval_s("codex")) / 2}}
         self.save()
         with patch.object(sc, "SAMPLERS", {"codex": probe}), patch.object(sc, "_plans", return_value={}), patch.object(sc._reaper, "sweep_stale", return_value={}):
             sc.sample(only=["codex"], serial=True)

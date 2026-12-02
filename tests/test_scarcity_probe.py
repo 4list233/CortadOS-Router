@@ -84,7 +84,7 @@ class CaptureTests(Base):
     def test_a_key_dialog_is_not_typed_into(self):
         with self.assertRaises(sc.ProbeNotReady):
             self.capture(self.argv(banner="Fake\r\nEnter to select, or press the key shown"), boot_s=3,
-                         blocked="press the key shown")
+                         dialog="press the key shown")
         self.assertEqual(self.keys(), b"")
 
     def test_the_command_is_never_typed_twice(self):
