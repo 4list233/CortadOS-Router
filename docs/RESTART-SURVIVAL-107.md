@@ -1,0 +1,245 @@
+# #107 — provider restart survival (proposed; not build-approved)
+
+## Contract and evidence
+- Planner task `t20261202174446-3b05c028`; baseline `5603669dc5bc72b5a5de896b55c13c8687abbdc8`.
+- Goal: the same child process continues across a bounded provider outage, without
+  re-routing its conversation or automatically repeating an already-issued client tool.
+- This is a design, not implementation or a claim of acceptance. No service was touched.
+- Standards: `~/code/Ai-Coding-std-workflow/standards/00-ENGINEERING-STANDARD.md`
+  ENG-08–12; `standards/01-QA-GATES.md` QA-01/03–08; `~/code/cortados-stack/cstack/LIFECYCLE.md` §2–3.
+- Current facts below are baseline-pinned repo-relative `file:line` citations.
+- Adopt/extend Registry recovery and the wire transcript renderer; do not build a second router.
+- Important: **durable ReapedConversation alone is insufficient** for every crash window.
+
+## What exists, what breaks
+- Idle reaping alone saves a recoverable writer, with count eviction (`provider/server.py:1950–1983`,
+  all `provider/` paths below mean `cortados_router/provider/`). Recovery retains only the
+  last reply anchor, route, Codex home, shared budget, quota floor and run clock
+  (`provider/server.py:2061–2093`); no last-response replay or pending-tool ids are retained.
+- With no live writer, that record can trigger rebuild; a restart loses it and gives terminal
+  no_writer, not the historical endlessly-retried 409 (`provider/server.py:1395–1458`).
+- Rebuild reuses the old route/home and shared budget, but gates, pending reservations,
+  publication and recovery consumption are memory-only (`provider/server.py:1581–1675`).
+- `conversation_scope` hashes wire, User-Agent/client name and asserted identity, NOT the
+  authenticated credential (`provider/server.py:1273–1278`). The identity headers are explicitly
+  advisory under the shared bearer token (`provider/server.py:640–649`). This is not run auth.
+- Model endpoints authenticate the owner bearer, not dashboard/scoped-view credentials
+  (`provider/server.py:2368–2395`). Merely persisting current scope cannot meet run isolation.
+- Reply replay is memory-only and capped at 1 MiB (`provider/server.py:2027–2051`);
+  lookup requires matching history and new-turn fingerprint (`provider/server.py:1677–1701`).
+- CLI commits fingerprints before delivery (`provider/server.py:4588–4612`); vendor does likewise
+  and can undo on delivery failure (`provider/server.py:3152–3168`). Local/API have callbacks
+  immediately before terminal bytes (`provider/server.py:3549–3558`, `provider/anthropic_proxy.py:734–778`).
+  Streaming API already forwards earlier chunks: adding an fsync to those callbacks is not enough.
+- Codex transcripts are redacted, asynchronous, lossy-on-write-failure evidence; ephemeral threads
+  stay intentional (`provider/transcripts.py:1–32`). Never use these as an authoritative recovery log.
+
+## Lane matrix: state lost / reconstruction / replay safety
+| Lane | Lost state and reconstruction from the client's request |
+|---|---|
+| Claude CLI | Process, shim queues and pending tool rendezvous; new isolated bridge, same model/account/config directory, system/tools from request, transcript seed. No vendor resume. Built-ins/hooks disabled, only client tools (`provider/bridge.py:1–4`, `:176–193`). |
+| Codex app-server | Process/thread and dynamic-tool call mapping; new ephemeral thread on frozen canonical CODEX_HOME, replay seed and results as text; do not deliver old ids into new RPC. Built-ins disabled (`provider/codex_bridge.py:1–5`, `:186`, `provider/server.py:1233–1242`). |
+| Local | No persistent model conversation: restore binding/node/model/context/bind reason; resend full body through existing admission/effect guards. Local factory is binding-only (`provider/server.py:1213–1216`); continuation guards remain mandatory (`provider/server.py:3533–3565`). |
+| API credit | Binding plus unknown in-flight upstream outcome; restore model/key-slot identifier and reservation id, NOT key. Preserve conservative unsettled billing; a retry is a new charged attempt, never settle old spend to zero (`provider/anthropic_proxy.py:719–727`). |
+| Cursor / agy | Stateless text-tool turn, fresh sandbox; restore lane/model/pin/account references, run preflight again. Corrective retry and cleanup already exist (`provider/vendor_lane.py:87–144`); enabled switch still gates factory (`provider/server.py:1217–1224`). Do not enable a lane for recovery. |
+- Seed rendering already marks history and turns tool results into labelled text
+  (`provider/anthropic_wire.py:556–602`, `provider/server.py:4553–4560`). It is context, not tool execution.
+- Existing automatic lane moves can re-route (`provider/server.py:3661–3734`); recovery must
+  not accidentally use those as an unavailable-binding fallback. A later explicit policy move
+  remains a separate, journalled transition, with the original boundary/floor/exclusion checks.
+
+## Required decisions (block affected build slices)
+- [ESCALATE E1] Exact lost-response replay requires an outbox: fingerprints cannot reconstruct
+  text or tool arguments, and re-generating a delivered tool call can repeat an effect. Recommend
+  an **encrypted exact-response outbox**, not plaintext replies, with an approved AEAD dependency
+  (e.g. cryptography AES-GCM) and an OS-credential-store master key. This needs dependency approval;
+  no home-made stdlib cipher. No prompt bodies; no plaintext reply bodies/secrets at rest.
+  Even encrypted reply retention is a privacy change; owner must approve it. Redaction cannot
+  replace encryption here because it changes tool arguments, reply anchors and exact replay.
+- [ESCALATE E2] Shared-token holders can impersonate any run header today. Recommend a random,
+  per-run recovery capability issued by the authenticated runner setup, held only in the child's
+  protected launcher environment, with its keyed digest stored server-side. Separate from bearer;
+  not copied into model text, logs, exports or backend environment. Issuance requires trusted host
+  runner credentials, a registered task and create-once binding; shared bearer alone cannot reissue
+  another run's capability. Bearer revocation invalidates its namespace. Remote host setup is required.
+- [ESCALATE E3] Recommend initial availability promise: outage ≤120 s; retry at most 120 s total
+  per interrupted request (including connects, sleeps and recovery waits), bounded by remaining
+  child lifetime. Longer downtime reports provider_unavailable, never restarts the whole child.
+  120 s is a proposed restart envelope, not a measured SDK guarantee. Owner approves after measurement.
+- [ESCALATE E4] Recommend recoverable responses be buffered until durably committed, including
+  streaming/local/API. Heartbeats may precede commit but NO text/tool argument blocks may do so.
+  This changes time-to-first-token. Without it, partial streamed tool effects cannot be proved safe.
+- [ESCALATE E5] Recommend 3 h inactivity retention (existing recovery TTL), 128 inactive lineages,
+  64 KiB metadata/lineage and 1 MiB encrypted reply/branch; never evict live/pending-tool records.
+  Active count follows MAX_SESSIONS; refuse new openings at capacity. One retained reply per branch.
+  Oversize reply becomes a terminal reply_too_large BEFORE exposure, not silently unreplayable output.
+  These proposed limits bound disk/scan/delay; lower caps deny valid work, higher caps retain more
+  private state. Measure real response sizes/fsync latency and approve before enforcing new caps.
+
+## Durable owner and exact schema (new provider/recovery.py)
+- Store is Canonical for binding/turn ownership, not a content transcript. Registry is its live view;
+  exactly one writer component; server calls it on opening, dispatch, commit, move, fail and retire.
+- Layout: `$CORTADOS_HOME/recovery/v1/{state.sqlite,provider.lock}`; directory 0700, files 0600,
+  umask 077. Validate owner uid, regular files, no symlink/hardlink, and anchored parent before open;
+  reuse audited primitives from compaction/store.py, not the transcript writer's background queue.
+- SQLite schema/user_version=1, foreign_keys=ON, synchronous=FULL, journal_mode=DELETE; journal
+  inherits 0600. Each state transition is one transaction, not separate JSON files for binding/budget.
+  SQLite's rollback journal fsyncs commit; initialize DB privately, fsync, atomic rename and fsync
+  directory before admission. No asynchronous “saved later”. Test actual reopen after process death.
+- Tables/fields (reject unknown mandatory version/enum, invalid type/range, missing required field):
+  `principal(id, bearer_hmac, credential_epoch, revoked_at)`;
+  `run(id, principal_id, capability_hmac, started_at, absolute_deadline, revoked_at)`;
+  `lineage(id, principal_id, run_id, used, pending_attempt_id, retry_deadline, expires_at)`;
+  `branch(id, lineage_id, parent_id, generation, revision, wire, client_scope_hmac, state,
+  opened_at, last_commit_at, expires_at, history_length, history_chain_hmac, last_anchor_hmac,
+  route_json, route_digest, system_hmac, tools_hmac, min_left_pct, route_logged, tool_effect_seen)`;
+  `turn(id, branch_id, ordinal, base_revision, input_hmac, pre_history_hmac, status,
+  dispatch_generation, attempt_count, attempt_deadline, backend_kind, reservation_id,
+  result_anchor_hmac, awaiting_tool_ids_json, tool_result_hmacs_json, failure_code,
+  retry_not_before, response_ciphertext, response_nonce, response_key_id, response_bytes)`.
+  Every row also has `integrity_hmac`; the encrypted response includes wire id/model/blocks/stop/usage
+  and allowlisted response metadata, sufficient to regenerate the same wire reply and tool ids.
+- IDs random internal UUIDs; raw run id retained only as non-secret binding id. Fingerprints are
+  versioned HMAC-SHA256 over canonical wire data, with domain-separated installation keys, not
+  guessable bare text hashes. AEAD associated data binds schema/principal/run/branch/ordinal/route.
+  Key references are opaque ids; key bytes live outside this directory, never git/env passed to backend.
+- `route_json` is a strict allowlist: provider/model/lane/account id, canonical config_dir/Codex home,
+  pool id, route id, band/window, asked pin/pick, review exclusions, floor, context limit,
+  local node/model identity + policy revision + bind_reason, API key-slot id, local-cost-bound flag.
+  No arbitrary router/S1 object, prompt snippet, credential, token, upstream header or URL secret.
+- Route paths are local identity metadata, not login material. Compare current login/account and
+  canonical path identity before reuse; missing/changed identity => binding_unavailable, never ambient login.
+- Index lookup includes principal + capability/run + wire + scope + window + anchor/input fingerprint.
+  A wrong principal/run gets generic terminal refusal, without revealing existence or stored route.
+- Corrupt row/checksum/AEAD failure => fixed-category error + branch quarantined/refused, never re-score.
+  Corrupt DB, unsafe mode or unknown schema => fail readiness for recovery namespace; no empty-store fallback.
+  Missing key => locked_store, not new key creation over existing data. Never log payload or decrypted output.
+- Prune expired inactive rows transactionally; run expiry never slides on repeated retries. Pending-tool
+  branch expires at its original tool/run deadline; rebuild does not restart run_since. Expired/corrupt
+  known anchors retain a refusal marker until run deadline so they cannot reopen as fresh work.
+  Disk-full/fsync failure refuses dispatch/response; leave previous durable state, mark health degraded.
+
+## Atomic protocol and every crash window
+- States: OPEN → RUNNING → COMMITTED/WAIT_TOOL → RUNNING; REBUILDING is an owned attempt;
+  FAILED_UNKNOWN, EXPIRED, REVOKED are terminal. Input hmac identifies exact retry, not just anchor.
+- Acquire a process-lifetime exclusive flock for this store BEFORE listen/admission. A second provider
+  cannot serve the same namespace, even on another port. No lease-timeout takeover of a live owner.
+  Cross-host failover/shared network filesystems are out of scope; one local durable volume only.
+- Per-branch CAS on revision/status chooses exactly one request; lineage budget reserved in the same
+  transaction. Do not hold a SQLite transaction while starting/waiting for backend or writing socket.
+  Recovery gates in Registry remain optimizations, never authority. Bound lock wait, answer busy.
+- Before first backend dispatch: persist OPEN route binding and input fingerprint, then RUNNING intent.
+  Crash before OPEN commits: no backend was allowed to start; identical first request can open normally.
+  Crash after OPEN before first reply: recover by input fingerprint without any reply anchor.
+- Mid-turn, no reply exposed: wait for old backend retirement (below), then restart only an effect-free
+  model computation with the same input and supplied transcript. New billed attempt is counted;
+  never pretend exactly-once inference or upstream billing. Unknown native-tool outcome refuses instead.
+- Commit full normalized reply/outbox, output anchor, pending tool ids and budget consumption atomically
+  BEFORE exposing ANY reply content; only then publish updated Registry state and emit response.
+  Crash after commit/before or during send: exact retry returns decrypted SAME ids/blocks, no backend call.
+  No “sent before durable” window remains. Delivery failure must NOT undo this durable commit.
+- A continuation whose transcript contains the committed anchor is receipt evidence; accept its supplied
+  tool results once by input/result hmac. Retire previous outbox only atomically with the next commit;
+  keep last turn intent while running so delayed exact retries do not trigger fresh inference.
+- Awaiting tool_result across restart: restore ids/deadline; never reissue calls just because transport
+  rendezvous vanished. Seed fresh backend with historical calls AND supplied results as text.
+  Missing/conflicting results refuse; identical request joins/replays. This is not client-tool rollback.
+- During rebuild: persist attempt id/owner generation and budget pending first. New process first fences
+  old backend; abandoned start can release pending only after retirement, retaining attempt/retry counts.
+  Consumption occurs once on publication of replacement binding, not per retry. Crash after publication
+  uses that replacement; lineage.used survives. A crash cannot reset budget by abandoning child rows.
+- Two recovery requests: CAS winner starts backend; loser gets bounded busy or exact committed replay.
+  Different inputs from same base do not race two effects; explicit forks require separate branches,
+  shared durable lineage budget and independent route-window semantics matching existing fork rules.
+- Failures persist fixed category, retry count and deadline. Permanent auth/corruption/fit/budget/native
+  ambiguity is terminal. Retryable startup failure retains binding; retry never picks a cheaper account.
+
+## Tool effects and orphan ownership
+- Guarantee is transport at-most-once issuance of a committed tool call, not semantic model infallibility.
+  A model may still independently ask for a similar action; approval/idempotency belongs to the tool.
+- Existing bridge isolation means client tools execute in the child, not provider. Replaying the exact
+  reply is safe only for a client's retry BEFORE it accepted that reply; clients must not execute a
+  duplicate call id twice. Pin this compatibility assumption with a real-client test, not prose alone.
+- Client transcript with tool_result is execution evidence, not permission to run that tool again.
+  The provider never resumes the outer child's agent loop from scratch to recover an HTTP failure.
+- Native web search/API server tools/vendor-native effects need separate classification: initial
+  recoverable lanes accept client-tool-only requests and audited no-native-effect adapters. Reject
+  unsupported native tools BEFORE dispatch; after an unknown native effect, FAILED_UNKNOWN terminal.
+  Reads/search still spend quota or leak queries; no blanket “all tools are safe” exception.
+- Existing close() writes/closes stdin then kills on timeout (`provider/bridge.py:401–421`,
+  `provider/codex_bridge.py:874–900`); vendor runs process groups (`provider/vendor_sandbox.py:240`, `:304–305`).
+  These do NOT establish cleanup after provider SIGKILL. Never kill a PID from stale disk metadata.
+- Add an independent backend guardian/launch broker: owns each process group, registers it BEFORE exec,
+  watches a dedicated provider-liveness pipe, TERM then KILL on EOF, waits/reaps and releases generation
+  lock only after descendants exit. No inherited pipe writers/lock fds in backends. New provider waits
+  for retirement lock before recovering. Broker death is NOT proved by an unlocked flock: supervisor
+  must acknowledge generation cleanup; missing acknowledgement fails readiness, including after reboot
+  until boot-identity proves old processes impossible. Test PID reuse and guardian crashes explicitly.
+- Local gate owns scheduler retirement already; do not kill shared Ollama/MLX servers. Cancel requests via
+  existing gate and preserve retirement fencing. Remote API computation cannot be recalled reliably;
+  conservative ledger reservations survive; no automatic stale-release/reconcile just to enable retry.
+
+## Client retry, stop and routing rules
+- Child launcher uses provider URL/token and custom run headers (`cortados_router/session.py:339–365`,
+  `cortados_router/child_tasks.py:2651`); it does not define a restart-specific HTTP retry window there.
+  Repo documents SDK retry classes: 408/409/429/5xx, terminal 400 + x-should-retry:false
+  (`provider/server.py:160–164`); busy currently 529 (`provider/server.py:170`, `:4709–4717`).
+- Connection refused has no HTTP status/Retry-After. Exact installed CLI retry duration and partial-SSE
+  acceptance are NOT verified by those comments. Static installed-client inspection was blocked by
+  the shell safety hook; no paid client was launched. Measure pinned child CLI against fake endpoint.
+- Proposed contract: pre-stream recovery/drain/busy = 503 overloaded_error, Retry-After:1;
+  terminal recovery refusal = current wire terminal 400/invalid_prompt + x-should-retry:false.
+  Never repeated 409/no_writer for known recoverable state. Partial transport failure retries same input.
+  Client compatibility gate must prove recovery fits E3; if SDK cannot, add a bounded request-level
+  child relay (not process restart) in a separately scoped slice, preserving body/auth and call ids.
+- SIGTERM currently has no installed handler in server startup; serve_forever finally drops sessions,
+  with daemon request threads (`provider/server.py:5099–5100`, `:5290–5307`). No repo provider service
+  stop configuration was found; launchd grace on the Air is unverified, not assumed.
+- Proposed SIGTERM handler only signals drain; coordinator stops new admission with retryable 503,
+  lets current turns commit within remaining outage envelope, checkpoints waiting-tool bindings,
+  retires backends and releases singleton ownership last. Do not wait 3 h for client tools.
+  At deadline, abort unexposed work into recoverable intent. SIGKILL uses guardian + durable journal.
+- Recovery bypasses execution_routing.select entirely (selection currently owns new choices:
+  `provider/routing.py:1–6`). Preserve frozen pins/account/pool/Codex home/review exclusions and
+  tightest floor; recheck safety/config/fit/quota without re-scoring. Existing local-cost effect move
+  remains explicitly journalled policy, never smuggled into crash recovery as a fallback.
+
+## Rollout, exams and bounded build graph
+- Proposed flag CORTADOS_PROVIDER_RESTART_SURVIVAL=off initially; enable only after E1–E5 decisions
+  and independent verification. Rollback disables new durable bindings, NOT interpretation of existing
+  records: drain/expire them on compatible code first. Old binary cannot safely read v1; no hot rollback
+  while children depend on it. No migration from transcripts; pre-flag conversations have no guarantee.
+- New exams (planner commits separately before dispatch; NOT authored/executed by this design task):
+  `tests.test_restart_survival`: test_kill9_between_turns_child_finishes,
+  test_kill9_midturn_child_finishes, test_commit_before_exposure_lost_reply_replays_same_tool_id,
+  test_tool_result_after_restart_not_reexecuted, test_first_turn_intent_without_anchor,
+  test_rebuild_crash_preserves_lineage_budget, test_two_recoverers_one_backend,
+  test_overlap_provider_cannot_admit, test_wrong_bearer_or_run_refused,
+  test_corrupt_record_and_missing_key_fail_closed, test_fsync_failure_no_exposure,
+  test_guardian_eof_reaps_only_owned_groups, test_guardian_crash_blocks_recovery,
+  test_sigterm_drain_then_restart, test_all_lanes_preserve_route_and_unknown_api_reservation.
+- E2E ground truth: real provider subprocess + fake backend with barrier-controlled turns, temporary
+  home/port, external effect counter owned by child client. SIGKILL provider between replies and while
+  backend computes, restart on SAME store/port; same child finishes, counter=1, frozen route unchanged,
+  no old process group remains. Also kill after durable commit before send and after tool dispatch.
+  Scripted child covers protocol deterministically; opt-in installed-Claude child against that fake
+  backend proves actual SDK retry/tool-id behavior without vendor calls. Both required before release.
+- Planned acceptance: `CORTADOS_HOME=$(mktemp -d) CORTADOS_SCARCITY_REFRESH=off python3 -B -m unittest tests.test_restart_survival`.
+  This command is intentionally RED/missing until exams land; it is not present-day green evidence.
+- Sequential vertical slices (each separate worker ≤2 h estimate; no parallel shared-server writers):
+  A: metadata-only between-committed-turn recovery + scope/capability; owns recovery.py, server.py,
+  session.py/child_tasks.py and focused tests; no promise for lost responses. Split trusted issuance
+  from storage/wiring first: combined auth + persistence is unlikely to fit one 2 h worker.
+  B: guardian fencing and first-turn/mid-turn intents; owns process launch seams + recovery/server tests.
+  C: encrypted outbox + CLI buffer-before-exposure and exact retry/tool-result tests.
+  D: local/API/vendor buffer/ledger integration and lane parity; split one lane per worker if >2 h.
+  E: client compatibility/retry envelope, SIGTERM and kill9 E2E. Each depends on prior verified SHA.
+- Full guarantee is NOT a credible single 2 h task. Smallest useful slice A fixes the reported
+  between-turn restart symptom but cannot honestly satisfy all windows; E2E mid-turn goal needs B/C/E.
+  Every brief pins its start SHA, disjoint owned paths and separately committed read-only exam paths;
+  plan owner must produce graph.json and pass cstack graph-check before BUILD. This prose is not that package.
+- Worker gates: red exam → focused green → throwaway-home full unittest suite → verify-router evidence;
+  independent verifier re-runs and separate reviewer judges exact SHA. No self-approval or deployment here.
+  This design task runs only documentation checks; full suite deliberately NOT RUN at owner's request.
+- Decision log (proposed, not ratified): extend existing recovery; no transcript restore; no re-score;
+  no plaintext outbox; no stale-PID killing; no unlimited SDK retries. E1–E5 remain owner decisions.
