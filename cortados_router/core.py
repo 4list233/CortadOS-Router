@@ -755,7 +755,8 @@ def api_pace(now: float | None = None) -> dict[str, Any] | None:
 def scarcity_v2_cfg(t: dict[str, Any] | None = None) -> dict[str, Any]:
     """selection.scarcity_v2 (table v24; docs/SCARCITY-V2.md, #147): {} when the table has none."""
     t = table() if t is None else t
-    cfg = (t.get("selection") or {}).get("scarcity_v2")
+    selection = t.get("selection") if isinstance(t, dict) else None
+    cfg = selection.get("scarcity_v2") if isinstance(selection, dict) else None
     return cfg if isinstance(cfg, dict) else {}
 
 
