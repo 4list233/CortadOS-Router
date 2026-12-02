@@ -41,6 +41,7 @@ export default {
           "waiting": 0,
           "done": 1,
           "failed": 0,
+          "blocked": 0,
           "unknown": 1
         },
         "attention": 1,
