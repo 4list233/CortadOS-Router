@@ -1543,11 +1543,20 @@ def choose(core, body: dict[str, Any], *, run_id: str | None = None,
             and not (pick is not None and pick.restricts):
         excluded = {model_key(normalize_model(m.strip())) for m in
                     (kwargs.get("exclude_model") or "").split(",") if m.strip()}
-        r = choose_side_query(core, body, named,
-                              **{k: v for k, v in kwargs.items() if k in (
-                                  "client", "conversation_id", "claude_bin", "codex_bin",
-                                  "min_left_pct", "codex_home")},
-                              excluded=lambda model: model_key(model) in excluded)
+        avoided = [normalize_model(m.strip()) for m in
+                   (kwargs.get("avoid_model") or "").split(",") if m.strip()]
+        avoided_keys = {model_key(m) for m in avoided}
+        fallback_kwargs = {k: v for k, v in kwargs.items() if k in (
+            "client", "conversation_id", "claude_bin", "codex_bin", "min_left_pct", "codex_home")}
+        r = choose_side_query(core, body, named, **fallback_kwargs,
+                              excluded=lambda model: model_key(model) in excluded | avoided_keys)
+        if r.get("error") and avoided_keys:
+            r = choose_side_query(core, body, named, **fallback_kwargs,
+                                  excluded=lambda model: model_key(model) in excluded)
+            if not r.get("error") and model_key(r.get("model")) in avoided_keys:
+                relaxed = {"avoided": [shown_pin(m) for m in avoided],
+                           "reason": "no other route available", "model": r["model"]}
+                r = {**r, EXCLUDE_RELAXED_KEY: relaxed}
     r = dict(r, pin_demoted=named)
     r["side_query_fallback_allowed"] = bool(side and not r.get("pinned") and not r.get("client_error")
         and request_sensitivity(body, r, kwargs.get("local")) is None
@@ -1557,6 +1566,9 @@ def choose(core, body: dict[str, Any], *, run_id: str | None = None,
         route["hard_rules"] = list(route.get("hard_rules") or []) + ["pin_demoted: " + named]
         r["route"] = route
         _log_moved(core, body, r, client=kwargs["client"], conversation_id=kwargs["conversation_id"])
+        # Rewriting the route clears auxiliary columns: persist the relaxation after the final rewrite.
+        if r.get(EXCLUDE_RELAXED_KEY):
+            core.log_exclude_relaxed(r["route_id"], r[EXCLUDE_RELAXED_KEY])
     return r
 
 
