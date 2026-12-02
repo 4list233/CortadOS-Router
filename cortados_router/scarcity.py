@@ -418,7 +418,7 @@ def tui_capture(argv: list[str], command: str, done: str, env: dict[str, str], b
         os.write(fd, data)
         typed.append(name)
 
-    def pump(max_s: float, quiet_s: float = 1.5, until: str | Callable[[str], bool] | None = None, mark: int = 0) -> None:
+    def pump(max_s: float, quiet_s: float = 1.5, until: str | Callable[[str], bool] | None = None, mark: int = 0) -> bool:
         """Read until the screen goes quiet, or (with `until`) until that text is on screen and has had a moment to finish painting."""
         nonlocal buf, eof
         if deadline is not None:
@@ -452,7 +452,8 @@ def tui_capture(argv: list[str], command: str, done: str, env: dict[str, str], b
                                                         or time.time() - hit > 6):
                     return
             elif len(buf) > mark and time.time() - last > quiet_s:
-                return
+                return True
+        return False                                      # budget exhaustion is not a quiet screen
 
     def reads_input() -> bool:
         """The CLI took the terminal out of line mode (a PTY master reports its slave's settings)."""
@@ -472,8 +473,8 @@ def tui_capture(argv: list[str], command: str, done: str, env: dict[str, str], b
         if deadline is not None:
             end = min(end, deadline)
         while not eof:
-            pump(2, quiet_s=0.75, mark=-1)
-            if test():
+            quiet = pump(min(2, max(0.0, end - time.monotonic())), quiet_s=0.75, mark=-1)
+            if quiet and test():
                 return True
             if time.monotonic() >= end:
                 return False
@@ -536,7 +537,8 @@ def tui_capture(argv: list[str], command: str, done: str, env: dict[str, str], b
             answered = stage == "trust"
 
             def composer() -> bool:
-                return reads_input() and not dialog_shown() and (answered or not trust_seen())
+                return (bool(ready and _screen_has(ready, _plain(buf))) and reads_input()
+                        and not dialog_shown() and (answered or not trust_seen()))
             ok = wait_until(composer)
             if not ok and not eof and answer_trust and not answered and trust_seen() and reads_input():
                 stage, answered = "trust", True          # painted only after the boot read: answered once, here
