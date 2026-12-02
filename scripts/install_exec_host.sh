@@ -14,7 +14,12 @@
 #   --dry-run       print what would be created and loaded; change nothing (the read-only checks still run)
 #
 # Idempotent. What it does:
-#   1. creates the task root selected by --root, the host's exec-hosts.json entry, or ~/CortadOS/{active,archive,held} (workspaces.py),
+#   1. creates the task root selected by --root, the host's exec-hosts.json entry, or ~/CortadOS/{active,archive,held}
+#      (workspaces.py). An existing exec-hosts.json that cannot be parsed as a JSON object, whose "hosts" is not a
+#      JSON object, or whose <host> entry's "root" is present but is not a non-empty absolute-path string (after
+#      stripping surrounding whitespace) is refused before anything is created or loaded, so a typo there can never
+#      stand up a task root inside an unrelated directory (a missing file, missing entry, or entry without "root"
+#      still falls back to the default root),
 #   2. installs the daily archive cleanup as the Air has it (com.cortados.archive-cleanup, 04:30, deletes archive/
 #      entries settled more than 3 days ago: child_tasks.py --cleanup-archive), rewriting and reloading the LaunchAgent
 #      only when it differs or is not loaded,
@@ -75,23 +80,39 @@ if [ -n "$ROOT_ARG" ]; then
   ROOT_SOURCE="--root"
 fi
 CONFIG_ROOT=""
-ROOT_CONFIG_ERROR=""
 if [ -f "$HOSTS_FILE" ]; then
+  # Fails closed, before any mkdir/launchctl call: a hosts file that cannot be read as {"hosts": {<host>: {"root": ...}}}
+  # with an absolute-path "root" must never silently fall back to the default root (a typo could then create
+  # ~/CortadOS/{active,archive,held} inside an unrelated checkout). A missing file, missing <host> entry, or an entry
+  # with no "root" key still falls back to the default; only a malformed file or an invalid present "root" dies.
   ROOT_INFO="$("$PYTHON" -I -c '
 import json, sys
 try:
     data = json.load(open(sys.argv[1]))
-    entry = data.get("hosts", {}).get(sys.argv[2], {})
-    root = entry.get("root")
-    print(root if isinstance(root, str) and root else "")
 except Exception as exc:
-    print("ERROR:" + str(exc))
+    print("ERROR:" + str(exc)); sys.exit()
+if not isinstance(data, dict):
+    print("ERROR:not a JSON object"); sys.exit()
+hosts = data.get("hosts", {})
+if not isinstance(hosts, dict):
+    print("ERROR:\"hosts\" is not a JSON object"); sys.exit()
+entry = hosts.get(sys.argv[2], {})
+if not isinstance(entry, dict):
+    print("ERROR:host entry " + repr(sys.argv[2]) + " is not a JSON object"); sys.exit()
+if "root" not in entry:
+    print("")
+    sys.exit()
+root = entry["root"]
+stripped = root.strip() if isinstance(root, str) else ""
+if stripped and stripped.startswith("/"):
+    print("OK:" + stripped)
+else:
+    print("ERROR:\"root\" must be a non-empty absolute path string (got " + repr(root) + ")")
 ' "$HOSTS_FILE" "$HOST")"
-  if [[ "$ROOT_INFO" == ERROR:* ]]; then
-    ROOT_CONFIG_ERROR="${ROOT_INFO#ERROR:}"
-  elif [ -n "$ROOT_INFO" ]; then
-    CONFIG_ROOT="$(abspath "$ROOT_INFO")"
-  fi
+  case "$ROOT_INFO" in
+    ERROR:*) die "$HOSTS_FILE: ${ROOT_INFO#ERROR:}" ;;
+    OK:*) CONFIG_ROOT="${ROOT_INFO#OK:}" ;;
+  esac
 fi
 if [ -n "$ROOT_ARG" ] && [ -n "$CONFIG_ROOT" ] && [ "$ROOT" != "$CONFIG_ROOT" ]; then
   die "--root '$ROOT' differs from exec-hosts.json entry '$HOST' root '$CONFIG_ROOT'"
@@ -101,7 +122,6 @@ if [ -z "$ROOT_ARG" ] && [ -n "$CONFIG_ROOT" ]; then
   ROOT_SOURCE="exec-hosts.json entry '$HOST'"
 fi
 ME="${CORTADOS_INSTALL_HOSTNAME:-$(hostname -s)}"
-[ -n "$ROOT_CONFIG_ERROR" ] && todo "could not parse $HOSTS_FILE while resolving task root: $ROOT_CONFIG_ERROR (using default root)"
 say "task root: $ROOT ($ROOT_SOURCE)"
 [ "$DRY" = 1 ] && say "dry run: nothing is created or loaded"
 say "host '$HOST' on this machine ($ME), user $(id -un), checkout $REPO"
@@ -171,7 +191,6 @@ else
   set +e
   AUTH_JSON="$(env -u ANTHROPIC_BASE_URL -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_API_KEY -u CLAUDE_CODE_OAUTH_TOKEN \
                "$CLAUDE" auth status --json 2>/dev/null)"
-  AUTH_RC=$?
   set -e
   LOGGED="$(printf '%s' "$AUTH_JSON" | "$PYTHON" -I -c '
 import json, sys
