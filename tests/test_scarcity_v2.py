@@ -38,8 +38,8 @@ class Allocate(unittest.TestCase):
         p = a["pools"]
         self.assertAlmostEqual(p["anthropic-api"]["rate_eq_h"], 190.0 / 209, places=3)    # $0.91/h: spend-down first
         self.assertAlmostEqual(a["flex_rest_eq_h"], 9.0 - 190.0 / 209, places=3)
-        self.assertAlmostEqual(p["claude"]["cap"], 95 - 0.5 * 0.39 * 157, delta=0.01)      # A's reserve ≈ 64 %
-        self.assertEqual(p["claude"]["rate_eq_h"], 0.0)                                    # f_A 86 % > cap: nothing
+        self.assertEqual(p["claude"]["cap"], 95.0)                     # #170: the uniform cap, no owner reserve
+        self.assertEqual(p["claude"]["rate_eq_h"], 0.0)                                    # f_A 86 % > L: nothing
         self.assertAlmostEqual(a["L"], 43.4, delta=0.2)                                    # the doc's 43.5 %
         self.assertAlmostEqual(p["claude#b"]["rate_eq_h"], 3.08, delta=0.05)
         self.assertAlmostEqual(p["codex"]["rate_eq_h"], 5.0, delta=0.05)
@@ -156,11 +156,16 @@ class Allocate(unittest.TestCase):
         self.assertEqual(sv2.cap_of(p), 85.0)
         self.assertEqual(sv2.cap_of({**p, "K_confidence": "owner prior", "K_source": "prior"}), 95.0)
 
-    def test_reserve_formula(self):
-        self.assertEqual(sv2.cap_of({"owner_pct": 30.0, "K_source": "prior"}), 80.0)
+    def test_uniform_cap_replaces_the_reserve_formula(self):
+        # #170 (owner 2026-12-01, docs/SCARCITY-V2.md "Equal pace"): the owner reserve 95 − 0.5 × o_p is gone; every
+        # subscription pool plans to the same cap (table cap_pct), spend-down 100; reserve_base_pct is read for one
+        # version as a fallback and reserve_owner_factor is ignored.
+        self.assertEqual(sv2.cap_of({"owner_pct": 30.0, "K_source": "prior"}), 95.0)
         self.assertEqual(sv2.cap_of({"owner_pct": 30.0, "spend_down": True}), 100.0)
+        self.assertEqual(sv2.cap_of({"owner_pct": 30.0, "K_source": "prior"}, {"cap_pct": 90}), 90.0)
         self.assertEqual(sv2.cap_of({"owner_pct": 30.0, "K_source": "prior"},
-                                    {"reserve_base_pct": 90, "reserve_owner_factor": 1.0}), 60.0)
+                                    {"reserve_base_pct": 90, "reserve_owner_factor": 1.0}), 90.0)
+        self.assertEqual(sv2.cap_of({"K_source": "prior"}, {"cap_pct": 93, "reserve_base_pct": 90}), 93.0)
 
     def test_no_key_takes_the_largest_weight(self):
         a = sv2.allocate(audit_pools(self.now), 9.0)

@@ -565,14 +565,16 @@ class SweepCooldown(unittest.TestCase):
         return sleeps[-1]
 
     def test_run_continuous_caps_the_quota_cooldown_only_while_a_sweep_is_pending(self):
-        env = {"CORTADOS_S1_TRAIN_ONLY_IN_WINDOW": "1", "CORTADOS_S1_NIGHT_WINDOW": "01:00-07:00"}
+        env = {"CORTADOS_S1_TRAIN_ONLY_IN_WINDOW": "1", "CORTADOS_S1_NIGHT_WINDOW": "01:00-07:00",
+               "CORTADOS_S1_BASELINE_S": "1.0"}  # synthetic calibration matches the fake scorer
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, env):
             self.assertEqual(self._quota_cycle(tmp, True, datetime(2026, 11, 8, 22, 0)), 3 * 3600 + 1)
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, env):
             self.assertEqual(self._quota_cycle(tmp, False, datetime(2026, 11, 8, 22, 0)), 18000)
 
     def test_cycle_is_told_the_window_end(self):
-        env = {"CORTADOS_S1_TRAIN_ONLY_IN_WINDOW": "1", "CORTADOS_S1_NIGHT_WINDOW": "01:00-07:00"}
+        env = {"CORTADOS_S1_TRAIN_ONLY_IN_WINDOW": "1", "CORTADOS_S1_NIGHT_WINDOW": "01:00-07:00",
+               "CORTADOS_S1_BASELINE_S": "1.0"}  # synthetic calibration matches the fake scorer
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, env):
             out = Path(tmp) / "until"
             cmd = [sys.executable, "-c", f"import os; open({str(out)!r}, 'w').write(os.environ['CORTADOS_S1_TRAIN_UNTIL'])"]

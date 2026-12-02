@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.cortados.s1-continuous</string>
+  <key>ProgramArguments</key><array>
+    <string>/usr/bin/python3</string><string>__REPO__/s1/overnight.py</string>
+    <string>--continuous</string><string>--</string>
+    <string>/bin/bash</string><string>__REPO__/s1/nightly.sh</string>
+  </array>
+  <key>WorkingDirectory</key><string>__REPO__/s1</string>
+  <key>ProcessType</key><string>Background</string>
+  <key>LowPriorityIO</key><true/>
+  <key>Nice</key><integer>19</integer>
+  <key>EnvironmentVariables</key><dict>
+    <key>CORTADOS_S1_URL</key><string>__SCORER_URL__</string>
+    <key>CORTADOS_S1_TOKEN</key><string>__SCORER_TOKEN__</string>
+    <key>CORTADOS_S1_BASELINE_S</key><string>1.1</string>
+    <key>CORTADOS_S1_LATENCY_BUDGET_S</key><string>1.0</string>
+    <key>CORTADOS_S1_TRAIN_ONLY_IN_WINDOW</key><string>1</string>
+    <key>CORTADOS_S1_TEACHER_ARGS</key><string>--workers 1</string>
+  </dict>
+  <key>ExitTimeOut</key><integer>90</integer>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>StandardOutPath</key><string>__TRAIN__/s1-continuous.log</string>
+  <key>StandardErrorPath</key><string>__TRAIN__/s1-continuous.log</string>
+</dict></plist>
