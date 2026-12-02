@@ -432,10 +432,10 @@ def tui_capture(argv: list[str], command: str, done: str, env: dict[str, str], b
                     d = os.read(fd, 65536)
                 except OSError:
                     eof = True
-                    return
+                    return False
                 if not d:
                     eof = True
-                    return
+                    return False
                 buf += d
                 last = time.time()
                 refused(stage, acting=False)                 # stop the moment a refused screen is painted, mid-pump
@@ -451,7 +451,7 @@ def tui_capture(argv: list[str], command: str, done: str, env: dict[str, str], b
                 # wait_input lanes: also until the screen is stable, at most 6 s past the marker (a spinner never stops)
                 if hit and time.time() - hit > 1.5 and (not wait_input or time.time() - last > 0.75
                                                         or time.time() - hit > 6):
-                    return
+                    return True
             elif len(buf) > mark and time.time() - last > quiet_s:
                 return True
         return False                                      # budget exhaustion is not a quiet screen
