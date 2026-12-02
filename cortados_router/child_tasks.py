@@ -972,7 +972,7 @@ def _prune_export(d: str, meta: dict, res, red, budget: dict) -> str | None:
         cur = _current_redactor(red)
     except TaskError as exc:
         return f"export not retried ({exc})"
-    if isinstance(res, dict) and res.get("logs_unredacted"):
+    if isinstance(res, dict) and (res.get("logs_unredacted") or _needs_recovered_projection(res)):
         try:
             _release_recovered_logs(d, meta, res, cur)   # on failure the record goes out with the logs withheld
         except OSError:
@@ -3104,6 +3104,35 @@ def _tail(path: str, n: int, red: "Redactor") -> str:
     return red.leading_fragment(text) if start > 0 else text
 
 
+def _needs_recovered_projection(res) -> bool:
+    """Pre-fix recovery records released their logs but retained the unbounded activity summary."""
+    act = res.get("activity") if isinstance(res, dict) else None
+    return bool(isinstance(res, dict) and res.get("logs_redacted") and isinstance(act, dict)
+                and ("policy_inputs" in act or len(act.get("denials") or []) > MAX_ACTIVITY_PATHS
+                     or (act.get("denials") and "denial_counts" not in act)))
+
+
+def _project_result_activity(d: str, res: dict, cwd, red: "Redactor", policy_inputs=None):
+    """Prepare cause/owner fields from the full summary; return the bounded disk activity.
+    The full redacted denial list remains in memory for the runner's export (§3.1)."""
+    act = res.get("activity")
+    if not isinstance(act, dict):
+        return act
+    inputs = act.pop("policy_inputs", policy_inputs)
+    denials = act.get("denials")
+    if denials:
+        act["denial_counts"] = denial_counts(denials)
+    cause = blocked_cause(res)
+    if cause:
+        res["blocked_by"], res["needs_owner"] = cause, cause == "policy"
+        try:
+            res["owner_actions"] = _owner_actions(d, denials, inputs, cwd, red) if cause == "policy" else []
+        except OSError as exc:
+            res["owner_actions"] = []
+            res["owner_actions_error"] = f"could not write {OWNER_ACTIONS_FILE}: {type(exc).__name__}"
+    return {**act, "denials": denials[:MAX_ACTIVITY_PATHS]} if denials else act
+
+
 def _release_recovered_logs(d: str, meta: dict, res: dict, red: "Redactor") -> bool:
     """A crashed runner left its logs unredacted. They may be shown only after redaction with credentials that
     provably include every launch credential (by fingerprint); then they are redacted on disk and released."""
@@ -3137,6 +3166,8 @@ def _release_recovered_logs(d: str, meta: dict, res: dict, red: "Redactor") -> b
         res["activity_error"] = f"could not read stdout.log: {type(exc).__name__}"
     res["logs_unredacted"] = False
     res["logs_redacted"] = True
+    if isinstance(res.get("activity"), dict):
+        res["activity"] = _project_result_activity(d, res, meta.get("cwd") or d, red)
     _write_json(os.path.join(d, "result.json"), res)
     return True
 
@@ -3187,7 +3218,10 @@ def status(task_id, red=None, provider_url="", token="", deadline=None) -> dict:
         out["host"] = stub["host"]
         return out
     state, meta, res = _state(d)
-    withheld = bool(res and res.get("logs_unredacted")) and not _release_recovered_logs(d, meta, res, red)
+    release = bool(res and (res.get("logs_unredacted") or _needs_recovered_projection(res)))
+    withheld = release and not _release_recovered_logs(d, meta, res, red)
+    if release and not withheld:
+        state = classify(res)                  # releasing/rebuilding the summary may reveal a blocking denial
     started = meta.get("started_at") or os.path.getmtime(d)
     ended = (res or {}).get("ended_at")
     out = {"task_id": task_id, "state": state, "elapsed_s": round((ended or time.time()) - started, 1),
@@ -6339,18 +6373,8 @@ def _run(d: str, lock_fd=None) -> int:
         result["workspace"] = red.tree(result["workspace"])
     result["ended_at"] = time.time()
     denials = result["activity"].get("denials") if isinstance(result.get("activity"), dict) else None
+    disk_activity = _project_result_activity(d, result, spec.get("cwd"), red, policy_inputs)
     cause = blocked_cause(result)
-    if cause:
-        # #166 §3.1 / §5.1: recorded whatever the final state (a failed run stays failed, the cause is still said);
-        # a policy verdict's exact calls go to the owner-actions record, for the owner
-        result["blocked_by"] = cause
-        result["needs_owner"] = cause == "policy"
-        try:
-            result["owner_actions"] = (_owner_actions(d, denials, policy_inputs, spec.get("cwd"), red)
-                                       if cause == "policy" else [])
-        except OSError as exc:
-            result["owner_actions"] = []
-            result["owner_actions_error"] = f"could not write {OWNER_ACTIONS_FILE}: {type(exc).__name__}"
     final = classify(result)
     started = spec.get("started_at")
     result["event_log_error"] = log_event(
@@ -6362,11 +6386,7 @@ def _run(d: str, lock_fd=None) -> int:
         **({"stack_push": ws["stack_push"]} if isinstance(ws, dict) and isinstance(ws.get("stack_push"), str) else {}),
         duration_s=round(result["ended_at"] - started, 1) if isinstance(started, (int, float)) else None)
     # Keep all redacted denials in memory for the export; bound only the result projection (§3.1).
-    activity = result.get("activity")
-    if isinstance(activity, dict) and denials:
-        activity["denial_counts"] = denial_counts(denials)
-    disk_result = {**result, **({"activity": {**activity, "denials": denials[:MAX_ACTIVITY_PATHS]}}
-                              if isinstance(activity, dict) and denials else {})}
+    disk_result = {**result, **({"activity": disk_activity} if isinstance(disk_activity, dict) else {})}
     _write_json(os.path.join(d, "result.json"), disk_result)
     # The run export (#91): only now, with the logs redacted and result.json final, and still under the task lock (so
     # no status call or prune exports it in parallel). Its outcome is added to result.json; a failure is retried by

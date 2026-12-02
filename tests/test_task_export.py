@@ -117,8 +117,8 @@ class TaskExportTests(ChildTaskBase):
                 actions = _load(os.path.join(d, ct.OWNER_ACTIONS_FILE))
                 self.assertEqual(actions, disk["owner_actions"])
                 self.assertEqual([a["tool_use_id"] for a in actions], ["recover_59"])
-                self.assertEqual(actions[0]["input"], ct.Redactor([TOKEN]).deep(
-                    ct._cap_strings(listed[-1]["tool_input"], ct.OWNER_ACTION_INPUT_CHARS)))
+                self.assertEqual(actions[0]["input"],
+                                 {"command": "***" + "x" * (ct.OWNER_ACTION_INPUT_CHARS - 3)})
                 self.assertTrue(st["export"]["ok"], st["export"])
                 rebuilt = ct.build_export_record(d, meta, disk, ct.Redactor([TOKEN]), None)
                 self.assertEqual(rebuilt["denials"]["total"], 60)
