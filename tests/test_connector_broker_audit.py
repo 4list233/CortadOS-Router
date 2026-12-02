@@ -522,6 +522,19 @@ class WriteOrder(BrokerAuditBase):
         self.refused("audit_write_failed:append", self.mint, log, 2)
 
 
+class RealFs(BrokerAuditBase):
+    def test_real_filesystem_and_clock(self):
+        """The real fsync and clock, in throwaway directories."""
+        env = self.make_env(fs=audit.Fs())
+        env.clock = audit.SystemClock()
+        self.init(env)
+        log = self.start(env)
+        self.call(log, 1)
+        log.close()
+        self.assertEqual(self.verify(env).exit_code, 0)
+        self.assertIsNone(self.run_actor("daemon", env))
+
+
 class Redaction(BrokerAuditBase):
     CANARIES = {
         "bearer": "cbt_" + "Q7canaryBEARERcanary" * 2 + "abc",
@@ -629,6 +642,12 @@ class Redaction(BrokerAuditBase):
             "audit_genesis token_minted token_revoked token_expired approval_requested approval_granted approval_denied "
             "approval_consumed approval_expired call_decision call_outcome secret_set secret_removed secret_outcome "
             "broker_start broker_stop broker_recovered audit_rotated audit_retained audit_repaired".split()))
+
+    def test_ordinary_names_are_kept(self):
+        for name in ("gmail", "task-list", "risk-report", "list_issues", "profile/api-key", "v2.search", "a" * 31):
+            self.assertEqual(audit.clean_name(name), name)
+        for name in ("", "a b", "../x", "a" * 65, "sk-abc", "x/ghp_abc", "name\n", "näme", None, 3, ["x"]):
+            self.assertEqual(audit.clean_name(name), audit.INVALID_NAME)
 
     def test_core_policy_reasons_have_codes(self):
         with open(connectors.__file__, encoding="utf-8") as f:
@@ -804,6 +823,48 @@ class Chain(BrokerAuditBase):
         self.assertEqual(len(self.segments()), 30)
         self.kill(log)
         self.ends_ok()
+
+    def test_retention_age(self):
+        """30 newer segments but not yet 30 days old: kept."""
+        self.init()
+        log = self.start()
+        self.clock.advance(DAY + 11 * 3600)         # closed on day 1 at 23:00
+        self.call(log, 0)
+        self.clock.advance(DAY - 22.5 * 3600)       # from here on rotations come at 00:30
+        self.call(log, 1)
+        self.rotate_days(log, 29, first=10)
+        self.assertEqual(len(self.segments()), 31)  # 29 d 1.5 h old
+        self.clock.advance(22.6 * 3600)
+        self.assertEqual(log.prune(), 1)
+
+    def test_same_length_rewrite_is_not_canonical(self):
+        """Same bytes in another key order hash alike once re-encoded; only the canonical bytes verify."""
+        self.build("V")
+        lines = self.read(self.live).splitlines(True)
+        rec = json.loads(lines[1])
+        swapped = json.dumps(dict(reversed(list(rec.items()))), separators=(",", ":")).encode() + b"\n"
+        self.assertEqual((len(swapped), json.loads(swapped)), (len(lines[1]), rec))
+        self.put(self.live, lines[0] + swapped + b"".join(lines[2:]))
+        self.refuses_unchanged("audit_corrupt")
+
+    def test_helper_keeps_30_segments(self):
+        self.init()
+        log = self.start()
+        self.ask(log, 1)
+        self.rotate_days(log, 31)
+        cp = self.checkpoint()
+
+        def pruned(n):
+            kept = cp["manifest"][n:]
+            return dict(cp, seq=cp["seq"] + 1, record_hash="1" * 64, live_bytes=cp["live_bytes"] + 10, manifest=kept,
+                        anchor={"seq": kept[0]["first_seq"], "prev_hash": kept[0]["prev_hash"]},
+                        pending={"kind": "prune", "segments": cp["manifest"][:n]})
+        before = self.tree()
+        with self.assertRaises(audit.HelperRefused) as caught:
+            self.env.helper.replace(pruned(2))
+        self.assertEqual(caught.exception.reason, "checkpoint_transition_refused")
+        self.assertEqual(self.tree(), before)
+        self.env.helper.replace(pruned(1))
 
     def test_rotation_names_and_contents(self):
         self.init()

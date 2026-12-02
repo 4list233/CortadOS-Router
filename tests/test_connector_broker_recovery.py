@@ -423,6 +423,41 @@ class Tail(BrokerAuditBase):
                          ["record_adopted", "prune_completed"])
         self.ends_ok()
 
+    def test_repairs_and_rotation_are_synced_before_the_checkpoint(self):
+        self.build("V")
+        self.crash_unchecked(lambda log: self.mint(log, 7))
+        self.kill(self.start())
+        trace = self.fs.trace
+        self.assertLess(trace.index("repair.fsync"), trace.index("checkpoint.rename"))
+        self.fresh()
+        log, act = Phases.make_rotation(self)
+        act()
+        created = self.fs.trace.index("rotate.create")
+        after = self.fs.trace[created:]
+        self.assertLess(after.index("rotate.fsync"), after.index("rotate.dirsync"))
+        self.assertLess(after.index("rotate.dirsync"), after.index("checkpoint.write"))
+
+    def test_forged_retention_anchor_is_not_adopted(self):
+        for wrong in (False, True):
+            with self.subTest(wrong=wrong):
+                self.fresh()
+                log, _act = Phases.make_prune(self)
+                self.kill(log)
+                kept = self.checkpoint()["manifest"][1]
+                last = self.records()[-1]
+                rec = dict.fromkeys(audit.FIELDS)
+                rec.update(v=1, history_id=last["history_id"], seq=last["seq"] + 1, wall_time=last["wall_time"],
+                           epoch=last["epoch"], prev_hash=last["record_hash"], event="audit_retained",
+                           segment="audit-000000000000.jsonl", anchor_seq=kept["first_seq"],
+                           anchor_hash="0" * 64 if wrong else kept["prev_hash"])
+                body = {k: v for k, v in rec.items() if k != "record_hash"}
+                line = audit.encode(dict(body, record_hash=audit.record_hash(body)))
+                self.edit(self.live, lambda d: d + line)
+                if wrong:
+                    self.refuses_unchanged("audit_corrupt")
+                else:
+                    self.recoverable_unchanged("unchecked_record")
+
     def test_adopted_structural_records_must_fit(self):
         """A forged audit_rotated / audit_retained past the checkpoint is not adopted."""
         for change in (dict(event="audit_rotated", segment="audit-000000000077.jsonl"),

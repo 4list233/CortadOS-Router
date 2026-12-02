@@ -95,6 +95,13 @@ def _guarded_tasks_dir() -> str:
 
 _child_tasks.tasks_dir = _guarded_tasks_dir
 
+# #76: the connector broker's audit state. paths.py refuses its production paths whenever unittest is loaded; the suite's
+# default is this throwaway pair (tests/test_connector_broker_audit.py PathsGuard).
+from cortados_router.broker import paths as _broker_paths  # noqa: E402
+
+_broker_paths.OVERRIDE = (os.path.join(tempfile.mkdtemp(prefix="cortados-test-broker-root-"), "db"),
+                          tempfile.mkdtemp(prefix="cortados-test-broker-state-"))
+
 # #171: no test opens a vendor CLI. scarcity.current() starts a background `/usage` probe of claude / codex /
 # cursor-agent / agy (the owner's REAL subscriptions) whenever the reading on disk is "due", and a throwaway
 # CORTADOS_HOME is always due; core.resolve reads it on every scored decision (core._pool_size, _expected_loss_pct,
