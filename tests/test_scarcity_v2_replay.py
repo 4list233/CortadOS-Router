@@ -515,6 +515,19 @@ class LiveGuard(unittest.TestCase):
             self.assertIn("live state directory", p.stderr)
             self.assertFalse((data.parent / "o.json").exists())
 
+    def test_compare_refuses_any_live_result_before_opening_one(self):
+        r = Replay("test_db_is_opened_read_only")
+        data = r.copy_dir()
+        live = data.parent / "home" / ".cortados"
+        live.mkdir()
+        (live / "r.json").write_text("{}")
+        (data.parent / "link.json").symlink_to(live / "r.json")
+        for bad in (live / "r.json", data.parent / "link.json"):
+            # the first input does not exist: a refusal (2), not a traceback, shows every input is guarded before any open
+            p = r.replay(data, "--compare", str(data.parent / "missing.json"), str(bad), home=data.parent / "home")
+            self.assertEqual(p.returncode, 2, p.stderr)
+            self.assertIn("live state directory", p.stderr)
+
 
 class ShadowReport(unittest.TestCase):
     def test_prints_reading_age_percentiles_and_held_counts_per_pool(self):
