@@ -3617,24 +3617,20 @@ class Handler(BaseHTTPRequestHandler):
             session.lock.release()
         return outcome
 
-    def _local_continuation_refused(self, session: "LocalSession", body: dict[str, Any], wire: Wire) -> bool:
+    def _local_continuation_why(self, session: "LocalSession", body: dict[str, Any], wire: Wire) -> str | None:
         """The continuation re-check (docs/LOCAL-RESOURCES.md "Continuations of a local-bound conversation"): a
         conversation an AUTOMATIC rule bound to a local lane (auto_route, the published-index route, the sensitive flag /
         prefer / keyword, the refusal fallback; route not `pinned`) is rescored by S1 on every later turn (Registry.local_recheck →
         routing.continuation_admission → routing.local_admission) before anything reaches the node. An explicit local
         pin (`sub/<local model or alias>`) is the client's own choice and is not rescored.
 
-        Not admitted (an outward effect, blast_radius 2 or more, a degraded scorer, missing or malformed answers, no
-        checker): the turn is refused with a terminal 400 (`x-should-retry: false`) telling the client the conversation
-        is local-bound and this turn needs a cloud model. Nothing was sent, so the conversation is untouched: its
-        history is what it was, and a later turn with that same history that passes the gate continues it. Logs the
-        route id and the gate's metadata reason only, never the request text. Returns True when it answered (refused).
-
-        SEAM(#43): moving the conversation to a cloud lane mid-way (re-route when the Pro is unplugged) would replace
-        this refusal with a rebind; not built here."""
+        Returns None when admitted, otherwise the gate's metadata reason (never request text).
+        SEAM(#43), implemented for COST continuations (#170): dispatch moves only a COST-profile bind
+        via _move_off_lane, with local lanes excluded. Sensitive, unknown and missing bind reasons
+        keep the terminal refusal and untouched history. Explicit pins remain the client's choice."""
         route = getattr(session, "route", None) or {}
         if route.get("pinned"):
-            return False
+            return None
         rid = route.get("route_id")
         reg = self.server.registry
         if reg.local_recheck is None:
@@ -3647,8 +3643,12 @@ class Handler(BaseHTTPRequestHandler):
                 ok, why = False, f"the re-check failed ({type(exc).__name__})"
         if ok is True:
             logger.info("local continuation admitted for %s: %s", rid, why)
-            return False
-        logger.warning("local continuation refused for %s: %s", rid, why)
+            return None
+        return str(why)
+
+    def _local_continuation_refused(self, session: "LocalSession", wire: Wire, why: str) -> None:
+        """Privacy over continuity: a non-COST bind never exports its history on gate failure."""
+        logger.warning("local continuation refused for %s: %s", (session.route or {}).get("route_id"), why)
         self._note_refusal(400, "invalid_request_error",
                            reason="a turn of a local-bound conversation failed the local admission gate")
         self._json(400, wire.error_json(
@@ -3657,7 +3657,6 @@ class Handler(BaseHTTPRequestHandler):
             "outside it (or could not be checked), so it needs a cloud model; it was not sent. Start a new "
             "conversation (it is routed again) or pin a cloud model with sub/<model>."),
             headers={"x-should-retry": "false"})
-        return True
 
     def _move_off_api(self, old: "ApiSession", turn, body: dict[str, Any], wire: Wire, *, floor: float | None,
                       scope: str | None, pick: "routing.Pick | None", cause: str | None = None,
@@ -3677,11 +3676,20 @@ class Handler(BaseHTTPRequestHandler):
         without (_move_in_flight, #169)) and the old conversation's turn lock. Returns the new session, or None when the
         answer is already sent: busy (retryable), a history that moved on (409), or the new route's own refusal (the
         old binding is then kept, so a retry may move it again)."""
+        return self._move_off_lane(
+            old, turn, body, wire, floor=floor, scope=scope, pick=pick, lane_label=routing.API_PROVIDER,
+            cause=cause or "the API rejected its credit key (HTTP 401) and the lane is held off",
+            exclude_key=routing.NO_API_LANE_KEY if exclude_api else None)
+
+    def _move_off_lane(self, old, turn, body: dict[str, Any], wire: Wire, *, floor: float | None,
+                       scope: str | None, pick: "routing.Pick | None", lane_label: str, cause: str,
+                       exclude_key: str | None = None):
+        """Shared history-preserving move. Keep #169's gate/lock/drop-before-note ordering.
+        The historical api-move gate name is also Registry._move_in_flight's lookup contract."""
         reg = self.server.registry
-        cause = cause or "the API rejected its credit key (HTTP 401) and the lane is held off"
-        open_body = dict(body, **{routing.NO_API_LANE_KEY: True}) if exclude_api else body
+        open_body = dict(body, **{exclude_key: True}) if exclude_key else body
         key = (scope, self.path.split("?")[0], ("api-move", old.id))
-        busy = "cortados: conversation busy: it is being moved off the API credit lane; retry"
+        busy = f"cortados: conversation busy: it is being moved off {lane_label}; retry"
         try:
             with reg._gate(key, busy):
                 if not old.lock.acquire(timeout=TURN_TIMEOUT_S):
@@ -3708,7 +3716,7 @@ class Handler(BaseHTTPRequestHandler):
                     # so a duplicate looked up now finds one match. The log and the routes-row write follow.
                     reg.drop(old, reason="moved")
                     new_rid = (getattr(new, "route", None) or {}).get("route_id")
-                    rule = _route_note_line(f"moved off {routing.API_PROVIDER}: {cause}",
+                    rule = _route_note_line(f"moved off {lane_label}: {cause}",
                                             f"; routed again with the conversation's history (was route {old_rid})")
                     logger.warning("conversation %s (route %s): %s; moved to %s/%s (route %s)", str(old.id)[:8],
                                    old_rid, cause, (new.route or {}).get("provider"), (new.route or {}).get("model"),
@@ -3716,9 +3724,9 @@ class Handler(BaseHTTPRequestHandler):
                     if new_rid and reg.route_note is not None:
                         try:
                             if not reg.route_note(str(new_rid), rule):
-                                logger.warning("route %s: the move off the API lane was not recorded", new_rid)
+                                logger.warning("route %s: the move off %s was not recorded", new_rid, lane_label)
                         except Exception:
-                            logger.exception("route %s: recording the move off the API lane failed", new_rid)
+                            logger.exception("route %s: recording the move off %s failed", new_rid, lane_label)
                     return new
                 finally:
                     old.lock.release()
@@ -4329,6 +4337,19 @@ class Handler(BaseHTTPRequestHandler):
             fork_hold.close()                           # published (or refused): an identical request may look again
             if session is None:
                 return                                  # refused; the answer is sent
+        if isinstance(session, LocalSession) and not isinstance(session, (ApiSession, VendorSession)) and not created:
+            why = self._local_continuation_why(session, body, wire)
+            if why is not None:
+                route = session.route or {}
+                if effect_boundary.profile_for(route.get("bind_reason")) != effect_boundary.COST:
+                    return self._local_continuation_refused(session, wire, why)
+                session = self._move_off_lane(
+                    session, turn, body, wire, floor=floor, scope=scope, pick=pick,
+                    lane_label=route.get("provider") or "local-unknown", cause=why,
+                    exclude_key=routing.NO_LOCAL_KEY)
+                if session is None:
+                    return                              # busy/refused; old binding kept when no new route exists
+                created = findable = True
         if isinstance(session, ApiSession) and not created and _api_key_held():
             # The API rejected the lane's credit key (HTTP 401) and it is held off: this conversation cannot continue
             # there, and the continuation gate would refuse it terminally. It is moved instead: routed again from the
@@ -4388,8 +4409,6 @@ class Handler(BaseHTTPRequestHandler):
             self._relay_api(session, turn, body, created=created, one_shot=one_shot, wire=wire, findable=findable)
             return
         if isinstance(session, LocalSession):           # a local lane: relayed to its node, never a CLI turn
-            if not created and self._local_continuation_refused(session, body, wire):
-                return
             outcome = self._relay_local(session, turn, body, created=created, one_shot=one_shot, wire=wire,
                                         findable=findable)
             if outcome not in local_lane.REROUTE:
