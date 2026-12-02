@@ -5295,6 +5295,56 @@ class RequeueRevisionTests(_DenialHelpers, ChildTaskBase):
         self.assertNotIn("output", res)
         self.assertEqual(res["activity"]["attempt"], 2)
         self.assertEqual(ct.status(tid)["state"], "failed")
+        # Rebuild an older disk record which accidentally retained the first result.
+        res["output"] = self._record([], result="earlier attempt")
+        res.pop("output_error", None)
+        res["logs_unredacted"] = True
+        meta = {"cwd": self.work, "cred_fingerprints": []}
+        self.assertTrue(ct._release_recovered_logs(d, meta, res, ct.Redactor([])))
+        self.assertNotIn("output", res)
+        self.assertIn("no result record", res["output_error"])
+        exported = ct.build_export_record(d, meta, res, ct.Redactor([]), None)
+        self.assertEqual(exported["state"], "failed")
+        self.assertNotIn(99, [x["attempt"] for x in exported["events"]])
+
+    def test_recovered_capped_and_older_records_preserve_last_attempt_causes(self):
+        for cause in ("policy", "classifier_unavailable", "mode", "other", None):
+            with self.subTest(cause=cause):
+                def events(n, count, why):
+                    result = []
+                    for i in range(count):
+                        tid = f"{n}-{i}"
+                        fields = {"decision_reason_type": "mode"} if why == "mode" else (
+                            {"decision_reason_type": "classifier", "decision_reason_code": "auto_mode_stop_no_verdict"}
+                            if why == "classifier_unavailable" else {"decision_reason_type": "classifier"}
+                            if why == "policy" else {})
+                        result += [self._use(tid, "Bash", {"command": "true"}),
+                                   self._denied(tid, "Bash", "Permission for this tool use was denied." if why == "mode"
+                                                else "unknown denial", **fields) if why != "other"
+                                   else self._res(tid, "unknown denial")]
+                    result.append(self._record([(f"{n}-{i}", "Bash", {"command": "true"}) for i in range(count)]))
+                    return result
+                path = self._stream(events(1, 50, "classifier_unavailable") +
+                                    [{"type": ct.ATTEMPT_EVENT, "n": 2}] +
+                                    events(2, 60 if cause else 0, cause))
+                meta = {"cwd": self.work, "cred_fingerprints": []}
+                res = {"exit_code": 0, "output": self._record([]), "logs_unredacted": True}
+                d = os.path.dirname(path)
+                # Recovery reads stdout.log, not the helper's stream.jsonl.
+                with open(path) as src, open(os.path.join(d, "stdout.log"), "w") as dst:
+                    dst.write(src.read())
+                self.assertTrue(ct._release_recovered_logs(d, meta, res, ct.Redactor([])))
+                expected = "blocked" if cause in ("policy", "classifier_unavailable", "mode") else "succeeded"
+                self.assertEqual(ct.classify(res), expected)
+                counts = res["activity"]["denial_counts"]
+                exported = ct.build_export_record(d, meta, res, ct.Redactor([]), None)
+                self.assertEqual(exported["state"], expected)
+                self.assertEqual(exported["denials"]["total"], counts["total"])
+                # Older capped records must rebuild, never mistake the all-attempt count for the last attempt.
+                res["activity"].pop("last_attempt_denial_counts")
+                self.assertTrue(ct._needs_recovered_projection(res))
+                self.assertTrue(ct._release_recovered_logs(d, meta, res, ct.Redactor([])))
+                self.assertEqual(ct.classify(res), expected)
 
     def test_recovery_redacts_every_attempt_prompt_and_fails_closed(self):
         d, tok, meta, res = ChildTaskTests._recovered(self, lambda tok: [])

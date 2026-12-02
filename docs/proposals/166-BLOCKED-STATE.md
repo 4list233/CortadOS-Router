@@ -157,7 +157,10 @@ learns **one** new value, and the owner path is a flag on it. **[ESCALATE 1]** n
 `MAX_ACTIVITY_PATHS`; the export carries them all), `needs_owner`, `owner_actions` (§5), `requeue` (§4). The `finished`
 event gets `status: blocked`, `blocked_by` and `denials_by_cause` counts. The result projection stores
 `activity.denials` (at most 50 items) alongside `activity.denial_counts: {total, by_cause}`, counted over ALL denials;
-status and classification use those full counts. The runner exports its full redacted in-memory list; a later export
+status uses those full counts. Classification uses `activity.last_attempt_denial_counts: {total, by_cause}`,
+computed over the LAST attempt before capping (including zero counts for a clean last attempt), together with
+`attempt_tool_calls`. Older records without this field use their uncapped attempt-tagged denials; status rebuilds
+older multi-attempt projections from the retained stream before release. The runner exports its full redacted in-memory list; a later export
 rebuilds it from the retained redacted stream and checks its counts before publishing.
 
 ### 3.2 `task_status`
@@ -258,8 +261,15 @@ settings file holds the provider token the resumed child needs) and `_settle_wor
 The runner appends one line of its own between attempts: `{"type": "cortados_attempt", "n": 2, "at": <epoch>,
 "reason": "classifier_unavailable"}`. `summarize_stream` tags every later event with `attempt: n`; the §3.1 rule reads
 the last attempt's denials; `tool_uses`/`files_written` stay cumulative (what the child really did overall); the export
-carries `attempt` per event. One file keeps redaction, recovery (`_recover`) and the export unchanged. Alternative:
-one file per attempt and a merge step; more code, the same result.
+carries `attempt` per event. The runner journals its own marker line positions in `attempt-boundaries.json`
+before appending each marker; parsers of new logs use that journal, ignoring lookalike markers emitted by a child.
+Line positions survive structural redaction. Older logs without a journal retain their marker-delimited interpretation.
+Final output is parsed only from the effective last attempt; an empty or invalid result fails, never inherits a
+previous attempt's result. A failed resume/fresh launch restores its predecessor as §4.2 specifies.
+All `prompt-attempt-N.txt` stdin files share `prompt.txt`'s redaction boundary, including crash recovery;
+`prompt_redacted` is true only after every prompt is redacted. Settings and `requeue.json` are removed at final
+exit or recovery; the boundary journal contains only runner metadata and is retained with the redacted log for
+late status/export until the ordinary prune removes the task directory.
 
 ### 4.4 Policy
 

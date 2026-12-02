@@ -3070,19 +3070,20 @@ def blocked_cause(res: dict):
     record, also one whose state is failed or cancelled (classify's precedence): the cause is still worth recording.
     Only the LAST attempt's denials count (#166 stage C, §3.1 / §4.3: a resumed attempt that was not denied is not
     blocked by the one before it); a record without attempts (an older runner's) is one attempt. A single-attempt
-    record's own denials may be capped on disk (result.json keeps MAX_ACTIVITY_PATHS items, #166 review round 2): the
-    cached `denial_counts` aggregate (computed before capping) still names every cause when there was only the one
-    attempt, so a capped-away policy or classifier_unavailable denial is still seen."""
+    record's own denials may be capped on disk: last_attempt_denial_counts preserves the last attempt before
+    capping, including a clean last attempt. Older single-attempt records use denial_counts; older multi-attempt
+    records use their attempt-tagged denials (status rebuilds a bounded old projection from its retained stream)."""
     act = res.get("activity") if isinstance(res, dict) else None
     if not isinstance(act, dict) or not isinstance(act.get("denials"), list):
         return None
     last = act.get("attempt") if isinstance(act.get("attempt"), int) and act["attempt"] >= 1 else 1
     causes = [d.get("cause") for d in act["denials"] if isinstance(d, dict) and d.get("attempt", 1) == last]
-    extra = set()
-    if last == 1:
-        counts = act.get("denial_counts")
-        if isinstance(counts, dict) and isinstance(counts.get("by_cause"), dict):
-            extra = {c for c, n in counts["by_cause"].items() if n}
+    counts = act.get("last_attempt_denial_counts")
+    if not isinstance(counts, dict):
+        counts = (act.get("denial_counts") if last == 1 else None) or denial_counts(
+            [d for d in act["denials"] if isinstance(d, dict) and d.get("attempt", 1) == last])
+    by_cause = counts.get("by_cause") if isinstance(counts, dict) else {}
+    extra = {c for c, n in (by_cause or {}).items() if isinstance(n, int) and n > 0}
     if not causes and not extra:
         return None
     if "policy" in causes or "policy" in extra:
@@ -3093,7 +3094,7 @@ def blocked_cause(res: dict):
     if not (isinstance(calls, int) and not isinstance(calls, bool)):
         uses = act.get("tool_uses") if isinstance(act.get("tool_uses"), dict) else {}
         calls = sum(n for n in uses.values() if isinstance(n, int) and n > 0)
-    if calls and causes and all(c == "mode" for c in causes) and len(causes) >= calls:
+    if calls and extra == {"mode"} and by_cause.get("mode", 0) >= calls:
         return "mode"
     return None
 
@@ -3203,7 +3204,8 @@ def _needs_recovered_projection(res) -> bool:
     act = res.get("activity") if isinstance(res, dict) else None
     return bool(isinstance(res, dict) and res.get("logs_redacted") and isinstance(act, dict)
                 and ("policy_inputs" in act or len(act.get("denials") or []) > MAX_ACTIVITY_PATHS
-                     or (act.get("denials") and "denial_counts" not in act)))
+                     or (act.get("denials") and "denial_counts" not in act)
+                     or (act.get("attempt", 1) > 1 and "last_attempt_denial_counts" not in act)))
 
 
 def _project_result_activity(d: str, res: dict, cwd, red: "Redactor", policy_inputs=None):
@@ -3216,7 +3218,12 @@ def _project_result_activity(d: str, res: dict, cwd, red: "Redactor", policy_inp
     denials = act.get("denials")
     if denials:
         act["denial_counts"] = denial_counts(denials)
+    last = act.get("attempt", 1)
+    act["last_attempt_denial_counts"] = denial_counts(
+        [x for x in denials or [] if isinstance(x, dict) and x.get("attempt", 1) == last])
     cause = blocked_cause(res)
+    for key in ("blocked_by", "needs_owner", "owner_actions", "owner_actions_error"):
+        res.pop(key, None)
     if cause:
         res["blocked_by"], res["needs_owner"] = cause, cause == "policy"
         try:
@@ -3225,6 +3232,27 @@ def _project_result_activity(d: str, res: dict, cwd, red: "Redactor", policy_inp
             res["owner_actions"] = []
             res["owner_actions_error"] = f"could not write {OWNER_ACTIONS_FILE}: {type(exc).__name__}"
     return {**act, "denials": denials[:MAX_ACTIVITY_PATHS]} if denials else act
+
+
+def _redact_prompts(d: str, res: dict, red: "Redactor") -> bool:
+    """All stored stdin belongs to one redaction boundary, on normal exits and recovery alike."""
+    res["prompt_redacted"] = False
+    try:
+        names = ["prompt.txt"] + sorted(n for n in os.listdir(d) if re.fullmatch(r"prompt-attempt-\d+\.txt", n))
+    except OSError as exc:
+        res["prompt_redact_error"] = f"could not list prompts: {type(exc).__name__}"
+        return False
+    ok = True
+    for name in names:
+        try:
+            redact_file(os.path.join(d, name), red)
+        except OSError as exc:
+            ok = False
+            res["prompt_redact_error"] = f"could not redact {name}: {type(exc).__name__}"
+    res["prompt_redacted"] = ok
+    if ok:
+        res.pop("prompt_redact_error", None)
+    return ok
 
 
 def _release_recovered_logs(d: str, meta: dict, res: dict, red: "Redactor") -> bool:
@@ -3241,11 +3269,15 @@ def _release_recovered_logs(d: str, meta: dict, res: dict, red: "Redactor") -> b
     except Exception as exc:                    # as in _run: recorded, and the raw pass below still runs
         unparsed, structural_error = 0, f"could not redact stdout.log structurally: {type(exc).__name__}"
     try:
-        for name in ("stdout.log", "stderr.log", "prompt.txt"):
+        for name in ("stdout.log", "stderr.log"):
             redact_file(os.path.join(d, name), red)
     except OSError:
         return False
-    res["prompt_redacted"] = True
+    if not _redact_prompts(d, res, red):
+        res["logs_unredacted"] = True
+        res["logs_redacted"] = False
+        _write_json(os.path.join(d, "result.json"), res)
+        return False
     if structural_error:
         res["redact_error"] = structural_error   # the task fails and its logs stay withheld
         _write_json(os.path.join(d, "result.json"), res)
@@ -3258,6 +3290,14 @@ def _release_recovered_logs(d: str, meta: dict, res: dict, red: "Redactor") -> b
             res["redact_unparsed_lines"] = res.get("redact_unparsed_lines", 0) + n
     except OSError as exc:
         res["activity_error"] = f"could not read stdout.log: {type(exc).__name__}"
+    if "output" in res or res.get("exit_code") == 0:
+        out, err = _parse_attempt_output(stdout)
+        res.pop("output", None)
+        res.pop("output_error", None)
+        if out is not None and not err:
+            res["output"] = out
+        if err:
+            res["output_error"] = err
     res["logs_unredacted"] = False
     res["logs_redacted"] = True
     if isinstance(res.get("activity"), dict):
@@ -5065,7 +5105,7 @@ def _export_events(path: str, red: "Redactor", cap):
         legacy = json.loads(whole) if whole.strip() else None
     except (ValueError, RecursionError):
         legacy = None
-    lines = [None] if isinstance(legacy, dict) else whole.split("\n")
+    lines = [None] if isinstance(legacy, dict) else _attempt_lines(path)
 
     kept = 0
     attempt = 1                              # #166 stage C (§4.3): the runner's ATTEMPT_EVENT lines delimit attempts
@@ -6181,66 +6221,65 @@ def summarize_stream(path: str, cwd: str) -> dict:
                 "calls": 0}                 # tool calls made in this attempt
     scopes: dict = {1: new_scope()}         # attempt number -> its scope, in order of first sight
     attempt = 1
-    with open(path, encoding="utf-8", errors="replace", newline="\n") as f:   # records end in "\n" only
-        for line in f:
-            try:
-                ev = json.loads(line)
-            except (ValueError, RecursionError):  # not an event, or nested too deep to be one: skipped
+    for line in _attempt_lines(path):
+        try:
+            ev = json.loads(line)
+        except (ValueError, RecursionError):  # not an event, or nested too deep to be one: skipped
+            continue
+        if not isinstance(ev, dict):
+            continue
+        kind = ev.get("type")
+        if kind in (ATTEMPT_EVENT, ATTEMPT_FAILED_EVENT):
+            n = ev.get("n")
+            if isinstance(n, int) and not isinstance(n, bool) and n >= 1:
+                attempt = n if kind == ATTEMPT_EVENT else max(1, n - 1)
+                scopes.setdefault(attempt, new_scope())
+            continue
+        sc = scopes[attempt]
+        if kind == "system" and isinstance(ev.get("permissionMode"), str):
+            mode = ev["permissionMode"]
+        if kind == "system" and ev.get("subtype") == DENIAL_EVENT and isinstance(ev.get("tool_use_id"), str):
+            sc["denied_events"].setdefault(ev["tool_use_id"], ev)
+        if kind == "result":
+            sc["record"] = ev
+        if kind in ("assistant", "user") and not ev.get("parent_tool_use_id"):
+            # A conversation that ended answered ends with an assistant message; one whose last request failed
+            # ends with the tool results it delivered (a user message), or with no message at all (#97, rule c).
+            # A subagent's events carry parent_tool_use_id and say nothing about the child's own conversation.
+            # An assistant message the CLI wrote itself (its "API Error: ..." text) carries model "<synthetic>";
+            # that, not the text, is what lets result_error() call a result text an error.
+            last_message = kind
+            last_synthetic = kind == "assistant" and (ev.get("message") or {}).get("model") == SYNTHETIC_MODEL
+        content = (ev.get("message") or {}).get("content") if kind in ("assistant", "user") else None
+        for b in content if isinstance(content, list) else []:
+            if not isinstance(b, dict):
                 continue
-            if not isinstance(ev, dict):
-                continue
-            kind = ev.get("type")
-            if kind in (ATTEMPT_EVENT, ATTEMPT_FAILED_EVENT):
-                n = ev.get("n")
-                if isinstance(n, int) and not isinstance(n, bool) and n >= 1:
-                    attempt = n if kind == ATTEMPT_EVENT else max(1, n - 1)
-                    scopes.setdefault(attempt, new_scope())
-                continue
-            sc = scopes[attempt]
-            if kind == "system" and isinstance(ev.get("permissionMode"), str):
-                mode = ev["permissionMode"]
-            if kind == "system" and ev.get("subtype") == DENIAL_EVENT and isinstance(ev.get("tool_use_id"), str):
-                sc["denied_events"].setdefault(ev["tool_use_id"], ev)
-            if kind == "result":
-                sc["record"] = ev
-            if kind in ("assistant", "user") and not ev.get("parent_tool_use_id"):
-                # A conversation that ended answered ends with an assistant message; one whose last request failed
-                # ends with the tool results it delivered (a user message), or with no message at all (#97, rule c).
-                # A subagent's events carry parent_tool_use_id and say nothing about the child's own conversation.
-                # An assistant message the CLI wrote itself (its "API Error: ..." text) carries model "<synthetic>";
-                # that, not the text, is what lets result_error() call a result text an error.
-                last_message = kind
-                last_synthetic = kind == "assistant" and (ev.get("message") or {}).get("model") == SYNTHETIC_MODEL
-            content = (ev.get("message") or {}).get("content") if kind in ("assistant", "user") else None
-            for b in content if isinstance(content, list) else []:
-                if not isinstance(b, dict):
-                    continue
-                if kind == "assistant" and b.get("type") == "tool_use":
-                    name = str(b.get("name") or "?")
-                    tool_uses[name] = tool_uses.get(name, 0) + 1
-                    sc["calls"] += 1
-                    key = WRITE_TOOLS.get(name)
-                    target = (b.get("input") or {}).get(key) if key and isinstance(b.get("input"), dict) else None
-                    if isinstance(target, str) and target and isinstance(b.get("id"), str):
-                        attempts[b["id"]] = os.path.realpath(os.path.join(cwd, os.path.expanduser(target)))
-                    if isinstance(b.get("id"), str):
-                        names[b["id"]] = name
-                        sc["names"][b["id"]] = name
-                        sc["inputs"][b["id"]] = b.get("input")
-                        if ev.get("parent_tool_use_id"):
-                            sc["sub_ids"].add(b["id"])
-                elif kind == "user" and b.get("type") == "tool_result":
-                    if b.get("is_error"):
-                        errors += 1
-                    tid = b.get("tool_use_id")
-                    if isinstance(tid, str) and tid not in sc["results"]:
-                        sc["results"][tid] = (_result_text(b), bool(b.get("is_error")))
-                    if tid in attempts and tid not in outcome:
-                        outcome[tid] = "failed" if b.get("is_error") else "ok"
-                    tool = names.get(tid)
-                    if (isinstance(tool, str) and tool.startswith(CHROME_TOOL_PREFIX)
-                            and _is_browser_disconnected(b)):
-                        disconnected[tool] = disconnected.get(tool, 0) + 1
+            if kind == "assistant" and b.get("type") == "tool_use":
+                name = str(b.get("name") or "?")
+                tool_uses[name] = tool_uses.get(name, 0) + 1
+                sc["calls"] += 1
+                key = WRITE_TOOLS.get(name)
+                target = (b.get("input") or {}).get(key) if key and isinstance(b.get("input"), dict) else None
+                if isinstance(target, str) and target and isinstance(b.get("id"), str):
+                    attempts[b["id"]] = os.path.realpath(os.path.join(cwd, os.path.expanduser(target)))
+                if isinstance(b.get("id"), str):
+                    names[b["id"]] = name
+                    sc["names"][b["id"]] = name
+                    sc["inputs"][b["id"]] = b.get("input")
+                    if ev.get("parent_tool_use_id"):
+                        sc["sub_ids"].add(b["id"])
+            elif kind == "user" and b.get("type") == "tool_result":
+                if b.get("is_error"):
+                    errors += 1
+                tid = b.get("tool_use_id")
+                if isinstance(tid, str) and tid not in sc["results"]:
+                    sc["results"][tid] = (_result_text(b), bool(b.get("is_error")))
+                if tid in attempts and tid not in outcome:
+                    outcome[tid] = "failed" if b.get("is_error") else "ok"
+                tool = names.get(tid)
+                if (isinstance(tool, str) and tool.startswith(CHROME_TOOL_PREFIX)
+                        and _is_browser_disconnected(b)):
+                    disconnected[tool] = disconnected.get(tool, 0) + 1
     written = [p for i, p in attempts.items() if outcome.get(i) == "ok"]
     unconfirmed = [{"path": p, "outcome": outcome.get(i, "unresolved")} for i, p in attempts.items()
                    if outcome.get(i) != "ok"]
@@ -6445,6 +6484,67 @@ def _append_stream_line(path: str, obj: dict) -> None:
         f.write(json.dumps(obj).encode("utf-8") + b"\n")
 
 
+ATTEMPT_INDEX = "attempt-boundaries.json"  # runner-owned line positions; never inferred from child-emitted markers
+
+
+def _append_attempt_marker(path: str, obj: dict) -> None:
+    """Journal the runner's boundary before appending its display marker. Line positions survive redaction."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except FileNotFoundError:
+        data = b""
+    line = data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
+    index_path = os.path.join(os.path.dirname(path), ATTEMPT_INDEX)
+    index = _read_json(index_path) or []
+    _write_json(index_path, index + [{"line": line, "event": obj}])
+    _append_stream_line(path, obj)
+
+
+def _attempt_lines(path: str):
+    """Use the runner's journal, not a JSON marker a child can print. Legacy logs retain their old interpretation."""
+    index = _read_json(os.path.join(os.path.dirname(path), ATTEMPT_INDEX))
+    boundaries = {x["line"]: x["event"] for x in index} if isinstance(index, list) else None
+    with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
+        n = -1
+        for n, line in enumerate(f):
+            if boundaries is not None:
+                if n in boundaries:
+                    yield json.dumps(boundaries[n]) + "\n"
+                try:
+                    obj = json.loads(line)
+                except (ValueError, RecursionError):
+                    obj = None
+                if isinstance(obj, dict) and obj.get("type") in (ATTEMPT_EVENT, ATTEMPT_FAILED_EVENT):
+                    continue
+            yield line
+        # A crash between journaling and writing the marker still starts an empty attempt.
+        if boundaries is not None and n + 1 in boundaries:
+            yield json.dumps(boundaries[n + 1]) + "\n"
+
+
+def _parse_attempt_output(path: str):
+    """Only the effective last attempt may supply a result; a failed resume launch restores its predecessor."""
+    segments, attempt = {1: []}, 1
+    try:
+        for line in _attempt_lines(path):
+            try:
+                obj = json.loads(line)
+            except (ValueError, RecursionError):
+                obj = None
+            if isinstance(obj, dict) and obj.get("type") in (ATTEMPT_EVENT, ATTEMPT_FAILED_EVENT):
+                n = obj.get("n")
+                if isinstance(n, int) and not isinstance(n, bool) and n >= 1:
+                    attempt = n if obj["type"] == ATTEMPT_EVENT else max(1, n - 1)
+                    if obj["type"] == ATTEMPT_EVENT:
+                        segments[n] = []
+                continue
+            segments.setdefault(attempt, []).append(line)
+    except FileNotFoundError:
+        pass
+    return parse_output("".join(segments.get(attempt, [])))
+
+
 def _read_slice(path: str, offset: int) -> str:
     """stdout.log from `offset` (the bytes one attempt wrote)."""
     try:
@@ -6560,6 +6660,7 @@ def _run(d: str, lock_fd=None, sleep=time.sleep, clock=time.time, mono=time.mono
         # starts fresh once with the original prompt plus the note when the session cannot be resumed (§4.2). The
         # max_s deadline is the whole task's, across attempts; the settings file, the workspace and the task dir stay
         # as they are between attempts (the finally below and the settle after the loop run once, at the end).
+        _write_json(os.path.join(d, ATTEMPT_INDEX), [])
         deadline = mono() + max_s
         steer_seen: set = set()
         attempt, mode, session_id, note = 1, "start", None, None
@@ -6569,7 +6670,7 @@ def _run(d: str, lock_fd=None, sleep=time.sleep, clock=time.time, mono=time.mono
             else:
                 stdin_path = _attempt_input(d, attempt, mode, note)
                 argv = list(spec["argv"]) + (["--resume", session_id] if mode == "resume" else [])
-                _append_stream_line(stdout_path, {"type": ATTEMPT_EVENT, "n": attempt, "at": round(clock(), 3),
+                _append_attempt_marker(stdout_path, {"type": ATTEMPT_EVENT, "n": attempt, "at": round(clock(), 3),
                                                   "reason": "classifier_unavailable", "mode": mode})
             offset = os.path.getsize(stdout_path) if os.path.exists(stdout_path) else 0
             run_started = clock()
@@ -6582,7 +6683,7 @@ def _run(d: str, lock_fd=None, sleep=time.sleep, clock=time.time, mono=time.mono
                 # §4.2 fresh fallback: the resume did not run the session; one fresh start under the same attempt
                 # number. The fresh start failing the same way ends the task on the attempt before ("cannot resume").
                 run_rec["outcome"] = "launch_failed"
-                _append_stream_line(stdout_path, {"type": ATTEMPT_FAILED_EVENT, "n": attempt, "mode": mode,
+                _append_attempt_marker(stdout_path, {"type": ATTEMPT_FAILED_EVENT, "n": attempt, "mode": mode,
                                                   "exit_code": att.get("exit_code")})
                 if mode == "resume":
                     mode = "fresh"
@@ -6655,6 +6756,12 @@ def _run(d: str, lock_fd=None, sleep=time.sleep, clock=time.time, mono=time.mono
         # The settings file holds the provider token; once the child has exited (normally, cancelled or timed out)
         # nothing needs it, so it does not stay at rest. (A SIGKILLed runner cannot do this; _state() does it then.)
         result["settings_removed"] = _remove_settings(d)
+        try:
+            os.unlink(requeue_file)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            result["error"] = f"could not remove {REQUEUE_FILE}: {type(exc).__name__}"
     # Redact the child's stored output with the exact launch credentials while the runner still has them: a later
     # status call only knows the token file as it is THEN (it may have been replaced or removed).
     red = Redactor([t for t in _launch_tokens() if len(t) >= MIN_TOKEN_LEN])
@@ -6674,21 +6781,9 @@ def _run(d: str, lock_fd=None, sleep=time.sleep, clock=time.time, mono=time.mono
     result["logs_redacted"] = not result.get("redact_error")
     # The prompt too (in place: temp file 0600, atomic rename): a late export (status after a crash, prune after the
     # credentials rotated) may only know other credentials, so nothing raw may stay for it to read (#91 review, P1).
-    result["prompt_redacted"] = True
-    for name in ["prompt.txt"] + sorted(n for n in os.listdir(d) if re.fullmatch(r"prompt-attempt-\d+\.txt", n)):
-        try:
-            redact_file(os.path.join(d, name), red)        # the attempts' stdin too: a denied command may hold a token
-        except OSError as exc:
-            result["prompt_redacted"] = False
-            result["prompt_redact_error"] = f"could not redact {name}: {type(exc).__name__}"
-    raw = ""
-    try:
-        with open(os.path.join(d, "stdout.log"), encoding="utf-8", errors="replace") as f:
-            raw = f.read()
-    except FileNotFoundError:
-        pass
-    out, err = parse_output(raw)
-    if out is not None:
+    _redact_prompts(d, result, red)
+    out, err = _parse_attempt_output(os.path.join(d, "stdout.log"))
+    if out is not None and not err:
         result["output"], n = redact_record(red, out)  # fails closed: what cannot be walked is WITHHELD, and counted
         if n:
             result["redact_unparsed_lines"] = result.get("redact_unparsed_lines", 0) + n
