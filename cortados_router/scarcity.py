@@ -1719,9 +1719,8 @@ def _spent_is_one(roll: dict[str, Any]) -> dict[str, Any]:
 def finish(lane: str, rec: dict[str, Any]) -> dict[str, Any]:
     """Lane scarcity = its general windows; every other pool is scored on its own and combined with the general ones when a model draws on it."""
     wins = rec.get("windows") or []
-    general = [w for w in wins if w.get("pool", "all") == "all"]
     pools = _overflow(lane, {p: _roll(ws) for p, ws in _pool_windows(wins).items()})
-    base = _roll(general) if general else _roll([w for w in wins if w.get("pool") == {"cursor": "cursor-models", "antigravity": "gemini"}.get(lane)])
+    base = _roll(binding_windows(wins, lane))
     return {**rec, "scarcity": 1.0 if base["spent"] else base["scarcity"], "refusing": base["spent"], "pools": {
         p: _spent_is_one(v) for p, v in pools.items()}}
 
@@ -1743,7 +1742,10 @@ def _held_pools(lane: str, wins: list[dict[str, Any]], now: float) -> dict[str, 
     for p, ws in _pool_windows(wins).items():
         live = _unreset(ws, now)
         binding = select_binding(ws)
-        if binding is not None and any(binding is w for w in live):
+        if not live:
+            # Keep the identity: omitting it makes candidate_health inherit a sibling's lane refusal.
+            pools[p] = {"scarcity": None, "tightest": {}, "expiring_pct": 0, "spent": False, "held": False}
+        elif binding is not None and any(binding is w for w in live):
             pools[p] = {**_spent_is_one(_roll(live)), "expiring_pct": 0}
         else:
             spent = [w for w in live if w["used_pct"] >= 99]
@@ -2063,7 +2065,7 @@ def lane_scarcity(max_reading_age_s: int = 6 * 3600, *, refresh: bool = True, ho
         held = bool(hold and state["held"])
         spent_hold = bool(hold and state["spent_hold"])
         wins = [w for w in v.get("windows") or [] if isinstance(w, dict)]
-        general = binding_windows(wins)
+        general = binding_windows(wins, lane)
         if fresh:
             roll = _roll(general)
             figure, refusing, pools = v.get("scarcity"), bool(v.get("refusing")) or spent_hold, (v.get("pools") or {})

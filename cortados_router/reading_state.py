@@ -38,11 +38,14 @@ def select_binding(windows: list) -> dict | None:
     return tight
 
 
-def binding_windows(windows: list) -> list:
-    """The windows a lane's figure and hold bind over: its general windows (pool "all"), else all of them (a lane
-    without a general window, antigravity's two groups) — the set lane_scarcity rolls the lane's tightest from."""
+def binding_windows(windows: list, lane: str) -> list:
+    """The lane's routing windows, shared by finish, lane_scarcity and the hold.
+    General windows win; otherwise only the vendor's default routing pool contributes.
+    Display-only info and independently metered sibling pools never bind the lane."""
     windows = [w for w in windows if isinstance(w, dict)]
-    return [w for w in windows if w.get("pool", "all") == "all"] or windows
+    general = [w for w in windows if w.get("pool", "all") == "all"]
+    fallback = {"cursor": "cursor-models", "antigravity": "gemini"}.get(lane.split("#", 1)[0])
+    return general or [w for w in windows if fallback is not None and w.get("pool") == fallback]
 
 
 def held_max_age_s(lane: str) -> float:
@@ -83,18 +86,15 @@ def reading_state(lane: str, v: dict, max_age_s: float, now: float) -> dict:
     if fetched is not None and age is not None and age >= 0 and not managed:
         all_windows = [w for w in (v.get("windows") or []) if isinstance(w, dict)]
         # The binding window for `held`: the SAME rule _roll binds the lane's figure with (select_binding, ENG-03,
-        # #170 round 3), over the same set lane_scarcity rolls (general windows, else all) — chosen FIRST, its
+        # #170 round 3), over the same set finish and lane_scarcity roll (general windows, else the default pool) — chosen FIRST, its
         # reset_epoch read second: a week at -0.9 binds over a five-hour window at 0, so the hold expires with the
         # week; a binding window without a reset_epoch gives no hold at all (never pre-filtered away in favour of a
         # non-binding window that has one). That reset is when the figure stops being a safe lower bound on usage.
-        binding = select_binding(binding_windows(all_windows))
+        binding = select_binding(binding_windows(all_windows, lane))
         if binding is not None:
             binding_reset = reset_epoch(binding)
-        windows = all_windows
         # A separately-metered model pool cannot refuse the whole account.
-        general = [w for w in windows if w.get("pool", "all") == "all"]
-        fallback = {"cursor": "cursor-models", "antigravity": "gemini"}.get(lane.split("#", 1)[0])
-        windows = general or [w for w in windows if w.get("pool") == fallback]
+        windows = binding_windows(all_windows, lane)
         tightest = v.get("tightest")
         if isinstance(tightest, dict) and v.get("refusing"):
             windows = windows + [{**tightest, "scarcity": 1.0}]

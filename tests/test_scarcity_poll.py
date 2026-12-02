@@ -427,12 +427,13 @@ class HoldPoolTests(unittest.TestCase):
         self.assertTrue(cand["ok"])
         self.assertEqual(cand["scarcity"], .8)
         self.assertIsNone(cand["pool"])
-        # Both reset: nothing to hold on, nothing published (today's None / {}).
+        # Both reset: retain independent unknown health, never a sibling's lane fallback.
         self.publish("claude", [window("all", .8, 80, PAST), window("fable", .9, 90, PAST)])
         row = self.row("claude")
         self.assertFalse(row["held"])
         self.assertIsNone(row["scarcity"])
-        self.assertEqual(row["pools"], {})
+        self.assertEqual(row["pools"]["fable"], dict(scarcity=None, spent=False, expiring_pct=0,
+                                                   tightest={}, held=False))
 
     def test_nothing_reset_matches_the_cached_figures_minus_expiring(self):
         cached = self.publish("claude", [window("all", .8, 80, FUTURE), window("fable", .9, 90, FUTURE)])
@@ -459,12 +460,14 @@ class HoldPoolTests(unittest.TestCase):
         self.assertEqual(row["scarcity"], 1.0)
 
     def test_antigravity_two_groups_without_a_general_window(self):
-        # No general window: the lane binds over all its windows (gemini .7 binds); each group holds on its own.
+        # No general window: the lane binds to Gemini, exactly as finish does; each group holds on its own.
         self.publish("antigravity", [window("gemini", .7, 70, PAST), window("claude-gpt", .5, 50, FUTURE)])
         row = self.row("antigravity")
         self.assertFalse(row["held"])
         self.assertIsNone(row["scarcity"])
-        self.assertEqual(set(row["pools"]), {"claude-gpt"})
+        self.assertEqual(set(row["pools"]), {"gemini", "claude-gpt"})
+        self.assertIsNone(row["pools"]["gemini"]["scarcity"])
+        self.assertFalse(row["pools"]["gemini"]["spent"])
         self.assertEqual(row["pools"]["claude-gpt"]["scarcity"], .5)
         self.assertEqual(row["pools"]["claude-gpt"]["expiring_pct"], 0)
         self.publish("antigravity", [window("gemini", .7, 70, FUTURE), window("claude-gpt", .5, 50, PAST)])
@@ -472,7 +475,9 @@ class HoldPoolTests(unittest.TestCase):
         self.assertTrue(row["held"])
         self.assertEqual(row["scarcity"], .7)
         self.assertEqual(row["tightest"]["pool"], "gemini")
-        self.assertEqual(set(row["pools"]), {"gemini"})
+        self.assertEqual(set(row["pools"]), {"gemini", "claude-gpt"})
+        self.assertIsNone(row["pools"]["claude-gpt"]["scarcity"])
+        self.assertFalse(row["pools"]["claude-gpt"]["spent"])
         self.assertEqual(row["pools"]["gemini"]["scarcity"], .7)
 
     def test_a_pool_window_without_reset_epoch_cannot_hold(self):
@@ -480,7 +485,8 @@ class HoldPoolTests(unittest.TestCase):
         self.publish("claude", [window("all", .8, 80, PAST), window("fable", .9, 90, None)])
         row = self.row("claude")
         self.assertFalse(row["held"])
-        self.assertEqual(row["pools"], {})
+        self.assertEqual(row["pools"]["fable"], dict(scarcity=None, spent=False, expiring_pct=0,
+                                                   tightest={}, held=False))
         self.publish("claude", [window("all", .8, 80, FUTURE), window("fable", .9, 90, None)])
         row = self.row("claude")
         self.assertTrue(row["held"])
