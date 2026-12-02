@@ -81,6 +81,26 @@ class CaptureTests(Base):
         self.assertEqual(self.keys(), b"")
         self.assertTrue(sc._retryable(cm.exception))
 
+    def test_continuously_painting_raw_startup_gets_no_keystrokes(self):
+        argv = self.argv()
+        Path(argv[2]).write_text(r'''
+import os, sys, time, tty, select
+tty.setraw(0)
+with open(sys.argv[1], "ab", 0) as log:
+    while True:
+        os.write(1, b"Fake starting...\\r\\n")
+        if select.select([0], [], [], 0.1)[0]:
+            log.write(os.read(0, 1024))
+''')
+        with self.assertRaises(sc.ProbeNotReady):
+            self.capture(argv, boot_s=2)
+        self.assertEqual(self.keys(), b"")
+
+    def test_raw_and_quiet_without_ready_marker_gets_no_keystrokes(self):
+        with self.assertRaises(sc.ProbeNotReady):
+            self.capture(self.argv(banner="Starting"), boot_s=2)
+        self.assertEqual(self.keys(), b"")
+
     def test_a_key_dialog_is_not_typed_into(self):
         with self.assertRaises(sc.ProbeNotReady):
             self.capture(self.argv(banner="Fake\r\nEnter to select, or press the key shown"), boot_s=3,
