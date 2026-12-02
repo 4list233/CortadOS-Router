@@ -75,6 +75,62 @@ class TaskExportTests(ChildTaskBase):
             with self.assertRaises(ValueError):
                 ct.build_export_record(d, {}, res, ct.Redactor([TOKEN]), None)
 
+    def test_recovery_projects_all_denials_and_migrates_legacy_records(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                tid, d = self._manual_task("stream-export")
+                meta = {"task_id": tid, "cwd": self.work, "started_at": 1,
+                        "cred_fingerprints": ct.credential_fingerprints([TOKEN])}
+                ct._write_json(os.path.join(d, "meta.json"), meta)
+                events, listed = [], []
+                for i in range(60):
+                    tool_id = "recover_%d" % i
+                    listed.append({"tool_use_id": tool_id, "tool_name": "Bash",
+                                   "tool_input": {"command": TOKEN + "x" * 10000}})
+                    events.append({"type": "system", "subtype": "permission_denied",
+                                   "tool_use_id": tool_id, "tool_name": "Bash",
+                                   "decision_reason_type": "classifier",
+                                   "decision_reason": "Data Exfiltration: blocked" if i == 59 else "Classifier unavailable"})
+                output = {"type": "result", "subtype": "success", "is_error": False,
+                          "result": "done", "permission_denials": listed}
+                events.append(output)
+                with open(os.path.join(d, "stdout.log"), "w") as f:
+                    f.write("\n".join(json.dumps(e) for e in events) + "\n")
+                with open(os.path.join(d, "stderr.log"), "w") as f:
+                    f.write(TOKEN)
+                res = {"exit_code": 0, "ended_at": 2, "output": {"type": "result", "is_error": False,
+                                                                                "result": "done"},
+                       "logs_unredacted": not legacy}
+                if legacy:
+                    # The previous recoverer released logs but persisted its entire summary without counts.
+                    ct.redact_stream_file(os.path.join(d, "stdout.log"), ct.Redactor([TOKEN]))
+                    res.update(logs_redacted=True, activity=ct.summarize_stream(
+                        os.path.join(d, "stdout.log"), self.work))
+                ct._write_json(os.path.join(d, "result.json"), res)
+                st = ct.status(tid, red=ct.Redactor([TOKEN]))
+                disk = _load(os.path.join(d, "result.json"))
+                self.assertEqual(len(disk["activity"]["denials"]), ct.MAX_ACTIVITY_PATHS)
+                self.assertNotIn("policy_inputs", disk["activity"])
+                self.assertEqual(disk["activity"]["denial_counts"]["total"], 60)
+                self.assertEqual(disk["activity"]["denial_counts"]["by_cause"]["policy"], 1)
+                self.assertEqual((st["state"], st["blocked_by"], st["needs_owner"]), ("blocked", "policy", True))
+                actions = _load(os.path.join(d, ct.OWNER_ACTIONS_FILE))
+                self.assertEqual(actions, disk["owner_actions"])
+                self.assertEqual([a["tool_use_id"] for a in actions], ["recover_59"])
+                self.assertEqual(actions[0]["input"],
+                                 {"command": "***" + "x" * (ct.OWNER_ACTION_INPUT_CHARS - 3)})
+                self.assertTrue(st["export"]["ok"], st["export"])
+                rebuilt = ct.build_export_record(d, meta, disk, ct.Redactor([TOKEN]), None)
+                self.assertEqual(rebuilt["denials"]["total"], 60)
+                self.assertEqual(len(rebuilt["denials"]["items"]), 60)
+                with mock.patch.object(ct, "summarize_stream", return_value={"denials": []}):
+                    with self.assertRaises(ValueError):
+                        ct.build_export_record(d, meta, disk, ct.Redactor([TOKEN]), None)
+                self.assertNotIn(TOKEN, json.dumps([disk, st, actions, rebuilt, self.records()]))
+                # A genuine crashed runner's error still wins, with the cause retained.
+                disk["error"] = "runner crashed"
+                self.assertEqual((ct.classify(disk), ct._blocked_fields(disk)["blocked_by"]), ("failed", "policy"))
+
     def export_file(self):
         return os.path.join(os.environ["CORTADOS_HOME"], "exports", "task-runs.jsonl")
 

@@ -4724,6 +4724,18 @@ class BlockedStateTests(_DenialHelpers, ChildTaskBase):
         self.assertEqual(ct.classify({**ok, "activity": act}), "succeeded")
         self.assertEqual(ct.classify({**ok, "activity": {**act, "denials": []}}), "succeeded")
 
+    def test_nonzero_success_record_denial_precedes_exit_check_but_not_failure_checks(self):
+        # Pin §3.1's approved ordered block; do not resolve its prose ambiguity here.
+        res = {"exit_code": 1, "output": {"type": "result", "is_error": False, "result": "done"},
+               "activity": {"denials": [{"cause": "classifier_unavailable"}]}}
+        self.assertEqual(ct.classify(res), "blocked")
+        for change in ({"timed_out": True}, {"output_error": "bad output"},
+                       {"output": {"type": "result", "is_error": True, "result": "failed"}}):
+            with self.subTest(change=change):
+                failed = {**res, **change}
+                self.assertEqual(ct.classify(failed), "failed")
+                self.assertEqual(ct._blocked_fields(failed)["blocked_by"], "classifier_unavailable")
+
     def test_classifier_unavailable_ends_blocked_not_succeeded(self):
         for mode in ("stream-classifier-unavailable", "stream-classifier-unavailable-legacy"):
             tid, w = self._denial_run(mode)
