@@ -754,7 +754,9 @@ The benchmark tier build is local compute and needs no drain budget.
 Reproduce (fix round 1 of #147: every input named; the db opened read-only; paths in the live `~/.cortados` refused;
 the result written outside the copy's folder; a missing history degrades to the readings alone, noted in the result):
 ```
-A="--gap 1795212516 1795377471 --demand-from 1794890212"      # the §8 runs; the defaults now: no gap, 7 days before --start
+# the §8 runs; the defaults now: no gap, 7 days before --start, the owner's rate measured per pool (§8.6). Since stage 4
+# lanes tick on their own cadence and prices outside the script's table come from the catalogue, so figures move slightly.
+A="--gap 1795212516 1795377471 --demand-from 1794890212 --owner-rate claude=0.39"
 python3 -B scripts/scarcity_v2_replay.py --repo . --data <copy> --db <copy>/router-audit-143.db $A --policy before --out /tmp/r/before.json
 python3 -B scripts/scarcity_v2_replay.py --repo . --data <copy> --db <copy>/router-audit-143.db $A --policy v2 --out /tmp/r/v2.json   # also v2-nodrain, v2-noburn
 python3 -B scripts/scarcity_v2_replay.py --compare /tmp/r/before.json /tmp/r/v2.json   # per-pool shares, ends and the ±2/±3 checks
@@ -853,6 +855,54 @@ the same hard rules.
   earlier (§3.1).
 - Token counts do not change with the model. In reality a stronger model often uses fewer turns, so burn-up spends
   somewhat less than the replay says.
+
+### 8.6 Addendum: today against equal pace (#170 stage 4)
+
+`--policy equal-pace` runs the shipped `core.resolve` with the flag on **in the replay's throwaway copy of the tables
+only**, on simulated readings: `scarcity_v2.allocate` / `pick`, and pins by `core.scarcity_v2_account_weights`.
+`--policy before` is today: the same `resolve` with the flag off, pins by `core.static_scarcity_rank` as it ships
+(expiring credit, far over pace, demoted, pace excess; configured order only on a full tie).
+
+The owner runs this on the always-on host (the copy is the only thing that reads the live home; the replay itself
+refuses any path inside it). Required: `router.db`, `scarcity.json`, `unit-cost.json`. Wanted: `usage.db` and
+`scarcity-history.jsonl` (without both, no owner rate can be measured and the notes say so), `api-credit-ledger.json`
+(the grant's real spend), `vendor-lanes.json` (without it no Cursor or Antigravity route is served).
+
+```
+cd <checkout of CortadOS-Router>
+C=$(mktemp -d /tmp/sv2-copy.XXXXXX); O=$(mktemp -d /tmp/sv2-out.XXXXXX); L="$HOME/.cortados"
+for f in router usage; do sqlite3 "file:$L/$f.db?mode=ro" ".timeout 10000" ".backup '$C/$f.db'"; done
+cp "$L/scarcity.json" "$L/unit-cost.json" "$L/scarcity-history.jsonl" "$C/"
+[ -f "$L/api-credit-ledger.json" ] && cp "$L/api-credit-ledger.json" "$C/"
+V=""; if [ -f "$HOME/.config/cortados/vendor-lanes.json" ]; then cp "$HOME/.config/cortados/vendor-lanes.json" "$C/"; V="--vendor-lanes=$C/vendor-lanes.json"; fi
+for p in before equal-pace; do
+  python3 -B scripts/scarcity_v2_replay.py --repo . --data "$C" --db "$C/router.db" \
+    --history "$C/scarcity-history.jsonl" --usage-db "$C/usage.db" ${V:+"$V"} --policy $p --out "$O/$p.json" || break
+done
+python3 -B scripts/scarcity_v2_replay.py --compare "$O/before.json" "$O/equal-pace.json"
+python3 -B scripts/scarcity_v2_shadow_report.py --db "$C/router.db" --hours 168      # reading ages, held counts
+```
+
+`--compare` is its own call on the two results (it replays nothing). Optional on both replays, with the same value:
+`--owner-rate [POOL=]RATE` (% per hour; used only for a pool with no measurable span), `--local-capacity-eq-h
+[NODE=]EQ` (a local node as a capacity pool), `--end <epoch>`. A run of 12,000 synthetic calls over 8 days took about
+80 s per policy.
+
+How to read the table and the two checks:
+- **End %** is the first window of each pool that ends in the replay; one still open is projected to its reset (the
+  owner's rate plus the last 24 h of routed work). Owner and routed are the points each added in the replay.
+- **Check 1**: every planned pool with qualifying demand ends within 5 points of the others. Left out, and named: pools
+  the owner alone brings to the water level or past it (E-H: owner-only baseline `f >= min(L, cap)`), the API grant
+  (paced to its stop line), unsized pools. `L` is the shipped `allocate` on the readings at `--start` with the replay's
+  mean demand (the running `L` is 0 in quiet hours). Fewer than two pools left is `n/a`, never a PASS.
+- **Check 2**: a pool with a qualifying route and `cap - F > 5` in an hour when another pool was over its cap fails, with
+  the hours. `F` is over the cap only through its baseline, so an account the owner himself pushes past 95 % fails this
+  check even when the router leaves it alone; the count in brackets says in how many of those hours an over-cap pool
+  also took work (the router's own share of the finding).
+- Not simulated: 5-hour gates, failed (held) readings, Cursor's two model sub-pools, the overflow route onto a local
+  node (it has no scored candidate; its capacity still shapes the allocation).
+
+Result of the owner's run: *(pending: paste the compare table here, metadata only, as §11 says)*.
 
 ---
 

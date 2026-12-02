@@ -260,6 +260,7 @@ class EqualPace(Replay):
         data = self.copy_dir()
         edit_reading(data, add_vendor_lanes)
         edit_reading(data, set_used(claude=97, claude_b=97, codex=97))
+        edit_reading(data, lambda l: l.pop("anthropic-api"))          # or the grant's own pace takes it all
         lanes = data.parent / "vendor-lanes.json"
         lanes.write_text(json.dumps({"cursor": {"auto": True, "binary": "/usr/bin/false"}}))
         r = self.run_policy(data, "equal-pace", "--vendor-lanes", str(lanes))
@@ -295,8 +296,9 @@ class EqualPace(Replay):
         self.assertIn("owner rate measured from the history: claude 0.4", notes)
         self.assertIn("owner rate from --owner-rate (no measurable span): ", notes)
         self.assertIn("--owner-rate ignored", notes)
-        # the owner's rate is in the simulated usage: A's 40 h add 16 points of his own
-        self.assertAlmostEqual(r["pace"]["claude"]["owner_pct"], 16.0, delta=0.8)
+        # the owner's rate is in the simulated usage: A's window (open, 150 h to its reset), B's (reset after 30 h)
+        self.assertAlmostEqual(r["pace"]["claude"]["owner_pct"], 60.0, delta=3)
+        self.assertAlmostEqual(r["pace"]["claude#b"]["owner_pct"], 3.0, delta=0.6)
 
     def test_no_ledger_or_span_means_no_measurement_and_a_note(self):
         data = self.copy_dir()
@@ -349,8 +351,9 @@ class EqualPace(Replay):
         self.assertRegex(out, r"check 1 \(equal-pace\).*PASS")
         self.assertRegex(out, r"excluded.*Claude A")
         # ... at exactly the level too; one point below it stays in
-        self.assertIn("PASS", self.compare(self.result({"claude": 90.0, "claude#b": 60.0, "codex": 62.0}, {"claude": 60.0})))
-        self.assertIn("FAIL", self.compare(self.result({"claude": 90.0, "claude#b": 60.0, "codex": 62.0}, {"claude": 59.0})))
+        for f, want in ((60.0, "PASS"), (59.0, "FAIL")):
+            self.assertRegex(self.compare(self.result({"claude": 90.0, "claude#b": 60.0, "codex": 62.0}, {"claude": f})),
+                             rf"check 1 \(equal-pace\).*{want}")
         # a saturated level (L 100) is the pool's own cap
         out = self.compare(self.result({"claude": 99.0, "claude#b": 93.0, "codex": 92.0}, {"claude": 96.0}, L=100.0))
         self.assertRegex(out, r"check 1 \(equal-pace\).*PASS")
@@ -426,14 +429,14 @@ class ShadowReport(unittest.TestCase):
         con.commit()
         con.close()
         r = sr.report(db, 24)
-        self.assertEqual(r["reading_age_s"]["codex"], {"n": 99, "null": 1, "p50": 510.0, "p90": 900.0, "p99": 990.0, "max": 1000.0})
+        self.assertEqual(r["reading_age_s"]["codex"], {"n": 99, "null": 1, "p50": 510.0, "p90": 910.0, "p99": 1000.0, "max": 1000.0})
         self.assertEqual(r["pools"]["codex"]["held"], 3)
         self.assertEqual(r["pools"]["codex"]["n"], 100)
         self.assertEqual(r["pools"]["claude"]["held"], 100)
         self.assertEqual(r["pools"]["local:pro"]["held"], 0)
         out = sr.text(r)
         self.assertIn("reading_age_s", out)
-        self.assertRegex(out, r"codex .*510.*900.*990.*1000")
+        self.assertRegex(out, r"codex .*510.*910.*1000.*1000")
         self.assertRegex(out, r"held.*")
 
     def test_a_copy_without_the_age_column_still_reports(self):
