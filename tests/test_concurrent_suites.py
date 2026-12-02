@@ -30,6 +30,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -47,6 +48,7 @@ LANE_TIMEOUT_S = float(os.environ.get("CORTADOS_TEST_CONCURRENT_TIMEOUT_S") or 1
 DECOY_ARGV = ("-B", "-m", "unittest", "discover", "-s", "tests", "-t", ".")
 LANE_ENV_MARK = "CORTADOS_TEST_CONCURRENT_LANE"
 EXPECTED_SIGNAL = "SIGUSR1"
+SLOW_ENV_MARK = "CORTADOS_TEST_CONCURRENT_SLOW"      # set only inside LaneCleanup's lanes (SlowLaneModule)
 
 
 def modules_under_test() -> list[str]:
@@ -187,7 +189,10 @@ def lane_verdict(r: dict) -> list[str]:
     return bad
 
 
-@unittest.skipIf(os.environ.get(LANE_ENV_MARK), "inside a lane: a lane never starts lanes of its own")
+INSIDE_LANE = "inside a lane: a lane never starts lanes of its own"
+
+
+@unittest.skipIf(os.environ.get(LANE_ENV_MARK), INSIDE_LANE)
 class ConcurrentSuiteRuns(unittest.TestCase):
     """#110: two concurrent runs of the process-signalling part of the suite, in separate process groups and temp
     dirs, both finish, and neither lane's canary is signalled."""
@@ -203,6 +208,90 @@ class ConcurrentSuiteRuns(unittest.TestCase):
                                f"\n  lane.log tail: {results[i]['lane_log'][-300:]!r}"
                                for i, p in problems.items() if p)
             self.fail(f"#110: a concurrent suite run was disturbed:\n{detail}")
+
+
+@unittest.skipIf(os.environ.get(LANE_ENV_MARK), INSIDE_LANE)
+class LaneCleanup(unittest.TestCase):
+    """#110 review: whatever happens to a lane leader or to run_lanes itself, no process of a lane outlives run_lanes."""
+
+    def _root(self):
+        root = Path(tempfile.mkdtemp(prefix="cortados-test-lanes-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        return root
+
+    def _group_members(self, pgid: int) -> list[int]:
+        out = subprocess.run(["/bin/ps", "-Ao", "pid=,pgid=,stat="], capture_output=True, text=True, check=True).stdout
+        rows = [line.split() for line in out.splitlines()]
+        return [int(p) for p, g, stat in rows if int(g) == pgid and not stat.startswith("Z")]
+
+    def _end_canaries(self, root: Path):
+        """Failure cleanup: a canary is ours only while its command line names this test's own private folder."""
+        for ready in root.glob("lane*/canary.log.ready"):
+            pid = ready.read_text()
+            out = subprocess.run(["/bin/ps", "-o", "command=", "-p", pid], capture_output=True, text=True).stdout
+            if str(root) in out:
+                os.kill(int(pid), signal.SIGKILL)
+
+    def _run(self, root: Path, act, timeout_s: float = 15.0):
+        started: list[subprocess.Popen] = []
+        real = start_lane
+
+        def starting(lane, modules):
+            proc = real(lane, modules)
+            started.append(proc)
+            act(root, started)
+            return proc
+        self.addCleanup(self._end_canaries, root)
+        with mock.patch.dict(os.environ, {SLOW_ENV_MARK: "1"}), \
+                mock.patch.object(sys.modules[__name__], "start_lane", starting):
+            try:
+                return run_lanes(root, [f"{__name__}.SlowLaneModule"], 2, timeout_s), started
+            except RuntimeError as exc:
+                return exc, started
+
+    def _await_canary(self, lane: Path):
+        deadline = time.monotonic() + 20
+        while not (lane / "unittest.log").exists() and time.monotonic() < deadline:   # written after the canary is up
+            time.sleep(0.05)
+        self.assertTrue((lane / "unittest.log").exists(), "test setup: the lane never started")
+
+    def test_a_dead_leader_leaves_no_survivor(self):
+        root = self._root()
+
+        def kill_first_leader(root, started):
+            if len(started) == 2:
+                self._await_canary(root / "lane0")
+                os.kill(started[0].pid, signal.SIGKILL)         # our own unreaped child: only the leader
+        results, started = self._run(root, kill_first_leader)
+        self.assertEqual(results[0]["leader_rc"], -signal.SIGKILL)
+        self.assertTrue(lane_verdict(results[0]), "a lane whose leader was killed is never OK")
+        for p in started:
+            self.assertEqual(self._group_members(p.pid), [], "a process of a lane survived run_lanes")
+
+    def test_a_failing_start_stops_the_lanes_already_started(self):
+        root = self._root()
+
+        def fail_on_second(root, started):
+            if len(started) == 2:
+                self._await_canary(root / "lane0")
+                self._await_canary(root / "lane1")
+                os.killpg(started[1].pid, signal.SIGKILL)       # this one is the test's own, run_lanes never got it
+                started[1].wait()
+                raise RuntimeError("no second lane")
+        outcome, started = self._run(root, fail_on_second)
+        self.assertIsInstance(outcome, RuntimeError)
+        self.assertEqual(self._group_members(started[0].pid), [], "a process of a lane survived run_lanes")
+
+    def test_an_override_never_cuts_the_lanes_below_two(self):
+        for raw, want in (("", 2), ("0", 2), ("1", 2), ("-3", 2), ("2", 2), ("3", 3)):
+            with mock.patch.dict(os.environ, {"CORTADOS_TEST_CONCURRENT_LANES": raw}):
+                self.assertEqual(lane_count(), want, raw)
+
+
+@unittest.skipUnless(os.environ.get(SLOW_ENV_MARK), "fixture of LaneCleanup: runs only inside its lanes")
+class SlowLaneModule(unittest.TestCase):
+    def test_sleep(self):
+        time.sleep(120)
 
 
 def _main(argv: list[str]) -> int:

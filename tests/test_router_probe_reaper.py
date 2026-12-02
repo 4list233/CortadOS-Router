@@ -132,9 +132,6 @@ class ProbeReaper(unittest.TestCase):
         self.assertEqual(counts["removed"], 1, "probe_reaper: staleness is by folder age, never by the (reusable) owner pid")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class FixedFolderHelpers(unittest.TestCase):
     """#144 fix round 6: the agy probe's shared fixed folder is checked read-only and never swept by cwd."""
@@ -239,10 +236,10 @@ class OneCleanupClaim(unittest.TestCase):
 
 
 class ScopedDescendantKill(unittest.TestCase):
-    """#110: a reap's SIGKILL pass runs 1.5 s after the descendant snapshot its SIGTERM pass used. A descendant that
-    exited in that window may have had its pid reissued to an unrelated process (another suite's runner, a child
-    task); the pass must signal only pids whose start time is still the one the snapshot saw, and never pid 0 or 1
-    (0 is the caller's own group to kill(2))."""
+    """#110: every individual pid a reap signals comes from a listing (ps, lsof) taken earlier. One that exited since may
+    have had its pid reissued to an unrelated process (another suite's runner, a child task), so each signal is sent
+    only to a pid whose start time is still the listed one, and never to pid 0 (the caller's own group) or 1. A check
+    that cannot be made signals nobody, is retried a bounded number of times, and is then reported, not swallowed."""
 
     PID = 515151
     TREE = ("  PID  PPID                  STARTED\n"
@@ -250,57 +247,224 @@ class ScopedDescendantKill(unittest.TestCase):
             "   777 515151 Tue Dec  1 16:00:01 2026\n"
             "   778 515151 Tue Dec  1 16:00:02 2026\n"
             "   900   778 Tue Dec  1 16:00:03 2026\n")
-    # the recheck before SIGKILL: 777 is now a process started half an hour later (a reused pid), 900 is gone
+    # nothing changed since TREE
+    SAME = ("  PID                  STARTED\n"
+            "515151 Tue Dec  1 16:00:00 2026\n"
+            "   777 Tue Dec  1 16:00:01 2026\n"
+            "   778 Tue Dec  1 16:00:02 2026\n"
+            "   900 Tue Dec  1 16:00:03 2026\n")
+    # 777 is now a process started half an hour later (a reused pid), 900 is gone
     RECHECK = ("  PID                  STARTED\n"
                "515151 Tue Dec  1 16:00:00 2026\n"
                "   777 Tue Dec  1 16:30:00 2026\n"
                "   778 Tue Dec  1 16:00:02 2026\n")
+    NO_CWD = "p1\nfcwd\nn/\n"
 
-    def _reap(self, snapshots):
+    def setUp(self):
+        self.root = Path(os.path.realpath(tempfile.mkdtemp(prefix="probe-reaper-")))     # lsof prints resolved paths
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.folder = self.root / "p1-1"
+        self.folder.mkdir()
+        self.err = ""
+
+    def _faked(self, ps, lsof):
+        """Patches: `ps` feeds successive ps calls (text, (rc, text) or an exception; the last one repeats), `lsof` the
+        lsof calls the same way; signals are recorded, none is sent."""
         from unittest import mock
+        import contextlib
         events, calls = [], []
-        feed = iter(snapshots)
+        feeds = {"ps": list(ps), "lsof": list(lsof)}
 
         def run(argv, **kw):
-            calls.append(list(argv))
-            text = next(feed)
-            if isinstance(text, Exception):
-                raise text
-            return subprocess.CompletedProcess(argv, 0, stdout=text, stderr="")
+            name = os.path.basename(argv[0])
+            calls.append(name)
+            feed = feeds[name]
+            item = feed.pop(0) if len(feed) > 1 else feed[0]
+            if isinstance(item, Exception):
+                raise item
+            rc, text = item if isinstance(item, tuple) else (0, item)
+            return subprocess.CompletedProcess(argv, rc, stdout=text, stderr="")
 
-        with mock.patch.object(reaper.subprocess, "run", run), \
-                mock.patch.object(reaper.os, "kill", lambda p, s: events.append(("kill", p, s))), \
-                mock.patch.object(reaper.os, "killpg", lambda p, s: events.append(("killpg", p, s))), \
-                mock.patch.object(reaper.os, "close", lambda fd: None), \
-                mock.patch.object(reaper.os, "waitpid", lambda pid, flags: (pid, 0)), \
-                mock.patch.object(reaper.time, "sleep", lambda s: None), \
-                mock.patch.object(reaper, "probe_cwd_pids", lambda *a, **k: []):
-            reaper._reap_claimed(self.PID, 7, Path("/nonexistent/probe"), Path("/nonexistent/probe/p1"))
-        return events, calls
+        @contextlib.contextmanager
+        def patches():
+            with mock.patch.object(reaper.subprocess, "run", run), \
+                    mock.patch.object(reaper.os, "kill", lambda p, s: events.append(("kill", p, s))), \
+                    mock.patch.object(reaper.os, "killpg", lambda p, s: events.append(("killpg", p, s))), \
+                    mock.patch.object(reaper.os, "close", lambda fd: None), \
+                    mock.patch.object(reaper.os, "waitpid", lambda pid, flags: (pid, 0)), \
+                    mock.patch.object(reaper.time, "sleep", lambda s: None):
+                yield
+        return patches(), events, calls
+
+    def _reap(self, ps, lsof=None):
+        import contextlib
+        import io
+        patches, events, calls = self._faked(ps, lsof or [self.NO_CWD])
+        err = io.StringIO()
+        with patches, contextlib.redirect_stderr(err):
+            left = reaper.reap(self.PID, 7, self.root, self.folder)
+        self.err = err.getvalue()
+        return events, calls, left
 
     def _signalled(self, events, sig):
         return sorted(p for kind, p, s in events if kind == "kill" and s == sig)
 
+    def test_every_descendant_is_signalled_when_nothing_changed(self):
+        import signal
+        events, calls, left = self._reap([self.TREE, self.SAME])
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            self.assertEqual(self._signalled(events, sig), [777, 778, 900, self.PID])
+        self.assertEqual([e for e in events if e[0] == "killpg"],
+                         [("killpg", self.PID, signal.SIGTERM), ("killpg", self.PID, signal.SIGKILL)])
+        self.assertFalse(left)
+        self.assertEqual(self.err, "")
+        self.assertLessEqual(calls.count("ps"), 5, calls)      # listings, never one ps per pid
+
     def test_sigkill_pass_skips_a_descendant_pid_that_was_reissued(self):
         import signal
-        events, calls = self._reap([self.TREE, self.RECHECK])
+        events, _, left = self._reap([self.TREE, self.SAME, self.RECHECK])
         self.assertEqual(self._signalled(events, signal.SIGTERM), [777, 778, 900, self.PID])
         self.assertEqual(self._signalled(events, signal.SIGKILL), [778, self.PID],
                          "probe_reaper: a pid whose start time changed since the snapshot is another process (#110)")
-        self.assertEqual([e for e in events if e[0] == "killpg"],
-                         [("killpg", self.PID, signal.SIGTERM), ("killpg", self.PID, signal.SIGKILL)])
-        self.assertEqual(len(calls), 2, calls)      # one snapshot, one recheck: no per-pid ps storm
+        self.assertFalse(left, "a descendant that is gone is not a leftover")
 
-    def test_sigkill_pass_signals_no_snapshot_pid_when_the_recheck_fails(self):
+    def test_sigterm_pass_skips_a_descendant_pid_that_was_reissued(self):
         import signal
-        events, _ = self._reap([self.TREE, OSError("ps missing")])
-        self.assertEqual(self._signalled(events, signal.SIGTERM), [777, 778, 900, self.PID])
-        self.assertEqual(self._signalled(events, signal.SIGKILL), [self.PID],
-                         "probe_reaper: without a recheck no snapshot pid is signalled (the cwd pass still reaps orphans)")
+        events, _, _ = self._reap([self.TREE, self.RECHECK])
+        self.assertEqual(self._signalled(events, signal.SIGTERM), [778, self.PID],
+                         "probe_reaper: the SIGTERM pass too signals only the process the snapshot saw (#110)")
+
+    def test_cwd_pass_skips_a_pid_that_was_reissued_after_lsof_listed_it(self):
+        import signal
+        bare = "  PID  PPID                  STARTED\n515151     1 Tue Dec  1 16:00:00 2026\n"
+        before = "  PID                  STARTED\n  4001 Tue Dec  1 16:00:09 2026\n  4002 Tue Dec  1 16:00:09 2026\n"
+        after = "  PID                  STARTED\n  4001 Tue Dec  1 16:45:00 2026\n  4002 Tue Dec  1 16:00:09 2026\n"
+        lsof = f"p4001\nfcwd\nn{self.folder}\np4002\nfcwd\nn{self.folder}\n"
+        patches, events, _ = self._faked([bare, before, after], [lsof, f"p4002\nfcwd\nn{self.folder}\n"])
+        with patches:
+            reaper.reap(self.PID, 7, self.root, self.folder)
+        self.assertNotIn(4001, self._signalled(events, signal.SIGKILL),
+                         "probe_reaper: the cwd pass kills only the process lsof listed (#110)")
+        self.assertIn(4002, self._signalled(events, signal.SIGKILL))
+
+    def test_stale_sweep_skips_a_pid_that_was_reissued_after_lsof_listed_it(self):
+        import signal
+        os.utime(self.folder, (1, 1))
+        before = "  PID                  STARTED\n  4001 Tue Dec  1 16:00:09 2026\n"
+        after = "  PID                  STARTED\n  4001 Tue Dec  1 16:45:00 2026\n"
+        patches, events, _ = self._faked([before, after], [f"p4001\nfcwd\nn{self.folder}\n", self.NO_CWD])
+        with patches:
+            reaper.sweep_stale(self.root)
+        self.assertEqual(self._signalled(events, signal.SIGKILL), [])
+
+    def test_a_ps_that_exits_nonzero_is_a_failed_recheck_whatever_it_printed(self):
+        import signal
+        events, _, left = self._reap([self.TREE, (1, self.SAME)])
+        self.assertEqual(self._signalled(events, signal.SIGTERM), [self.PID])
+        self.assertEqual(self._signalled(events, signal.SIGKILL), [self.PID])
+        self.assertTrue(left)
+
+    def test_one_failed_recheck_is_retried(self):
+        import signal
+        events, _, left = self._reap([self.TREE, OSError("ps"), self.SAME, OSError("ps"), self.SAME])
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            self.assertEqual(self._signalled(events, sig), [777, 778, 900, self.PID])
+        self.assertFalse(left)
+
+    def test_a_lasting_recheck_failure_signals_no_stranger_and_is_reported(self):
+        import signal
+        events, calls, left = self._reap([self.TREE, OSError("ps missing")])
+        self.assertEqual(self._signalled(events, signal.SIGTERM), [self.PID])
+        self.assertEqual(self._signalled(events, signal.SIGKILL), [self.PID])
+        self.assertTrue(left, "probe_reaper: an unverifiable descendant is reported to the caller")
+        self.assertIn("cleanup incomplete", self.err)
+        self.assertLess(calls.count("ps"), 30, "bounded")
+        with self.assertRaises(OSError):
+            self.folder.rmdir()                        # the folder stays, so the stale sweep finds the leftovers
+
+    def test_a_failed_first_snapshot_is_reported(self):
+        _, _, left = self._reap([OSError("ps missing")])
+        self.assertTrue(left)
+        self.assertIn("cleanup incomplete", self.err)
+
+    def test_a_failed_lsof_is_reported(self):
+        for bad in (OSError("lsof"), (2, "")):
+            with self.subTest(bad=bad):
+                _, _, left = self._reap([self.TREE, self.SAME], [bad])
+                self.assertTrue(left)
+
+    def test_the_second_cleanup_path_of_one_child_learns_the_same_outcome(self):
+        import contextlib
+        import io
+        patches, _, _ = self._faked([self.TREE, OSError("ps missing")], [self.NO_CWD])
+        claim = reaper.track(self.PID, 7, self.folder, self.root)
+        with patches, contextlib.redirect_stderr(io.StringIO()):
+            first = reaper.reap(self.PID, 7, self.root, self.folder, claim=claim)
+            second = reaper.reap(self.PID, 7, self.root, self.folder, claim=claim)
+        self.assertTrue(first)
+        self.assertEqual(first, second)
 
     def test_pid_zero_and_one_are_never_signalled_even_when_ps_lists_them(self):
-        import signal
-        planted = self.TREE + "     0 515151 Tue Dec  1 16:00:04 2026\n     1 515151 Tue Dec  1 16:00:05 2026\n"
-        events, _ = self._reap([planted, self.RECHECK])
+        extra = "     0 {}Tue Dec  1 16:00:04 2026\n     1 {}Tue Dec  1 16:00:05 2026\n"
+        events, _, _ = self._reap([self.TREE + extra.format("515151 ", "515151 "), self.SAME + extra.format("", "")])
         for kind, p, s in events:
             self.assertGreater(p, 1, f"probe_reaper: {kind}({p}, {s}) would reach the caller's own group or launchd")
+
+    def test_a_planted_leftover_record_cannot_name_a_bad_pid_or_a_stranger(self):
+        import json
+        os.utime(self.folder, (1, 1))
+        (self.folder / reaper.LEFTOVER_RECORD).write_text(json.dumps(
+            [[0, "x"], [1, "x"], [-5, "x"], [True, "x"], ["9", "x"], [777, "Tue Dec 1 16:00:01 2026"], [778], None]))
+        os.utime(self.folder, (1, 1))
+        patches, events, _ = self._faked([self.RECHECK], [self.NO_CWD])
+        with patches:
+            reaper.sweep_stale(self.root)
+        self.assertEqual([e for e in events if e[0] == "kill"], [])
+
+
+class LeftoverHelper(unittest.TestCase):
+    """#110 review: an owned helper that ignores SIGTERM, left the group and changed cwd is reachable only through the
+    descendant snapshot. When its recheck fails at reap time, the next stale sweep must still end it (2026-09-26)."""
+
+    HELPER = "import signal,sys,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('up', flush=True); time.sleep(300)"
+
+    def test_the_stale_sweep_ends_a_helper_whose_recheck_failed_at_reap_time(self):
+        import contextlib
+        import io
+        from unittest import mock
+        root = Path(tempfile.mkdtemp(prefix="probe-reaper-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        folder = root / "p1-1"
+        folder.mkdir()
+        parent = subprocess.Popen(
+            [sys.executable, "-c",
+             "import subprocess,sys,time\n"
+             f"p = subprocess.Popen([sys.executable, '-c', {self.HELPER!r}], cwd='/', start_new_session=True,"
+             " stdout=subprocess.PIPE)\n"
+             "p.stdout.readline(); print(p.pid, flush=True); time.sleep(300)"],
+            cwd=str(folder), start_new_session=True, stdout=subprocess.PIPE)
+        self.addCleanup(lambda: (parent.poll() is None and parent.kill(), parent.wait(), parent.stdout.close()))
+        helper = int(parent.stdout.readline())
+        ident = reaper.process_identity(helper)
+
+        def end_helper():
+            if reaper.process_identity(helper) == ident:
+                os.kill(helper, 9)
+        self.addCleanup(end_helper)
+        r, w = os.pipe()
+        os.close(w)
+        with mock.patch.object(reaper, "start_times", lambda: None), contextlib.redirect_stderr(io.StringIO()):
+            left = reaper.reap(parent.pid, r, root, folder)
+        self.assertTrue(left)
+        self.assertEqual(reaper.process_identity(helper), ident, "unverified: not signalled at reap time")
+        os.utime(folder, (1, 1))
+        self.assertEqual(reaper.sweep_stale(root)["killed"], 1)
+        deadline = time.time() + 5
+        while reaper.process_identity(helper) == ident and time.time() < deadline:
+            time.sleep(0.1)
+        self.assertNotEqual(reaper.process_identity(helper), ident, "probe_reaper: the stale sweep ends the leftover helper")
+        self.assertFalse(folder.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
