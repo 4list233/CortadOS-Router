@@ -8,7 +8,7 @@ from tests.test_s1_latency_guard import night, guard, Clock
 
 class Contention(unittest.TestCase):
     def test_clean_baseline_cannot_ratchet_up_from_unrelated_work(self):
-        with patch.dict(os.environ, {}, clear=True):
+        with patch.dict(os.environ, {'CORTADOS_S1_BASELINE_S': '1.1'}, clear=True):
             g = guard(lambda: 1.1)
         g._record_baseline(night.Reading(1.1, 1.1, 3, 0, 'scorer'))
         for _ in range(20):
@@ -159,6 +159,25 @@ class RunningUnreadable(unittest.TestCase):
                 self.assertEqual(sig, [(100, signal.SIGSTOP)])
                 self.assertEqual(g.state()["reason"], "refused")
                 self.assertIn("guard_scorer_unreadable", alerts)
+
+
+    def test_unreadable_stops_all_groups_then_requires_three_good_readings(self):
+        clock, sig, alerts = Clock(0), [], []
+        values = iter([None, None, 1.1, 1.1, 1.1])
+        g = guard(lambda: next(values), clock=clock, sig=sig, baseline=(1.1, 1.1),
+                  groups=lambda pg: [pg, 200])
+        g.alerter = lambda name, detail: alerts.append(name)
+        g.tick(100)
+        self.assertEqual(sig, [(100, signal.SIGSTOP), (200, signal.SIGSTOP)])
+        for _ in range(3):
+            clock.t += 30
+            g.tick(100)
+            self.assertTrue(g.paused)
+        clock.t += 30
+        g.tick(100)
+        self.assertFalse(g.paused)
+        self.assertEqual(sig[-2:], [(100, signal.SIGCONT), (200, signal.SIGCONT)])
+        self.assertEqual(alerts, ["guard_scorer_unreadable"])
 
 
 class UnreadableFailsClosed(unittest.TestCase):

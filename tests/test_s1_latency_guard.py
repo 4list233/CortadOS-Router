@@ -39,6 +39,17 @@ from cortados_router.provider import live  # noqa: E402
 spec = importlib.util.spec_from_file_location("overnight_guard_test", REPO / "s1/overnight.py")
 night = importlib.util.module_from_spec(spec); spec.loader.exec_module(night)
 
+# Synthetic host calibration, scoped to this module: tests must not depend on the runner's deployment settings.
+def setUpModule():
+    global _anchor_env
+    _anchor_env = patch.dict(os.environ, {"CORTADOS_S1_BASELINE_S": "6.2"})
+    _anchor_env.start()
+
+
+def tearDownModule():
+    _anchor_env.stop()
+
+
 INF = math.inf
 
 
@@ -58,11 +69,15 @@ def guard(latency, *, clock=None, logs=None, sig=None, groups=None, state_path=N
     """A Guard on fakes: day budget 1 s, no night window, interval 0, plenty of memory."""
     logs = [] if logs is None else logs
     sig = [] if sig is None else sig
-    g = night.Guard(latency=latency, memory=lambda: 100.0, budget_s=1.0, min_free_gb=8, interval_s=0, max_pause_s=1800,
-                    clock=clock or Clock(), signaller=lambda pid, s: sig.append((pid, s)), log=logs.append,
-                    alerter=lambda n, d: None, night_window=None, groups=groups, state_path=state_path,
-                    epoch=lambda: 1_800_000_000.0, **kw)
+    # Explicit percentile fixtures represent a host whose clean window has already been measured.
+    anchor = str(max(baseline)) if baseline is not None else os.environ.get("CORTADOS_S1_BASELINE_S", "1.1")
+    with patch.dict(os.environ, {"CORTADOS_S1_BASELINE_S": anchor}):
+        g = night.Guard(latency=latency, memory=lambda: 100.0, budget_s=1.0, min_free_gb=8, interval_s=0, max_pause_s=1800,
+                        clock=clock or Clock(), signaller=lambda pid, s: sig.append((pid, s)), log=logs.append,
+                        alerter=lambda n, d: None, night_window=None, groups=groups, state_path=state_path,
+                        epoch=lambda: 1_800_000_000.0, **kw)
     if baseline is not None:
+        g.baseline_low, g.baseline_p90_low = baseline
         g.baseline_samples, g.baseline_p90_samples = [baseline[0]], [baseline[1]]
     return g
 
@@ -367,9 +382,11 @@ class PercentileRule(unittest.TestCase):
         self.assertIn("RESUME", logs[-1])
 
     def test_a_reading_without_a_baseline_pauses_once_to_measure(self):
-        g, states, _, logs = self.run_readings([self.R(9.0, 12.0)], baseline=None)
-        g.baseline_samples, g.baseline_p90_samples = [], []
-        self.assertEqual(states, [True])
+        g = guard(lambda: 9.0)
+        # Defensive corrupted-state coverage: valid deployments now always start with a host anchor.
+        g.baseline_low = g.baseline_p90_low = None
+        g.tick(42)
+        self.assertTrue(g.paused)
         self.assertEqual(g.reason, "no_baseline")
 
     def test_paused_readings_become_the_baseline(self):
@@ -539,7 +556,7 @@ class GuardStateFile(unittest.TestCase):
     def test_idle_between_cycles(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / night.GUARD_STATE_NAME
-            g = guard(lambda: 4.0, state_path=path)
+            g = guard(lambda: 4.0, state_path=path, baseline=(4.0, 4.0))
             g.idle_probe()
             st = json.loads(path.read_text())
             self.assertEqual((st["state"], st["baseline_p50_s"], st["source"]), ("idle", 4.0, "probe"))
@@ -683,6 +700,8 @@ class IncompleteDiscovery(unittest.TestCase):
     def test_no_resume_without_a_baseline_while_the_pause_is_incomplete(self):
         sig = []
         g = guard(lambda: 2.0, sig=sig, groups=lambda pg: discovery([pg], False))
+        # Inject missing internal state to retain the defensive incomplete-discovery check.
+        g.baseline_low = g.baseline_p90_low = None
         for _ in range(6):
             g.tick(100)
         self.assertTrue(g.paused)

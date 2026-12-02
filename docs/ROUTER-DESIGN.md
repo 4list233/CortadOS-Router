@@ -373,14 +373,21 @@ never the trainer; (3) a reading with no baseline was never judged. Now:
   serve.py) is read by the probe alone.
 - *Baseline*: low-water median p50 and median p90 of the last 5 readings taken with the tree stopped or no cycle running.
   They may improve but never rise during a supervisor lifetime: stopping our tree does not stop unrelated evaluation or
-  agents. `CORTADOS_S1_BASELINE_S` optionally anchors both percentiles to a measured clean ceiling at startup (Studio: 1.1 s),
+  agents. `CORTADOS_S1_BASELINE_S` is required and anchors both percentiles to a measured clean ceiling at startup (Studio: 1.1 s),
   so a busy startup cannot redefine contention as normal. Re-measure this anchor when the scorer/model changes. With the
   anchor the baseline is also floored at half of it (a clean /score cannot run in half the measured clean time; a lower
   median is a cached or failed-fast probe), and only a full window of 5 readings moves the low-water mark, so one fast
   outlier cannot lower the baseline for good and hold work paused at normal latency (review t20261201173114-f2e3b435).
-  Without an anchor every reading's median counts (one fast first reading can lower it; there is no reference to tell it
-  from a clean reading followed by contention): set the anchor on any host that runs the guard. Without
-  an anchor or samples, the first reading of a cycle pauses the tree once to measure it.
+  Missing, empty, nonfinite, nonpositive or malformed anchors refuse Guard startup with a configuration error: there is
+  no portable default. Before deploying on another host, stop background labelling/training and unrelated compute;
+  warm the actual scorer/model with successful uncached /score requests, then collect several full windows of successful
+  /score timings on that idle host (use the scorer's /latency endpoint, excluding warmup and failed requests).
+  Use the stable clean median as the anchor in that host's supervisor environment; record the model, host, sample count
+  and p50/p90 alongside the measurement. Repeat if windows are unstable rather than selecting the fastest reading.
+  Do not copy the Studio's 1.1 s to another host. Re-measure after model/backend changes.
+  A scorer that becomes unreadable while work runs immediately pauses the tree, including during release hold-off,
+  logs the cause and alerts guard_scorer_unreadable once per pause; state reason is refused (existing wire category).
+  Missing readings never authorize a resume.
 - *Rule*: pause when p50 > baseline p50 + budget, or p90 > baseline p90 + budget, or any sample timed out; budget =
   `CORTADOS_S1_LATENCY_BUDGET_S` (1.0 s, Forest 2026-11-03) by day, `CORTADOS_S1_NIGHT_LATENCY_BUDGET_S` (6.0 s) inside
   the night window. Resume after 3 consecutive in-budget readings (hysteresis). Free memory below `CORTADOS_S1_MIN_FREE_GB`

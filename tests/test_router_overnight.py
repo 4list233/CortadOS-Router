@@ -16,6 +16,17 @@ spec = importlib.util.spec_from_file_location('overnight_test', Path(__file__).r
 night = importlib.util.module_from_spec(spec); spec.loader.exec_module(night)
 
 
+# Synthetic host calibration, scoped so other suites still test missing configuration.
+def setUpModule():
+    global _anchor_env
+    _anchor_env = patch.dict(os.environ, {"CORTADOS_S1_BASELINE_S": "1.0"})
+    _anchor_env.start()
+
+
+def tearDownModule():
+    _anchor_env.stop()
+
+
 class Overnight(unittest.TestCase):
     def test_launch_time_until_seven(self):
         self.assertEqual(night.seconds_left(datetime(2026,10,2,1,30,tzinfo=night.TORONTO)), 5.5*3600)
@@ -402,7 +413,7 @@ class ReviewFixes(unittest.TestCase):
         finally:
             srv.shutdown(); srv.server_close()
 
-    def test_refused_is_violation_config_error_is_not(self):
+    def test_refused_and_unreadable_config_both_pause_running_work(self):
         def refused():
             raise night.ScorerRefused('scorer refused (HTTP 503)')
         lats = iter([1.0])
@@ -416,7 +427,9 @@ class ReviewFixes(unittest.TestCase):
         g2.idle_probe(); g2.latency = bad
         for _ in range(3):
             t2[0] += 30; g2.tick(4242)
-        self.assertEqual(sig2, []); self.assertEqual([a[0] for a in alerts2], ['scorer_probe_config'])   # once per cycle
+        # No reading cannot authorize work even when its cause is configuration, not scorer back-pressure.
+        self.assertEqual(sig2, [signal.SIGSTOP])
+        self.assertEqual([a[0] for a in alerts2], ['scorer_probe_config', 'guard_scorer_unreadable'])
 
 
 class ReviewFixesRound2(unittest.TestCase):
@@ -701,6 +714,7 @@ class NightWindowBudget(unittest.TestCase):
                         max_pause_s=1800, signaller=lambda pid, s: sig.append(s), log=logs.append,
                         alerter=lambda n, d: None, wall=lambda: now[0],
                         night_window=night.parse_night_window(window), night_budget_s=6.0)
+        g.baseline_ceiling = g.baseline_low = g.baseline_p90_low = 2.0
         g.baseline_samples = [2.0]
         return g
 
@@ -770,6 +784,7 @@ class NightWindowBudget(unittest.TestCase):
 
     def test_env_defaults(self):
         env = {k: v for k, v in os.environ.items() if not k.startswith('CORTADOS_S1_')}
+        env['CORTADOS_S1_BASELINE_S'] = '1.0'  # required host calibration, not a default
         with patch.dict(os.environ, env, clear=True):
             g = night.Guard(latency=lambda: 1.0, memory=lambda: 100.0, log=lambda m: None, alerter=lambda n, d: None)
         self.assertEqual((g.budget, g.night_budget, g.night_window), (1.0, 6.0, (night.time(1), night.time(7))))
@@ -790,6 +805,7 @@ class NightWindowBudget(unittest.TestCase):
         now[0] = datetime(2026, 11, 7, 7, 0)
         g.tick(42)
         self.assertEqual(sig, [signal.SIGSTOP], 'at 07:00 the day budget applies again')
+        g.baseline_ceiling = g.baseline_low = g.baseline_p90_low = 2.0
         g.baseline_samples = [2.0]
         for _ in range(5):
             g.tick(42)
