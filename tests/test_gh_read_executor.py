@@ -1,5 +1,6 @@
 """Owner-login executor: fixed command, never a real gh."""
 import os
+import json
 import stat
 import tempfile
 import types
@@ -11,7 +12,7 @@ class ExecutorTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.binary = os.path.join(self.temp.name, "fake-gh")
+        self.binary = os.path.join(os.path.realpath(self.temp.name), "fake-gh")
         with open(self.binary, "w") as stream:
             stream.write("#!/bin/sh\nexit 99\n")
         os.chmod(self.binary, 0o700)
@@ -22,6 +23,8 @@ class ExecutorTests(unittest.TestCase):
 
     def run_fake(self, argv, **kwargs):
         self.calls.append((argv, kwargs))
+        if "/search/code?" in argv[-1]:
+            return b'{"ok":true,"items":[]}'
         return b'{"ok":true}'
 
     def test_fixed_get_ops(self):
@@ -40,7 +43,8 @@ class ExecutorTests(unittest.TestCase):
              "/search/code?q=hello+world+repo%3Atest%2Frepo")]
         for request, path in requests:
             request["repo"] = "test/repo"
-            self.assertEqual(self.executor.execute(request, peer=123), {"ok":True})
+            result = self.executor.execute(request, peer=123)
+            self.assertTrue(result["ok"])
             argv, kwargs = self.calls[-1]
             self.assertEqual(argv, [self.binary, "api", "--method", "GET",
                 "--hostname", "github.com", "-H", "Accept: application/vnd.github+json",
@@ -75,6 +79,72 @@ class ExecutorTests(unittest.TestCase):
             with self.assertRaises(ExecutorError):
                 self.executor.execute({"op":"get_issue","repo":"test/repo","number":1}, peer=123)
         self.assertFalse(self.calls)
+
+    def test_escaped_credential_refused(self):
+        self.executor.run = lambda *a, **k: b'{"secret":"gh\\u0070_CANARY"}'
+        with self.assertRaisesRegex(ExecutorError, "credential_pattern_in_output"):
+            self.executor.execute({"op":"get_issue","repo":"test/repo","number":1}, peer=123)
+
+    def test_search_result_foreign_repo_refused(self):
+        self.executor.run = lambda *a, **k: b'{"items":[{"repository":{"full_name":"foreign/repo"}}]}'
+        with self.assertRaisesRegex(ExecutorError, "gh_read_repo_refused"):
+            self.executor.execute({"op":"search_code","repo":"test/repo","query":"hello"}, peer=123)
+
+    def test_real_fake_process_bounded(self):
+        import sys
+        from cortados_router.broker.gh_read_executor import run_bounded
+        def write(body):
+            with open(self.binary,"w") as stream:
+                stream.write("#!" + sys.executable + "\n" + body)
+            os.chmod(self.binary,0o700)
+        env = {"HOME":self.temp.name,"PATH":"/usr/bin:/bin","LANG":"C.UTF-8"}
+        for body, reason in [
+            ("import time\ntime.sleep(10)\n", "gh_read_timeout"),
+            ("import sys\nsys.stdout.write('x'*2000)\n", "gh_read_too_large"),
+            ("import sys\nsys.stderr.write('SECRET_CANARY');sys.exit(1)\n", "gh_read_error")]:
+            write(body)
+            with self.subTest(reason=reason), self.assertRaises(ExecutorError) as caught:
+                run_bounded([self.binary],env=env,
+                            timeout_s=.2 if reason == "gh_read_timeout" else 2,
+                            max_bytes=1000)
+            self.assertEqual(str(caught.exception),reason)
+            self.assertNotIn("SECRET_CANARY",str(caught.exception))
+
+    def test_executor_socket_boundary(self):
+        import socket
+        import threading
+        server = self.executor.socket_server("/unused/gh-read.sock", 40,
+                                             peer_uid_fn=lambda c:123)
+        left,right = socket.socketpair()
+        right.sendall(b'{"op":"get_issue","repo":"test/repo","number":1}\n')
+        right.shutdown(socket.SHUT_WR)
+        thread = threading.Thread(target=server.handle_connection,args=(left,))
+        thread.start()
+        response = json.loads(right.recv(4096))
+        right.close()
+        thread.join(2)
+        self.assertTrue(response["ok"])
+        self.assertEqual(response["result"],{"ok":True})
+
+    def test_config_file_symlink_and_modes(self):
+        from cortados_router.broker.gh_read_executor import load_config
+        config_path = os.path.join(os.path.dirname(self.binary),"config.json")
+        with open(config_path,"w") as out:
+            json.dump({"gh_path":self.binary,"allowed_repos":["test/repo"]},out)
+        os.chmod(config_path,0o600)
+        self.assertEqual(load_config(config_path,owner_uid=os.getuid())["gh_path"],self.binary)
+        os.symlink(config_path,config_path+"-link")
+        with self.assertRaisesRegex(ExecutorError,"gh_read_config_invalid"):
+            load_config(config_path+"-link",owner_uid=os.getuid())
+        os.chmod(config_path,0o666)
+        with self.assertRaisesRegex(ExecutorError,"gh_read_config_invalid"):
+            load_config(config_path,owner_uid=os.getuid())
+
+    def test_config_closed(self):
+        for config in ({}, {"gh_path":self.binary,"allowed_repos":[],"token":"CANARY"}):
+            self.executor.config = config
+            with self.assertRaisesRegex(ExecutorError,"gh_read_config_invalid"):
+                self.executor.execute({"op":"get_issue","repo":"test/repo","number":1},peer=123)
 
     def test_output_refusals_and_no_secret_exception(self):
         for output in (b'{"secret":"ghp_CANARY"}', b'{"x":"github_pat_CANARY"}',

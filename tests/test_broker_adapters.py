@@ -4,10 +4,12 @@ import http.server
 import json
 import os
 import socket
+import sys
 import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from cortados_router.broker.adapters import AdapterError, UpstreamPool
 from cortados_router.broker.adapters.mcp_http import HTTPAdapter, OAuthRefresh
 from cortados_router.broker.adapters.mcp_stdio import StdioAdapter
@@ -85,12 +87,16 @@ class AdapterTests(unittest.TestCase):
             h.wfile.write(b"CANARY invalid JSON")
         def hung(h):
             time.sleep(.2)
-        for behavior in (redirect, huge, invalid, hung):
+        for behavior, reason in ((redirect,"upstream_redirect_refused"),
+                                 (huge,"upstream_too_large"),
+                                 (invalid,"upstream_invalid_json"),
+                                 (hung,"upstream_timeout")):
             adapter = HTTPAdapter("mail", self.serve(behavior), OAuthRefresh(Store(), lambda x:x),
                                   allow_loopback_http=True, timeout_s=.05)
             with self.subTest(behavior=behavior.__name__), self.assertRaises(AdapterError) as caught:
                 adapter.request({"method":"ping"})
             self.assertNotIn("CANARY", str(caught.exception))
+            self.assertEqual(str(caught.exception), reason)
 
     def test_http_requires_tls(self):
         for url in ("http://example.invalid/mcp", "https://u:CANARY@example.invalid",
@@ -114,9 +120,10 @@ class AdapterTests(unittest.TestCase):
 
     def test_stdio_env_files_and_cleanup(self):
         with tempfile.TemporaryDirectory() as root:
+            root = os.path.realpath(root)  # macOS /var is a symlink; production refuses symlink paths.
             script = os.path.join(root,"fake")
             with open(script,"w") as out:
-                out.write("#!/usr/bin/python3\nimport json,os,sys\n"
+                out.write("#!" + sys.executable + "\nimport json,os,sys\n"
                     "for line in sys.stdin:\n"
                     " r=json.loads(line)\n"
                     " if r.get('id') is not None:\n"
@@ -126,12 +133,20 @@ class AdapterTests(unittest.TestCase):
             class Secrets:
                 def get(self,name):
                     return {"key":"VALUE_CANARY", "file":"FILE_CANARY"}[name]
-            adapter = StdioAdapter({"command":script,"args":[],
-                "env":{"API_KEY":"@secret:key"},"files":{"secret":"@secret:file"}},
-                Secrets(), broker_home=root, tmp_root=root, broker_uid=os.getuid())
+            import subprocess
+            with mock.patch("cortados_router.broker.adapters.mcp_stdio.subprocess.Popen",
+                            wraps=subprocess.Popen) as spawn:
+                adapter = StdioAdapter({"command":script,"args":[],
+                    "env":{"API_KEY":"@secret:key"},"files":{"secret":"@secret:file"}},
+                    Secrets(), broker_home=root, tmp_root=root, broker_uid=os.getuid())
+            self.assertEqual(set(spawn.call_args.kwargs["env"]),
+                             {"HOME","PATH","LANG","TMPDIR","API_KEY"})
+            self.addCleanup(adapter.revoke)
             cwd = adapter.cwd
             result = adapter.request({"id":1,"method":"ping"})["result"]
-            self.assertEqual(set(result["env"]), {"HOME","PATH","LANG","TMPDIR","API_KEY"})
+            # Darwin CoreFoundation adds this after exec; it is not inherited.
+            self.assertEqual(set(result["env"]) - {"__CF_USER_TEXT_ENCODING"},
+                             {"HOME","PATH","LANG","TMPDIR","API_KEY"})
             self.assertEqual(result["mode"], "0o700")
             self.assertEqual(result["file"], "FILE_CANARY")
             self.assertEqual(os.stat(os.path.join(cwd,"secret")).st_mode&511,0o600)
@@ -139,6 +154,95 @@ class AdapterTests(unittest.TestCase):
             adapter.revoke()
             self.assertFalse(os.path.exists(cwd))
             self.assertIsNotNone(adapter.process.poll())
+
+    def test_pool_limit_and_waiter(self):
+        class Fake:
+            def revoke(self):
+                pass
+        pool = UpstreamPool(max_upstreams=1,wait_s=.03)
+        pool.get("mail","first",Fake)
+        with self.assertRaisesRegex(AdapterError,"busy"):
+            pool.get("mail","second",Fake)
+        results = []
+        pool.wait_s = 1
+        thread = threading.Thread(target=lambda:results.append(pool.get("mail","second",Fake)))
+        thread.start()
+        time.sleep(.02)
+        pool.revoke("first")
+        thread.join(2)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(len(results),1)
+
+    def test_revoked_task_cannot_recreate(self):
+        pool = UpstreamPool()
+        pool.revoke("task")
+        with self.assertRaisesRegex(AdapterError,"task_revoked"):
+            pool.get("mail","task",lambda:None)
+
+    def test_stdio_revoke_interrupts_hung_process(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = os.path.realpath(root)
+            script = os.path.join(root,"hung")
+            with open(script,"w") as stream:
+                stream.write("#!" + sys.executable + "\nimport time\ntime.sleep(30)\n")
+            os.chmod(script,0o700)
+            adapter = StdioAdapter({"command":script},Store(),broker_home=root,
+                                   tmp_root=root,timeout_s=10,kill_grace_s=.05)
+            self.addCleanup(adapter.revoke)
+            results = []
+            def call():
+                try:
+                    adapter.request({"id":1,"method":"ping"})
+                except AdapterError as exc:
+                    results.append(str(exc))
+            thread = threading.Thread(target=call)
+            thread.start()
+            time.sleep(.03)
+            began = time.monotonic()
+            adapter.revoke()
+            thread.join(1)
+            self.assertFalse(thread.is_alive())
+            self.assertLess(time.monotonic()-began, 1)
+            self.assertFalse(os.path.exists(adapter.cwd))
+            self.assertEqual(len(results),1)
+
+    def test_second_401_never_retries_again(self):
+        calls = []
+        def denied(h):
+            calls.append(1)
+            h.send_response(401)
+            h.end_headers()
+        store = Store()
+        adapter = HTTPAdapter("mail",self.serve(denied),
+            OAuthRefresh(store,lambda t:dict(t,access_token="NEW")),
+            allow_loopback_http=True)
+        with self.assertRaisesRegex(AdapterError,"not_signed_in"):
+            adapter.request({"id":1,"method":"ping"})
+        self.assertEqual(len(calls),2)
+        self.assertEqual(len(store.writes),1)
+
+    def test_pool_cleanup_continues_after_failure(self):
+        closed = []
+        class Bad:
+            def revoke(self):
+                closed.append("bad")
+                raise ValueError("CANARY")
+        class Good:
+            def revoke(self):
+                closed.append("good")
+        pool = UpstreamPool()
+        pool.get("bad","task",Bad)
+        pool.get("good","task",Good)
+        with self.assertRaisesRegex(AdapterError,"upstream_cleanup_failed"):
+            pool.revoke("task")
+        self.assertEqual(closed,["bad","good"])
+
+    def test_github_unknown_executor_error_is_fixed(self):
+        adapter = GitHubAdapter("/unused",owner_uid=1,group_gid=2,
+            request_fn=lambda p,r:{"ok":False,"reason":"SECRET_CANARY"})
+        with self.assertRaisesRegex(AdapterError,"gh_read_error") as caught:
+            adapter.call("get_issue",{"repo":"test/repo","number":1})
+        self.assertNotIn("SECRET_CANARY",str(caught.exception))
 
     def test_github_only_socket(self):
         seen = []

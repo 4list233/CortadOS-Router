@@ -20,14 +20,15 @@ class SocketTests(unittest.TestCase):
              for op in ("health", "pending", "mint", "secret_set")},
             peer_uid_fn=lookup or (lambda conn: uid), timeout_s=.08, max_bytes=256)
         thread = threading.Thread(target=server.handle_connection, args=(left,))
+        # Queue bytes before the server can immediately refuse/close on uid.
+        if payload:
+            right.sendall(payload)
+        if not delay:
+            right.shutdown(socket.SHUT_WR)
         thread.start()
         try:
-            if payload:
-                right.sendall(payload)
             if delay:
                 time.sleep(.12)
-            else:
-                right.shutdown(socket.SHUT_WR)
             result = right.recv(4096)
         finally:
             right.close()
@@ -113,6 +114,62 @@ class SocketTests(unittest.TestCase):
             nodes["/run/mint"] = (30, 40, mode)
             with self.assertRaises(SocketError):
                 check_directory("/run/mint", 30, 40, lstat=lstat)
+
+    def test_all_owner_operations_and_secret_frame(self):
+        from cortados_router.broker.sockets import OWNER_SCHEMA, validate_request
+        for op, (required, optional) in OWNER_SCHEMA.items():
+            request = dict({"op":op}, **{name:"test-id" for name in required})
+            self.assertEqual(validate_request(request, "owner"), request)
+            with self.assertRaises(SocketError):
+                validate_request(dict(request, unexpected="CANARY"), "owner")
+        left, right = socket.socketpair()
+        seen = []
+        server = SocketServer("/unused/owner.sock", "owner", 20, 30, 50,
+            {"secret_set":lambda request, secret:seen.append((request,secret)) or {"ok":True}},
+            peer_uid_fn=lambda c:20)
+        right.sendall(b'{"op":"secret_set","name":"service/key"}\n"SECRET_CANARY"\n')
+        right.shutdown(socket.SHUT_WR)
+        thread = threading.Thread(target=server.handle_connection,args=(left,))
+        thread.start()
+        response = right.recv(4096)
+        right.close()
+        thread.join(2)
+        self.assertNotIn(b"SECRET_CANARY", response)
+        self.assertEqual(seen, [({"op":"secret_set","name":"service/key"},"SECRET_CANARY")])
+
+    def test_handler_exception_is_fixed(self):
+        left, right = socket.socketpair()
+        def fail(request):
+            raise RuntimeError("SECRET_CANARY")
+        server = SocketServer("/unused/mint.sock", "mint", 20, 30, 40,
+                              {"health":fail}, peer_uid_fn=lambda c:20)
+        right.sendall(b'{"op":"health"}\n')
+        right.shutdown(socket.SHUT_WR)
+        thread = threading.Thread(target=server.handle_connection,args=(left,))
+        thread.start()
+        result = right.recv(4096)
+        right.close()
+        thread.join(2)
+        self.assertEqual(json.loads(result)["reason"], "handler_failed")
+        self.assertNotIn(b"SECRET_CANARY", result)
+
+    def test_socket_directory_symlink_owner_group_and_parent(self):
+        nodes = {"/": (0,0,stat.S_IFDIR|0o755),
+                 "/run": (0,0,stat.S_IFDIR|0o755),
+                 "/run/mint": (30,40,stat.S_IFDIR|0o750)}
+        def lstat(path):
+            uid,gid,mode = nodes[path]
+            return types.SimpleNamespace(st_uid=uid,st_gid=gid,st_mode=mode)
+        for node in ((30,40,stat.S_IFLNK|0o750),
+                     (10,40,stat.S_IFDIR|0o750),
+                     (30,50,stat.S_IFDIR|0o750)):
+            nodes["/run/mint"] = node
+            with self.assertRaises(SocketError):
+                check_directory("/run/mint",30,40,lstat=lstat)
+        nodes["/run/mint"] = (30,40,stat.S_IFDIR|0o750)
+        nodes["/run"] = (0,0,stat.S_IFDIR|0o777)
+        with self.assertRaises(SocketError):
+            check_directory("/run/mint",30,40,lstat=lstat)
 
     def test_decode_redaction(self):
         with self.assertRaises(SocketError) as caught:
