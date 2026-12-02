@@ -57,6 +57,10 @@ class Scheduler:
     def tick(self):
         now = self.clock()
         cache = scarcity.current(refresh=False)
+        # sample() itself does not check the switch (a CLI's own --force must still work with it off): the scheduler
+        # is the one caller that must never open a vendor CLI while CORTADOS_SCARCITY_REFRESH=off (#170 round 2).
+        if os.environ.get("CORTADOS_SCARCITY_REFRESH") == "off":
+            return cache
         due = self._due(cache, now)
         if due:
             cache = self.sample(only=due, serial=True)

@@ -652,6 +652,9 @@ class ProbeHonesty(AgyBase):
         self.assertIsNone(sc.current_skip({"last_skip": {"reason": "anything else", "since": 1.0}}))
 
     def _skip_after(self, old, kind="probe_folder_busy"):
+        # #170: force bypasses POLL_INTERVAL but not MIN_INTERVAL (E8); age `old`'s tried_at so the forced retry
+        # below is actually attempted, instead of being refused by the floor and leaving the prior failure in place.
+        old = {**old, "tried_at": min(old.get("tried_at") or 0, time.time() - sc.MIN_INTERVAL["antigravity"] - 1)}
         sc.CACHE.write_text(json.dumps({"fetched_at": 0, "lanes": {"antigravity": old}}))
 
         def busy():

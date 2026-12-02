@@ -16,16 +16,31 @@ def record(age=1200, **extra):
 
 
 class ReadingStateTests(unittest.TestCase):
-    def test_failed_probe_holds_the_last_good_reading(self):
+    def test_failed_probe_holds_until_its_binding_window_resets(self):
+        # #170 round 2 revision: held is reset_epoch-bound, not a fixed 3xPOLL_INTERVAL age.
         self.assertEqual(reading_state("codex", record(), 3600, NOW),
-                         {"fresh": False, "failed": True, "held": True, "age_s": 1200.,
+                         {"fresh": False, "failed": True, "held": True, "stale": False, "age_s": 1200.,
                           "fetched_at": NOW - 1200, "spent_hold": True})
 
-    def test_held_beyond_max_age_expires_the_pace_but_keeps_spent(self):
-        for age in (3600, 14400):
-            state = reading_state("codex", record(age), 3600, NOW)
-            self.assertFalse(state["held"])
-            self.assertTrue(state["spent_hold"])
+    def test_held_outlives_the_display_stale_age_until_the_window_resets(self):
+        # Aging the reading past held_max_age_s (3xPOLL_INTERVAL) alone does not clear the hold: only the window's
+        # own reset_epoch passing does. `stale` (display-only) flips independently of `held`.
+        with patch.object(scarcity, "POLL_INTERVAL", {"codex": 1200}, create=True), \
+             patch.object(scarcity, "HOLD_MAX_AGE_FACTOR", 3, create=True):
+            for age, expect_stale in ((1200, False), (3600, True), (14400, True)):
+                state = reading_state("codex", record(age), 3600, NOW)
+                self.assertTrue(state["held"], age)
+                self.assertEqual(state["stale"], expect_stale, age)
+            past_reset = reading_state("codex", record(14400, windows=[{"used_pct": 99, "reset_epoch": NOW - 1}]), 3600, NOW)
+            self.assertFalse(past_reset["held"])
+            self.assertTrue(past_reset["stale"])
+
+    def test_held_max_age_governs_stale_not_held(self):
+        with patch.object(scarcity, "POLL_INTERVAL", {"codex": 100}, create=True), \
+             patch.object(scarcity, "HOLD_MAX_AGE_FACTOR", 3, create=True):
+            held_but_stale = reading_state("codex", record(500), 3600, NOW)   # 500s > 300s held_max_age_s
+            self.assertTrue(held_but_stale["held"])
+            self.assertTrue(held_but_stale["stale"])
 
     def test_spent_hold_resets(self):
         for reset in (NOW, NOW - 1, None):
@@ -52,6 +67,13 @@ class ReadingStateTests(unittest.TestCase):
             self.assertFalse(state["fresh"])
             self.assertFalse(state["held"])
         self.assertIsNone(reading_state("codex", {}, 3600, NOW)["age_s"])
+
+    def test_a_reading_with_no_binding_window_is_never_held(self):
+        # No reset_epoch anywhere to bind on: holding indefinitely cannot be justified, so this falls back to
+        # today's None rather than an unbounded hold.
+        v = record(windows=[{"used_pct": 99}])    # no reset_epoch at all
+        self.assertTrue(reading_state("codex", v, 3600, NOW)["failed"])
+        self.assertFalse(reading_state("codex", v, 3600, NOW)["held"])
 
     def test_reading_freshness_shape_unchanged(self):
         for v, expected in ((record(error=None), (True, False)),
@@ -86,6 +108,13 @@ class ReadingStateTests(unittest.TestCase):
             published = usage._publish({"lanes": [row]}, [])
             self.assertTrue(published["lanes"][0]["held"])
             self.assertTrue(published["lanes"][0]["spent_hold"])
+            # #170 round 2: an old-but-not-yet-reset reading is BOTH held (its window has not reset) and stale
+            # (old enough that the dashboard should say so, and expiring credit is withheld) at once.
             expired = usage._one_lane("codex", record(14400), NOW, scarcity.reading_freshness)
             self.assertTrue(expired["stale"])
-            self.assertFalse(expired["held"])
+            self.assertTrue(expired["held"])
+            # Only the window's own reset passing clears held (and forces stale, since there is nothing to show).
+            past_reset = usage._one_lane("codex", record(14400, windows=[{"used_pct": 99, "reset_epoch": NOW - 1}]),
+                                         NOW, scarcity.reading_freshness)
+            self.assertFalse(past_reset["held"])
+            self.assertTrue(past_reset["stale"])

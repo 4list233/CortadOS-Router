@@ -1847,44 +1847,50 @@ def _sample_locked(force: bool = False, only: list[str] | None = None, *, serial
                 if _wanted(lane) and lane not in due:
                     logging.getLogger("cortados.scarcity").info(
                         "%s probe refused: MIN_INTERVAL floor %.0fs", lane, _interval(lane))
-        results: dict[str, Any] = {}
-        skipped: set[str] = set()
+    # _lock released: a backlog of several due lanes (after a sleep) must not hold it for the whole run, only while
+    # deciding what is due and, per lane below, while that one lane's probe is in flight (#170 round 2, risk 5).
+    results: dict[str, Any] = {}
+    skipped: set[str] = set()
 
-        def run(lane: str, results=results) -> None:
+    def run(lane: str, results=results) -> None:
+        try:
+            rec = plan[lane](lanes.get(lane), claude_dir[lane]) if lane in claude_dir else plan[lane]()
+            results[lane] = {**(finish(lane, rec) if lane != "local" else rec), "fetched_at": time.time(), "tried_at": time.time(), "error": None, "error_kind": None}
+        except _lane_not_configured() as exc:
+            # Not a failure and not a reading (#144): no CLI was opened. No windows, no fetched_at (never fresh), so
+            # nothing routes on it, and the views say "not configured" instead of "FAILED".
+            results[lane] = {"state": "not-configured", "note": str(exc)[:200], "windows": [], "pools": {},
+                             "scarcity": None, "refusing": False, "fetched_at": None, "tried_at": time.time(),
+                             "error": None, "error_kind": None}
+        except ProbeSkipped as exc:   # not a failure: the last reading stays, the next sample tries again
+            old = lanes.get(lane) or {}
+            at = time.time()
+            prev_skip = current_skip(old)
+            # `since`: when this run of skips for the same reason began (published, and the stale rule's clock)
+            since = prev_skip["since"] if prev_skip and prev_skip["reason"] == exc.kind else at
+            results[lane] = {**old, "last_skip": {"reason": exc.kind, "at": at, "since": since}}
+            skipped.add(lane)         # the old reading is not a new sample: kept out of the history below
             try:
-                rec = plan[lane](lanes.get(lane), claude_dir[lane]) if lane in claude_dir else plan[lane]()
-                results[lane] = {**(finish(lane, rec) if lane != "local" else rec), "fetched_at": time.time(), "tried_at": time.time(), "error": None, "error_kind": None}
-            except _lane_not_configured() as exc:
-                # Not a failure and not a reading (#144): no CLI was opened. No windows, no fetched_at (never fresh), so
-                # nothing routes on it, and the views say "not configured" instead of "FAILED".
-                results[lane] = {"state": "not-configured", "note": str(exc)[:200], "windows": [], "pools": {},
-                                 "scarcity": None, "refusing": False, "fetched_at": None, "tried_at": time.time(),
-                                 "error": None, "error_kind": None}
-            except ProbeSkipped as exc:   # not a failure: the last reading stays, the next sample tries again
-                old = lanes.get(lane) or {}
-                at = time.time()
-                prev_skip = current_skip(old)
-                # `since`: when this run of skips for the same reason began (published, and the stale rule's clock)
-                since = prev_skip["since"] if prev_skip and prev_skip["reason"] == exc.kind else at
-                results[lane] = {**old, "last_skip": {"reason": exc.kind, "at": at, "since": since}}
-                skipped.add(lane)         # the old reading is not a new sample: kept out of the history below
+                print(f"cortados scarcity: {lane} sample skipped ({exc.kind}): {exc}", file=sys.stderr, flush=True)
+            except (OSError, ValueError):
+                pass
+        except Exception as exc:      # keep the last good reading, say so
+            results[lane] = _failed_record(lane, lanes.get(lane), exc)
+            if lane == "claude":
                 try:
-                    print(f"cortados scarcity: {lane} sample skipped ({exc.kind}): {exc}", file=sys.stderr, flush=True)
-                except (OSError, ValueError):
+                    import traceback as _tb
+                    with open("/tmp/claude_probe_tb.log", "a") as _f:
+                        _f.write(f"--- {time.ctime()} ---\n"); _tb.print_exc(file=_f); _f.write("\n")
+                except Exception:
                     pass
-            except Exception as exc:      # keep the last good reading, say so
-                results[lane] = _failed_record(lane, lanes.get(lane), exc)
-                if lane == "claude":
-                    try:
-                        import traceback as _tb
-                        with open("/tmp/claude_probe_tb.log", "a") as _f:
-                            _f.write(f"--- {time.ctime()} ---\n"); _tb.print_exc(file=_f); _f.write("\n")
-                    except Exception:
-                        pass
-        threads = []
-        timed_out = []
-        if serial:
-            for lane in due:
+    threads = []
+    timed_out = []
+    if serial:
+        for lane in due:
+            # Held only around this one lane's launch-and-join, then released before the next lane: a multi-lane
+            # backlog never keeps another sample() call (another thread, the scheduler's next tick) waiting for the
+            # whole run, only for the lane currently probing.
+            with _lock:
                 t = threading.Thread(target=run, args=(lane,), daemon=True)
                 threads.append(t)
                 t.start()
@@ -1893,45 +1899,46 @@ def _sample_locked(force: bool = False, only: list[str] | None = None, *, serial
                     timed_out.append(lane)
                     _pending_probes.append(t)
                     break  # never start a second CLI while the first is still alive
-        else:
-            threads = [threading.Thread(target=run, args=(l,), daemon=True) for l in due]
+    else:
+        threads = [threading.Thread(target=run, args=(l,), daemon=True) for l in due]
+        with _lock:
             [t.start() for t in threads]
             [t.join(240) for t in threads]
-            for lane, t in zip(due, threads):
-                if t.is_alive():
-                    timed_out.append(lane)
-                    _pending_probes.append(t)
-        # Late completions write only the abandoned dict, never this publication.
-        results = dict(results)
-        for lane in timed_out:
-            results[lane] = _failed_record(lane, lanes.get(lane), TimeoutError("usage probe deadline exceeded"))
-        for lane, v in results.items():
-            v["plan"] = plans.get(lane) or plans.get(_base(lane)) or v.get("plan")   # account lanes inherit the vendor's plan
-            lanes[lane] = v
-        # The top-level stamp means "last sample that covered the subscription lanes": a partial run (e.g. the 60-second
-        # local refresh) keeps the previous one, or current() would never find the probes due again (Codex review 2026-10-21).
-        covers_subscriptions = not only or all(l in only for l in SAMPLERS if l != "local")
-        out = _write_cache({l: lanes[l] for l in results}, now if covers_subscriptions else None, {"probe_sweep": sweep})
-        if results and "--learn" in sys.argv or (results and time.time() - float(prev.get("learned_at") or 0) > 6 * 3600):
+        for lane, t in zip(due, threads):
+            if t.is_alive():
+                timed_out.append(lane)
+                _pending_probes.append(t)
+    # Late completions write only the abandoned dict, never this publication.
+    results = dict(results)
+    for lane in timed_out:
+        results[lane] = _failed_record(lane, lanes.get(lane), TimeoutError("usage probe deadline exceeded"))
+    for lane, v in results.items():
+        v["plan"] = plans.get(lane) or plans.get(_base(lane)) or v.get("plan")   # account lanes inherit the vendor's plan
+        lanes[lane] = v
+    # The top-level stamp means "last sample that covered the subscription lanes": a partial run (e.g. the 60-second
+    # local refresh) keeps the previous one, or current() would never find the probes due again (Codex review 2026-10-21).
+    covers_subscriptions = not only or all(l in only for l in SAMPLERS if l != "local")
+    out = _write_cache({l: lanes[l] for l in results}, now if covers_subscriptions else None, {"probe_sweep": sweep})
+    if results and "--learn" in sys.argv or (results and time.time() - float(prev.get("learned_at") or 0) > 6 * 3600):
+        try:
+            _learn_unit_costs()
+            # Persisted, not only returned: the 6-hour gate reads learned_at from disk, and a stale learn_error on disk
+            # would keep reporting a failure that a later learn already recovered from.
+            out = _write_cache({}, None, {"learned_at": time.time(), "learn_error": None, "learn_error_at": None})
+        except Exception as exc:      # visible, not swallowed: the router falls back to price-only weights while this fails
+            msg = f"{type(exc).__name__}: {str(exc)[:160]}"
+            logging.getLogger("cortados.scarcity").warning("unit-cost learning failed (%s)", msg)
+            out["learn_error"] = msg
             try:
-                _learn_unit_costs()
-                # Persisted, not only returned: the 6-hour gate reads learned_at from disk, and a stale learn_error on disk
-                # would keep reporting a failure that a later learn already recovered from.
-                out = _write_cache({}, None, {"learned_at": time.time(), "learn_error": None, "learn_error_at": None})
-            except Exception as exc:      # visible, not swallowed: the router falls back to price-only weights while this fails
-                msg = f"{type(exc).__name__}: {str(exc)[:160]}"
-                logging.getLogger("cortados.scarcity").warning("unit-cost learning failed (%s)", msg)
-                out["learn_error"] = msg
-                try:
-                    _write_cache({}, None, {"learn_error": msg, "learn_error_at": time.time()})
-                except Exception as wexc:
-                    logging.getLogger("cortados.scarcity").warning("could not record the learn error in the cache (%s)", type(wexc).__name__)
-        if results:
-            with HISTORY.open("a") as h:
-                h.write(json.dumps({"ts": now, "lanes": {l: {"scarcity": v.get("scarcity"), "windows": [[w["window"], w["used_pct"], w["elapsed_pct"]] for w in v.get("windows") or []]}
-                                                        for l, v in results.items() if not v.get("error") and not v.get("state")
-                                                        and l not in skipped}}) + "\n")
-        return out
+                _write_cache({}, None, {"learn_error": msg, "learn_error_at": time.time()})
+            except Exception as wexc:
+                logging.getLogger("cortados.scarcity").warning("could not record the learn error in the cache (%s)", type(wexc).__name__)
+    if results:
+        with HISTORY.open("a") as h:
+            h.write(json.dumps({"ts": now, "lanes": {l: {"scarcity": v.get("scarcity"), "windows": [[w["window"], w["used_pct"], w["elapsed_pct"]] for w in v.get("windows") or []]}
+                                                    for l, v in results.items() if not v.get("error") and not v.get("state")
+                                                    and l not in skipped}}) + "\n")
+    return out
 
 
 def current(max_age_s: int = 1200, *, refresh: bool = True) -> dict[str, Any]:
@@ -2000,23 +2007,29 @@ def reading_freshness(lane: str, v: dict[str, Any], max_reading_age_s: int = 6 *
     return state["fresh"], state["failed"]
 
 
-def lane_scarcity(max_reading_age_s: int = 6 * 3600, *, refresh: bool = True) -> dict[str, dict[str, Any]]:
-    from cortados_router.reading_state import reading_state, held_max_age_s
+def lane_scarcity(max_reading_age_s: int = 6 * 3600, *, refresh: bool = True, hold: bool = False) -> dict[str, dict[str, Any]]:
+    """`hold=False` (default) is today's behaviour, byte for byte: a failed try's scarcity/refusing/pools go
+    None/{}/unset exactly as before #170 — s1/outcome/quota.py's strict quota door relies on this and is untouched.
+    `hold=True` (the routing view, core.lane_health) additionally retains a failed lane's last good figures until
+    its binding window resets (#170 round 2 revision): held, stale, age_s, fetched_at, spent_hold all come from
+    reading_state."""
+    from cortados_router.reading_state import reading_state
     out = {}
     now = time.time()
     managed_local = bool(_env_get("CORTADOS_LOCAL_RESOURCES_CONFIG"))
     for lane, v in (current(refresh=refresh).get("lanes") or {}).items():
         state = reading_state(lane, v, max_reading_age_s, now)
         fresh, failed = state["fresh"], state["failed"]
-        held = state["held"] and state["age_s"] < held_max_age_s(lane)
+        held = bool(hold and state["held"])
+        spent_hold = bool(hold and state["spent_hold"])
         usable = fresh or held
         general = [w for w in v.get("windows") or [] if w.get("pool", "all") == "all"] or (v.get("windows") or [])
         roll = _roll(general) if usable else {"tightest": {}, "expiring_pct": 0}
         out[lane] = {"scarcity": v.get("scarcity") if usable else None, "tightest": roll["tightest"],
                      "expiring_pct": 0 if held else roll["expiring_pct"],
-                     "refusing": (bool(v.get("refusing")) and usable) or state["spent_hold"],
+                     "refusing": (bool(v.get("refusing")) and usable) or spent_hold,
                      "pools": ({p: {**r, "expiring_pct": 0} for p, r in (v.get("pools") or {}).items()} if held else (v.get("pools") or {})) if usable else {},
-                     "held": bool(held), "age_s": state["age_s"], "fetched_at": state["fetched_at"],
+                     "held": held, "stale": bool(hold and state["stale"]), "age_s": state["age_s"], "fetched_at": state["fetched_at"],
                      "error": v.get("error") if failed else None, "config_dir": v.get("config_dir")}
         if lane == "local" and managed_local:
             usable = fresh and v.get("resource_managed") is True

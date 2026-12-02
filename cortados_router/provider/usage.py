@@ -169,7 +169,10 @@ def _one_lane(lane: str, v: dict[str, Any], now: float, freshness: Callable | No
     entry = {"lane": lane[:LABEL_MAX], "label": _lane_label(lane), "account": _account(lane),
              "left_pct": min(lefts) if lefts else None, "windows": wins, "pools": pools,
              "sample_age_s": round(now - fetched, 1) if fetched else None,
-             "stale": not ((fresh and not failed) or state["held"]),
+             # #170 round 2: `stale` is reading_state's own age-based display flag (age_s >= held_max_age_s), not an
+             # inverse of fresh-or-held — a reading can be both held (its binding window has not reset) and stale
+             # (old enough that its expiring credit is withheld and the dashboard should say so).
+             "stale": state["stale"] if (fresh and not failed) or state["held"] else True,
              "held": state["held"], "spent_hold": state["spent_hold"],
              # #144: the lane's known state in words ("not installed", "not logged in", "not configured"); None when
              # the cause is unknown or the lane is healthy. scarcity's own fixed sentences, never screen text.

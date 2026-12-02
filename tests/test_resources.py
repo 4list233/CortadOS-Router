@@ -102,13 +102,15 @@ class CacheOnlyTests(unittest.TestCase):
         keep = core._scarcity_module
 
         class FakeScModule:
-            def lane_scarcity(self, *, refresh=True):
+            def lane_scarcity(self, *, refresh=True, hold=False):
                 seen["refresh"] = refresh
+                seen["hold"] = hold
                 return {}
         core._scarcity_module = lambda: FakeScModule()
         try:
             core.lane_health(refresh=False)
             self.assertFalse(seen["refresh"])                    # the dashboard's cache-only read reaches scarcity as refresh=False
+            self.assertTrue(seen["hold"])                        # #170 round 2: the routing view opts into the reset-until hold
         finally:
             core._scarcity_module = keep
 

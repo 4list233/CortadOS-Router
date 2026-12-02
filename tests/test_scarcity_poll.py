@@ -20,6 +20,11 @@ class PollTests(unittest.TestCase):
             p = patch.object(sc, key, value)
             p.start()
             self.addCleanup(p.stop)
+        # Deterministic regardless of how the suite was invoked (the acceptance command sets this "off" for safety):
+        # a test that wants "off" overrides it in its own `with patch.dict(...)` block.
+        p = patch.dict("os.environ", {"CORTADOS_SCARCITY_REFRESH": "on"})
+        p.start()
+        self.addCleanup(p.stop)
         self.cache = {"fetched_at": 0, "learned_at": time.time(), "lanes": {}}
         self.save()
 
@@ -118,6 +123,9 @@ class PollTests(unittest.TestCase):
         self.test_failed_probe_holds_the_last_good_reading()
 
     def test_failed_probe_holds_the_last_good_reading(self):
+        # #170 round 2 revision: held runs until the BINDING WINDOW's own reset_epoch, not a fixed 3xPOLL_INTERVAL
+        # age — so a reading can be old (age far past held_max_age_s, "stale" for display) and still held, as long
+        # as its window has not reset. Only passing the reset_epoch clears it.
         now = time.time()
         window = {"window": "week", "pool": "all", "used_pct": 97, "scarcity": .8,
                   "expiring_pct": 15, "reset_epoch": now + 3600}
@@ -126,8 +134,13 @@ class PollTests(unittest.TestCase):
                 "pools": {"fable": {"scarcity": .8, "expiring_pct": 15}}}
         self.cache["lanes"] = {"claude": lane}
         self.save()
-        row = sc.lane_scarcity(refresh=False)["claude"]
+        # hold=False (the default, s1/outcome/quota.py's strict door): never holds, regardless of reset_epoch.
+        strict = sc.lane_scarcity(refresh=False)["claude"]
+        self.assertFalse(strict["held"])
+        self.assertIsNone(strict["scarcity"])
+        row = sc.lane_scarcity(refresh=False, hold=True)["claude"]
         self.assertTrue(row["held"])
+        self.assertFalse(row["stale"])             # age 1200s is well under held_max_age_s(claude)
         self.assertAlmostEqual(row["age_s"], 1200, delta=2)
         self.assertEqual(row["scarcity"], .8)
         self.assertFalse(row["refusing"])
@@ -137,18 +150,96 @@ class PollTests(unittest.TestCase):
         health = core._health_row(row["scarcity"], row["tightest"], row["expiring_pct"], row["refusing"])
         self.assertTrue(health["ok"])
         self.assertEqual(health["scarcity"], .8)
+        # Aging the reading past held_max_age_s does not expire the hold on its own: the window has not reset.
         lane["fetched_at"] = now - 14400
         self.save()
-        row = sc.lane_scarcity(refresh=False)["claude"]
+        row = sc.lane_scarcity(refresh=False, hold=True)["claude"]
+        self.assertTrue(row["held"])
+        self.assertTrue(row["stale"])
+        self.assertEqual(row["scarcity"], .8)
+        # Only the window's own reset_epoch passing clears the hold.
+        window["reset_epoch"] = now - 1
+        self.save()
+        row = sc.lane_scarcity(refresh=False, hold=True)["claude"]
         self.assertFalse(row["held"])
         self.assertIsNone(row["scarcity"])
+        lane["fetched_at"] = now - 1200
+        window["reset_epoch"] = now + 3600
         lane.update(refusing=True, scarcity=1.)
         window["used_pct"] = 99
         self.save()
-        self.assertTrue(sc.lane_scarcity(refresh=False)["claude"]["refusing"])
+        self.assertTrue(sc.lane_scarcity(refresh=False, hold=True)["claude"]["refusing"])
         window["reset_epoch"] = now - 1
         self.save()
-        self.assertFalse(sc.lane_scarcity(refresh=False)["claude"]["refusing"])
+        self.assertFalse(sc.lane_scarcity(refresh=False, hold=True)["claude"]["refusing"])
+
+    def test_health_pipeline_sees_the_held_scarcity(self):
+        # Through core.lane_health/candidate_health (not a _health_row passthrough): the one-line core.py change
+        # (lane_scarcity(..., hold=True)) must reach the real ranking pipeline.
+        now = time.time()
+        window = {"window": "week", "pool": "all", "used_pct": 97, "scarcity": .8, "expiring_pct": 15, "reset_epoch": now + 3600}
+        lane = {"fetched_at": now - 1200, "tried_at": now - 10, "error": "RuntimeError", "scarcity": .8,
+                "refusing": False, "windows": [window], "pools": {}}
+        self.cache["lanes"] = {"claude": lane}
+        self.save()
+        from cortados_router import core
+        # core.py loads scarcity.py as its own module instance (no package): point it at the one this test patched.
+        with patch.object(core, "_scarcity_module", return_value=sc):
+            health = core.lane_health(refresh=False)["claude"]
+            self.assertTrue(health["ok"])
+            self.assertEqual(health["scarcity"], .8)
+            c = {"provider": "claude-cli", "lane": "claude", "model": "claude-sonnet-5"}
+            cand = core.candidate_health(c, core.lane_health(refresh=False))
+            self.assertTrue(cand["ok"])
+            self.assertEqual(cand["scarcity"], .8)
+
+    def test_serial_run_releases_both_locks_between_lanes(self):
+        # #170 round 2, risk 5: a multi-lane backlog must not hold _lock for the whole run — only while deciding
+        # what is due, and per lane while that lane probes. `_lock` is a C-implemented lock (no monkeypatchable
+        # methods): swap the module global for a tracking lookalike instead.
+        calls = []
+
+        class TrackingLock:
+            def __init__(self):
+                self._real = threading.Lock()
+
+            def acquire(self, *a, **k):
+                calls.append("acquire")
+                return self._real.acquire(*a, **k)
+
+            def release(self, *a, **k):
+                calls.append("release")
+                return self._real.release(*a, **k)
+
+            def __enter__(self):
+                self.acquire()
+                return self
+
+            def __exit__(self, *exc):
+                self.release()
+
+        def probe_for(name):
+            return lambda: {"windows": []}
+        with patch.object(sc, "_lock", TrackingLock()), \
+             patch.object(sc, "SAMPLERS", {"a": probe_for("a"), "b": probe_for("b")}), \
+             patch.object(sc, "_plans", return_value={}), patch.object(sc._reaper, "sweep_stale", return_value={}):
+            sc.sample(only=["a", "b"], serial=True)
+        acquires = [i for i, c in enumerate(calls) if c == "acquire"]
+        self.assertGreaterEqual(len(acquires), 2, calls)   # due-computation, then at least one per lane
+        # Between the first and second acquire, the lock was actually dropped (a release precedes the next acquire):
+        # the whole backlog is never covered by one continuous hold.
+        self.assertEqual(calls[acquires[1] - 1], "release", calls)
+
+    def test_tick_never_calls_sample_with_refresh_off(self):
+        # sample() itself does not check the switch: the scheduler is the one caller that must never open a vendor
+        # CLI while CORTADOS_SCARCITY_REFRESH=off (#170 round 2).
+        now = [time.time()]
+        self.cache["lanes"] = {"claude": {"tried_at": now[0] - 100000}}
+        self.save()
+        scheduler, calls = self.scheduler(now, ["claude"])
+        with patch.dict("os.environ", {"CORTADOS_SCARCITY_REFRESH": "off"}):
+            scheduler.tick()
+        self.assertEqual(calls, [])
 
     def test_top_level_stamp_keeps_other_processes_from_resampling(self):
         now = [time.time()]

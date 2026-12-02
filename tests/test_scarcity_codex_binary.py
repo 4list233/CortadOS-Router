@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -366,6 +367,18 @@ class FailedReadingTest(unittest.TestCase):
         return (json.loads((self.home / "scarcity.json").read_text()).get("lanes") or {}).get("codex") or {}
 
     def _run(self, sampler) -> str:
+        # #170: force bypasses POLL_INTERVAL but not MIN_INTERVAL (E8); several _run() calls in a row (no real time
+        # passes between them) would otherwise have every retry past the first refused by the floor. Age back
+        # whatever tried_at the previous call left, so each deliberate forced retry is actually attempted.
+        try:
+            cache = json.loads((self.home / "scarcity.json").read_text())
+        except FileNotFoundError:
+            cache = None
+        if cache:
+            lane = (cache.get("lanes") or {}).get("codex")
+            if lane and lane.get("tried_at"):
+                lane["tried_at"] = min(lane["tried_at"], time.time() - sc.MIN_INTERVAL["codex"] - 1)
+                (self.home / "scarcity.json").write_text(json.dumps(cache))
         err = io.StringIO()
         with mock.patch.dict(sc.SAMPLERS, {"codex": sampler}), mock.patch.object(sc.sys, "stderr", err):
             sc._sample_locked(force=True, only=["codex"])
