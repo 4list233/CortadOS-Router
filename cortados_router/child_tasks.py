@@ -208,7 +208,14 @@ WATCH_STALL_S = 30 * 60
 # one interval apart, before the watch reports that it cannot watch it (exit 2): a typo or a down host should fail in
 # about a minute, not after the stall window.
 WATCH_CONNECT_ATTEMPTS = 3
-TERMINAL_STATES = ("succeeded", "failed", "cancelled", "start_failed")   # start_failed: a remote stub, START_FAILED
+# blocked (#166, docs/proposals/166-BLOCKED-STATE.md §3): the child's denied tool calls mean its work was not done
+# (blocked_by: classifier_unavailable | policy | mode); terminal like failed, --watch exits 1 for it.
+# start_failed: a remote stub, START_FAILED.
+TERMINAL_STATES = ("succeeded", "failed", "cancelled", "blocked", "start_failed")
+BLOCKED_CAUSES = ("classifier_unavailable", "policy", "mode")
+OWNER_ACTIONS_FILE = "owner-actions.json"   # in the task dir: the §5.1 record of each policy-denied call (0600)
+OWNER_ACTIONS_SHOWN = 10                    # task_status shows at most this many; the file and result.json hold all
+OWNER_ACTION_INPUT_CHARS = 4000             # each string of a recorded tool input is capped at this
 # The Office view (provider/office.py): a child's title and its orchestrator's session tag ride on its requests as
 # headers and on its events. A title is the orchestrator's short label (the owner's cap: 80 printable ASCII chars; a
 # longer or odd one is refused, not cut, so the caller sees why). The tag is an opaque hash (16-64 hex). Project and
@@ -297,12 +304,18 @@ MANAGED_DIRS = session.MANAGED_SETTINGS_DIRS   # tests point this elsewhere
 # Children load the same ~/.claude/CLAUDE.md as the user's top-level sessions, whose ORCHESTRATOR directive says to
 # delegate via start_task/route_task; this tells the child unambiguously that it is the delegate.
 # Native subagents are fine (S1 routes them); starting further child tasks or re-handing the whole task off is not.
+# #166 (docs/proposals/166-BLOCKED-STATE.md §3.4, owner decision 13): a child that stops on a denial costs one re-run
+# instead of an hour of edits nothing tested. In CHILD_DIRECTIVE and SUB_ORCHESTRATOR_DIRECTIVE.
+DENIAL_DIRECTIVE = ("A tool call denied with 'Classifier unavailable' (no safety verdict) did not run and will not run in "
+                    "this session: stop, say exactly which calls were denied, and end your turn; the task is run again "
+                    "when the classifier is back. A call denied as a policy verdict (for example 'Data Exfiltration') is "
+                    "for the owner: say so and end your turn; never work around it.")
 CHILD_DIRECTIVE = ("You are a CortadOS CHILD TASK started by an orchestrator. Do the task yourself and completely. You may "
                    "use your own subagents for parts of it (they are routed by S1), but do not call start_task or "
                    "route_task (both are refused inside a child task) or hand the whole task off again. Your final message is returned to the orchestrator: end with a concise "
                    "report of what you did, what you verified, and anything left undone. Never end a turn while a "
                    "background job you started will take more than 25 minutes: poll it (check its output every few "
-                   "minutes) until it finishes instead, because an idle conversation can be closed.")
+                   "minutes) until it finishes instead, because an idle conversation can be closed. " + DENIAL_DIRECTIVE)
 
 
 # --- nested child tasks: one more layer (owner decision 2026-11-25, docs/NESTED-TASKS.md) ---------------------------
@@ -431,7 +444,7 @@ SUB_ORCHESTRATOR_DIRECTIVE = (
     "id>` (a deliberate handoff to the main session). If you fail, are cancelled or hit your run-time cap (6 h; "
     "each worker has 3 h), your "
     "workers are cancelled. Your final message is returned to the main session: end with what was done and by which worker (task id and "
-    "final state of EVERY child you started), what you verified, and anything left undone.")
+    "final state of EVERY child you started), what you verified, and anything left undone. " + DENIAL_DIRECTIVE)
 
 
 # --- chrome: true = LOGIN MODE (Forest's decision, 2026-11-03) ---------------------------------------------------
@@ -2977,10 +2990,54 @@ def classify(res: dict) -> str:
         # the stream showing it was the CLI's own message): the child's last request failed, whatever is_error and
         # the exit status say.
         return "failed"
+    if blocked_cause(res) is not None:
+        # #166 §3.1: the denied calls mean the work was not done (the classifier gave no verdict, gave a policy
+        # verdict, or the mode refused every call): read from the stream, never from the result text
+        return "blocked"
     if (res.get("exit_code") == 0 and isinstance(out, dict) and out.get("type") == "result"
             and out.get("is_error") is False and isinstance(out.get("result"), str)):
         return "succeeded"
     return "failed"
+
+
+def blocked_cause(res: dict):
+    """Why a result record's denials mean its work was not done (#166, docs/proposals/166-BLOCKED-STATE.md §3.1), or
+    None: `policy` when any denial is a classifier verdict (the owner must see it, whatever else was denied), else
+    `classifier_unavailable` when any denial got no verdict (the synthetic stopped_by_permission_check entry included),
+    else `mode` when EVERY tool call was denied by the permission mode (the #140 case; a partial mode denial is a
+    warning, as before). `other` denials alone never block: they are reported, warned about and logged. Read on any
+    record, also one whose state is failed or cancelled (classify's precedence): the cause is still worth recording."""
+    act = res.get("activity") if isinstance(res, dict) else None
+    if not isinstance(act, dict) or not isinstance(act.get("denials"), list):
+        return None
+    counts = act.get("denial_counts") or denial_counts(act["denials"])
+    causes = [c for c, n in counts["by_cause"].items() if n]
+    if not causes:
+        return None
+    if "policy" in causes:
+        return "policy"
+    if "classifier_unavailable" in causes:
+        return "classifier_unavailable"
+    uses = act.get("tool_uses") if isinstance(act.get("tool_uses"), dict) else {}
+    calls = sum(n for n in uses.values() if isinstance(n, int) and n > 0)
+    if calls and all(c == "mode" for c in causes) and counts["total"] >= calls:
+        return "mode"
+    return None
+
+
+def _blocked_fields(res) -> dict:
+    """The #166 fields a row with a state carries beside it: blocked_by and needs_owner when the record has a cause
+    (recorded by the runner, else read from its denials), plus owner_actions_count when the owner is needed."""
+    if not isinstance(res, dict):
+        return {}
+    cause = res.get("blocked_by") if res.get("blocked_by") in BLOCKED_CAUSES else blocked_cause(res)
+    if not cause:
+        return {}
+    needs = bool(res.get("needs_owner")) if "needs_owner" in res else cause == "policy"
+    out = {"blocked_by": cause, "needs_owner": needs}
+    if needs:
+        out["owner_actions_count"] = len(res["owner_actions"]) if isinstance(res.get("owner_actions"), list) else 0
+    return out
 
 
 def _recover(d: str, meta: dict):
@@ -3047,6 +3104,27 @@ def _tail(path: str, n: int, red: "Redactor") -> str:
     return red.leading_fragment(text) if start > 0 else text
 
 
+def _project_result_activity(d: str, res: dict, cwd, red: "Redactor", policy_inputs=None):
+    """Prepare cause/owner fields from the full summary; return the bounded disk activity.
+    The full redacted denial list remains in memory for the runner's export (§3.1)."""
+    act = res.get("activity")
+    if not isinstance(act, dict):
+        return act
+    inputs = act.pop("policy_inputs", policy_inputs)
+    denials = act.get("denials")
+    if denials:
+        act["denial_counts"] = denial_counts(denials)
+    cause = blocked_cause(res)
+    if cause:
+        res["blocked_by"], res["needs_owner"] = cause, cause == "policy"
+        try:
+            res["owner_actions"] = _owner_actions(d, denials, inputs, cwd, red) if cause == "policy" else []
+        except OSError as exc:
+            res["owner_actions"] = []
+            res["owner_actions_error"] = f"could not write {OWNER_ACTIONS_FILE}: {type(exc).__name__}"
+    return {**act, "denials": denials[:MAX_ACTIVITY_PATHS]} if denials else act
+
+
 def _release_recovered_logs(d: str, meta: dict, res: dict, red: "Redactor") -> bool:
     """A crashed runner left its logs unredacted. They may be shown only after redaction with credentials that
     provably include every launch credential (by fingerprint); then they are redacted on disk and released."""
@@ -3080,6 +3158,8 @@ def _release_recovered_logs(d: str, meta: dict, res: dict, red: "Redactor") -> b
         res["activity_error"] = f"could not read stdout.log: {type(exc).__name__}"
     res["logs_unredacted"] = False
     res["logs_redacted"] = True
+    if isinstance(res.get("activity"), dict):
+        res["activity"] = _project_result_activity(d, res, meta.get("cwd") or d, red)
     _write_json(os.path.join(d, "result.json"), res)
     return True
 
@@ -3130,7 +3210,10 @@ def status(task_id, red=None, provider_url="", token="", deadline=None) -> dict:
         out["host"] = stub["host"]
         return out
     state, meta, res = _state(d)
-    withheld = bool(res and res.get("logs_unredacted")) and not _release_recovered_logs(d, meta, res, red)
+    release = bool(res and res.get("logs_unredacted"))
+    withheld = release and not _release_recovered_logs(d, meta, res, red)
+    if release and not withheld:
+        state = classify(res)                  # releasing/rebuilding the summary may reveal a blocking denial
     started = meta.get("started_at") or os.path.getmtime(d)
     ended = (res or {}).get("ended_at")
     out = {"task_id": task_id, "state": state, "elapsed_s": round((ended or time.time()) - started, 1),
@@ -3179,7 +3262,8 @@ def status(task_id, red=None, provider_url="", token="", deadline=None) -> dict:
         if len(shown) > CHILDREN_SHOWN:
             out["children_total"] = len(shown)
             out["children_note"] = f"the first {CHILDREN_SHOWN} of {len(shown)} children are shown"
-    for k in ("outcome", "children_running", "children_cancelled", "children_unreachable"):
+    for k in ("outcome", "children_running", "children_cancelled", "children_unreachable", "children_blocked",
+              "children_needs_owner"):
         if (res or {}).get(k):
             v = res[k]
             out[k] = v[:CHILDREN_SHOWN] if isinstance(v, list) else v
@@ -3189,6 +3273,16 @@ def status(task_id, red=None, provider_url="", token="", deadline=None) -> dict:
         if res.get("timed_out"):
             out["timed_out"] = True
         out["settings_removed"] = bool(res.get("settings_removed"))
+        blocked = _blocked_fields(res)
+        if blocked:
+            # #166 §3.2: the cause, whatever the state (a failed run keeps failed, the cause is still said), and the
+            # exact policy-denied calls (bounded; the task dir's OWNER_ACTIONS_FILE has them all)
+            out["blocked_by"], out["needs_owner"] = blocked["blocked_by"], blocked["needs_owner"]
+            oa = res.get("owner_actions")
+            if isinstance(oa, list) and oa:
+                out["owner_actions"] = oa[:OWNER_ACTIONS_SHOWN]
+                if len(oa) > OWNER_ACTIONS_SHOWN:
+                    out["owner_actions_total"] = len(oa)
         if o:
             text = o.get("result")
             text = text if isinstance(text, str) else ""
@@ -3205,7 +3299,7 @@ def status(task_id, red=None, provider_url="", token="", deadline=None) -> dict:
                 if k in o:
                     out[k] = o[k]
         warnings = ([meta["launch_warning"]] if meta.get("launch_warning") else []) + \
-            _activity(out, o, res.get("activity"), meta) + \
+            _activity(out, o, res.get("activity"), meta, state) + \
             ([res["children_warning"]] if isinstance(res.get("children_warning"), str) else [])
         if warnings:
             out["warnings"] = warnings
@@ -3264,10 +3358,10 @@ def status(task_id, red=None, provider_url="", token="", deadline=None) -> dict:
     return out
 
 
-def _activity(out: dict, o: dict, act, meta: dict) -> list:
+def _activity(out: dict, o: dict, act, meta: dict, state=None) -> list:
     """Copy what the child really did into the status `out`, and return the warnings a caller must not miss: a
     "succeeded" child whose result text is only the model's claim (denied tools, no file written where it said, a
-    different permission mode)."""
+    different permission mode). `state`: the task's state, when known (a blocked task's owner warning comes first)."""
     warnings = []
     denials = o.get("permission_denials") if isinstance(o, dict) else None
     if isinstance(denials, list) and denials:
@@ -3280,11 +3374,50 @@ def _activity(out: dict, o: dict, act, meta: dict) -> list:
         out["tool_errors"] = act.get("tool_errors") or 0
         calls = sum(n for n in out["tool_uses"].values() if isinstance(n, int) and n > 0)
         denied = len(out.get("permission_denials") or [])
+        dn = act.get("denials") if isinstance(act.get("denials"), list) else []
+        counts = act.get("denial_counts") or denial_counts(dn)
+        by = counts["by_cause"] if dn else {}
+        if dn:
+            # #166 (docs/proposals/166-BLOCKED-STATE.md §2, §3.2): the denials by cause, items bounded for a tool result
+            out["denials"] = {**counts, "items": dn[:MAX_ACTIVITY_PATHS],
+                              **({"items_shown": MAX_ACTIVITY_PATHS} if counts["total"] > MAX_ACTIVITY_PATHS else {})}
+            cats = sorted({d["category"] for d in dn if isinstance(d, dict) and d.get("cause") == "policy" and d.get("category")})
+            if by["classifier_unavailable"] and not (calls and denied >= calls):
+                warnings.append(f"{by['classifier_unavailable']} tool call(s) were denied because the auto-mode safety "
+                                "classifier was unavailable (no verdict): they did not run")
+            if by["policy"]:
+                warnings.append(f"{by['policy']} tool call(s) were denied by a safety-classifier policy verdict "
+                                f"({', '.join(cats) or 'no category'}): for the owner; the exact call is in "
+                                "owner_actions, never to be worked around")
+            if by["other"]:
+                warnings.append(f"{by['other']} denial(s) have an unrecognized reason (cause 'other', logged as "
+                                "denial_unclassified): see denials.items; the router's denial-text table may need "
+                                "this Claude Code version's texts")
+            if any(isinstance(d, dict) and d.get("code") == SYNTHETIC_DENIAL_CODE for d in dn):
+                warnings.append("the auto-mode permission check ended the child's turn by itself "
+                                "(stopped_by_permission_check) after responses with no safety verdict: its result is "
+                                "partial by Claude Code's own account")
         if calls and denied >= calls:
-            # #140: the sign that the child did no work at all; first, so a caller reading one warning reads this one
-            warnings.insert(0, f"all {calls} tool calls were denied by the permission mode "
-                               f"({meta.get('permission_mode')!r}): the child did no work through a tool. Use "
-                               "permission_mode 'auto' (the default) or pass allowed_tools")
+            # #140: the sign that the child did no work at all; first, so a caller reading one warning reads this one.
+            # #166: the cause named (classifier unavailable / policy verdict / the permission mode).
+            if by.get("classifier_unavailable"):
+                warnings.insert(0, f"all {calls} tool calls were denied: the auto-mode safety classifier was unavailable "
+                                   "(no verdict), so the child did no work through a tool; run the task again when the "
+                                   "classifier is back")
+            elif by.get("policy"):
+                warnings.insert(0, f"all {calls} tool calls were denied: the auto-mode safety classifier gave a policy "
+                                   f"verdict ({', '.join(cats) or 'no category'}), so the child did no work through a "
+                                   "tool; the exact call is in owner_actions, for the owner")
+            else:
+                warnings.insert(0, f"all {calls} tool calls were denied by the permission mode "
+                                   f"({meta.get('permission_mode')!r}): the child did no work through a tool. Use "
+                                   "permission_mode 'auto' (the default) or pass allowed_tools")
+        if state == "blocked" and by.get("policy"):
+            # #166 §5.1: first, so a caller reading one warning reads this one; the call itself is in owner_actions
+            cats = sorted({d["category"] for d in dn if isinstance(d, dict) and d.get("cause") == "policy" and d.get("category")})
+            warnings.insert(0, f"the task is blocked for the owner: {by['policy']} tool call(s) were denied by a "
+                               f"safety-classifier policy verdict ({', '.join(cats) or 'no category'}); the exact "
+                               "call(s) are in owner_actions: put them to the owner verbatim and never run them yourself")
         if not out["tool_uses"]:
             # A heuristic (found live, 2026-11-02): a routed Codex child "succeeded" saying its filesystem was
             # read-only, with no tool call and no denial; it had believed the relay backend's own sandbox text. Any
@@ -3423,6 +3556,13 @@ def _watch_row(task_id: str, st: dict, watched_s: float) -> dict:
         row["workspace"] = {k: ws[k] for k in ("kind", "state", "path", "branch", "reason", "error") if ws.get(k) is not None}
     if st.get("warnings"):
         row["warnings"] = len(st["warnings"])
+    for k in ("blocked_by", "needs_owner"):      # #166: the cause and the flag; the calls themselves never
+        if st.get(k) is not None:
+            row[k] = st[k]
+    dn = st.get("denials")
+    if isinstance(dn, dict) and isinstance(dn.get("by_cause"), dict):
+        # #166: counts only (a denied Bash command can hold a secret); the items are task_status's
+        row["denials"] = {"total": dn.get("total"), **{c: dn["by_cause"].get(c, 0) for c in DENIAL_CAUSES}}
     return row
 
 
@@ -3795,6 +3935,7 @@ def list_recent(n=20, ids=None) -> list:
             continue
         rows.append({"task_id": tid, "state": state, "cwd": meta.get("cwd"), "orchestrator": meta.get("orchestrator"),
                      **({"tombstone": True} if (res or {}).get("tombstone") is True else {}),
+                     **(_blocked_fields(res) if state == "blocked" else {}),      # #166: why, and for whom
                      "task_preview": meta.get("task_preview"), "host": meta.get("host"),
                      **({"workspace": meta["workspace"]} if meta.get("workspace") else {}),
                      **({"stack": stack_summary(meta["stack"])} if isinstance(meta.get("stack"), dict) else {}),
@@ -4166,7 +4307,7 @@ def _children_states(kids: list) -> dict:
             rows[k] = {"task_id": k, "state": "unknown", "error": "no record on this host"}
             continue
         try:
-            state, meta, _ = _state(d)
+            state, meta, res = _state(d)
         except TaskError as exc:
             rows[k] = {"task_id": k, "state": "unknown", "error": str(exc)}
             continue
@@ -4179,7 +4320,8 @@ def _children_states(kids: list) -> dict:
             by_host.setdefault(meta["host"], []).append(k)
             rows[k] = {"task_id": k, "state": "unknown", "host": meta["host"]}
         else:
-            rows[k] = {"task_id": k, "state": state, **({"host": meta["host"]} if meta.get("host") else {})}
+            rows[k] = {"task_id": k, "state": state, **({"host": meta["host"]} if meta.get("host") else {}),
+                       **(_blocked_fields(res) if state == "blocked" else {})}
     for host, ids in by_host.items():
         for i in range(0, len(ids), CHILDREN_LIST_BATCH):
             batch = ids[i:i + CHILDREN_LIST_BATCH]
@@ -4194,6 +4336,10 @@ def _children_states(kids: list) -> dict:
                 st = (found.get(k) or {}).get("state")
                 if isinstance(st, str) and st in TERMINAL_STATES + ("running",):
                     rows[k]["state"] = st
+                    if st == "blocked":         # #166: the host's row says why (list_recent carries the fields)
+                        for f in ("blocked_by", "needs_owner", "owner_actions_count"):
+                            if f in found[k]:
+                                rows[k][f] = found[k][f]
                 else:
                     rows[k]["error"] = (f"not listed by execution host '{host}'" if st is None
                                         else f"execution host '{host}' lists it as {st}")
@@ -4300,6 +4446,19 @@ def _children_report(d: str, result: dict) -> None:
         result["children_error"] = f"could not read the children's states: {type(exc).__name__}"
         rows = {k: {"task_id": k, "state": "unknown"} for k in kids}
     result["children"] = [rows[k] for k in kids]
+    # #166 §3.4: a blocked worker is terminal (neither cancelled nor a handoff); named here so the main session sees
+    # it in one place, and the ones needing the owner with a warning
+    blocked = [k for k in kids if rows[k]["state"] == "blocked"]
+    if blocked:
+        result["children_blocked"] = blocked
+        needs = [{"task_id": k, "owner_actions_count": int(rows[k].get("owner_actions_count") or 0)}
+                 for k in blocked if rows[k].get("needs_owner")]
+        if needs:
+            result["children_needs_owner"] = needs
+            result["children_warning"] = (f"{len(needs)} worker(s) ended blocked by a safety-classifier policy verdict "
+                                          f"and each needs the owner ({', '.join(n['task_id'] for n in needs)}): the "
+                                          "exact denied call is in its task_status owner_actions; put it to the owner "
+                                          "verbatim, never run it")
     open_ = [k for k in kids if rows[k]["state"] not in TERMINAL_STATES]       # running, unknown, unreachable
     if not open_:
         return
@@ -4326,10 +4485,12 @@ def _children_report(d: str, result: dict) -> None:
         result["children_cancelled"] = cancelled
     if unreachable:
         result["children_unreachable"] = unreachable
-        result["children_warning"] = (f"{len(unreachable)} child task(s) could not be cancelled when the "
-                                      f"sub-orchestrator ended ({', '.join(u['task_id'] for u in unreachable)}): "
-                                      "their host did not answer; check them (task_status) and cancel them "
-                                      "(cancel_task)")
+        note = (f"{len(unreachable)} child task(s) could not be cancelled when the "
+                f"sub-orchestrator ended ({', '.join(u['task_id'] for u in unreachable)}): "
+                "their host did not answer; check them (task_status) and cancel them "
+                "(cancel_task)")
+        prior = result.get("children_warning")
+        result["children_warning"] = f"{prior}; {note}" if isinstance(prior, str) and prior else note
     if ended_ok and to_cancel:
         result["outcome"] = OUTCOME_INCOMPLETE
         result["error"] = (f"incomplete: the sub-orchestrator ended with {len(to_cancel)} worker(s) not finished "
@@ -4449,7 +4610,7 @@ def _settle_workspace(d: str, push_url=None):
 # in the record went through the same Redactor that produced result.json, redacted BEFORE it was capped; the raw
 # stdout.log content is never written. A task dir whose export has not succeeded is never pruned (it is reported).
 
-EXPORT_SCHEMA = "cortados.task-run/1"
+EXPORT_SCHEMA = "cortados.task-run/2"
 EXPORT_ENV = "CORTADOS_TASK_EXPORT"         # a file path; unset: paths.state_dir()/EXPORT_FILE
 EXPORT_FILE = os.path.join("exports", "task-runs.jsonl")
 PARENT_ENV = "CORTADOS_PARENT_TASK_ID"      # set by a launching session that is itself a task (start_task arg wins)
@@ -4879,6 +5040,16 @@ def build_export_record(d: str, meta: dict, res: dict, red: "Redactor", router_r
         if not isinstance(ws, dict):
             ws = meta.get("workspace") if isinstance(meta.get("workspace"), dict) else None
     act = res.get("activity") if isinstance(res.get("activity"), dict) else {}
+    # A prune/recovery export reads the bounded result projection. Rebuild only from launch-redacted logs;
+    # fail the export (and retain the task for retry) rather than publish an incomplete denial record.
+    counts = act.get("denial_counts") or denial_counts(act.get("denials"))
+    if counts["total"] > len(act.get("denials") or []):
+        if not logs:
+            raise ValueError("complete denial export requires redacted logs")
+        full = summarize_stream(os.path.join(d, "stdout.log"), meta.get("cwd") or d).get("denials") or []
+        if denial_counts(full) != counts:
+            raise ValueError("denial export counts do not match the retained stream")
+        act = {**act, "denials": full}
     # Metadata: ids, names, flags and the provider's run record; redacted as text (a title such as "[WIP] x" is not
     # JSON to decode), never capped.
     head = {
@@ -4904,6 +5075,13 @@ def build_export_record(d: str, meta: dict, res: dict, red: "Redactor", router_r
         "tool_uses": act.get("tool_uses") or {}, "tool_errors": act.get("tool_errors") or 0,
         # the CortadOS Stack bundle the task ran under (#133); absent for a task without a profile
         **({"stack": stack_summary(meta["stack"])} if isinstance(meta.get("stack"), dict) else {}),
+        # #166: every denied call by cause (the items' text fields were redacted with result.json and are scrubbed
+        # and capped below with the rest of the head); absent when nothing was denied. The cause and the owner's
+        # calls always present (schema cortados.task-run/2: `state` gained the value blocked).
+        **({"denials": {**denial_counts(act["denials"]), "items": act["denials"]}}
+           if isinstance(act.get("denials"), list) and act["denials"] else {}),
+        "blocked_by": _blocked_fields(res).get("blocked_by"), "needs_owner": bool(_blocked_fields(res).get("needs_owner")),
+        "owner_actions": res["owner_actions"] if isinstance(res.get("owner_actions"), list) else [],
     }
     error = res.get("error") or res.get("output_error") or res.get("redact_error")
     if isinstance(error, str):
@@ -5510,6 +5688,258 @@ BROWSER_DISCONNECTED_TEXTS = frozenset({
 })
 
 
+# --- denied tool calls sorted by cause (#166, docs/proposals/166-BLOCKED-STATE.md §2) --------------------------------
+#
+# A child whose tool calls were denied did not do the work they were for, whatever its result text says. WHY they were
+# denied decides what happens next (stage B: the `blocked` state): the auto-mode safety classifier gave no verdict (an
+# outage, or no check in this session: run the task again later), it gave a verdict (a policy: for the owner), or the
+# permission mode / a rule / a hook / no approval surface refused the call (deterministic). Structured evidence first:
+# Claude Code's `system/permission_denied` event (present since 2.1.333: tool_name, tool_use_id, agent_id?,
+# decision_reason_type?, decision_reason_code?, decision_reason?, message), then the denied call's own tool_result text
+# against the tables below, pinned per Claude Code version as BROWSER_DISCONNECTED_TEXTS is. A tool_use_id is a denial
+# only when the result record's `permission_denials` or such an event names it: a tool result that merely quotes a
+# denial text is page content. Read from the installed CLI binaries with python3 -I string searches (no session
+# opened), 2026-12-01; tests/fixtures/claude-denial-texts.json holds the same facts and the fake claude emits them, and
+# tests/test_child_tasks.py checks the two agree. A new version with new texts: add them to both, with the version.
+CLAUDE_DENIAL_TEXTS_VERSION = "2.1.333"
+DENIAL_EVENT = "permission_denied"           # the system event's subtype
+DENIAL_EVENT_FIELDS = ("tool_name", "tool_use_id", "agent_id", "decision_reason_type", "decision_reason_code",
+                       "decision_reason", "message")
+DENIAL_CAUSES = ("classifier_unavailable", "policy", "mode", "other")
+# decision_reason_code values that say the classifier gave NO verdict (2.1.333: "all four come with
+# decision_reason_type 'classifier' and do not mean the call was judged unsafe"); the last three end the turn after
+# ten no-verdict responses (the record then carries stopped_by_permission_check).
+CLASSIFIER_UNAVAILABLE_CODES = frozenset({"auto_mode_no_check_in_session", "auto_mode_stop_no_check_in_session",
+                                          "auto_mode_stop_no_result_for_calls", "auto_mode_stop_no_verdict"})
+# Deterministic: the transcript is too long for the classifier; a retry reproduces it, so it sorts as `mode`.
+CLASSIFIER_TOO_LONG_CODE = "classifier_transcript_too_long"
+# Claude Code prefixes some rejection messages with this ($6a in 2.1.333): stripped before a text is matched.
+DENIAL_BLOCKED_PREFIX = "Blocked: "
+# Each entry: the text as the CLI holds it, how a tool_result (or the event's message) matches it ("prefix": the text
+# begins with it; "contains": the fixed fragment of a template whose variable part comes first) and the CLI version
+# it was read from. The 2.1.332 entry is the template behind the text #166 quotes ("<model> is temporarily
+# unavailable, so auto mode cannot determine the safety of <tool>"), still present in 2.1.333.
+CLASSIFIER_UNAVAILABLE_TEXTS = (
+    {"text": "Classifier unavailable", "match": "prefix", "version": "2.1.333"},
+    {"text": "Auto mode could not evaluate this action and is blocking it for safety", "match": "prefix", "version": "2.1.333"},
+    {"text": "Auto mode unavailable — stopped after repeated responses with no safety verdict", "match": "prefix",
+     "version": "2.1.333"},
+    {"text": "Auto mode is unavailable: the server returned no safety verdict for ", "match": "prefix", "version": "2.1.333"},
+    {"text": "Auto mode is unavailable: its safety check does not run for this session, so ", "match": "prefix",
+     "version": "2.1.333"},
+    {"text": " is temporarily unavailable, so auto mode cannot determine the safety of ", "match": "contains",
+     "version": "2.1.332"},
+)
+# The no-approval-surface texts (the permission mode: the #140 case) and the transcript-too-long text (same as its code).
+MODE_DENIAL_TEXTS = (
+    {"text": "Permission for this tool use was denied.", "match": "prefix", "version": "2.1.333"},
+    {"text": "no approval surface in this session; permission request denied automatically", "match": "prefix",
+     "version": "2.1.333"},
+    {"text": "nobody can be asked in this headless run; a call that needs a person's approval was denied automatically",
+     "match": "prefix", "version": "2.1.333"},
+    {"text": "Auto mode classifier transcript exceeded context window", "match": "prefix", "version": "2.1.333"},
+)
+DENIAL_REASON_CHARS = 200                  # of the reason text kept per denial (status, result.json, export)
+DENIAL_INPUT_CHARS = 200                   # of a Bash command kept as the denial's input summary
+DENIAL_LOG_REASON_CHARS = 80               # of the reason in a denial_unclassified event
+# Result activity keeps MAX_ACTIVITY_PATHS denial items (§3.1); the in-memory summary and export keep all.
+SYNTHETIC_DENIAL_CODE = "stopped_by_permission_check"
+# A policy verdict's category: the reason's leading `Title Case Words:` or `[category]`, else its first line.
+_POLICY_CATEGORY_RE = re.compile(r"^\s*(?:\[([^\]\n]{1,80})\]|((?:[A-Z][\w'-]*)(?:[ /-][A-Z][\w'-]*){0,5}):)")
+
+
+def _denial_text_match(text, table) -> bool:
+    """Does a denial text (a tool_result's, or the event's message / reason) match an entry of `table`? The whole text
+    or its start for "prefix" entries, anywhere for "contains" ones; a leading DENIAL_BLOCKED_PREFIX is dropped first."""
+    if not isinstance(text, str):
+        return False
+    t = text.strip()
+    if t.startswith(DENIAL_BLOCKED_PREFIX):
+        t = t[len(DENIAL_BLOCKED_PREFIX):].lstrip()
+    for entry in table:
+        if entry["match"] == "contains":
+            if entry["text"] in t:
+                return True
+        elif t.startswith(entry["text"]):
+            return True
+    return False
+
+
+def denial_input_summary(tool, inp):
+    """A short, path-or-command-only summary of a denied call's input: Bash -> the command's first DENIAL_INPUT_CHARS;
+    a write tool -> its path; anything else -> the input's key names (never their values). None without an input."""
+    if not isinstance(inp, dict):
+        return None
+    if tool == "Bash":
+        cmd = inp.get("command")
+        return (cmd if isinstance(cmd, str) else str(cmd) if cmd is not None else "")[:DENIAL_INPUT_CHARS]
+    key = WRITE_TOOLS.get(tool)
+    if key and isinstance(inp.get(key), str):
+        return inp[key][:DENIAL_INPUT_CHARS]
+    return ", ".join(sorted(str(k) for k in inp))[:DENIAL_INPUT_CHARS]
+
+
+def policy_category(reason):
+    """The category of a policy verdict's reason text: `Data Exfiltration: ...` -> "Data Exfiltration",
+    `[Destructive Command] ...` -> "Destructive Command", else the first non-empty line (capped); None for no text."""
+    if not isinstance(reason, str) or not reason.strip():
+        return None
+    m = _POLICY_CATEGORY_RE.match(reason)
+    if m:
+        return m.group(1) or m.group(2)
+    return _error_line(reason)[:120]
+
+
+def classify_denial(event, result_text):
+    """(cause, code, type, reason, category) for one denied call: the rule of docs/proposals/166-BLOCKED-STATE.md §2,
+    first match decides. `event`: its system/permission_denied event (None for a CLI without one); `result_text`:
+    the text of its own tool_result (None when it got none)."""
+    if isinstance(event, dict):
+        typ = event.get("decision_reason_type")
+        code = event.get("decision_reason_code")
+        typ = typ if isinstance(typ, str) else None
+        code = code if isinstance(code, str) else None
+        reason = next((event[k] for k in ("decision_reason", "message") if isinstance(event.get(k), str) and event[k]),
+                      result_text if isinstance(result_text, str) else "")
+        if typ == "classifier":
+            if code in CLASSIFIER_UNAVAILABLE_CODES:
+                return "classifier_unavailable", code, typ, reason, None
+            if code is None:
+                # No code: a verdict (policy), UNLESS the event's own text is an unavailability text: the schema says a
+                # single refusal during an outage carries no code either (2.1.333), and that is not a judgment.
+                if any(_denial_text_match(event.get(k), CLASSIFIER_UNAVAILABLE_TEXTS)
+                       for k in ("message", "decision_reason")):
+                    return "classifier_unavailable", None, typ, reason, None
+                return "policy", None, typ, reason, policy_category(reason)
+            return "mode", code, typ, reason, None      # classifier_transcript_too_long, or any other code: deterministic
+        return "mode", code, typ, reason, None          # mode, rule, hook, asyncAgent, or any other value
+    text = result_text if isinstance(result_text, str) else ""
+    if _denial_text_match(text, CLASSIFIER_UNAVAILABLE_TEXTS):
+        return "classifier_unavailable", None, None, text, None
+    if _denial_text_match(text, MODE_DENIAL_TEXTS):
+        return "mode", None, None, text, None
+    return "other", None, None, text, None
+
+
+def denial_counts(denials) -> dict:
+    """{"total", "by_cause": {cause: n for every cause}} of a denials list (status, the finished event, the watch row)."""
+    by = {c: 0 for c in DENIAL_CAUSES}
+    n = 0
+    for d in denials or []:
+        if isinstance(d, dict):
+            n += 1
+            by[d.get("cause") if d.get("cause") in by else "other"] += 1
+    return {"total": n, "by_cause": by}
+
+
+def _sort_denials(record, events, results, inputs, names, sub_ids) -> list:
+    """The §2 list for one stream: one entry per denied tool_use_id, in the result record's order (then events the
+    record does not name), each sorted by classify_denial; plus the synthetic stopped_by_permission_check entry when
+    the record says the permission check ended the turn and names no denial."""
+    record = record if isinstance(record, dict) else {}
+    listed = record.get("permission_denials") if isinstance(record.get("permission_denials"), list) else []
+    order, rec_rows = [], {}
+    for x in listed:
+        if isinstance(x, dict) and isinstance(x.get("tool_use_id"), str) and x["tool_use_id"] not in rec_rows:
+            rec_rows[x["tool_use_id"]] = x
+            order.append(x["tool_use_id"])
+    for tid in events:
+        if tid not in rec_rows:
+            order.append(tid)
+    stopped = record.get("stopped_by_permission_check") is True
+    out = []
+    for tid in order:
+        row, ev = rec_rows.get(tid, {}), events.get(tid)
+        tool = names.get(tid) or row.get("tool_name") or (ev or {}).get("tool_name")
+        tool = str(tool) if tool is not None else None
+        text, _ = results.get(tid, (None, None))
+        cause, code, typ, reason, category = classify_denial(ev, text)
+        inp = inputs.get(tid) if tid in inputs else row.get("tool_input")
+        out.append({"tool": tool, "tool_use_id": tid, "cause": cause, "code": code, "type": typ,
+                    "reason": reason[:DENIAL_REASON_CHARS] if isinstance(reason, str) and reason else None,
+                    "category": category, "input": denial_input_summary(tool, inp),
+                    "in_subagent": tid in sub_ids or bool((ev or {}).get("agent_id")), "attempt": 1, "ends_turn": False})
+    if stopped and not out:
+        # The circuit breaker ended the turn with no denial recorded: never read as success (§2 rule 4).
+        out.append({"tool": None, "tool_use_id": None, "cause": "classifier_unavailable", "code": SYNTHETIC_DENIAL_CODE,
+                    "type": None, "reason": None, "category": None, "input": None, "in_subagent": False, "attempt": 1,
+                    "ends_turn": True})
+    elif stopped:
+        out[-1]["ends_turn"] = True
+    return out
+
+
+def _cap_strings(value, n: int):
+    """`value` with every string in it (at any depth) cut to n characters: an owner-actions input stays readable."""
+    if isinstance(value, str):
+        return value[:n]
+    if isinstance(value, list):
+        return [_cap_strings(v, n) for v in value]
+    if isinstance(value, dict):
+        return {str(k)[:n]: _cap_strings(v, n) for k, v in value.items()}
+    return value
+
+
+def _owner_actions(d: str, denials, inputs, cwd, red: "Redactor") -> list:
+    """The §5.1 record of each policy-denied call, written to <task dir>/OWNER_ACTIONS_FILE (0600: _write_json's temp
+    file) and returned: id (8 hex), tool, tool_use_id, the FULL tool input (redacted again here, each string capped),
+    cwd, category, reason, attempt, decision null (stage D decides). The owner approves or rejects exactly these."""
+    out, occurrences, used = [], {}, set()
+    for dn in denials or []:
+        if not isinstance(dn, dict) or dn.get("cause") != "policy":
+            continue
+        tid = dn.get("tool_use_id")
+        key = json.dumps(tid, sort_keys=True)
+        occurrence = occurrences.get(key, 0)
+        occurrences[key] = occurrence + 1
+        seed = json.dumps([os.path.basename(d), tid, occurrence], sort_keys=True).encode("utf-8")
+        number = int(hashlib.sha256(seed).hexdigest()[:8], 16)
+        # Stable stream order resolves both duplicate/missing tool ids and truncated hash collisions.
+        while number in used:
+            number = (number + 1) % (1 << 32)
+        used.add(number)
+        inp = (inputs or {}).get(tid) if isinstance(inputs, dict) else None
+        out.append({"id": f"{number:08x}", "tool": dn.get("tool"), "tool_use_id": tid,
+                    "input": red.deep(_cap_strings(inp, OWNER_ACTION_INPUT_CHARS)), "cwd": cwd,
+                    "category": dn.get("category"), "reason": dn.get("reason"), "attempt": dn.get("attempt", 1),
+                    "decision": None})
+    path = os.path.join(d, OWNER_ACTIONS_FILE)
+    # Serialize the read/merge/write, not just the atomic rename: a recorded decision must survive.
+    fd = os.open(path + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        # Bound recovery parsing to 1 MiB (+ one overflow byte). Larger records are
+        # preserved for inspection, not trusted as decisions; an unbounded read can exhaust status/watch.
+        corrupt = False
+        try:
+            with open(path, "rb") as f:
+                raw = f.read(1024 * 1024 + 1)
+            if len(raw) > 1024 * 1024:
+                raise ValueError("owner actions exceed recovery budget")
+            recorded = json.loads(raw.decode("utf-8"))
+            if not isinstance(recorded, list):
+                raise ValueError("owner actions must be a list")
+        except FileNotFoundError:
+            recorded = []
+        except (OSError, ValueError, RecursionError):
+            recorded, corrupt = [], True
+        valid = [a for a in recorded if isinstance(a, dict) and isinstance(a.get("id"), str)]
+        if corrupt or len(valid) != len(recorded):
+            backup = path + ".corrupt"
+            # Never overwrite evidence from an earlier corrupt record.
+            if os.path.lexists(backup):
+                raise FileExistsError(backup)
+            os.chmod(path, 0o600)
+            os.rename(path, backup)
+        decided = {a["id"]: a for a in valid if a.get("decision") is not None}
+        out = [decided.pop(a["id"], a) for a in out]
+        out.extend(decided.values())
+        _write_json(path, out)
+    finally:
+        os.close(fd)
+    return out
+
+
 def _result_text(block: dict) -> str:
     """The text of a tool_result block: a plain string, or the text parts of a content list."""
     c = block.get("content")
@@ -5630,6 +6060,11 @@ def summarize_stream(path: str, cwd: str) -> dict:
     disconnected: dict = {}                 # chrome tool name -> results saying BROWSER_DISCONNECTED
     last_message = None                     # type of the child's OWN last message event (subagent events excluded)
     last_synthetic = None                   # ... and whether it is Claude Code's own (model "<synthetic>") message
+    denied_events: dict = {}                # tool_use id -> its system/permission_denied event (#166)
+    results: dict = {}                      # tool_use id -> (text, is_error) of its FIRST tool_result
+    inputs: dict = {}                       # tool_use id -> the call's input (for the denial's input summary)
+    sub_ids: set = set()                    # tool_use ids of calls made inside a subagent (parent_tool_use_id)
+    record = None                           # the result record (the stream's last `result` event)
     root = os.path.realpath(cwd)
     with open(path, encoding="utf-8", errors="replace", newline="\n") as f:   # records end in "\n" only
         for line in f:
@@ -5642,6 +6077,10 @@ def summarize_stream(path: str, cwd: str) -> dict:
             kind = ev.get("type")
             if kind == "system" and isinstance(ev.get("permissionMode"), str):
                 mode = ev["permissionMode"]
+            if kind == "system" and ev.get("subtype") == DENIAL_EVENT and isinstance(ev.get("tool_use_id"), str):
+                denied_events.setdefault(ev["tool_use_id"], ev)
+            if kind == "result":
+                record = ev
             if kind in ("assistant", "user") and not ev.get("parent_tool_use_id"):
                 # A conversation that ended answered ends with an assistant message; one whose last request failed
                 # ends with the tool results it delivered (a user message), or with no message at all (#97, rule c).
@@ -5663,10 +6102,15 @@ def summarize_stream(path: str, cwd: str) -> dict:
                         attempts[b["id"]] = os.path.realpath(os.path.join(cwd, os.path.expanduser(target)))
                     if isinstance(b.get("id"), str):
                         names[b["id"]] = name
+                        inputs[b["id"]] = b.get("input")
+                        if ev.get("parent_tool_use_id"):
+                            sub_ids.add(b["id"])
                 elif kind == "user" and b.get("type") == "tool_result":
                     if b.get("is_error"):
                         errors += 1
                     tid = b.get("tool_use_id")
+                    if isinstance(tid, str) and tid not in results:
+                        results[tid] = (_result_text(b), bool(b.get("is_error")))
                     if tid in attempts and tid not in outcome:
                         outcome[tid] = "failed" if b.get("is_error") else "ok"
                     tool = names.get(tid)
@@ -5683,6 +6127,18 @@ def summarize_stream(path: str, cwd: str) -> dict:
            "last_message_synthetic": last_synthetic}
     if disconnected:
         out["browser_disconnected"] = disconnected   # present only when seen: classify() fails the task on it
+    denials = _sort_denials(record, denied_events, results, inputs, names, sub_ids)
+    if denials:
+        out["denials"] = denials                     # present only when seen (#166): status, warnings, the export
+        rec_inputs = {x.get("tool_use_id"): x.get("tool_input") for x in
+                      ((record or {}).get("permission_denials") if isinstance((record or {}).get("permission_denials"), list) else [])
+                      if isinstance(x, dict)}
+        policy = {d["tool_use_id"]: inputs.get(d["tool_use_id"], rec_inputs.get(d["tool_use_id"]))
+                  for d in denials if d.get("cause") == "policy" and isinstance(d.get("tool_use_id"), str)}
+        if policy:
+            # the FULL inputs of the policy-denied calls, for the runner's owner-actions record (§5.1); the runner
+            # pops this before the activity is published (it is redacted with the rest of the activity first)
+            out["policy_inputs"] = policy
     return out
 
 
@@ -5894,13 +6350,22 @@ def _run(d: str, lock_fd=None) -> int:
             result["redact_unparsed_lines"] = result.get("redact_unparsed_lines", 0) + n
     if err:
         result["output_error"] = err
+    policy_inputs = None
     try:
         result["activity"], n = red.deep_count(summarize_stream(os.path.join(d, "stdout.log"), spec.get("cwd") or d))
         if n:
             result["redact_unparsed_lines"] = result.get("redact_unparsed_lines", 0) + n
+        if isinstance(result["activity"], dict):
+            policy_inputs = result["activity"].pop("policy_inputs", None)    # redacted above; kept out of the activity
         calls = result["activity"].get("browser_disconnected") if isinstance(result["activity"], dict) else None
         if calls and not result.get("error"):
             result["error"] = browser_disconnected_reason(calls)   # the task fails (classify) with this as its reason
+        for dn in (result["activity"].get("denials") or []) if isinstance(result["activity"], dict) else []:
+            if isinstance(dn, dict) and dn.get("cause") == "other":
+                # #166 §2 rule 5: an unrecognized denial text is logged (tool and the redacted reason's start, never
+                # the input), so the text table is updated from the event log, not from lost work
+                log_event("denial_unclassified", task_id=os.path.basename(d), tool=dn.get("tool"),
+                          reason=(dn.get("reason") or "")[:DENIAL_LOG_REASON_CHARS])
     except OSError as exc:                       # no stdout at all (the child never started): nothing to summarize
         result["activity_error"] = f"could not read stdout.log: {type(exc).__name__}"
     # The provider's record of the run, taken now while it is fresh (the provider forgets it on restart): read for the
@@ -5941,21 +6406,28 @@ def _run(d: str, lock_fd=None) -> int:
     if isinstance(result.get("workspace"), dict):
         result["workspace"] = red.tree(result["workspace"])
     result["ended_at"] = time.time()
+    denials = result["activity"].get("denials") if isinstance(result.get("activity"), dict) else None
+    disk_activity = _project_result_activity(d, result, spec.get("cwd"), red, policy_inputs)
+    cause = blocked_cause(result)
     final = classify(result)
     started = spec.get("started_at")
     result["event_log_error"] = log_event(
         "finished", **(spec.get("event") or {}), status=final, exit_code=result["exit_code"],
         timed_out=bool(result.get("timed_out")),
+        **({"blocked_by": cause, "needs_owner": result["needs_owner"]} if cause else {}),
+        **({"denials_by_cause": denial_counts(denials)["by_cause"]} if denials else {}),
         workspace_state=ws.get("state") if isinstance(ws, dict) else None,
         **({"stack_push": ws["stack_push"]} if isinstance(ws, dict) and isinstance(ws.get("stack_push"), str) else {}),
         duration_s=round(result["ended_at"] - started, 1) if isinstance(started, (int, float)) else None)
-    _write_json(os.path.join(d, "result.json"), result)
+    # Keep all redacted denials in memory for the export; bound only the result projection (§3.1).
+    disk_result = {**result, **({"activity": disk_activity} if isinstance(disk_activity, dict) else {})}
+    _write_json(os.path.join(d, "result.json"), disk_result)
     # The run export (#91): only now, with the logs redacted and result.json final, and still under the task lock (so
     # no status call or prune exports it in parallel). Its outcome is added to result.json; a failure is retried by
     # prune, which never deletes an unexported task.
     result["export"] = _export_task(d, meta, result, red, router_run)
     try:
-        _write_json(os.path.join(d, "result.json"), result)
+        _write_json(os.path.join(d, "result.json"), {**disk_result, "export": result["export"]})
     except OSError:
         pass                                    # the export line stands; prune finds it by id and marks it then
     os.close(lock_fd)                           # release only after result.json exists

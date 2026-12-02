@@ -150,7 +150,7 @@ CHILD_TOOLS = [
                      "deleted after 3 days) or held/ (unpushed work; kept). Returns a task_id at once, plus "
                      "`watch_command`: a shell command to run IN THE BACKGROUND on this machine right after every "
                      "start_task. It blocks until the task ends (one JSON line of metadata; exit 0 every task ended "
-                     "`succeeded`, 1 failed/cancelled/stalled, 2 could not watch, 3 its --timeout), so the session is "
+                     "`succeeded`, 1 failed/cancelled/blocked/stalled, 2 could not watch, 3 its --timeout), so the session is "
                      "woken instead of polling task_status / wait_task. Exit 0 is not yet a checked result: read the "
                      "line's `warnings` count and `workspace` state (`held` = unpushed work), or call task_status, "
                      "before trusting it. Watching several ids in ONE command costs less than one watch per task "
@@ -192,7 +192,13 @@ CHILD_TOOLS = [
                              "every approval-needing tool denied (read-mostly). dontAsk: only allowed_tools run. plan: "
                              "read-only planning. acceptEdits, manual and dontAsk are refused with no allowed_tools "
                              "(such a child could only read or edit files). bypassPermissions is deliberately not "
-                             "offered."},
+                             "offered. If the classifier itself is unavailable (no verdict: an outage, or no check in "
+                             "this session) the denied calls do not run and the task ends `blocked` (blocked_by "
+                             "classifier_unavailable; task_status.denials says which calls: run the task again later, "
+                             "do not hand-run its work). A policy verdict on a call ends it `blocked` with needs_owner "
+                             "true and the exact call in task_status.owner_actions: show it to the owner verbatim; "
+                             "never run it yourself. Every call denied by the mode ends it `blocked` (blocked_by "
+                             "mode); a partial denial is a warning."},
          "delegate": {"type": "boolean", "description": "Opt-in (default false), main session only: make the child "
                       "a SUB-ORCHESTRATOR that plans the task, starts its own worker tasks (one more layer: its "
                       "workers can never start tasks), verifies them and reports with every worker's id and state. "
@@ -260,8 +266,11 @@ CHILD_TOOLS = [
                               "the worker (Stack task file). Same rules as owned_paths."}},
          "required": ["task"]}},
     {"name": "task_status",
-     "description": "State of a child task (running/succeeded/failed/cancelled), elapsed time, models used, and the final "
-                    "result text when done (bounded; the full log path is included).",
+     "description": "State of a child task (running/succeeded/failed/cancelled/blocked), elapsed time, models used, and "
+                    "the final result text when done (bounded; the full log path is included). `blocked`: its denied "
+                    "tool calls mean the work was not done, whatever the result text says: `blocked_by` "
+                    "(classifier_unavailable | policy | mode), `denials` by cause with the denied calls, `needs_owner` "
+                    "and `owner_actions` (the exact policy-denied calls, for the owner to decide; never run them).",
      "inputSchema": {"type": "object", "properties": {"task_id": {"type": "string"}}, "required": ["task_id"]}},
     {"name": "wait_task"},              # built at tools/list time by _wait_task_tool(): its cap comes from the env
     {"name": "list_tasks",

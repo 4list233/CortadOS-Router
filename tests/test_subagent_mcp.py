@@ -199,6 +199,16 @@ class ProtocolTests(IsolatedChildEnvironment):
         tools = props["allowed_tools"]["description"]
         self.assertIn("run without approval in any permission_mode", tools)
         self.assertIn("required for acceptEdits, manual and dontAsk", tools)
+        # #166: what happens when the classifier itself is down, or gives a policy verdict
+        self.assertIn("classifier itself is unavailable", mode)
+        self.assertIn("`blocked`", mode)
+        self.assertIn("blocked_by", mode)
+        self.assertIn("needs_owner", mode)
+        self.assertIn("1 failed/cancelled/blocked/stalled", start["description"])
+        [status] = [t for t in m.CHILD_TOOLS if t["name"] == "task_status"]
+        self.assertIn("running/succeeded/failed/cancelled/blocked", status["description"])
+        self.assertIn("denials", status["description"])
+        self.assertIn("owner_actions", status["description"])
 
     def test_tools_list_has_route_task(self):
         r = m.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, self.CFG)
