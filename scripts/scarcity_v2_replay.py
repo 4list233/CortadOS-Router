@@ -731,6 +731,10 @@ def main():
     ap.add_argument("--prior-forced-codex", type=float, default=2.0)
     a = ap.parse_args()
     if a.compare:
+        why = next((w for w in (refuse_live(Path(x)) for x in a.compare) if w), None)   # every input, before any open
+        if why:
+            print(why, file=sys.stderr)
+            return 2
         print(compare([json.load(open(x)) for x in a.compare]))
         return 0
     missing = [n for n in ("repo", "data", "db", "policy", "out") if not getattr(a, n)]
