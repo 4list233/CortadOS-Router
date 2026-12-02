@@ -5253,3 +5253,65 @@ class RequeueTests(_DenialHelpers, ChildTaskBase):
         act = ct.summarize_stream(self._stream(denied + [marker] + mode_run), self.work)
         self.assertEqual(ct.blocked_cause({"exit_code": 0, "output": mode_run[-1], "activity": act}), "mode")
         self.assertEqual(act["attempt_tool_calls"], 1)
+
+
+class RequeueRevisionTests(_DenialHelpers, ChildTaskBase):
+    def test_last_attempt_counts_survive_projection(self):
+        for cause in ("policy", "classifier_unavailable", "mode", "other", None):
+            with self.subTest(cause=cause):
+                rows = [{"attempt": 1, "cause": "classifier_unavailable"}] * 50
+                if cause:
+                    rows += [{"attempt": 2, "cause": cause}] * 60
+                act = {"attempt": 2, "attempt_tool_calls": 60, "denials": rows}
+                res = {"exit_code": 0, "output": self._record([]), "activity": act}
+                expected = ct.classify(res)
+                projected = ct._project_result_activity(self.tmp, res, self.work, ct.Redactor([]))
+                disk = {"exit_code": 0, "output": self._record([]), "activity": projected}
+                self.assertEqual(ct.classify(disk), expected)
+                self.assertEqual(projected["denial_counts"], ct.denial_counts(rows))
+                self.assertEqual(projected["last_attempt_denial_counts"], ct.denial_counts(rows[50:]))
+                self.assertLessEqual(len(projected["denials"]), 50)
+
+    def test_resumed_zero_exit_without_result_never_inherits_previous_output(self):
+        tid, d = ChildTaskTests._manual_task(self, "stream-requeue")
+        spec = _load(os.path.join(d, "cmd.json"))
+        spec["requeue"] = {"enabled": True, "delays_s": [0], "min_remaining_s": 0}
+        ct._write_json(os.path.join(d, "cmd.json"), spec)
+        original = ct._run_attempt
+        calls = []
+        def run(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                return original(*args, **kwargs)
+            ct._append_stream_line(os.path.join(d, "stdout.log"), {"type": ct.ATTEMPT_EVENT, "n": 99})
+            return {"exit_code": 0, "cancelled": False}
+        old = signal.getsignal(signal.SIGTERM)
+        self.addCleanup(signal.signal, signal.SIGTERM, old)
+        with mock.patch.object(ct, "_run_attempt", side_effect=run):
+            ct._run(d)
+        res = _load(os.path.join(d, "result.json"))
+        self.assertEqual(ct.classify(res), "failed", res)
+        self.assertIn("no result record", res.get("output_error", ""))
+        self.assertNotIn("output", res)
+        self.assertEqual(res["activity"]["attempt"], 2)
+        self.assertEqual(ct.status(tid)["state"], "failed")
+
+    def test_recovery_redacts_every_attempt_prompt_and_fails_closed(self):
+        d, tok, meta, res = ChildTaskTests._recovered(self, lambda tok: [])
+        for name in ("prompt.txt", "prompt-attempt-2.txt", "prompt-attempt-3.txt"):
+            with open(os.path.join(d, name), "w") as f:
+                f.write("command --token " + tok)
+        original = ct.redact_file
+        def redact(path, red):
+            if path.endswith("prompt-attempt-3.txt"):
+                raise OSError("injected")
+            return original(path, red)
+        with mock.patch.object(ct, "redact_file", side_effect=redact):
+            self.assertFalse(ct._release_recovered_logs(d, meta, res, ct.Redactor([tok])))
+        self.assertIs(res.get("prompt_redacted"), False)
+        self.assertTrue(res["logs_unredacted"])
+        self.assertTrue(ct._release_recovered_logs(d, meta, res, ct.Redactor([tok])))
+        self.assertTrue(res["prompt_redacted"])
+        for name in ("prompt.txt", "prompt-attempt-2.txt", "prompt-attempt-3.txt"):
+            with open(os.path.join(d, name)) as f:
+                self.assertNotIn(tok, f.read())
