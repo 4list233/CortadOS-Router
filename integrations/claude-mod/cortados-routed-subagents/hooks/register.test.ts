@@ -972,6 +972,30 @@ test('a timed-out child hands back its transcript text, session id, elapsed time
   expect(out.deny).toContain('found A and B; WebSearch empty ***') // partial text, token scrubbed
 })
 
+test('an early process abort names the Agent hook and configured deadline, without claiming a timeout (#72)', async () => {
+  const h = agentHandlerFor({})
+  const realNow = Date.now
+  let now = realNow()
+  Date.now = () => now
+  try {
+    const $ = {
+      process: { run: async (a: string[]) => {
+        if (a[0] === 'sh') return { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false }
+        now += 220_000
+        throw new Error('HooksError: $.process.run(claude) aborted tok')
+      } },
+      fs: { read: async () => '' }, ui: { status() {}, toast() {} },
+      http: { fetch: async () => ({ ok: false }) },
+    }
+    const out = await h($, { prompt: 'build', description: 'd' }, nativeNeverRuns)
+    expect(out.deny).toContain('tool.call(Agent)')
+    expect(out.deny).toContain('before configured deadline 600 s')
+    expect(out.deny).toContain('mcp__cortados-route__start_task')
+    expect(out.deny).not.toContain('(timeout')
+    expect(out.deny).not.toContain(' tok')
+  } finally { Date.now = realNow }
+})
+
 test('an unreadable transcript still reports the session id and never throws', async () => {
   const h = agentHandlerFor({})
   const $ = {
