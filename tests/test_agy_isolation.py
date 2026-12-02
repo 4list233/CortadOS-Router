@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -595,7 +596,15 @@ class DotenvGuard(unittest.TestCase):
             d = real_mkdtemp(*a, **k)
             Path(d, ".env").write_text("GOOGLE_API_KEY=k\n")
             return d
-        with mock.patch("tempfile.mkdtemp", planted), mock.patch("subprocess.run", side_effect=AssertionError("must not run")):
+        real_run = subprocess.run
+
+        def no_models(argv, *a, **k):
+            # the version gate's `agy --version` runs in the fixed parent before the per-run folder exists (prepare);
+            # `agy models`, the process the planted folder would reach, must never start
+            if argv[1:] == ["models"]:
+                raise AssertionError("agy models must not run")
+            return real_run(argv, *a, **k)
+        with mock.patch("tempfile.mkdtemp", planted), mock.patch("subprocess.run", no_models):
             with self.assertRaises(iso.ForbiddenEnv):
                 self.models()
         self.assertEqual(list(self.work.iterdir()), [])                   # the per-run folder is removed

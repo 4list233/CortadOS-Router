@@ -456,7 +456,9 @@ by enabling a switch.
 ### Antigravity lane
 
 `provider/agy_lane.py:AgyAdapter` reuses `agy_isolation.prepare`, mapping first-run pending
-to settings-refused, and separately refuses swarm. It serves only inventory machine ids excluding
+to settings-refused, and separately refuses swarm. Since 2026-12-02 `prepare` also runs `agy --version` (the only
+process preflight starts) and an agy not in `agy_isolation.SUPPORTED_VERSIONS` maps to settings-refused ("agy version
+not supported"; docs/AGY-LANE.md "1.5.22"). It serves only inventory machine ids excluding
 orchestrators. The 180,000 UTF-8-byte guard preserves the October containment. Print flag assignment
 keeps leading-dash prompts literal; optional compact JSON schema is not live-verified.
 The sandbox permits only agy's binary plus security/sh, reads Gemini/Keychain/cache state, writes
