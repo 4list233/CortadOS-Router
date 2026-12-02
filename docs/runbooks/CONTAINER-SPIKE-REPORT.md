@@ -83,7 +83,8 @@ RSS counts shared pages more than once; inaccessible cwd readings reduce classif
 Sample taken local 2026-12-01 (2026-12-02 UTC above). The current proposal is
 **7 GiB reserve / 9 GiB VM**, versus D5's owner-approved
 **8 GiB reserve / 8 GiB VM / 7 vCPU**. This is a newer point sample, **not authority to
-change D5**. Owner should remeasure after reducing the bridge pool before allocating
+change D5**. The setup runbook uses D5: 8 GiB reserve, 8 GiB VM, 7 vCPU.
+Owner should remeasure after reducing the bridge pool before allocating
 more VM memory. Memory-only slot counts above are not safe admission recommendations;
 the Pro remains default 1 (range 1–2), Studio 2 after trial.
 
@@ -165,3 +166,40 @@ full-suite run. The router verification skill requires an OK full suite first, s
   remain **NOT RUN**. All live spike cells above intentionally remain empty.
 - No separate `decisions.tsv` was written because it is outside the explicitly owned paths;
   consequential decisions are recorded here for the orchestrator to append to its ledger.
+
+### Fix round 1 handback — t20261201211646-15cb457a
+
+Role: Stack worker / feature / built-to-last, cstack 0.2.0;
+bundle digest 105621741f548d5871ebdb494f6624e16cd802bfca3689c7a77b5249c5da8ea9.
+Branch `stage1-container-image-r2`; baseline stage 1 `979c147` integrated
+as requested; red exam `7e52fe5`, implementation `23223eb`.
+Separate reviewer/verification remains required; the builder does not approve.
+
+- Extended the existing proposal primitive: excludes Python RSS, with a 6 GiB Python
+  fixture proving it. Extended existing cleanup trap: sweeps all IDs enumerated with
+  `docker ps -aq --filter label=cortados.spike=1`, safely quoted per-ID force removal,
+  retaining named-network cleanup and final listing. Source-level regression covers it.
+- Red: focused modules ran 7 tests, exactly 2 failures (reserve and missing label sweep).
+  Green: same command ran 7 tests in 0.046s, OK (includes shell syntax checks).
+- Full overlay suite on committed code `23223eb`: **5538 collected/accounted,
+  5521 executed, 17 skipped; 5520 passed, 1 error**, exit 1, 3787.567s.
+  Command: `env -u CORTADOS_CHILD_TASK -u CORTADOS_WHOLE_SESSION -u CORTADOS_DELEGATE_BUDGET CORTADOS_HOME=<temporary-home> CORTADOS_TASKS_DIR=<temporary-tasks> CORTADOS_SCARCITY_REFRESH=off python3 -B -m unittest discover -s tests -t .`
+  Literal temporary homes were allocated separately because the safety hook refuses
+  command substitution combined with log redirection.
+- Sole error: `tests.test_agy_lane.ProbeHonesty.test_slow_start_up_does_not_eat_the_boot_window`,
+  `SubscriptionUnproven: agy's start-up banner shows no personal Google AI subscription tier; refused`.
+  Isolated rerun: **1 test in 11.765s, OK**. Known flake; no agy/child-task code or tests edited.
+  Full-suite failure is not erased by the rerun.
+- Raw full log: `/tmp/container-r2-suite.log`;
+  SHA256 `bb2fb2bbfbc05145e9a325aa4143e89760fa5de9f5b9791eacc7948af91e2f86`.
+- `core.py table` with isolated state: **table v 24 ok**.
+  `git diff --check`: clean. Type checking **N/A**, none configured; not type-check evidence.
+- Tracker initially clean; final check exit 1: unrelated unmentioned branch
+  `tiebreak-integrate`. No tracker edits made.
+- Router verification skill: **BLOCKED / NOT RUN**, prerequisite full-suite OK absent.
+  No Docker, installs, manual pushes, issue edits or messages performed.
+- Capacity sample above is real, recorded UTC 2026-12-02 02:22:48 (local December 1):
+  7 GiB reserve / 9 GiB VM / 7 vCPU proposal; **runbook retains D5 8/8/7**.
+- [BOUNDED] No new policy decisions or dependencies. Cleanup intentionally removes
+  spike-labelled leftovers, never unrelated containers. Live Docker evidence remains NOT RUN.
+  No separate decisions ledger written outside owned paths.
