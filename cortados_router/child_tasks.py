@@ -972,7 +972,7 @@ def _prune_export(d: str, meta: dict, res, red, budget: dict) -> str | None:
         cur = _current_redactor(red)
     except TaskError as exc:
         return f"export not retried ({exc})"
-    if isinstance(res, dict) and (res.get("logs_unredacted") or _needs_recovered_projection(res)):
+    if isinstance(res, dict) and res.get("logs_unredacted"):
         try:
             _release_recovered_logs(d, meta, res, cur)   # on failure the record goes out with the logs withheld
         except OSError:
@@ -3104,14 +3104,6 @@ def _tail(path: str, n: int, red: "Redactor") -> str:
     return red.leading_fragment(text) if start > 0 else text
 
 
-def _needs_recovered_projection(res) -> bool:
-    """Pre-fix recovery records released their logs but retained the unbounded activity summary."""
-    act = res.get("activity") if isinstance(res, dict) else None
-    return bool(isinstance(res, dict) and res.get("logs_redacted") and isinstance(act, dict)
-                and ("policy_inputs" in act or len(act.get("denials") or []) > MAX_ACTIVITY_PATHS
-                     or (act.get("denials") and "denial_counts" not in act)))
-
-
 def _project_result_activity(d: str, res: dict, cwd, red: "Redactor", policy_inputs=None):
     """Prepare cause/owner fields from the full summary; return the bounded disk activity.
     The full redacted denial list remains in memory for the runner's export (§3.1)."""
@@ -3218,7 +3210,7 @@ def status(task_id, red=None, provider_url="", token="", deadline=None) -> dict:
         out["host"] = stub["host"]
         return out
     state, meta, res = _state(d)
-    release = bool(res and (res.get("logs_unredacted") or _needs_recovered_projection(res)))
+    release = bool(res and res.get("logs_unredacted"))
     withheld = release and not _release_recovered_logs(d, meta, res, red)
     if release and not withheld:
         state = classify(res)                  # releasing/rebuilding the summary may reveal a blocking denial
@@ -5892,17 +5884,41 @@ def _owner_actions(d: str, denials, inputs, cwd, red: "Redactor") -> list:
     """The §5.1 record of each policy-denied call, written to <task dir>/OWNER_ACTIONS_FILE (0600: _write_json's temp
     file) and returned: id (8 hex), tool, tool_use_id, the FULL tool input (redacted again here, each string capped),
     cwd, category, reason, attempt, decision null (stage D decides). The owner approves or rejects exactly these."""
-    out = []
+    out, occurrences, used = [], {}, set()
     for dn in denials or []:
         if not isinstance(dn, dict) or dn.get("cause") != "policy":
             continue
         tid = dn.get("tool_use_id")
+        key = json.dumps(tid, sort_keys=True)
+        occurrence = occurrences.get(key, 0)
+        occurrences[key] = occurrence + 1
+        seed = json.dumps([os.path.basename(d), tid, occurrence], sort_keys=True).encode("utf-8")
+        number = int(hashlib.sha256(seed).hexdigest()[:8], 16)
+        # Stable stream order resolves both duplicate/missing tool ids and truncated hash collisions.
+        while number in used:
+            number = (number + 1) % (1 << 32)
+        used.add(number)
         inp = (inputs or {}).get(tid) if isinstance(inputs, dict) else None
-        out.append({"id": uuid.uuid4().hex[:8], "tool": dn.get("tool"), "tool_use_id": tid,
+        out.append({"id": f"{number:08x}", "tool": dn.get("tool"), "tool_use_id": tid,
                     "input": red.deep(_cap_strings(inp, OWNER_ACTION_INPUT_CHARS)), "cwd": cwd,
                     "category": dn.get("category"), "reason": dn.get("reason"), "attempt": dn.get("attempt", 1),
                     "decision": None})
-    _write_json(os.path.join(d, OWNER_ACTIONS_FILE), out)
+    path = os.path.join(d, OWNER_ACTIONS_FILE)
+    # Serialize the read/merge/write, not just the atomic rename: a recorded decision must survive.
+    fd = os.open(path + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            with open(path, encoding="utf-8") as f:
+                recorded = json.load(f)
+        except FileNotFoundError:
+            recorded = []
+        decided = {a["id"]: a for a in recorded if a.get("decision") is not None}
+        out = [decided.pop(a["id"], a) for a in out]
+        out.extend(decided.values())
+        _write_json(path, out)
+    finally:
+        os.close(fd)
     return out
 
 
