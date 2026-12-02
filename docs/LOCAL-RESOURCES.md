@@ -844,6 +844,24 @@ prompts, 512 output tokens:
 
 Peak footprint 31 GB at 8; no swap growth.
 
+### Provider catalog after the Pro's MLX move (#129)
+
+The checked-in `tables/resources.example.json` offers only `qwen-27b` on the Pro,
+using the gate's public `Qwen27b_heretic:latest` tag. Ollama's installed inventory is
+not the MLX server's serving catalog: `qwythos-9b`, `qwen-abliterated` and `phi-4`
+are not served by this backend and must not be offered in that node's `ollama.models`.
+The legacy block name remains `ollama` for both backends.
+
+For an existing deployment, an authorized operator must remove those three entries
+from the provider's private resources config (not the node's model files). Keep
+`qwen-27b` and any references to it. No download or deletion is required. This repo
+change does not modify that live config. Status lists configured pins; it does not
+infer serving support from installed files or equate unloaded Ollama models with
+unavailable ones. After the operator applies the catalog correction, verify
+`GET /v1/cortados/local` lists only `qwen-27b` for the Pro and attempts to pin each
+removed alias/tag return a clear unsupported-model error before any generation.
+Adding MLX copies is a separate owner-approved download, not part of this repair.
+
 ### How it fits
 
 Nothing changes for the provider's lane protocol. vllm-mlx 0.6.0 serves the Anthropic Messages API itself
