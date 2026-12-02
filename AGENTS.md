@@ -19,7 +19,8 @@ is the long form.
   `python3 -B -m cortados_router.agy_isolation models`); deny-all checked on every read and before every write; the
   `/usage` pager read to its end or `partial-reading`; quota only, not routed, docs/AGY-LANE.md, #144), `unitcost.py`,
   `api_credits.py` (#114: the API credit lane's grants budget, 95 % stop line, flock'd reserve/settle ledger, upper-bound
-  cost estimate; fails closed; executor `provider/anthropic_proxy.py`, README "API credit lane"),
+  cost estimate; actual-rate settlement with cache-duration breakdowns, and explicit audited `reconcile` baseline/stale-release
+  commands (#170, docs/API-CREDIT-170.md); fails closed; executor `provider/anthropic_proxy.py`, README "API credit lane"),
   `standard_usage.py` + `scarcity_v2.py` (#147 scarcity v2 steps 1–3, docs/SCARCITY-V2.md "Build status": each pool's
   standardized usage in $-eq; the equal-usage controller, in shadow on every scored decision (router.db `v2_pick` /
   `v2_shadow`, `scripts/scarcity_v2_shadow_report.py`), routing only behind `selection.scarcity_v2.enabled`, off),
