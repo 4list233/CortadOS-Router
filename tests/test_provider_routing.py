@@ -144,6 +144,62 @@ class ProviderRoutingTests(unittest.TestCase):
         self.assertEqual(r["provider"], "claude-cli")
 
 
+class EqualPaceProviderTests(unittest.TestCase):
+    """Provider seam: real route rows, flag on only in this test's table."""
+
+    tearDown = ProviderRoutingTests.tearDown
+    body = ProviderRoutingTests.body
+
+    def setUp(self):
+        ProviderRoutingTests.setUp(self)
+        import copy
+        table = copy.deepcopy(core.table())
+        table["selection"]["scarcity_v2"]["enabled"] = True
+        p = mock.patch.object(core, "table", return_value=table)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_pin_records_controller_and_reading_age(self):
+        from tests.test_scarcity_v2 import audit_pools, INPUTS
+        import time
+        now = time.time()
+        accounts = [
+            {"lane": "claude", "provider": "claude-cli", "account": "a", "reserve": False, "config_dir": "/x/a"},
+            {"lane": "claude#b", "provider": "claude-cli#b", "account": "b", "reserve": False, "config_dir": "/x/b"}]
+        with mock.patch.object(core, "_vendor_accounts", return_value=accounts), \
+             mock.patch.object(core, "standard_usage_pools", return_value=(audit_pools(now), INPUTS)), \
+             mock.patch.object(core._scarcity_module(), "current", return_value={
+                 "lanes": {a["lane"]: {"fetched_at": now - 120} for a in accounts}}):
+            r = routing.choose(core, {"model": "sub/opus", "messages": [{"role": "user", "content": "hello"}]},
+                               client="claude-cli", conversation_id="pin-row", claude_bin="python3", codex_bin="python3")
+        self.assertNotIn("error", r)
+        with sqlite3.connect(core.STATE / "router.db") as db:
+            pick, shadow, age = db.execute(
+                "SELECT v2_pick, v2_shadow, reading_age_s FROM routes WHERE turn_id=?", (r["route_id"],)).fetchone()
+        self.assertTrue(pick)
+        self.assertEqual(json.loads(shadow)["pick"]["lane"], r["route"]["chosen"]["lane"])
+        self.assertAlmostEqual(age, 120, delta=2)
+
+    def test_avoid_model_is_not_relaxed_with_controller_enabled(self):
+        from tests.test_scarcity_v2 import audit_pools, INPUTS
+        import time
+        p = mock.patch.object(core, "standard_usage_pools", return_value=(audit_pools(time.time()), INPUTS))
+        p.start()
+        self.addCleanup(p.stop)
+        core.decide = scored(EASY)
+        body = self.body("plan the parser refactor")
+        free = routing.choose(core, body, client="claude-cli", conversation_id="v2-free",
+                              claude_bin="python3", codex_bin="python3")
+        self.assertNotIn("error", free)
+        r = routing.choose(core, body, client="claude-cli", conversation_id="v2-avoid",
+                           claude_bin="python3", codex_bin="python3", avoid_model=free["model"])
+        self.assertNotIn("error", r)
+        self.assertNotEqual(r["model"], free["model"])
+        with sqlite3.connect(core.STATE / "router.db") as db:
+            row = db.execute("SELECT exclude_relaxed FROM routes WHERE turn_id=?", (r["route_id"],)).fetchone()
+        self.assertEqual(row, (None,))
+
+
 class SubscriptionPinTests(unittest.TestCase):
     """`sub/<claude model>`: the client chose the model, so S1 is never asked, but the account, capacity and logging rules hold."""
 

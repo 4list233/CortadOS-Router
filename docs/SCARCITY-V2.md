@@ -125,8 +125,8 @@ never defaults to Claude) stay invariant; any change there is an [ESCALATE], not
      changes.
    - **Local** as a **capacity pool**: no window, no used %, no reset. Its rate is what the node can absorb:
      `r_local = spare admissions × tokens/s × 3600 × blended $/1M ÷ 1e6 ÷ 2` in $-eq/h (spare admissions = the gate's
-     `limit − inflight`; tokens/s from the model's catalogue `tokens_per_s`, or the deployment's
-     `measured_tokens_per_second` when recorded; no figure → unsized, not planned). It competes only for the bands its
+     `limit − inflight`; tokens/s from the deployment's `measured_tokens_per_second` first,
+     then the model's catalogue figure; no figure → unsized, not planned). It competes only for the bands its
      models clear, and only as the **overflow sink** (recommended, [ESCALATE E5]; this departs from the literal
      "local models all compete" and is built as recommended, reverted if the owner decides otherwise): demand the
      subscription pools cannot
@@ -169,12 +169,13 @@ written above, with these build facts:
   5-hour window and its own group's; `standard_usage.gated_lanes` returns pool ids and `core.resolve` takes a route out
   when the pool it counts against (`route_pool`) is gated, so a gemini gate never blocks claude-gpt routes.
 - Local: `core.local_gate_reports` reads each node's in-process gate report (`provider/local_lane.gate_report`, no
-  network) and injects it into `pools_from_reading(local=...)`; tokens/s and price come from the catalogue's
-  `local_models` entry of the node's model, and today none carries them, so local pools are recorded as `unsized`
-  until a figure is published. A local route counts against `local:<node>`; local rows in the routes log count as
+  network) and injects it into `pools_from_reading(local=...)`; tokens/s comes from the deployment's measured
+  figure first, then the catalogue's `local_models` entry; price comes from the catalogue. Missing throughput or
+  price leaves the local pool `unsized`, never guessed. A local route counts against `local:<node>`; local rows in the routes log count as
   absorbing only, never flexible (E-G: no routes row carries a bind reason yet).
 - Held readings: `pools_from_reading(state=...)` takes the `reading_state` contract; `core.standard_usage_pools` passes
-  a never-held adapter over `scarcity.reading_freshness` until stage 3c wires stage 2's `reading_state`.
+  stage 2's canonical `reading_state` (stage 3c). Each pool is evaluated against its own binding reset; expired
+  holds are excluded, while usable held figures are planned and marked.
 - `routes.reading_age_s` (REAL, added through `core.EXTRA_COLUMNS`) is written by `log_route` from the chosen lane's
   cached `fetched_at`; NULL for a lane without a reading.
 

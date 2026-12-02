@@ -237,7 +237,7 @@ def pools_from_reading(reading: dict[str, Any], now: float, *, unit_costs: dict[
                      adds to f, because the owner's routed sessions and the forced work are already in o and g;
     state            the reading_state contract (docs/SCARCITY-V2-EQUAL-PACE-PLAN.md): state(lane, v) -> {fresh,
                      failed, held, age_s, fetched_at, spent_hold}. A HELD reading (its last try failed, its last good
-                     reading still young enough) is planned on its figures and marked `held`; otherwise a failed one is
+                     reading's own binding window has not reset) is planned on its figures and marked `held`; otherwise a failed one is
                      excluded `last reading failed` and a stale one `stale reading`. None: every reading fresh, its age
                      from the lane's own fetched_at (tests, and the replay);
     other_login      lanes whose cached reading was sampled from a different login than the configured account;
@@ -262,29 +262,33 @@ def pools_from_reading(reading: dict[str, Any], now: float, *, unit_costs: dict[
             wins = [{**w, "pool": "all"} if w.get("pool") == "info" else w for w in wins]
         if not wins:
             continue
-        excluded = None
-        held = False
-        fa = v.get("fetched_at")
-        fetched_at = float(fa) if isinstance(fa, (int, float)) and not isinstance(fa, bool) else None
-        if state is not None:
-            st = state(lane, v) or {}
-            age_s = st.get("age_s")
-            fetched_at = st.get("fetched_at", fetched_at)
-            held = bool(st.get("held"))
-            if not held and st.get("failed"):
-                excluded = "last reading failed"
-            elif not held and not st.get("fresh"):
-                excluded = "stale reading"
-        else:
-            age_s = round(max(0.0, now - fetched_at), 1) if fetched_at is not None else None
-        if excluded is None and lane in other_login:
-            excluded = "reading is for another login"
-        if excluded is None and v.get("error") and not held:
-            excluded = "reading carries an error"
         subs = {w.get("pool", "all") for w in wins} - {"info"}
         has_main = "all" in subs
         for sub in sorted(subs, key=lambda s: (s != "all", s)):
             mine = [w for w in wins if w.get("pool", "all") == sub]
+            excluded = None
+            held = False
+            fa = v.get("fetched_at")
+            fetched_at = float(fa) if isinstance(fa, (int, float)) and not isinstance(fa, bool) else None
+            if state is not None:
+                # Adapt each independent pool to the canonical reading rule. Never inherit another pool's
+                # binding reset or cached tightest/refusal (ENG-03); no second hold algorithm lives here.
+                view = {**v, "windows": [{**w, "pool": "all"} for w in mine],
+                        "tightest": None, "refusing": False}
+                st = state(lane, view) or {}
+                age_s = st.get("age_s")
+                fetched_at = st.get("fetched_at", fetched_at)
+                held = bool(st.get("held"))
+                if not held and st.get("failed"):
+                    excluded = "last reading failed"
+                elif not held and not st.get("fresh"):
+                    excluded = "stale reading"
+            else:
+                age_s = round(max(0.0, now - fetched_at), 1) if fetched_at is not None else None
+            if excluded is None and lane in other_login:
+                excluded = "reading is for another login"
+            if excluded is None and v.get("error") and not held:
+                excluded = "reading carries an error"
             bw = _binding_long_window(mine)
             pid = pool_key(lane, sub)
             # A pool's 5-hour gate: the highest of the lane's general 5-hour window and its own group's (E-H).

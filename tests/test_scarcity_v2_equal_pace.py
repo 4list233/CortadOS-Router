@@ -44,6 +44,36 @@ def local(**kw):
     return lambda: [dict(LOCAL_REPORT, **kw)]
 
 
+class HeldWiring(ShadowBase):
+    def test_core_plans_held_readings_until_their_reset(self):
+        v = core._sc_mod.lanes["claude"]
+        v.update(error="probe failed", tried_at=self.now, fetched_at=self.now - 7200)
+        pools, _ = core.standard_usage_pools(self.now)
+        p = by(pools)["claude"]
+        self.assertTrue(p["held"])
+        self.assertIsNone(p["excluded"])
+        self.assertEqual(p["age_s"], 7200)
+
+    def test_each_pool_uses_its_own_binding_reset(self):
+        v = core._sc_mod.lanes["claude"]
+        v.update(error="probe failed", tried_at=self.now, fetched_at=self.now - 7200)
+        # General hold expired; the independent Fable week has not reset.
+        v["windows"][0]["reset_epoch"] = self.now - 1
+        pools, _ = core.standard_usage_pools(self.now)
+        self.assertIsNotNone(by(pools)["claude"]["excluded"])
+        self.assertIsNone(by(pools)["claude:fable"]["excluded"])
+        self.assertTrue(by(pools)["claude:fable"]["held"])
+
+    def test_sub_pool_binding_reset_expires_hold_even_with_long_week(self):
+        v = core._sc_mod.lanes["claude"]
+        v.update(error="probe failed", tried_at=self.now, fetched_at=self.now - 7200)
+        v["windows"].append({"pool": "fable", "window": "5-hour session", "used_pct": 100,
+                             "scarcity": 1.0, "reset_epoch": self.now - 1})
+        pools, _ = core.standard_usage_pools(self.now)
+        self.assertIsNone(by(pools)["claude"]["excluded"])
+        self.assertIsNotNone(by(pools)["claude:fable"]["excluded"])
+
+
 class Cap(unittest.TestCase):
     def test_cap_is_uniform_and_ignores_owner_use(self):
         self.assertEqual(sv2.cap_of({"owner_pct": 61, "K_source": "prior"}), 95.0)

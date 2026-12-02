@@ -144,7 +144,8 @@ class FlagOn(ShadowBase):
 
     def test_no_planned_pool_keeps_v21(self):
         # every pool's reading is stale: the controller plans on none of them, v21's ranking (and its split) stands
-        with mock.patch.object(core._sc_mod, "reading_freshness", lambda *a, **k: (False, False)):
+        with mock.patch("cortados_router.reading_state.reading_state",
+                        return_value={"fresh": False, "failed": False, "held": False}):
             on = self.resolve(dec(), split_key="c1")
         core.table = lambda: table_with(enabled=False, shadow=False)
         off = self.resolve(dec(), split_key="c1")

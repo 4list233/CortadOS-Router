@@ -755,7 +755,8 @@ def api_pace(now: float | None = None) -> dict[str, Any] | None:
 def scarcity_v2_cfg(t: dict[str, Any] | None = None) -> dict[str, Any]:
     """selection.scarcity_v2 (table v24; docs/SCARCITY-V2.md, #147): {} when the table has none."""
     t = table() if t is None else t
-    cfg = (t.get("selection") or {}).get("scarcity_v2")
+    selection = t.get("selection") if isinstance(t, dict) else None
+    cfg = selection.get("scarcity_v2") if isinstance(selection, dict) else None
     return cfg if isinstance(cfg, dict) else {}
 
 
@@ -775,6 +776,7 @@ def standard_usage_pools(now: float | None = None) -> tuple[list[dict[str, Any]]
     """Scarcity v2 step 1: every pool's standardized usage (standard_usage.pools_from_reading) from the cached reading
     and the measured inputs of CORTADOS_HOME. Cache-only: never opens a vendor CLI (scarcity.current refresh=False)."""
     from cortados_router import standard_usage as su
+    from cortados_router.reading_state import reading_state, held_max_age_s
     sc = _scarcity_module()
     now = time.time() if now is None else now
     reading = sc.current(refresh=False)
@@ -787,20 +789,10 @@ def standard_usage_pools(now: float | None = None) -> tuple[list[dict[str, Any]]
                                   owner_band_eq_h=d["owner_band_eq_h"], forced_eq_h=d["forced_eq_h"],
                                   absorbing_eq_h=d["absorbing_eq_h"],
                                   flex_absorbing_eq_h=d["flex_absorbing_eq_h"],
-                                  state=lambda lane, v: _freshness_state(sc, lane, v, now),
+                                  state=lambda lane, v: reading_state(lane, v, held_max_age_s(lane), now),
                                   other_login=_other_login_lanes(reading),
                                   local=lambda: local_gate_reports(prices))
     return pools, got
-
-
-def _freshness_state(sc: Any, lane: str, v: dict[str, Any], now: float) -> dict[str, Any]:
-    """The reading_state contract built from scarcity.reading_freshness (fresh, failed), never held: the controller's
-    inputs exactly as before #170 stage 3. Stage 3c replaces this with stage 2's reading_state (held readings)."""
-    fresh, failed = sc.reading_freshness(lane, v, now=now)
-    fa = v.get("fetched_at")
-    fa = float(fa) if isinstance(fa, (int, float)) and not isinstance(fa, bool) else None
-    return {"fresh": bool(fresh), "failed": bool(failed), "held": False, "spent_hold": False, "fetched_at": fa,
-            "age_s": round(max(0.0, now - fa), 1) if fa is not None else None}
 
 
 def local_gate_reports(prices: dict[str, float] | None = None) -> list[dict[str, Any]]:
@@ -907,6 +899,36 @@ def _scarcity_v2_pick(cands: list[dict[str, Any]], key: str | None, qualifies: C
             out["input_errors"] = list(got["errors"])
         return out
     except Exception as exc:                       # shadow never breaks routing; the flag-on path says so in a rule
+        return {"error": type(exc).__name__}
+
+
+def scarcity_v2_account_weights(model: str, accounts: list[dict[str, Any]], key: str | None) -> dict[str, Any]:
+    """Controller rates for already-admitted Claude pin accounts; cache-only, never raises.
+    Allocation and selection are the same primitives as scored routing. A separately metered
+    model also needs its own usable sub-pool; account prices are identical for a fixed pin.
+    """
+    from cortados_router import scarcity_v2 as sv2
+    from cortados_router import standard_usage as su
+    try:
+        pools, got = standard_usage_pools()
+        alloc = sv2.allocate(pools, got["demand"]["flex_eq_h"], scarcity_v2_cfg())
+        by_pool = {p["pool"]: p for p in pools}
+        prices = su.prices_from_scores(model_scores())
+        sc = _scarcity_module()
+        base = {}
+        for account in accounts:
+            lane = account["lane"]
+            sub = _v2_sub_pool(sc, {**account, "model": model})
+            if sub:
+                p = by_pool.get(su.pool_key(lane, sub))
+                if p is None or p.get("excluded") or (p.get("gate") or {}).get("gated"):
+                    continue
+            base[lane] = prices.get(model)
+        pk = sv2.pick(base, key, alloc, split_pick)
+        return {"weights": pk["weights"] if pk else {}, "alloc": sv2.summary(alloc),
+                "pick": pk["pool"] if pk else None,
+                "why": pk["why"] if pk else "no planned pool has a qualifying route"}
+    except Exception as exc:
         return {"error": type(exc).__name__}
 
 
