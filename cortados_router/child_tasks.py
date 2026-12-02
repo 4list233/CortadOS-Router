@@ -3069,23 +3069,31 @@ def blocked_cause(res: dict):
     warning, as before). `other` denials alone never block: they are reported, warned about and logged. Read on any
     record, also one whose state is failed or cancelled (classify's precedence): the cause is still worth recording.
     Only the LAST attempt's denials count (#166 stage C, §3.1 / §4.3: a resumed attempt that was not denied is not
-    blocked by the one before it); a record without attempts (an older runner's) is one attempt."""
+    blocked by the one before it); a record without attempts (an older runner's) is one attempt. A single-attempt
+    record's own denials may be capped on disk (result.json keeps MAX_ACTIVITY_PATHS items, #166 review round 2): the
+    cached `denial_counts` aggregate (computed before capping) still names every cause when there was only the one
+    attempt, so a capped-away policy or classifier_unavailable denial is still seen."""
     act = res.get("activity") if isinstance(res, dict) else None
     if not isinstance(act, dict) or not isinstance(act.get("denials"), list):
         return None
     last = act.get("attempt") if isinstance(act.get("attempt"), int) and act["attempt"] >= 1 else 1
     causes = [d.get("cause") for d in act["denials"] if isinstance(d, dict) and d.get("attempt", 1) == last]
-    if not causes:
+    extra = set()
+    if last == 1:
+        counts = act.get("denial_counts")
+        if isinstance(counts, dict) and isinstance(counts.get("by_cause"), dict):
+            extra = {c for c, n in counts["by_cause"].items() if n}
+    if not causes and not extra:
         return None
-    if "policy" in causes:
+    if "policy" in causes or "policy" in extra:
         return "policy"
-    if "classifier_unavailable" in causes:
+    if "classifier_unavailable" in causes or "classifier_unavailable" in extra:
         return "classifier_unavailable"
     calls = act.get("attempt_tool_calls")
     if not (isinstance(calls, int) and not isinstance(calls, bool)):
         uses = act.get("tool_uses") if isinstance(act.get("tool_uses"), dict) else {}
         calls = sum(n for n in uses.values() if isinstance(n, int) and n > 0)
-    if calls and all(c == "mode" for c in causes) and len(causes) >= calls:
+    if calls and causes and all(c == "mode" for c in causes) and len(causes) >= calls:
         return "mode"
     return None
 
