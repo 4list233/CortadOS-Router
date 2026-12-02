@@ -1159,6 +1159,21 @@ and duration, `cancelled`) is also appended as one JSON line to `$CORTADOS_HOME/
 `~/.cortados`): task id, cwd, orchestrator, permission mode, chrome flag, status and timings; never the prompt or a
 secret.
 
+**Kills are scoped to owned process groups (#110).** Several sessions on one host each run child tasks, probes and
+test suites at once, so every kill the router sends must reach only processes it provably owns: a process group it
+created with `start_new_session` and still holds the live `Popen` for (an unreaped leader keeps its pid and group id,
+so neither can have been reissued), or a recorded group whose leader still carries the recorded start time
+(`child_tasks._stop_recorded_child`, `s1/overnight.group_is_ours`); `child_tasks._killpg` refuses group id 0 (the
+caller's own group), 1 and negatives outright. Never by command-line pattern. The usage-probe reaper
+(`probe_reaper.reap`) is the one place that walks the process table: its SIGKILL pass re-reads each snapshotted
+descendant's start time and skips a pid that exited and was reissued meanwhile, and its kill by working directory stays
+inside the probe's own private folder. #110's report (concurrent full-suite runs on the Air dying with "exit 144" and
+no unittest summary, 2026-11-13) was not reproduced from the suite's own kill paths: `tests/test_concurrent_suites.py`
+runs two lanes of every process-signalling module at once, each in its own process group with a canary whose command
+line reads like the suite, and both finish untouched. A background run started through an agent's shell tool with its
+default time limit is stopped by that tool at the limit, with no unittest summary; start a 47-minute suite detached
+(`nohup … > /tmp/suite-<id>.log 2>&1 &`) or with a long enough tool timeout.
+
 ### Nested tasks: sub-orchestrators (one more layer)
 
 Owner decision 2026-11-25; design, threat model and open decisions in `docs/NESTED-TASKS.md`. Depth: the main session

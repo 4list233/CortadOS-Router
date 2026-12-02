@@ -74,22 +74,68 @@ def _reap_active() -> None:
 atexit.register(_reap_active)
 
 
-def descendants(root: int) -> list[int]:
-    """All descendants of root, from one `ps` snapshot (the CLIs spawn helpers that setsid themselves, so a process-group kill misses them)."""
-    kids: dict[int, list[int]] = {}
+def descendants(root: int, with_start: bool = False):
+    """All descendants of root, from one `ps` snapshot (the CLIs spawn helpers that setsid themselves, so a process-group
+    kill misses them). with_start: (pid, start) pairs, start being ps's `lstart` whitespace-normalised, so a later pass
+    can tell the process the snapshot saw from one that reused its pid (#110); else the bare pids. ps failing: []."""
+    kids: dict[int, list[tuple[int, str]]] = {}
     try:
-        for line in subprocess.run(["ps", "-Ao", "pid,ppid"], capture_output=True, text=True, timeout=10).stdout.splitlines()[1:]:
-            parts = line.split()
-            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-                kids.setdefault(int(parts[1]), []).append(int(parts[0]))
+        out = subprocess.run([PS, "-Ao", "pid,ppid,lstart"], capture_output=True, text=True, timeout=10,
+                             env={"PATH": "/bin:/usr/bin", "LC_ALL": "C"}).stdout
+        for line in out.splitlines()[1:]:
+            parts = line.split(None, 2)
+            if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+                kids.setdefault(int(parts[1]), []).append((int(parts[0]), " ".join(parts[2].split())))
     except Exception:
         return []
-    out, stack = [], [root]
+    pairs, stack, seen = [], [root], {root}
     while stack:
         p = stack.pop()
-        for k in kids.get(p, []):
-            out.append(k); stack.append(k)
-    return out
+        for k, start in kids.get(p, []):
+            if k in seen:
+                continue
+            seen.add(k)
+            pairs.append((k, start)); stack.append(k)
+    return pairs if with_start else [k for k, _ in pairs]
+
+
+def start_times() -> dict[int, str] | None:
+    """pid -> lstart (whitespace-normalised) of every process, from one ps snapshot; None when ps could not run or
+    answered nothing (a failed listing must never read as "every pid is gone or reused")."""
+    try:
+        out = subprocess.run([PS, "-Ao", "pid,lstart"], capture_output=True, text=True, timeout=10,
+                             env={"PATH": "/bin:/usr/bin", "LC_ALL": "C"}).stdout
+    except Exception:
+        return None
+    starts: dict[int, str] = {}
+    for line in out.splitlines()[1:]:
+        parts = line.split(None, 1)
+        if len(parts) == 2 and parts[0].isdigit():
+            starts[int(parts[0])] = " ".join(parts[1].split())
+    return starts or None
+
+
+def still_the_same(tree: list[tuple[int, str]]) -> list[int]:
+    """The pids of `tree` (a descendants(..., with_start=True) snapshot) that still name the process the snapshot saw:
+    alive now with the same start time. A pid that is gone, or alive with another start time (reissued to an unrelated
+    process: #110, a suite's runner or a child task started meanwhile), is dropped. ps failing drops every pid: nothing
+    is signalled on a guess."""
+    if not tree:
+        return []
+    now = start_times()
+    if now is None:
+        return []
+    return [p for p, start in tree if now.get(p) == start]
+
+
+def _kill_owned(p: int, sig) -> None:
+    """kill(2) one pid of ours, never 0 (the caller's own process group), 1 (launchd) or a negative (a group)."""
+    if not isinstance(p, int) or p <= 1:
+        return
+    try:
+        os.kill(p, sig)
+    except OSError:
+        pass
 
 
 def probe_cwd_pids(probe_dir: Path, only_dir: Path | None = None) -> list[int]:
@@ -182,17 +228,20 @@ def reap(pid: int, fd: int, probe_dir: Path | None, my_dir: Path | None = None, 
 
 def _reap_claimed(pid: int, fd: int, probe_dir: Path | None, my_dir: Path | None) -> None:
     """reap()'s work, run only by the holder of the child's claim."""
-    tree = descendants(pid) if probe_dir is not None else []
+    # #110: the SIGTERM pass signals the descendants of one snapshot; the SIGKILL pass 1.5 s later signals only those
+    # still alive with the snapshot's start time (a pid that exited meanwhile may already name another process on the
+    # host: another suite's runner, a child task). Orphans that left the tree are still reaped by the cwd pass below,
+    # inside this probe's own folder.
+    tree = descendants(pid, with_start=True) if probe_dir is not None else []
     for sig in (signal.SIGTERM, signal.SIGKILL):
-        for p in [pid, *tree]:
+        targets = [p for p, _ in tree] if sig == signal.SIGTERM else still_the_same(tree)
+        for p in [pid, *targets]:
+            _kill_owned(p, sig)
+        if pid > 1:                                # our unreaped child leads its own group (pty.fork): the id is still its own
             try:
-                os.kill(p, sig)
+                os.killpg(pid, sig)
             except OSError:
                 pass
-        try:
-            os.killpg(pid, sig)
-        except OSError:
-            pass
         if sig == signal.SIGTERM:
             time.sleep(1.5)
     try:

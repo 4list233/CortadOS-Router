@@ -3293,6 +3293,17 @@ class ChildTaskTests(ChildTaskBase):
         self.assertEqual(_load(os.path.join(d, "result.json"))["child_cleanup"],
                          "pgid reused by another user's process; not signalled")
 
+    def test_killpg_refuses_a_group_id_that_is_not_a_child_group(self):
+        """#110: 0 is the caller's own process group to killpg(2) (the session that started the runner and everything
+        in it, e.g. a whole test suite), 1 is launchd, a negative is a group: none is a group we made. A planted
+        record with such a pgid must not reach os.killpg at all."""
+        with mock.patch.object(ct.os, "killpg", side_effect=AssertionError("must not signal")):
+            for pgid in (0, 1, -1, -os.getpgrp(), True, None, "0"):
+                self.assertFalse(ct._killpg(pgid, signal.SIGTERM), pgid)
+                self.assertFalse(ct._killpg(pgid, 0), pgid)
+                self.assertFalse(ct._killpg(pgid, signal.SIGKILL), pgid)
+        self.assertEqual(ct._killpg(os.getpgrp(), 0), True)        # a real id, probe only: the normal path still works
+
     def test_ps_by_absolute_path(self):
         self.assertTrue(os.path.isabs(ct.PS))
         self.assertIsInstance(ct._proc_start(os.getpid()), str)

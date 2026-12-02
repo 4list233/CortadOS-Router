@@ -236,3 +236,71 @@ class OneCleanupClaim(unittest.TestCase):
 
     def test_normal_reap_during_shutdown_signals_nothing_after_reap(self):
         self._run(normal_first=False)
+
+
+class ScopedDescendantKill(unittest.TestCase):
+    """#110: a reap's SIGKILL pass runs 1.5 s after the descendant snapshot its SIGTERM pass used. A descendant that
+    exited in that window may have had its pid reissued to an unrelated process (another suite's runner, a child
+    task); the pass must signal only pids whose start time is still the one the snapshot saw, and never pid 0 or 1
+    (0 is the caller's own group to kill(2))."""
+
+    PID = 515151
+    TREE = ("  PID  PPID                  STARTED\n"
+            "515151     1 Tue Dec  1 16:00:00 2026\n"
+            "   777 515151 Tue Dec  1 16:00:01 2026\n"
+            "   778 515151 Tue Dec  1 16:00:02 2026\n"
+            "   900   778 Tue Dec  1 16:00:03 2026\n")
+    # the recheck before SIGKILL: 777 is now a process started half an hour later (a reused pid), 900 is gone
+    RECHECK = ("  PID                  STARTED\n"
+               "515151 Tue Dec  1 16:00:00 2026\n"
+               "   777 Tue Dec  1 16:30:00 2026\n"
+               "   778 Tue Dec  1 16:00:02 2026\n")
+
+    def _reap(self, snapshots):
+        from unittest import mock
+        events, calls = [], []
+        feed = iter(snapshots)
+
+        def run(argv, **kw):
+            calls.append(list(argv))
+            text = next(feed)
+            if isinstance(text, Exception):
+                raise text
+            return subprocess.CompletedProcess(argv, 0, stdout=text, stderr="")
+
+        with mock.patch.object(reaper.subprocess, "run", run), \
+                mock.patch.object(reaper.os, "kill", lambda p, s: events.append(("kill", p, s))), \
+                mock.patch.object(reaper.os, "killpg", lambda p, s: events.append(("killpg", p, s))), \
+                mock.patch.object(reaper.os, "close", lambda fd: None), \
+                mock.patch.object(reaper.os, "waitpid", lambda pid, flags: (pid, 0)), \
+                mock.patch.object(reaper.time, "sleep", lambda s: None), \
+                mock.patch.object(reaper, "probe_cwd_pids", lambda *a, **k: []):
+            reaper._reap_claimed(self.PID, 7, Path("/nonexistent/probe"), Path("/nonexistent/probe/p1"))
+        return events, calls
+
+    def _signalled(self, events, sig):
+        return sorted(p for kind, p, s in events if kind == "kill" and s == sig)
+
+    def test_sigkill_pass_skips_a_descendant_pid_that_was_reissued(self):
+        import signal
+        events, calls = self._reap([self.TREE, self.RECHECK])
+        self.assertEqual(self._signalled(events, signal.SIGTERM), [777, 778, 900, self.PID])
+        self.assertEqual(self._signalled(events, signal.SIGKILL), [778, self.PID],
+                         "probe_reaper: a pid whose start time changed since the snapshot is another process (#110)")
+        self.assertEqual([e for e in events if e[0] == "killpg"],
+                         [("killpg", self.PID, signal.SIGTERM), ("killpg", self.PID, signal.SIGKILL)])
+        self.assertEqual(len(calls), 2, calls)      # one snapshot, one recheck: no per-pid ps storm
+
+    def test_sigkill_pass_signals_no_snapshot_pid_when_the_recheck_fails(self):
+        import signal
+        events, _ = self._reap([self.TREE, OSError("ps missing")])
+        self.assertEqual(self._signalled(events, signal.SIGTERM), [777, 778, 900, self.PID])
+        self.assertEqual(self._signalled(events, signal.SIGKILL), [self.PID],
+                         "probe_reaper: without a recheck no snapshot pid is signalled (the cwd pass still reaps orphans)")
+
+    def test_pid_zero_and_one_are_never_signalled_even_when_ps_lists_them(self):
+        import signal
+        planted = self.TREE + "     0 515151 Tue Dec  1 16:00:04 2026\n     1 515151 Tue Dec  1 16:00:05 2026\n"
+        events, _ = self._reap([planted, self.RECHECK])
+        for kind, p, s in events:
+            self.assertGreater(p, 1, f"probe_reaper: {kind}({p}, {s}) would reach the caller's own group or launchd")

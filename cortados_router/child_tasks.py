@@ -5215,7 +5215,11 @@ def _runner_router_run(meta: dict, task_id: str) -> dict:
 # --- runner (detached child process) -------------------------------------------------------------------------------
 
 def _killpg(pgid: int, sig) -> bool:
-    """Signal claude's process group; False once the group is empty."""
+    """Signal claude's process group; False once the group is empty. Only a real group id of a child we started with
+    start_new_session: 0 (the runner's own group, i.e. the session that started it and everything in it), 1 (launchd)
+    and negatives are refused unsignalled (#110: every kill is scoped to a process group we made)."""
+    if not isinstance(pgid, int) or isinstance(pgid, bool) or pgid <= 1:
+        return False
     try:
         os.killpg(pgid, sig)
         return True
