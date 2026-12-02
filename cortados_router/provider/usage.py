@@ -183,11 +183,11 @@ def _one_lane(lane: str, v: dict[str, Any], now: float, freshness: Callable | No
              "skip": _lane_skip(v),
              # error_kind is scarcity's sanitised classification; the raw error can carry vendor screen text
              "error": err}
-    # A positional Claude lane key (claude#<i>) can point at a different login after accounts.json is reordered: core's one
+    # A positional account lane key (claude#<id>, codex#<id>) can point at a different login after accounts.json is reordered: core's one
     # identity rule (_reading_for_other_login) decides, and such a reading publishes no number, as headroom_pct_for does.
-    if configured is not None and lane.split("#", 1)[0] == "claude":
+    if configured is not None and lane.split("#", 1)[0] in ("claude", "codex"):
         from cortados_router import core
-        if core._reading_for_other_login(v, {"config_dir": configured.get(lane)}):
+        if core._reading_for_other_login(v, {"lane": lane, "config_dir": configured.get(lane)}):
             entry.update(left_pct=None, windows=[], pools={}, sample_age_s=None, stale=True,
                          held=False, spent_hold=False, error="reading_for_other_login")
     shared = SHARED_WITH.get(lane.split("#", 1)[0])

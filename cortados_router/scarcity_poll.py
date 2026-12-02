@@ -36,7 +36,11 @@ class Scheduler:
         # Managed local telemetry has its own refresh path; nonmanaged local is
         # cheap and stays on its 60 s cadence.
         lanes = [lane for lane, _ in scarcity.claude_lanes()]
-        lanes.extend(lane for lane in scarcity.SAMPLERS if lane != "claude")
+        for lane in scarcity.SAMPLERS:
+            if lane == "codex":
+                lanes.extend(k for k, _ in scarcity.codex_lanes())
+            elif lane != "claude":
+                lanes.append(lane)
         if os.environ.get("CORTADOS_LOCAL_RESOURCES_CONFIG"):
             lanes = [lane for lane in lanes if lane != "local"]
         return lanes

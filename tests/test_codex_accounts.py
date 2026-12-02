@@ -41,7 +41,8 @@ class Base(unittest.TestCase):
         p.start(); self.addCleanup(p.stop)
         for k in ("CORTADOS_PROVIDER_CODEX_HOME", "CODEX_HOME", "OPENAI_API_KEY"):
             os.environ.pop(k, None)
-        for k, v in {"model_scores": lambda: MS, "_table": None, "STATE": Path(self.home)}.items():
+        context = {**core._context_cfg(), "provider_ceiling_tokens": {"codex-cli": 123456}}   # not the lane's ceiling
+        for k, v in {"_context_cfg": lambda: context, "model_scores": lambda: MS, "_table": None, "STATE": Path(self.home)}.items():
             p = mock.patch.object(core, k, v)
             p.start(); self.addCleanup(p.stop)
 
@@ -53,7 +54,7 @@ class Base(unittest.TestCase):
 
     def row(self, home, scarcity=0.0, ok=True):
         return {"ok": ok, "why": None if ok else "week 100% used", "scarcity": scarcity, "expiring_pct": 0,
-                "tightest": {}, "pools": {}, "config_dir": home}
+                "tightest": {"window": "week", "used_pct": 10 if ok else 100}, "pools": {}, "config_dir": home}
 
     def health(self, **rows):
         p = mock.patch.object(core, "lane_health", lambda **kw: {k.replace("_", "#"): v for k, v in rows.items()})
@@ -131,7 +132,7 @@ class SelectionTests(Base):
                                                                          "codex#b": self.row(self.b, sb)}):
                     r = self.select()
                 self.assertEqual((r["provider"], r["account"], r["config_dir"]), want)
-                self.assertEqual(r["context_length"], int(core._context_cfg()["provider_ceiling_tokens"]["codex-cli"]))
+                self.assertEqual(r["context_length"], 123456)
 
     def test_spent_account_hands_over_and_all_spent_refuses(self):
         self.two()
@@ -185,7 +186,7 @@ class SelectionTests(Base):
             r = self.pin()
         self.assertEqual((r["provider"], r["account"], r["config_dir"], r["route"]["chosen"]["lane"]),
                          ("codex-cli#b", "b", self.b, "codex#b"))
-        self.assertEqual(r["context_length"], int(core._context_cfg()["provider_ceiling_tokens"]["codex-cli"]))
+        self.assertEqual(r["context_length"], 123456)
         self.assertEqual([m for p, m in routing.pinnable_models(core) if p == "codex-cli"].count(MODEL), 1)
         with mock.patch.object(core, "lane_health", lambda **k: {"codex": self.row(self.a, 0.9),
                                                                  "codex#b": self.row(self.b, 0.0)}):
@@ -221,7 +222,7 @@ class BackendTests(Base):
         def factory(reg, **k):
             made.append(k)
             return SimpleNamespace(id="c" * 32, history=[], close=lambda: None)
-        reg = Registry(gateway_url="", token="t", factories={"codex-cli": factory}, **kw)
+        reg = Registry(gateway_url="", token="t", session_factories={"codex-cli": factory}, **kw)
         return reg.new(self.TURN, keep=False, route=route), made
 
     def test_each_account_runs_on_its_own_home_and_stays_there(self):

@@ -140,7 +140,7 @@ def select(core, *, prompt, session_id='', face='default', platform='', entrypoi
         raise ValueError('Unsupported required model capability')
     if 'vision' in capabilities:
         allowed = {(p, m) for p, m in allowed if
-                   (p in ('openai-codex', 'codex-cli') and m.startswith('gpt-')) or
+                   (p.split('#', 1)[0] in ('openai-codex', 'codex-cli') and m.startswith('gpt-')) or
                    (p.split('#', 1)[0] == 'claude-cli' and m.startswith('claude-')) or    # base provider: keep sibling accounts (claude-cli#b)
                    (p == 'agy-cli' and m.startswith('gemini-'))}
     if (constraints or {}).get('kind') == 'review' and constraints.get('owner') == 'auxiliary.review':
@@ -207,8 +207,8 @@ def select(core, *, prompt, session_id='', face='default', platform='', entrypoi
                        **({'workload': workload} if workload else {}),
                        **({'band_window': window_label} if window_label else {})}, decision, route)
         cap = core.lane_ceiling(choice['lane'], model)
-        if provider == 'codex-cli':
-            cap = int(core._context_cfg().get('provider_ceiling_tokens', {}).get(provider, 200000))
+        if provider.split('#', 1)[0] == 'codex-cli':
+            cap = int(core._context_cfg().get('provider_ceiling_tokens', {}).get('codex-cli', 200000))
         # Account identity is returned only to a host that opted in (supports_accounts); a host that ignores it (e.g.
         # Hermes) must not be handed an account/config_dir it would silently drop while running on an ambient login.
         return {'router': ROUTER, 'provider': provider, 'model': model,
