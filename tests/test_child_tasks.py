@@ -358,6 +358,87 @@ FAKE = textwrap.dedent('''\
         rec["permission_denials"] = denials
         ev(rec)
         sys.exit(0)
+    if mode.startswith("stream-requeue"):
+        # #166 stage C (docs/proposals/166-BLOCKED-STATE.md §8 "stream-requeue"): a counter file in cwd records every run
+        # (argv, prompt, whether the token-bearing settings file still exists). Run 1 = the classifier unavailable in
+        # the 2.1.333 shape after one successful Write; the runner re-queues and runs the fake again with --resume
+        # <session_id> and the resume note on stdin (or a fresh start: -no-session, -resume-fails).
+        D = json.load(open("{fixture}"))
+        CU = [t["text"] for t in D["classifier_unavailable_texts"]]
+        settings = sys.argv[sys.argv.index("--settings") + 1] if "--settings" in sys.argv else None
+        counter = os.path.join(os.getcwd(), "requeue-runs.json")
+        runs = json.load(open(counter)) if os.path.exists(counter) else []
+        runs.append({{"argv": sys.argv[1:], "prompt": prompt, "settings_present": bool(settings and os.path.exists(settings)),
+                     "resume": sys.argv[sys.argv.index("--resume") + 1] if "--resume" in sys.argv else None,
+                     "at": time.time()}})
+        with open(counter, "w") as f:
+            json.dump(runs, f)
+        n = len(runs)
+        def ev(e):
+            print(json.dumps(e)); sys.stdout.flush()
+        def denied_run(session=True, code="auto_mode_stop_no_verdict"):
+            ev({{"type": "system", "subtype": "init", "permissionMode": "auto", "cwd": os.getcwd()}})
+            path = os.path.join(os.getcwd(), "a.txt")
+            with open(path, "a") as f:
+                f.write("run %d\\n" % n)              # the edit that must survive into the next attempt
+            ev({{"type": "assistant", "message": {{"content": [{{"type": "tool_use", "id": "toolu_w%d" % n, "name": "Write",
+                "input": {{"file_path": path, "content": "run %d" % n}}}}]}}}})
+            ev({{"type": "user", "message": {{"content": [{{"type": "tool_result", "tool_use_id": "toolu_w%d" % n,
+                "content": "File created successfully"}}]}}}})
+            ev({{"type": "assistant", "message": {{"content": [{{"type": "tool_use", "id": "toolu_1", "name": "Bash",
+                "input": {{"command": "python3 -m unittest"}}}}]}}}})
+            ev({{"type": "system", "subtype": "permission_denied", "tool_name": "Bash", "tool_use_id": "toolu_1",
+                "decision_reason_type": "classifier", "decision_reason_code": code, "message": CU[2]}})
+            ev({{"type": "user", "message": {{"content": [{{"type": "tool_result", "tool_use_id": "toolu_1", "is_error": True,
+                "content": CU[2]}}]}}}})
+            rec = {{"type": "result", "subtype": "success", "is_error": False, "result": "I could not run the tests",
+                   "num_turns": 3, "permission_denials": [{{"tool_name": "Bash", "tool_use_id": "toolu_1",
+                                                           "tool_input": {{"command": "python3 -m unittest"}}}}],
+                   "safety_stops": 1, "stopped_by_permission_check": True}}
+            if session:
+                rec["session_id"] = "sess-abc123"
+            ev(rec)
+            sys.exit(0)
+        def success_run():
+            ev({{"type": "system", "subtype": "init", "permissionMode": "auto", "cwd": os.getcwd()}})
+            ev({{"type": "assistant", "message": {{"content": [{{"type": "tool_use", "id": "toolu_1", "name": "Bash",
+                "input": {{"command": "python3 -m unittest"}}}}]}}}})
+            ev({{"type": "user", "message": {{"content": [{{"type": "tool_result", "tool_use_id": "toolu_1",
+                "content": "OK"}}]}}}})
+            ev({{"type": "result", "subtype": "success", "is_error": False, "result": "tests pass; done",
+                "num_turns": 2, "session_id": "sess-abc123", "permission_denials": []}})
+            sys.exit(0)
+        def unexpected(why):
+            ev({{"type": "result", "subtype": "error_during_execution", "is_error": True,
+                "result": "fake: unexpected run %d (%s): argv=%r prompt=%r" % (n, why, sys.argv[1:], prompt[:300])}})
+            sys.exit(1)
+        def note_for(k):      # the §4.2 note of attempt k (a fresh fallback keeps the failed resume's attempt number)
+            return ("Attempt %d of this task" % k in prompt and "Bash: python3 -m unittest" in prompt
+                    and "redo only what was denied" in prompt)
+        note_ok = note_for(n)
+        fresh_ok = "A previous attempt left partial work in this folder" in prompt and prompt.startswith("hello")
+        if mode == "stream-requeue-exhausted":
+            denied_run(code="auto_mode_no_check_in_session" if os.environ.get("FAKE_NO_CHECK") else "auto_mode_stop_no_verdict")
+        if n == 1:
+            denied_run(session=mode != "stream-requeue-no-session")
+        if mode == "stream-requeue":
+            if "--resume" in sys.argv and sys.argv[sys.argv.index("--resume") + 1] == "sess-abc123" and note_ok \\
+                    and os.path.exists(os.path.join(os.getcwd(), "a.txt")):
+                success_run()
+            unexpected("expected --resume sess-abc123 with the resume note")
+        if mode == "stream-requeue-no-session":
+            if "--resume" not in sys.argv and note_ok and fresh_ok:
+                success_run()
+            unexpected("expected a fresh start with the original prompt and the prefixed note")
+        if mode == "stream-requeue-resume-fails":
+            if n == 2 and "--resume" in sys.argv:
+                sys.exit(2)                      # the resume fails at once, no result record
+            if n == 3 and "--resume" not in sys.argv and note_for(2) and fresh_ok:
+                if os.environ.get("FAKE_FRESH_FAILS"):
+                    sys.exit(2)                  # the fresh start fails too: the task ends blocked
+                success_run()
+            unexpected("expected a failed resume, then one fresh start")
+        unexpected("no rule for this run")
     if mode == "badjson":
         print("this is not json")
         sys.exit(0)
@@ -4308,12 +4389,14 @@ class StartTaskErrorTextTests(ChildTaskBase):
 class _DenialHelpers:
     """Stream builders and runs for the #166 suites below (a mixin, so each suite runs its own tests once)."""
 
-    def _denial_run(self, mode, **env):
+    def _denial_run(self, mode, requeue=False, **env):
+        """One run of a denying fake. `requeue` False (the default): the stage A/B tests read a single run's denials, so
+        the stage C re-queue (which would retry a classifier_unavailable fake three times, minutes apart) is opted out."""
         os.environ["FAKE_CLAUDE_MODE"] = mode
         os.environ.update(env)
         for k in env:
             self.addCleanup(os.environ.pop, k, None)
-        tid = self.start()
+        tid = self.start(**({} if requeue else {"requeue": False}))
         _, w = self.call("wait_task", task_id=tid, timeout_s=30)
         return tid, w
 
@@ -4327,6 +4410,14 @@ class _DenialHelpers:
         with open(path, "w") as f:
             for e in events:
                 f.write(json.dumps(e) + "\n")
+        # the markers in `events` are the runner's: journaled, as the runner does (absent without any)
+        marks = [{"line": i, "event": e} for i, e in enumerate(events)
+                 if e.get("type") in (ct.ATTEMPT_EVENT, ct.ATTEMPT_FAILED_EVENT)]
+        journal = os.path.join(self.tmp, ct.ATTEMPT_INDEX)
+        if marks:
+            ct._write_json(journal, marks)
+        elif os.path.exists(journal):
+            os.unlink(journal)
         return path
 
     @staticmethod
@@ -4762,3 +4853,693 @@ class BlockedStateTests(_DenialHelpers, ChildTaskBase):
                           else tool["inputSchema"]["properties"]["permission_mode"]["description"])
         start = [t for t in m.CHILD_TOOLS if t["name"] == "start_task"][0]["description"]
         self.assertIn("1 failed/cancelled/blocked/stalled", start)
+
+
+class RequeueTests(_DenialHelpers, ChildTaskBase):
+    """#166 stage C (docs/proposals/166-BLOCKED-STATE.md §4, owner decisions 5 and 6, 2026-12-01): a child whose calls
+    the auto-mode classifier left without a verdict is re-queued by its runner with backoff (2, 5, 15 min ±20 %, 3
+    retries, under the task's own max_s) and resumed in the SAME workspace and Claude session, so finished edits are
+    kept; only then does the task settle and publish. Policy, mode and other denials are never retried. Fake claude
+    (stream-requeue*), throwaway dirs; the backoff is on a fake clock, or on tiny delays written into the task's spec."""
+
+    def _fast(self, delays=(0.3, 0.3, 0.3), min_remaining=0):
+        """Short backoff for an end-to-end run: the schedule is decided at start (cmd.json), so patching the module's
+        constants in this (the server's) process reaches the spawned runner."""
+        for name, val in (("REQUEUE_DELAYS_S", tuple(delays)), ("REQUEUE_MIN_REMAINING_S", min_remaining)):
+            p = mock.patch.object(ct, name, val)
+            p.start()
+            self.addCleanup(p.stop)
+
+    @staticmethod
+    def _runs(cwd):
+        return _load(os.path.join(cwd, "requeue-runs.json"))
+
+    def _wait_phase(self, tid, timeout=30):
+        end = time.time() + timeout
+        while time.time() < end:
+            st = ct.status(tid)
+            if str(st.get("phase") or "").startswith("requeued:"):
+                return st
+            if st["state"] in ct.TERMINAL_STATES:
+                self.fail(f"ended {st['state']} before any re-queue: {json.dumps(st)[:2000]}")
+            time.sleep(0.05)
+        self.fail("no requeued phase seen")
+
+    def _done(self, tid, timeout=90):
+        end = time.time() + timeout
+        while True:
+            _, w = self.call("wait_task", task_id=tid, timeout_s=20)
+            if w["state"] in ct.TERMINAL_STATES or time.time() > end:
+                break
+        self.assertIn(w["state"], ct.TERMINAL_STATES, w)
+        return w
+
+    @staticmethod
+    def _tid_events(tid, name=None):
+        return [e for e in _events() if e.get("task_id") == tid and (name is None or e.get("event") == name)]
+
+    @staticmethod
+    def _stdout_records(tid):
+        with open(os.path.join(ct.task_path(tid), "stdout.log"), encoding="utf-8") as f:
+            return [json.loads(line) for line in f if line.strip()]
+
+    def test_requeue_resumes_same_session_and_keeps_workspace_active(self):
+        self._fast(delays=(1.5, 1.5, 1.5))
+        os.environ["FAKE_CLAUDE_MODE"] = "stream-requeue"
+        origin = ChildTaskTests._origin(self)
+        r, out = self.call("start_task", task="hello", repo=origin)
+        self.assertFalse(r.get("isError"), r)
+        tid, active = out["task_id"], out["workspace"]["path"]
+        d = ct.task_path(tid)
+        # during the wait: running, the phase fixed for the attempt, the workspace untouched in active/, the token-bearing
+        # settings file still there (the resumed child needs it), the edit of attempt 1 on disk, no result yet
+        st = self._wait_phase(tid)
+        self.assertEqual(st["state"], "running")
+        self.assertRegex(st["phase"], r"^requeued: retry 2 of 4 at \d+(\.\d+)? \(auto-mode classifier unavailable: "
+                                      r"1 call\(s\) denied\)$")
+        rq = st["requeue"]
+        self.assertEqual((rq["attempt"], rq["attempts_max"], rq["reason"], rq["denied"]), (2, 4, "classifier_unavailable", 1))
+        self.assertIsInstance(rq["next_at"], float)
+        self.assertEqual((st["workspace"]["state"], st["workspace"]["path"]), ("active", active))
+        self.assertTrue(os.path.isdir(active))
+        self.assertTrue(os.path.exists(os.path.join(active, "a.txt")))
+        self.assertTrue(glob.glob(os.path.join(d, "session-*.json")), os.listdir(d))
+        self.assertTrue(os.path.exists(os.path.join(d, ct.REQUEUE_FILE)))
+        self.assertFalse(os.path.exists(os.path.join(d, "result.json")))
+        self.assertEqual(ct.peek_local(tid)["phase"], "requeued")
+        w = self._done(tid)
+        self.assertEqual(w["state"], "succeeded", w)
+        self.assertNotIn("blocked_by", w)
+        runs = self._runs(w["workspace"]["path"])
+        self.assertEqual(len(runs), 2, runs)
+        self.assertEqual(runs[1]["resume"], "sess-abc123")
+        self.assertTrue(runs[1]["settings_present"])
+        self.assertIn("Attempt 2 of this task", runs[1]["prompt"])
+        self.assertIn("Bash: python3 -m unittest", runs[1]["prompt"])
+        self.assertEqual(runs[1]["argv"][:len(runs[0]["argv"])], runs[0]["argv"])   # the same flags, --resume appended
+        self.assertEqual(w["tool_uses"], {"Write": 1, "Bash": 2})                # cumulative over both attempts
+        self.assertEqual((w["requeue"]["attempts"], [x["mode"] for x in w["requeue"]["runs"]]), (2, ["start", "resume"]))
+        self.assertNotIn("stopped_reason", w["requeue"])
+        self.assertEqual([x["attempt"] for x in w["denials"]["items"]], [1])     # the last attempt had none: not blocked
+        marks = [x for x in self._stdout_records(tid) if x.get("type") == ct.ATTEMPT_EVENT]
+        self.assertEqual([(x["n"], x["reason"], x["mode"]) for x in marks], [(2, "classifier_unavailable", "resume")])
+        self.assertTrue(w["settings_removed"])
+        self.assertEqual(glob.glob(os.path.join(d, "session-*.json")), [])
+        self.assertFalse(os.path.exists(os.path.join(d, ct.REQUEUE_FILE)))
+        self.assertEqual((w["workspace"]["state"], w["workspace"]["reason_code"]), ("held", "unpushed_files"))
+        [rqe] = self._tid_events(tid, "requeued")
+        self.assertEqual((rqe["attempt"], rqe["reason"]), (2, "classifier_unavailable"))
+        self.assertTrue(1.2 <= rqe["delay_s"] <= 1.8, rqe)
+        self.assertEqual([(e["attempt"], e["mode"]) for e in self._tid_events(tid, "resumed")], [(2, "resume")])
+        self.assertEqual([e["status"] for e in self._tid_events(tid, "finished")], ["succeeded"])
+
+    def test_requeue_backoff_and_jitter_with_fake_clock(self):
+        tid, d = ChildTaskTests._manual_task(self, "stream-requeue-exhausted")
+        spec = _load(os.path.join(d, "cmd.json"))
+        spec["max_s"] = 4 * 3600
+        ct._write_json(os.path.join(d, "cmd.json"), spec)
+        t0 = 1_800_000_000.0
+        t = [t0]
+        clock = lambda: t[0]                                    # noqa: E731
+
+        def sleep(s):
+            t[0] += s
+        with mock.patch.object(ct.random, "uniform", lambda a, b: b):   # the top of the jitter band: deterministic
+            self.assertEqual(ct._run(d, sleep=sleep, clock=clock, mono=clock), 0)
+        res = _load(os.path.join(d, "result.json"))
+        self.assertEqual((ct.classify(res), res["blocked_by"]), ("blocked", "classifier_unavailable"))
+        self.assertEqual((res["requeue"]["attempts"], res["requeue"]["stopped_reason"]), (4, "retries exhausted"))
+        rq = self._tid_events(tid, "requeued")
+        self.assertEqual([e["attempt"] for e in rq], [2, 3, 4])
+        self.assertEqual([e["delay_s"] for e in rq], [144.0, 360.0, 1080.0])   # 2, 5, 15 min, each +20 %
+        self.assertAlmostEqual(t[0] - t0, 144 + 360 + 1080, delta=1.0)        # the whole wait on the fake clock
+        self.assertEqual([e["mode"] for e in self._tid_events(tid, "resumed")], ["resume"] * 3)
+        runs = self._runs(self.work)
+        self.assertEqual([x["resume"] for x in runs], [None, "sess-abc123", "sess-abc123", "sess-abc123"])
+        self.assertEqual([x["attempt"] for x in res["activity"]["denials"]], [1, 2, 3, 4])
+        self.assertEqual(res["activity"]["attempt"], 4)
+        self.assertFalse(os.path.exists(os.path.join(d, ct.REQUEUE_FILE)))
+        self.assertEqual(len(self._tid_events(tid, "finished")), 1)           # settled and published once
+        with mock.patch.object(ct.random, "uniform", lambda a, b: a):
+            tid2, d2 = ChildTaskTests._manual_task(self, "stream-requeue-exhausted")
+            spec = _load(os.path.join(d2, "cmd.json"))
+            spec["max_s"] = 4 * 3600
+            spec["cwd"] = os.path.join(self.tmp, "work2")
+            os.mkdir(spec["cwd"])
+            ct._write_json(os.path.join(d2, "cmd.json"), spec)
+            ct._run(d2, sleep=sleep, clock=clock, mono=clock)
+        self.assertEqual([e["delay_s"] for e in self._tid_events(tid2, "requeued")], [96.0, 240.0, 720.0])
+
+    def test_requeue_respects_max_s_and_min_remaining(self):
+        # a retry needs REQUEUE_MIN_REMAINING_S of max_s left after the wait: with max_s 60 s and a 2 min backoff there
+        # is none, so the task ends blocked after attempt 1 with no wait at all
+        tid, d = ChildTaskTests._manual_task(self, "stream-requeue-exhausted")
+        t = [1_800_000_000.0]
+        clock = lambda: t[0]                                    # noqa: E731
+
+        def sleep(s):
+            t[0] += s
+        ct._run(d, sleep=sleep, clock=clock, mono=clock)
+        res = _load(os.path.join(d, "result.json"))
+        self.assertEqual((ct.classify(res), res["requeue"]["attempts"], res["requeue"]["stopped_reason"]),
+                         ("blocked", 1, "not enough time left"))
+        self.assertEqual(self._tid_events(tid, "requeued"), [])
+        self.assertEqual(len(self._runs(self.work)), 1)
+        self.assertNotIn("timed_out", res)
+        # the deadline passing during a wait ends it (the runner then stops with the same reason)
+        flag = {"pre": False}
+        wd = os.path.join(self.tmp, "wd")
+        os.mkdir(wd)
+        self.assertEqual(ct._requeue_wait(wd, t[0] + 100, t[0] + 10, flag, sleep, clock, clock), "deadline")
+        # and the cancelled marker ends it
+        open(os.path.join(wd, "cancelled"), "w").close()
+        self.assertEqual(ct._requeue_wait(wd, t[0] + 100, t[0] + 1000, flag, sleep, clock, clock), "cancelled")
+        os.unlink(os.path.join(wd, "cancelled"))
+        self.assertEqual(ct._requeue_wait(wd, t[0] + 100, t[0] + 1000, flag, sleep, clock, clock), "ready")
+        self.assertEqual(ct._requeue_wait(wd, t[0] + 100, t[0] + 1000, {"pre": True}, sleep, clock, clock), "cancelled")
+
+    def test_requeue_cancelled_during_wait(self):
+        self._fast(delays=(30, 30, 30))
+        os.environ["FAKE_CLAUDE_MODE"] = "stream-requeue"
+        tid = self.start()
+        self._wait_phase(tid)
+        _, c = self.call("cancel_task", task_id=tid)
+        self.assertTrue(c["cancelled"], c)
+        w = self._done(tid)
+        self.assertEqual(w["state"], "cancelled", w)
+        self.assertEqual(w["requeue"]["stopped_reason"], "cancelled")
+        self.assertEqual(len(self._runs(self.work)), 1)                       # nothing was resumed
+        self.assertEqual(self._tid_events(tid, "resumed"), [])
+        self.assertEqual(len(self._tid_events(tid, "requeued")), 1)
+        self.assertEqual([e["status"] for e in self._tid_events(tid, "finished")], ["cancelled"])
+        self.assertFalse(os.path.exists(os.path.join(ct.task_path(tid), ct.REQUEUE_FILE)))
+
+    def test_requeue_exhausted_ends_blocked_and_settles_once(self):
+        self._fast()
+        os.environ["FAKE_CLAUDE_MODE"] = "stream-requeue-exhausted"
+        origin = ChildTaskTests._origin(self)
+        r, out = self.call("start_task", task="hello", repo=origin)
+        self.assertFalse(r.get("isError"), r)
+        tid = out["task_id"]
+        w = self._done(tid)
+        self.assertEqual((w["state"], w["blocked_by"], w["needs_owner"]), ("blocked", "classifier_unavailable", False))
+        self.assertEqual((w["requeue"]["attempts"], w["requeue"]["stopped_reason"]), (4, "retries exhausted"))
+        self.assertIn("start_task", w["requeue"]["rerun"])                    # how to run it again by hand
+        self.assertEqual(w["denials"]["total"], 4)
+        self.assertEqual([x["attempt"] for x in w["denials"]["items"]], [1, 2, 3, 4])
+        self.assertEqual(len(self._runs(w["workspace"]["path"])), 4)
+        # the folder settled once, held with the reason code `blocked` (not pushed), its untracked files kept
+        self.assertEqual((w["workspace"]["state"], w["workspace"]["reason_code"]), ("held", "blocked"))
+        self.assertEqual(w["workspace"]["path"], os.path.join(self.ws_root, "held", tid))
+        self.assertTrue(os.path.exists(os.path.join(w["workspace"]["path"], "a.txt")))
+        self.assertEqual(len(self._tid_events(tid, "finished")), 1)
+        self.assertEqual(len(self._tid_events(tid, "requeued")), 3)
+        self.assertEqual(len(self._tid_events(tid, "resumed")), 3)
+        rec, raw = BlockedStateTests._export_record(self, tid)
+        self.assertEqual((rec["state"], rec["requeue"]["attempts"], rec["requeue"]["stopped_reason"]),
+                         ("blocked", 4, "retries exhausted"))
+        self.assertEqual(len([x for x in raw.split(b"\n") if x and json.loads(x)["task_id"] == tid]), 1)   # exported once
+        row, text = self._watch_row(tid)
+        self.assertEqual((row["state"], row["blocked_by"], row["requeue"]),
+                         ("blocked", "classifier_unavailable", {"attempts": 4, "stopped_reason": "retries exhausted"}))
+        self.assertNotIn("unittest", text)
+
+    def test_requeue_recovery_when_the_runner_dies_mid_wait(self):
+        # §4.1/§4.4 "recovery": a runner killed while it sleeps between attempts leaves REQUEUE_FILE and the
+        # workspace in active/ behind it; _recover (via task_status) must clean up the stale phase, settle the
+        # workspace once and end the task, never leave it looking like it is still waiting to retry.
+        self._fast(delays=(20.0, 20.0, 20.0))
+        os.environ["FAKE_CLAUDE_MODE"] = "stream-requeue"
+        origin = ChildTaskTests._origin(self)
+        r, out = self.call("start_task", task="hello", repo=origin)
+        self.assertFalse(r.get("isError"), r)
+        tid = out["task_id"]
+        d = ct.task_path(tid)
+        self._wait_phase(tid)
+        self.assertTrue(os.path.exists(os.path.join(d, ct.REQUEUE_FILE)))
+        pid = _load(os.path.join(d, "meta.json"))["runner_pid"]
+        os.kill(pid, signal.SIGKILL)
+        ct._REAP[tid].wait()
+        _, st = self.call("task_status", task_id=tid)
+        self.assertEqual(st["state"], "failed", st)
+        self.assertIn("exited without recording a result", st["error"])
+        self.assertFalse(os.path.exists(os.path.join(d, ct.REQUEUE_FILE)))
+        self.assertNotEqual(st.get("workspace", {}).get("state"), "active")
+        self.assertEqual(st["workspace"]["state"], "held")        # unpushed: kept, not archived
+        self.assertTrue(st["settings_removed"])
+        # settled exactly once: a second status call reads the same recorded result, not a second settle
+        _, st2 = self.call("task_status", task_id=tid)
+        self.assertEqual(st2["workspace"]["path"], st["workspace"]["path"])
+
+    def test_requeue_off_switch_env_and_arg(self):
+        self._fast()
+        with mock.patch.dict(os.environ, {"CORTADOS_CHILD_REQUEUE": "off", "FAKE_CLAUDE_MODE": "stream-requeue"}):
+            tid = self.start()
+            w = self._done(tid)
+        self.assertEqual((w["state"], w["blocked_by"]), ("blocked", "classifier_unavailable"))
+        self.assertEqual((w["requeue"]["attempts"], w["requeue"]["stopped_reason"]), (1, "switched off"))
+        self.assertEqual(len(self._runs(self.work)), 1)
+        work2 = os.path.join(self.tmp, "work2")
+        os.mkdir(work2)
+        os.environ["FAKE_CLAUDE_MODE"] = "stream-requeue"
+        tid = self.start(cwd=work2, requeue=False)
+        w = self._done(tid)
+        self.assertEqual((w["state"], w["requeue"]["attempts"], w["requeue"]["stopped_reason"]), ("blocked", 1, "switched off"))
+        self.assertEqual(len(self._runs(work2)), 1)
+        self.assertEqual(self._tid_events(tid, "requeued"), [])
+        r, _ = self.call("start_task", task="x", requeue="no")
+        self.assertTrue(r.get("isError"))
+        self.assertIn("requeue must be true or false", r["content"][0]["text"])
+        [start] = [t for t in m.CHILD_TOOLS if t["name"] == "start_task"]
+        prop = start["inputSchema"]["properties"]["requeue"]
+        self.assertEqual(prop["type"], "boolean")
+        self.assertIn("default", prop["description"])
+
+    def test_requeue_not_for_policy_mode_other_or_no_check_in_session(self):
+        self._fast()
+        tid, w = self._denial_run("stream-policy-denied", requeue=True)
+        self.assertEqual((w["state"], w["blocked_by"]), ("blocked", "policy"))
+        self.assertEqual((w["requeue"]["attempts"], w["requeue"]["stopped_reason"]), (1, "policy denial"))
+        self.assertEqual(self._tid_events(tid, "requeued"), [])
+        tid, w = self._denial_run("stream-denied", requeue=True)
+        self.assertEqual((w["state"], w["blocked_by"]), ("blocked", "mode"))
+        self.assertNotIn("requeue", w)
+        self.assertEqual(self._tid_events(tid, "requeued"), [])
+        tid, w = self._denial_run("stream-other-denial", requeue=True)
+        self.assertEqual(w["state"], "succeeded")
+        self.assertNotIn("requeue", w)
+        self.assertEqual(self._tid_events(tid, "requeued"), [])
+        # no check in this session: the check does not run for this session, so exactly one retry
+        work2 = os.path.join(self.tmp, "work2")
+        os.mkdir(work2)
+        os.environ["FAKE_CLAUDE_MODE"] = "stream-requeue-exhausted"
+        os.environ["FAKE_NO_CHECK"] = "1"
+        self.addCleanup(os.environ.pop, "FAKE_NO_CHECK", None)
+        tid = self.start(cwd=work2)
+        w = self._done(tid)
+        self.assertEqual((w["state"], w["blocked_by"]), ("blocked", "classifier_unavailable"))
+        self.assertEqual((w["requeue"]["attempts"], w["requeue"]["stopped_reason"]), (2, "no check in this session"))
+        self.assertEqual(len(self._runs(work2)), 2)
+        self.assertEqual(len(self._tid_events(tid, "requeued")), 1)
+
+    def test_requeue_no_session_falls_back_to_a_fresh_start(self):
+        self._fast()
+        os.environ["FAKE_CLAUDE_MODE"] = "stream-requeue-no-session"
+        tid = self.start()
+        w = self._done(tid)
+        self.assertEqual(w["state"], "succeeded", w)
+        runs = self._runs(self.work)
+        self.assertEqual(len(runs), 2)
+        self.assertIsNone(runs[1]["resume"])
+        self.assertTrue(runs[1]["prompt"].startswith("hello"))
+        self.assertIn("A previous attempt left partial work in this folder", runs[1]["prompt"])
+        self.assertEqual([x["mode"] for x in w["requeue"]["runs"]], ["start", "fresh"])
+        self.assertEqual([(e["attempt"], e["mode"]) for e in self._tid_events(tid, "resumed")], [(2, "fresh")])
+
+    def test_requeue_resume_failure_falls_back_once(self):
+        self._fast()
+        os.environ["FAKE_CLAUDE_MODE"] = "stream-requeue-resume-fails"
+        tid = self.start()
+        w = self._done(tid)
+        self.assertEqual(w["state"], "succeeded", w)
+        runs = self._runs(self.work)
+        self.assertEqual([x["resume"] for x in runs], [None, "sess-abc123", None])
+        self.assertEqual([(x["n"], x["mode"], x.get("outcome")) for x in w["requeue"]["runs"]],
+                         [(1, "start", None), (2, "resume", "launch_failed"), (2, "fresh", None)])
+        self.assertEqual(w["requeue"]["attempts"], 2)
+        self.assertEqual([(e["attempt"], e["mode"]) for e in self._tid_events(tid, "resumed")], [(2, "resume"), (2, "fresh")])
+        kinds = [(x["type"], x["n"]) for x in self._stdout_records(tid)
+                 if x.get("type") in (ct.ATTEMPT_EVENT, ct.ATTEMPT_FAILED_EVENT)]
+        self.assertEqual(kinds, [(ct.ATTEMPT_EVENT, 2), (ct.ATTEMPT_FAILED_EVENT, 2), (ct.ATTEMPT_EVENT, 2)])
+        self.assertEqual(w["tool_uses"], {"Write": 1, "Bash": 2})
+        self.assertEqual([x["attempt"] for x in w["denials"]["items"]], [1])
+        # the fresh start failing too: the task ends blocked on attempt 1's denials ("cannot resume")
+        work2 = os.path.join(self.tmp, "work2")
+        os.mkdir(work2)
+        os.environ["FAKE_FRESH_FAILS"] = "1"
+        self.addCleanup(os.environ.pop, "FAKE_FRESH_FAILS", None)
+        tid = self.start(cwd=work2)
+        w = self._done(tid)
+        self.assertEqual((w["state"], w["blocked_by"], w["exit_code"]), ("blocked", "classifier_unavailable", 0))
+        self.assertEqual((w["requeue"]["attempts"], w["requeue"]["stopped_reason"]), (2, "cannot resume"))
+        self.assertEqual(len(self._runs(work2)), 3)
+
+    def test_settings_file_kept_until_final_end_then_removed(self):
+        self._fast(delays=(2.0, 2.0, 2.0))
+        os.environ["FAKE_CLAUDE_MODE"] = "stream-requeue"
+        tid = self.start()
+        d = ct.task_path(tid)
+        self._wait_phase(tid)
+        self.assertTrue(glob.glob(os.path.join(d, "session-*.json")))
+        w = self._done(tid)
+        self.assertEqual(w["state"], "succeeded", w)
+        self.assertTrue(self._runs(self.work)[1]["settings_present"])    # the resumed child found it
+        self.assertEqual(glob.glob(os.path.join(d, "session-*.json")), [])
+        self.assertTrue(w["settings_removed"])
+
+    def test_requeue_opt_out_to_a_host_without_the_capability_is_refused(self):
+        self._air()
+        real, ops = ct.exec_hosts.TRANSPORT, []
+        older = list(ct.REMOTE_CAPABILITIES) + [ct.STACK_CAPABILITY, ct.STACK_TASK_CAPABILITY, ct.STACK_PUSH_CAPABILITY,
+                                                ct.REVIEW_CAPABILITY]        # every capability but requeue
+
+        def t(argv, stdin, timeout):
+            op = json.loads(stdin)["op"]
+            ops.append(op)
+            if op == "capabilities":
+                return 1, json.dumps({"v": ct.exec_hosts.PROTOCOL, "ok": True, "result": {"capabilities": older}}).encode(), b""
+            return real(argv, stdin, timeout)
+        p = mock.patch.object(ct.exec_hosts, "TRANSPORT", t)
+        p.start()
+        r, _ = self.call("start_task", task="x", host="air", requeue=False)
+        self.assertTrue(r.get("isError"), r)
+        text = r["content"][0]["text"]
+        self.assertIn("lacks requeue", text)
+        self.assertIn("nothing was sent", text)
+        self.assertEqual(ops, ["capabilities"])
+        # a plain start needs no capability: the loop is host-local
+        r, out = self.call("start_task", task="x", host="air")
+        self.assertFalse(r.get("isError"), r)
+        self.assertEqual(ops[-1], "start")
+        p.stop()
+        ct._forget_capabilities(ct._resolve_host("air"))
+        # a current host takes the opt-out and records it for its runner
+        r, out = self.call("start_task", task="x", host="air", requeue=False)
+        self.assertFalse(r.get("isError"), r)
+        spec = _load(os.path.join(self.air_home, "tasks", out["task_id"], "cmd.json"))
+        self.assertFalse(spec["requeue"]["enabled"])
+
+    def test_attempt_markers_scope_denials_to_their_attempt(self):
+        D = json.load(open(DENIAL_FIXTURE))
+        cu = D["classifier_unavailable_texts"][0]["text"]
+        denied = [self._use("toolu_1", "Bash", {"command": "make"}),
+                  self._denied("toolu_1", "Bash", cu, decision_reason_type="classifier",
+                               decision_reason_code="auto_mode_stop_no_verdict"),
+                  self._res("toolu_1", cu),
+                  self._record([("toolu_1", "Bash", {"command": "make"})], stopped_by_permission_check=True,
+                               session_id="s-1")]
+        marker = {"type": ct.ATTEMPT_EVENT, "n": 2, "at": 1.0, "reason": "classifier_unavailable", "mode": "resume"}
+        ok = [self._use("toolu_1", "Bash", {"command": "make"}),         # the same tool_use id reused by the fake
+              self._res("toolu_1", "ok", is_error=False),
+              self._record([], session_id="s-1")]
+        act = ct.summarize_stream(self._stream(denied + [marker] + ok), self.work)
+        self.assertEqual((act["attempt"], act["tool_uses"], act["attempt_tool_calls"]), (2, {"Bash": 2}, 1))
+        self.assertEqual([(x["attempt"], x["cause"]) for x in act["denials"]], [(1, "classifier_unavailable")])
+        good = {"exit_code": 0, "output": ok[-1], "activity": act}
+        self.assertIsNone(ct.blocked_cause(good))
+        self.assertEqual(ct.classify(good), "succeeded")
+        # a resume whose launch failed is not an attempt the stream knows: the pointer goes back to the one before
+        failed = {"type": ct.ATTEMPT_FAILED_EVENT, "n": 2, "mode": "resume", "exit_code": 2}
+        act = ct.summarize_stream(self._stream(denied + [marker, failed]), self.work)
+        self.assertEqual((act["attempt"], act["attempt_tool_calls"]), (1, 1))
+        self.assertEqual(ct.blocked_cause({"exit_code": 0, "output": denied[-1], "activity": act}), "classifier_unavailable")
+        # the mode rule reads the last attempt's calls: attempt 2 all denied by the mode, attempt 1's calls do not count
+        mode_run = [self._use("toolu_2", "WebSearch", {"query": "x"}),
+                    self._denied("toolu_2", "WebSearch", "Permission for this tool use was denied.", decision_reason_type="mode"),
+                    self._res("toolu_2", "Permission for this tool use was denied."),
+                    self._record([("toolu_2", "WebSearch", {"query": "x"})])]
+        act = ct.summarize_stream(self._stream(denied + [marker] + mode_run), self.work)
+        self.assertEqual(ct.blocked_cause({"exit_code": 0, "output": mode_run[-1], "activity": act}), "mode")
+        self.assertEqual(act["attempt_tool_calls"], 1)
+
+
+class RequeueRevisionTests(_DenialHelpers, ChildTaskBase):
+    def test_last_attempt_counts_survive_projection(self):
+        for cause in ("policy", "classifier_unavailable", "mode", "other", None):
+            with self.subTest(cause=cause):
+                rows = [{"attempt": 1, "cause": "classifier_unavailable"}] * 50
+                if cause:
+                    rows += [{"attempt": 2, "cause": cause}] * 60
+                act = {"attempt": 2, "attempt_tool_calls": 60, "denials": rows}
+                res = {"exit_code": 0, "output": self._record([]), "activity": act}
+                expected = ct.classify(res)
+                projected = ct._project_result_activity(self.tmp, res, self.work, ct.Redactor([]))
+                disk = {"exit_code": 0, "output": self._record([]), "activity": projected}
+                self.assertEqual(ct.classify(disk), expected)
+                self.assertEqual(projected["denial_counts"], ct.denial_counts(rows))
+                self.assertEqual(projected["last_attempt_denial_counts"], ct.denial_counts(rows[50:]))
+                self.assertLessEqual(len(projected["denials"]), 50)
+
+    def test_resumed_zero_exit_without_result_never_inherits_previous_output(self):
+        tid, d = ChildTaskTests._manual_task(self, "stream-requeue")
+        spec = _load(os.path.join(d, "cmd.json"))
+        spec["requeue"] = {"enabled": True, "delays_s": [0], "min_remaining_s": 0}
+        ct._write_json(os.path.join(d, "cmd.json"), spec)
+        original = ct._run_attempt
+        calls = []
+        def run(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                return original(*args, **kwargs)
+            ct._append_stream_line(os.path.join(d, "stdout.log"), {"type": ct.ATTEMPT_EVENT, "n": 99})
+            return {"exit_code": 0, "cancelled": False}
+        old = signal.getsignal(signal.SIGTERM)
+        self.addCleanup(signal.signal, signal.SIGTERM, old)
+        with mock.patch.object(ct, "_run_attempt", side_effect=run):
+            ct._run(d)
+        res = _load(os.path.join(d, "result.json"))
+        self.assertEqual(ct.classify(res), "failed", res)
+        self.assertIn("no result record", res.get("output_error", ""))
+        self.assertNotIn("output", res)
+        self.assertEqual(res["activity"]["attempt"], 2)
+        self.assertEqual(ct.status(tid)["state"], "failed")
+        # Rebuild an older disk record which accidentally retained the first result.
+        res["output"] = self._record([], result="earlier attempt")
+        res.pop("output_error", None)
+        res["logs_unredacted"] = True
+        meta = {"cwd": self.work, "cred_fingerprints": []}
+        self.assertTrue(ct._release_recovered_logs(d, meta, res, ct.Redactor([])))
+        self.assertNotIn("output", res)
+        self.assertIn("no result record", res["output_error"])
+        exported = ct.build_export_record(d, meta, res, ct.Redactor([]), None)
+        self.assertEqual(exported["state"], "failed")
+        self.assertNotIn(99, [x["attempt"] for x in exported["events"]])
+
+    def test_recovered_capped_and_older_records_preserve_last_attempt_causes(self):
+        for cause in ("policy", "classifier_unavailable", "mode", "other", None):
+            with self.subTest(cause=cause):
+                def events(n, count, why):
+                    result = []
+                    for i in range(count):
+                        tid = f"{n}-{i}"
+                        fields = {"decision_reason_type": "mode"} if why == "mode" else (
+                            {"decision_reason_type": "classifier", "decision_reason_code": "auto_mode_stop_no_verdict"}
+                            if why == "classifier_unavailable" else {"decision_reason_type": "classifier"}
+                            if why == "policy" else {})
+                        result += [self._use(tid, "Bash", {"command": "true"}),
+                                   self._denied(tid, "Bash", "Permission for this tool use was denied." if why == "mode"
+                                                else "unknown denial", **fields) if why != "other"
+                                   else self._res(tid, "unknown denial")]
+                    result.append(self._record([(f"{n}-{i}", "Bash", {"command": "true"}) for i in range(count)]))
+                    return result
+                path = self._stream(events(1, 50, "classifier_unavailable") +
+                                    [{"type": ct.ATTEMPT_EVENT, "n": 2}] +
+                                    events(2, 60 if cause else 0, cause))
+                meta = {"cwd": self.work, "cred_fingerprints": []}
+                res = {"exit_code": 0, "output": self._record([]), "logs_unredacted": True}
+                d = os.path.dirname(path)
+                # Recovery reads stdout.log, not the helper's stream.jsonl.
+                with open(path) as src, open(os.path.join(d, "stdout.log"), "w") as dst:
+                    dst.write(src.read())
+                self.assertTrue(ct._release_recovered_logs(d, meta, res, ct.Redactor([])))
+                expected = "blocked" if cause in ("policy", "classifier_unavailable", "mode") else "succeeded"
+                self.assertEqual(ct.classify(res), expected)
+                counts = res["activity"]["denial_counts"]
+                exported = ct.build_export_record(d, meta, res, ct.Redactor([]), None)
+                self.assertEqual(exported["state"], expected)
+                self.assertEqual(exported["denials"]["total"], counts["total"])
+                # Older capped records must rebuild, never mistake the all-attempt count for the last attempt.
+                res["activity"].pop("last_attempt_denial_counts")
+                self.assertTrue(ct._release_recovered_logs(d, meta, res, ct.Redactor([])))
+                self.assertEqual(ct.classify(res), expected)
+
+    def _journal_task(self, events, journal=None, **res):
+        """A finished-looking task whose logs a recovery still has to release; `journal`: bytes, an object or None."""
+        tid, d = ChildTaskTests._manual_task(self)
+        ct._write_json(os.path.join(d, "meta.json"), {"task_id": tid, "started_at": time.time() - 1, "cwd": self.work,
+                                                      "cred_fingerprints": []})
+        with open(os.path.join(d, "stdout.log"), "w") as f:
+            f.write("".join(json.dumps(e) + "\n" for e in events))
+        with open(os.path.join(d, "stderr.log"), "w"):
+            pass
+        if isinstance(journal, bytes):
+            with open(os.path.join(d, ct.ATTEMPT_INDEX), "wb") as f:
+                f.write(journal)
+        elif journal is not None:
+            ct._write_json(os.path.join(d, ct.ATTEMPT_INDEX), journal)
+        res = {"exit_code": 0, "ended_at": time.time(), "output": self._record([], result="earlier"),
+               "logs_unredacted": True, **res}
+        ct._write_json(os.path.join(d, "result.json"), res)
+        return tid, d, res
+
+    def _assert_unreconstructable(self, tid, d):
+        st = ct.status(tid, red=ct.Redactor([]))
+        self.assertEqual(st["state"], "failed", st)
+        self.assertIn("re-queue cannot be reconstructed", st.get("output_error", ""))
+        res = _load(os.path.join(d, "result.json"))
+        self.assertNotIn("output", res)
+        rec = ct.build_export_record(d, _load(os.path.join(d, "meta.json")), res, ct.Redactor([]), None)
+        self.assertEqual(rec["state"], "failed")
+        self.assertTrue(st["export"]["ok"], st["export"])
+
+    def test_a_malformed_journal_never_raises_and_fails_the_task(self):
+        mark = {"type": ct.ATTEMPT_EVENT, "n": 2}
+        failed = {"type": ct.ATTEMPT_FAILED_EVENT, "n": 2}
+        bad = {
+            "reported": [{"bad": 1}], "not a list": {"line": 1, "event": mark}, "null": b"null", "empty list": [],
+            "not json": b"[{", "empty file": b"", "not utf-8": b"\xff\xfe", "deep": b"[" * 60000, "scalar entry": [7],
+            "oversized": b" " * (1 << 20) + json.dumps([{"line": 1, "event": mark}]).encode(),
+            "long int": b'[{"line": ' + b"9" * 5000 + b"}]",
+            "string line": [{"line": "1", "event": mark}], "bool line": [{"line": True, "event": mark}],
+            "float line": [{"line": 1.0, "event": mark}], "negative line": [{"line": -1, "event": mark}],
+            "list line": [{"line": [], "event": mark}], "string event": [{"line": 1, "event": "x"}],
+            "null event": [{"line": 1, "event": None}], "other event": [{"line": 1, "event": {"type": "result", "n": 2}}],
+            "unhashable type": [{"line": 1, "event": {"type": [], "n": 2}}],
+            "string n": [{"line": 1, "event": {**mark, "n": "2"}}], "bool n": [{"line": 1, "event": {**mark, "n": True}}],
+            "n skipped": [{"line": 1, "event": {**mark, "n": 3}}], "nested": [{"line": 1, "event": {**mark, "mode": {}}}],
+            "failed first": [{"line": 1, "event": failed}],
+            "failed twice": [{"line": 1, "event": mark}, {"line": 2, "event": failed}, {"line": 3, "event": failed}],
+            "repeated line": [{"line": 1, "event": mark}, {"line": 1, "event": failed}],
+            "good then bad": [{"line": 1, "event": mark}, {"bad": 1}],
+            "past the end": [{"line": 50, "event": mark}], "not at a marker": [{"line": 0, "event": mark}],
+            "other marker": [{"line": 1, "event": mark}, {"line": 2, "event": failed}],
+        }
+        for name, journal in bad.items():
+            with self.subTest(name):
+                tid, d, _ = self._journal_task([self._record([], result="one"), mark, self._record([], result="forged")],
+                                               journal)
+                self._assert_unreconstructable(tid, d)
+
+    def test_an_unreadable_journal_fails_the_task(self):
+        for kind in ("directory", "fifo", "symlink", "mode"):
+            with self.subTest(kind):
+                tid, d, _ = self._journal_task([self._record([])])
+                path = os.path.join(d, ct.ATTEMPT_INDEX)
+                if kind == "directory":
+                    os.mkdir(path)
+                elif kind == "fifo":
+                    if not hasattr(ct, "ATTEMPT_INDEX_MAX_BYTES"):
+                        self.fail("the reader would block on a FIFO")
+                    os.mkfifo(path)
+                elif kind == "symlink":
+                    os.symlink(os.path.join(d, "missing"), path)
+                else:
+                    with open(path, "w") as f:
+                        f.write("[]")
+                    os.chmod(path, 0)
+                self._assert_unreconstructable(tid, d)
+
+    def test_a_requeued_record_needs_its_whole_journal(self):
+        mark = {"type": ct.ATTEMPT_EVENT, "n": 2}
+        events = [self._record([], result="one"), mark, self._record([], result="two")]
+        for attempts, journal in ((2, None), (3, [{"line": 1, "event": mark}]), (1, [{"line": 1, "event": mark}])):
+            with self.subTest(attempts=attempts):
+                tid, d, _ = self._journal_task(events, journal, requeue={"attempts": attempts, "runs": []})
+                self._assert_unreconstructable(tid, d)
+        tid, d, _ = self._journal_task(events, [{"line": 1, "event": mark}], requeue={"attempts": 2, "runs": []})
+        self.assertEqual((ct.status(tid, red=ct.Redactor([]))["state"],
+                          _load(os.path.join(d, "result.json"))["output"]["result"]), ("succeeded", "two"))
+
+    def test_absent_journal_is_one_attempt_and_forged_markers_do_not_count(self):
+        cu = _load(DENIAL_FIXTURE)["classifier_unavailable_texts"][0]["text"]
+        denied = [self._use("t1", "Bash", {"command": "make"}),
+                  self._denied("t1", "Bash", cu, decision_reason_type="classifier"), self._res("t1", cu)]
+        tid, d, _ = self._journal_task(denied + [{"type": ct.ATTEMPT_EVENT, "n": 2}, self._record([])])
+        st = ct.status(tid, red=ct.Redactor([]))
+        self.assertEqual((st["state"], st.get("blocked_by")), ("blocked", "classifier_unavailable"), st)
+        self.assertEqual(_load(os.path.join(d, "result.json"))["activity"]["attempt"], 1)
+
+    def test_crash_between_journal_and_marker_is_an_empty_attempt(self):
+        mark = {"type": ct.ATTEMPT_EVENT, "n": 2}
+        for tail in ("\n", ""):
+            tid, d, _ = self._journal_task([], [{"line": 1, "event": mark}])
+            with open(os.path.join(d, "stdout.log"), "w") as f:
+                f.write(json.dumps(self._record([], result="one")) + tail)
+            st = ct.status(tid, red=ct.Redactor([]))
+            self.assertEqual(st["state"], "failed", st)
+            res = _load(os.path.join(d, "result.json"))
+            self.assertNotIn("output", res)
+            self.assertIn("no result record", res["output_error"])
+            self.assertEqual(res["activity"]["attempt"], 2)
+
+    def test_boundary_is_synced_before_its_marker(self):
+        seen, real_sync, real_line = [], os.fsync, ct._append_stream_line
+        path = os.path.join(self.tmp, "stdout.log")
+        with mock.patch.object(ct.os, "fsync", side_effect=lambda fd: (seen.append("sync"), real_sync(fd))[1]), \
+                mock.patch.object(ct, "_append_stream_line", side_effect=lambda p, o: (seen.append("marker"), real_line(p, o))):
+            ct._append_attempt_marker(path, {"type": ct.ATTEMPT_EVENT, "n": 2}, [])
+        self.assertEqual(seen, ["sync", "sync", "marker"])      # the file, then its directory entry
+        self.assertEqual([n for n in os.listdir(self.tmp) if n.endswith(".tmp")], [])
+
+    def _run_here(self, d):
+        old = signal.getsignal(signal.SIGTERM)
+        self.addCleanup(signal.signal, signal.SIGTERM, old)
+        ct._run(d)
+        return _load(os.path.join(d, "result.json"))
+
+    def test_a_run_without_requeue_writes_no_journal(self):
+        _, d = ChildTaskTests._manual_task(self, "ok")
+        res = self._run_here(d)
+        self.assertEqual(ct.classify(res), "succeeded", res)
+        self.assertNotIn(ct.ATTEMPT_INDEX, os.listdir(d))
+
+    def test_runner_fails_when_the_journal_is_not_the_one_it_wrote(self):
+        original = ct._run_attempt
+        mark = {"type": ct.ATTEMPT_EVENT, "n": 2}
+        for mode, planted in (("ok", [{"line": 1, "event": mark}]), ("ok", [{"bad": 1}]),
+                              ("stream-requeue", None), ("stream-requeue", [{"bad": 1}])):
+            with self.subTest(mode=mode, planted=planted):
+                self.work = os.path.join(self.tmp, "work-" + os.urandom(4).hex())   # the fake counts its runs in cwd
+                os.mkdir(self.work)
+                tid, d = ChildTaskTests._manual_task(self, mode)
+                spec = _load(os.path.join(d, "cmd.json"))
+                spec["requeue"] = {"enabled": True, "delays_s": [0], "min_remaining_s": 0}
+                ct._write_json(os.path.join(d, "cmd.json"), spec)
+                journal = os.path.join(d, ct.ATTEMPT_INDEX)
+                calls = []
+
+                def run(*args, **kwargs):
+                    att = original(*args, **kwargs)
+                    calls.append(1)
+                    if mode == "ok" or len(calls) == 2:      # the last attempt tampers with it
+                        if planted is None:
+                            os.unlink(journal)
+                        else:
+                            ct._write_json(journal, planted)
+                    return att
+                with mock.patch.object(ct, "_run_attempt", side_effect=run):
+                    res = self._run_here(d)
+                self.assertEqual(ct.classify(res), "failed", res)
+                self.assertIn("re-queue cannot be reconstructed", res.get("output_error", ""))
+                self.assertNotIn("output", res)
+                self.assertEqual(len(calls), 1 if mode == "ok" else 2)       # finished work is never run again
+                self.assertEqual(ct.status(tid)["state"], "failed")
+
+    def test_prune_removes_a_task_with_its_journal_good_or_bad(self):
+        mark = {"type": ct.ATTEMPT_EVENT, "n": 2}
+        for journal in ([{"line": 1, "event": mark}], [{"bad": 1}]):
+            tid, d, _ = self._journal_task([self._record([]), mark, self._record([])], journal)
+            errors = []
+            removed = ct.prune(os.path.dirname(d), now=time.time() + ct.PRUNE_AGE_S + 60, errors=errors, red=ct.Redactor([]))
+            self.assertEqual((removed, errors), ([tid], []))
+            self.assertFalse(os.path.exists(d))
+
+    def test_recovery_redacts_every_attempt_prompt_and_fails_closed(self):
+        d, tok, meta, res = ChildTaskTests._recovered(self, lambda tok: [])
+        for name in ("prompt.txt", "prompt-attempt-2.txt", "prompt-attempt-3.txt"):
+            with open(os.path.join(d, name), "w") as f:
+                f.write("command --token " + tok)
+        original = ct.redact_file
+        def redact(path, red):
+            if path.endswith("prompt-attempt-3.txt"):
+                raise OSError("injected")
+            return original(path, red)
+        with mock.patch.object(ct, "redact_file", side_effect=redact):
+            self.assertFalse(ct._release_recovered_logs(d, meta, res, ct.Redactor([tok])))
+        self.assertIs(res.get("prompt_redacted"), False)
+        self.assertTrue(res["logs_unredacted"])
+        self.assertTrue(ct._release_recovered_logs(d, meta, res, ct.Redactor([tok])))
+        self.assertTrue(res["prompt_redacted"])
+        for name in ("prompt.txt", "prompt-attempt-2.txt", "prompt-attempt-3.txt"):
+            with open(os.path.join(d, name)) as f:
+                self.assertNotIn(tok, f.read())

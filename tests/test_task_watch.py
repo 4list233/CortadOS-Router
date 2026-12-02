@@ -90,7 +90,7 @@ class WatchTests(ChildTaskBase):
         """#166 stage B (owner decision 4): a child whose calls the unavailable classifier denied is `blocked`, exit 1
         (not a new code); the row carries blocked_by, needs_owner and denial counts by cause, never a denied command."""
         os.environ["FAKE_CLAUDE_MODE"] = "stream-classifier-unavailable"
-        tid = self.start()
+        tid = self.start(requeue=False)                       # one run: stage C's re-queue is opted out here
         rc, rows, text = self.watch(tid)
         self.assertEqual(rc, 1, text)
         [row] = rows
@@ -458,6 +458,54 @@ class WatchTests(ChildTaskBase):
         self.assertEqual(st["state"], "running")
         with self.assertRaises(ct.TaskError):
             self.watch(tid, queued_stall_s=0)
+
+    def test_requeue_phase_keeps_watch_from_stalling(self):
+        """#166 stage C (docs/proposals/166-BLOCKED-STATE.md §3.3): while the runner waits to retry a child the
+        auto-mode classifier left without a verdict, task_status says `running` with a phase fixed per attempt, so the
+        stall fingerprint changes once per attempt and the ORDINARY window applies (not the Chrome queue's long one): a
+        backoff shorter than the window never stalls the watch; one longer than it is reported as a stall."""
+        for name, val in (("REQUEUE_DELAYS_S", (0.6, 0.6, 0.6)), ("REQUEUE_MIN_REMAINING_S", 0)):
+            p = mock.patch.object(ct, name, val)
+            p.start()
+            self.addCleanup(p.stop)
+        os.environ["FAKE_CLAUDE_MODE"] = "stream-requeue-exhausted"
+        tid = self.start()
+        phases = []
+
+        def peeking_sleep(s):
+            st = ct.status(tid)
+            if st.get("phase"):
+                phases.append(st["phase"])
+            time.sleep(s)
+        buf = io.StringIO()
+        rc = ct.watch([tid], interval_s=0.1, stall_s=3.0, out=buf, sleep=peeking_sleep)
+        rows = [json.loads(line) for line in buf.getvalue().splitlines() if line]
+        self.assertEqual((rc, rows[0]["state"], rows[0]["blocked_by"]), (1, "blocked", "classifier_unavailable"), buf.getvalue())
+        self.assertEqual(rows[0]["requeue"], {"attempts": 4, "stopped_reason": "retries exhausted"})
+        seen = sorted(set(phases))
+        self.assertEqual(len(seen), 3, seen)                    # one fixed phase string per re-queued attempt
+        for ph in seen:
+            self.assertRegex(ph, r"^requeued: retry [234] of 4 at \d+(\.\d+)? \(auto-mode classifier unavailable: 1 call\(s\) denied\)$")
+        # a backoff longer than the window is a stall: the ordinary window, not the queued one, applies to this phase
+        for name, val in (("REQUEUE_DELAYS_S", (30, 30, 30)),):
+            p = mock.patch.object(ct, name, val)
+            p.start()
+            self.addCleanup(p.stop)
+        work2 = os.path.join(self.tmp, "work2")
+        os.mkdir(work2)
+        tid2 = self.start(cwd=work2)
+        end = time.time() + 30
+        while time.time() < end and not str(ct.status(tid2).get("phase") or "").startswith("requeued:"):
+            time.sleep(0.05)
+        t0 = time.monotonic()
+        rc, rows, text = self.watch(tid2, stall_s=0.5, queued_stall_s=60)
+        self.assertEqual(rc, 1, text)
+        row = rows[0]
+        self.assertEqual((row["state"], row["last_state"]), ("stalled", "running"))
+        self.assertTrue(row["last_phase"].startswith("requeued:"), row)
+        self.assertIn("no change", row["error"])
+        self.assertLess(time.monotonic() - t0, 10)
+        self.call("cancel_task", task_id=tid2)
 
     def test_the_deadline_is_checked_before_every_poll_and_caps_the_ssh_timeout(self):
         self._air()

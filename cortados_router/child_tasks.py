@@ -50,6 +50,7 @@ import json
 import math
 import os
 import plistlib
+import random
 import re
 import secrets
 import shlex
@@ -307,8 +308,9 @@ MANAGED_DIRS = session.MANAGED_SETTINGS_DIRS   # tests point this elsewhere
 # #166 (docs/proposals/166-BLOCKED-STATE.md §3.4, owner decision 13): a child that stops on a denial costs one re-run
 # instead of an hour of edits nothing tested. In CHILD_DIRECTIVE and SUB_ORCHESTRATOR_DIRECTIVE.
 DENIAL_DIRECTIVE = ("A tool call denied with 'Classifier unavailable' (no safety verdict) did not run and will not run in "
-                    "this session: stop, say exactly which calls were denied, and end your turn; the task is run again "
-                    "when the classifier is back. A call denied as a policy verdict (for example 'Data Exfiltration') is "
+                    "this session: stop, say exactly which calls were denied, and end your turn; the runner retries the "
+                    "task with backoff by resuming this session in this same folder (your finished edits are kept), with "
+                    "a note naming the denied calls. A call denied as a policy verdict (for example 'Data Exfiltration') is "
                     "for the owner: say so and end your turn; never work around it.")
 CHILD_DIRECTIVE = ("You are a CortadOS CHILD TASK started by an orchestrator. Do the task yourself and completely. You may "
                    "use your own subagents for parts of it (they are routed by S1), but do not call start_task or "
@@ -372,6 +374,39 @@ STACK_PUSH_CAPABILITY = "stack-push"
 # own task record and sends them as x-cortados-avoid-model on the child's requests. Required only of a start that names
 # either: an older host would ignore both and route the review freely.
 REVIEW_CAPABILITY = "review_of"
+# requeue (#166 stage C, docs/proposals/166-BLOCKED-STATE.md §4.4): the host honours a start's `requeue: false` (the
+# per-start opt-out of the runner's automatic re-queue). Required only of a start that passes it: a plain start needs
+# nothing (the attempt loop is host-local), and an older host would silently ignore the opt-out, so it fails closed.
+REQUEUE_CAPABILITY = "requeue"
+
+# --- automatic re-queue of a child the auto-mode classifier left without a verdict (#166 stage C, §4) -----------------
+# A child whose denied calls got NO safety verdict (cause classifier_unavailable: an outage) did not do that work; the
+# runner keeps its task dir, settings file and workspace, waits with backoff and resumes the SAME Claude session
+# (`--resume <session_id>`), so finished edits are kept, and only then settles and publishes. Owner 2026-12-01
+# (decisions 5 and 6): 3 retries (4 runs) at 2, 5, 15 min ±20 %, under the task's own max_s (a retry needs
+# REQUEUE_MIN_REMAINING_S left after the wait), DEFAULT ON, switched off per host by CORTADOS_CHILD_REQUEUE=off or per
+# start by `requeue: false`; a session that cannot be resumed gets ONE fresh start with the original prompt plus a note.
+# Never retried: policy, mode and other denials, classifier_transcript_too_long; a no-check-in-this-session code is
+# retried once. No health probe: blind backoff. The schedule is decided at start and written into cmd.json (`requeue`),
+# the runner's one source for it; tests shorten it there.
+REQUEUE_ENV = "CORTADOS_CHILD_REQUEUE"
+REQUEUE_DELAYS_S = (120, 300, 900)          # before retry 1, 2, 3 (2, 5, 15 min)
+REQUEUE_JITTER = 0.2                        # ±20 % of each delay
+REQUEUE_MAX_ATTEMPTS = 4                    # runs in all: the first plus 3 retries
+REQUEUE_MIN_REMAINING_S = 600               # of max_s that must be left after the wait, else the task ends blocked
+REQUEUE_POLL_S = 0.1                        # the wait checks the cancelled marker and the max_s deadline this often
+REQUEUE_RESUME_FAIL_S = 30                  # a resume exiting non-zero within this with no result record: fresh fallback
+REQUEUE_FILE = "requeue.json"               # in the task dir while the runner waits: {attempt, attempts_max, next_at, ...}
+REQUEUE_NO_CHECK_CODES = frozenset({"auto_mode_no_check_in_session", "auto_mode_stop_no_check_in_session"})
+REQUEUE_STOPPED_REASONS = ("retries exhausted", "policy denial", "no check in this session", "not enough time left",
+                           "switched off", "cannot resume", "cancelled")
+ATTEMPT_EVENT = "cortados_attempt"          # the runner's own stdout.log line between attempts: {type, n, at, reason, mode}
+ATTEMPT_FAILED_EVENT = "cortados_attempt_failed"   # ... and after a launch that produced no result record (§4.2 fallback)
+RESUME_NOTE = ("Attempt {n} of this task. In the previous attempt the auto-mode safety classifier was unavailable, so these "
+               "tool calls were denied and did not run:\n{calls}\nNothing else was lost. Before continuing, run `git status` "
+               "and `git diff --stat` (or list the files you changed) and re-read any file you edited, then redo only what "
+               "was denied and finish the task.")
+FRESH_NOTE_PREFIX = "A previous attempt left partial work in this folder. "
 # The requester's cache of hosts that confirmed REMOTE_CAPABILITIES, in its tasks root: one handshake per host per
 # CAPABILITY_CACHE_S, so a plain start does not pay a second ssh round trip each time. Only a confirmation is cached
 # (a refused host is asked again next time: an updated checkout is picked up at once); an entry is keyed by the host's
@@ -699,12 +734,16 @@ def _read_json(path: str, max_bytes: int | None = None):
         raise RecordError(os.path.basename(os.path.dirname(path)), os.path.basename(path), exc) from None
 
 
-def _write_json(path: str, obj) -> None:
+def _write_json(path: str, obj, durable: bool = False) -> None:
+    # `durable`: on disk (file and directory entry synced) before this returns.
     # Unique temp file per write (concurrent writers never share one), then an atomic rename: no reader sees half a file.
     fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(path) + ".", suffix=".tmp", dir=os.path.dirname(path))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(obj, f, indent=2, sort_keys=True)
+            if durable:
+                f.flush()
+                os.fsync(f.fileno())
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -712,6 +751,12 @@ def _write_json(path: str, obj) -> None:
         except FileNotFoundError:
             pass
         raise
+    if durable:
+        dfd = os.open(os.path.dirname(path), os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
 
 
 class Redactor(redact.Redactor):
@@ -1990,8 +2035,9 @@ def _start(progress, task, cwd=None, orchestrator="cortados", permission_mode=No
            title=None, session_tag=None, repo=None, branch=None, host=None, parent_task_id=None, local=None,
            origin=None, delegate=False, depth=None, task_id=None, profile=None, playbook=None, role=None,
            overlay=None, exclude_models=None, review_of=None, acceptance=None, owned_paths=None,
-           acceptance_paths=None) -> dict:
-    """Nesting (docs/NESTED-TASKS.md), then _start_task. `exclude_models` (model ids) / `review_of` (a task id whose
+           acceptance_paths=None, requeue=True) -> dict:
+    """Nesting (docs/NESTED-TASKS.md), then _start_task. `requeue` (#166 stage C): False opts this task out of the
+    runner's automatic re-queue after a classifier_unavailable denial (default on). `exclude_models` (model ids) / `review_of` (a task id whose
     builder models the host resolves, review_builders): the child's requests carry x-cortados-avoid-model (#95).
     `profile` / `playbook` / `role` [+ `overlay`, and the task file's `acceptance` / `owned_paths` / `acceptance_paths`,
     #161]: run the child under the CortadOS Stack (docs/STACK.md; all three or none, never inherited from a parent task). `task_id` is sent only by a requesting execution host
@@ -2021,11 +2067,14 @@ def _start(progress, task, cwd=None, orchestrator="cortados", permission_mode=No
     if task_id is not None and not (_REMOTE_SERVING and isinstance(task_id, str) and TASK_ID_RE.fullmatch(task_id)):
         # Only a requesting execution host names the id (its remote-start intent, review r1 P1); never a caller.
         raise TaskError("task_id is chosen by start_task itself; omit it")
+    if not isinstance(requeue, bool):
+        raise TaskError("requeue must be true or false")
     with _children_guard(caller):
         try:
             out = _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tools, provider_url,
                               token_file, chrome, red, connectors, client, title, session_tag, repo, branch, host,
-                              parent_task_id, local, origin, delegate, new_depth, caller, task_id, stack_req, review)
+                              parent_task_id, local, origin, delegate, new_depth, caller, task_id, stack_req, review,
+                              requeue)
         except BaseException:
             tid = progress.get("recorded")
             if tid and _parent_cancelled(caller):
@@ -2088,7 +2137,7 @@ def _cwd_hint(msg: str, cwd, target) -> str:
 
 def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tools, provider_url, token_file, chrome,
                 red, connectors, client, title, session_tag, repo, branch, host, parent_task_id, local, origin,
-                delegate, depth, caller, requested_id=None, stack_req=None, review=None) -> dict:
+                delegate, depth, caller, requested_id=None, stack_req=None, review=None, requeue=True) -> dict:
     """`client` (optional, e.g. "grokbot" from the bot gateway) is recorded in meta.json and every event line, so usage
     can be attributed to the caller. `red` carries the launch credentials (env token and token file's token as they are now). `permission_mode`
     None picks auto where the model supports it (resolve_permission_mode). `title` (<= 80 chars) and `session_tag`
@@ -2161,7 +2210,9 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
                                                                                stack.TASK_FIELDS) else ())
                               + ((STACK_PUSH_CAPABILITY,) if stack_req and repo
                                  and stack_req.get("role") in stack.PUSH_ROLES else ())
-                              + ((REVIEW_CAPABILITY,) if reviewing else ()))
+                              + ((REVIEW_CAPABILITY,) if reviewing else ())
+                              # #166 stage C: only an opt-out needs the host to know it (fail closed, never ignored)
+                              + ((REQUEUE_CAPABILITY,) if requeue is False else ()))
         # The remote-start INTENT (review r1, P1): the id is chosen here and the stub (flagged start_unconfirmed) and
         # the parent's child record are written BEFORE the request is sent. The host starts the task under exactly
         # this id (idempotent: a second start with it launches nothing), so a lost or timed-out reply leaves a record
@@ -2179,7 +2230,8 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
                 **({"exclude_models": review["exclude_models"]} if review["exclude_models"] else {}),
                 **({"review_of": review["review_of"]} if review.get("review_of") else {}),
                 # the HOST resolves these with its own stack.json and pinned checkout (#133); never this machine's
-                **({k: stack_req[k] for k in STACK_ARGS if stack_req.get(k) is not None} if stack_req else {})}
+                **({k: stack_req[k] for k in STACK_ARGS if stack_req.get(k) is not None} if stack_req else {}),
+                **({"requeue": False} if requeue is False else {})}   # #166 stage C: the opt-out travels (capability checked)
         stub_origin = clean_origin(origin)
         if stub_origin["origin_session"] is None and parent_id:
             stub_origin = {**stub_origin, **parent_origin(root, parent_id)}   # as the host does (_start, local branch)
@@ -2369,7 +2421,8 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
                                   chrome, max_s, exe, selected, login, office,
                                   workspace=ws_spec, ws_root=target.root, host_name=target.name, launchd=launchd,
                                   local=local, origin_tag=org["origin_session"], depth=depth, delegate=delegate,
-                                  stack_plan=stack_plan, title=office.get("title"), avoid_models=avoid)
+                                  stack_plan=stack_plan, title=office.get("title"), avoid_models=avoid,
+                                  requeue=requeue)
         # Again with the child's launch env known: its credentials are the ones the export is checked against.
         launch_red = _start_redactor(red, env)
         _refuse_credentials(launch_red, caller_fields)
@@ -2617,18 +2670,32 @@ def _abort_runner(runner, d: str) -> bool:
     return not _stop_recorded_child(d, 0).startswith(CHILD_STOP_UNCONFIRMED)
 
 
-def _run_spec(cwd, max_s, meta, workspace=None, ws_root=None, launchd=False, chrome=False) -> dict:
+def requeue_spec(requeue=True, environ=None) -> dict:
+    """The re-queue schedule the runner follows (#166 stage C, §4.4), decided at start and written into cmd.json:
+    enabled unless the start opted out (`requeue: false`) or the host's CORTADOS_CHILD_REQUEUE is `off`; the module's
+    delays, jitter, attempt cap and minimum time left. Read from here only, so a test's shorter schedule reaches the
+    spawned runner through the spec and nothing in the runner's environment is consulted."""
+    environ = os.environ if environ is None else environ
+    off = (environ.get(REQUEUE_ENV) or "").strip().lower() == "off"
+    return {"enabled": bool(requeue) and not off, "delays_s": [float(x) for x in REQUEUE_DELAYS_S],
+            "jitter": float(REQUEUE_JITTER), "max_attempts": int(REQUEUE_MAX_ATTEMPTS),
+            "min_remaining_s": float(REQUEUE_MIN_REMAINING_S)}
+
+
+def _run_spec(cwd, max_s, meta, workspace=None, ws_root=None, launchd=False, chrome=False, requeue=True) -> dict:
     """cmd.json: what the runner needs. cwd is None until the runner prepares the workspace (it then fills it in)."""
     return {"cwd": cwd, "max_s": max_s, "max_s_env": SUB_MAX_S_ENV if meta.get("delegate") else MAX_S_ENV,
             "grace_s": KILL_GRACE_S, "event": _event_fields(meta),
             "started_at": meta["started_at"], "workspace": workspace, "workspace_root": ws_root,
             "launchd": launchd, "chrome": chrome,
-            "chrome_lock": os.path.join(tasks_dir(), CHROME_LOCK) if chrome else None}
+            "chrome_lock": os.path.join(tasks_dir(), CHROME_LOCK) if chrome else None,
+            "requeue": requeue_spec(requeue)}
 
 
 def _prepare(d, task_id, task, cwd, orchestrator, permission_mode, tools, provider_url, token_file, red, chrome, max_s,
              exe, selected=None, login=None, office=None, workspace=None, ws_root=None, host_name=None, launchd=False,
-             local=None, origin_tag=None, depth=1, delegate=False, stack_plan=None, title=None, avoid_models=None):
+             local=None, origin_tag=None, depth=1, delegate=False, stack_plan=None, title=None, avoid_models=None,
+             requeue=True):
     """Everything before the spawn: settings, prompt, cmd.json, meta.json. `stack_plan` (stack.prepare, #133): the
     CortadOS Stack bundle's hooks are merged after ours, its env and files added; None leaves both as they were. Returns (meta, env, cmd). `origin_tag`: the
     task's orchestrator (clean_origin's origin_session), sent as x-cortados-origin on the child's routed requests.
@@ -2637,7 +2704,7 @@ def _prepare(d, task_id, task, cwd, orchestrator, permission_mode, tools, provid
     os.chmod(d, 0o700)                          # mkdir's mode is masked by umask; the launcher verifies exactly 0700
     if login:
         meta, env, cmd = _prepare_login(d, task_id, task, cwd, orchestrator, permission_mode, tools, red, max_s, exe,
-                                        login, office, workspace, ws_root, host_name, launchd, depth)
+                                        login, office, workspace, ws_root, host_name, launchd, depth, requeue=requeue)
         return meta, env, cmd
     # `--orchestrator-band any`: a child's main loop keeps S1's free routing (the launcher's default R3 window is for
     # the owner's own routed session; windowing child tasks would be a separate decision).
@@ -2740,7 +2807,9 @@ def _prepare(d, task_id, task, cwd, orchestrator, permission_mode, tools, provid
             # argv carries only the model, settings path and flags; the token lives in the 0600 settings file and env.
             "argv": cmd[1:], **({"office": office} if office else {}),
             **({"stack": stack_plan["record"]} if stack_plan else {})}
-    _write_json(os.path.join(d, "cmd.json"), {"argv": cmd, **_run_spec(cwd, max_s, meta, workspace, ws_root, launchd, chrome),
+    meta["requeue"] = requeue_spec(requeue)["enabled"]   # #166 stage C: whether the runner may re-queue it (status shows it)
+    _write_json(os.path.join(d, "cmd.json"), {"argv": cmd, **_run_spec(cwd, max_s, meta, workspace, ws_root, launchd, chrome,
+                                                                       requeue),
                                               **({"env_file": env_file} if env_file else {})})
     _write_json(os.path.join(d, "meta.json"), meta)    # before Popen: a task dir always has its meta
     return meta, env, cmd
@@ -2793,7 +2862,7 @@ def _load_runner_env(spec: dict) -> None:
 
 
 def _prepare_login(d, task_id, task, cwd, orchestrator, permission_mode, tools, red, max_s, exe, model, office=None,
-                   workspace=None, ws_root=None, host_name=None, launchd=False, depth=1):
+                   workspace=None, ws_root=None, host_name=None, launchd=False, depth=1, requeue=True):
     """chrome: true. No launcher, no --settings provider file, no provider env: claude on the user's own login."""
     cmd = [exe, "--model", model, "-p", "--output-format", "stream-json", "--verbose", "--permission-mode",
            permission_mode, "--permission-prompts", "none"]
@@ -2826,7 +2895,9 @@ def _prepare_login(d, task_id, task, cwd, orchestrator, permission_mode, tools, 
             "host": host_name, "launch": "launchd" if launchd else "spawn", "depth": depth, "delegate": False,
             "steer": True,
             "workspace": {"kind": workspace["kind"], "repo": workspace.get("name"), "branch": workspace.get("branch")} if workspace else None}
-    _write_json(os.path.join(d, "cmd.json"), {"argv": cmd, **_run_spec(cwd, max_s, meta, workspace, ws_root, launchd, True)})
+    meta["requeue"] = requeue_spec(requeue)["enabled"]   # #166 stage C: chrome children follow the same policy
+    _write_json(os.path.join(d, "cmd.json"), {"argv": cmd, **_run_spec(cwd, max_s, meta, workspace, ws_root, launchd, True,
+                                                                       requeue)})
     _write_json(os.path.join(d, "meta.json"), meta)
     return meta, env, cmd
 
@@ -3006,21 +3077,34 @@ def blocked_cause(res: dict):
     `classifier_unavailable` when any denial got no verdict (the synthetic stopped_by_permission_check entry included),
     else `mode` when EVERY tool call was denied by the permission mode (the #140 case; a partial mode denial is a
     warning, as before). `other` denials alone never block: they are reported, warned about and logged. Read on any
-    record, also one whose state is failed or cancelled (classify's precedence): the cause is still worth recording."""
+    record, also one whose state is failed or cancelled (classify's precedence): the cause is still worth recording.
+    Only the LAST attempt's denials count (#166 stage C, §3.1 / §4.3: a resumed attempt that was not denied is not
+    blocked by the one before it); a record without attempts (an older runner's) is one attempt. A single-attempt
+    record's own denials may be capped on disk: last_attempt_denial_counts preserves the last attempt before
+    capping, including a clean last attempt. Older single-attempt records use denial_counts; older multi-attempt
+    records use their attempt-tagged denials (status rebuilds a bounded old projection from its retained stream)."""
     act = res.get("activity") if isinstance(res, dict) else None
     if not isinstance(act, dict) or not isinstance(act.get("denials"), list):
         return None
-    counts = act.get("denial_counts") or denial_counts(act["denials"])
-    causes = [c for c, n in counts["by_cause"].items() if n]
-    if not causes:
+    last = act.get("attempt") if isinstance(act.get("attempt"), int) and act["attempt"] >= 1 else 1
+    causes = [d.get("cause") for d in act["denials"] if isinstance(d, dict) and d.get("attempt", 1) == last]
+    counts = act.get("last_attempt_denial_counts")
+    if not isinstance(counts, dict):
+        counts = (act.get("denial_counts") if last == 1 else None) or denial_counts(
+            [d for d in act["denials"] if isinstance(d, dict) and d.get("attempt", 1) == last])
+    by_cause = counts.get("by_cause") if isinstance(counts, dict) else {}
+    extra = {c for c, n in (by_cause or {}).items() if isinstance(n, int) and n > 0}
+    if not causes and not extra:
         return None
-    if "policy" in causes:
+    if "policy" in causes or "policy" in extra:
         return "policy"
-    if "classifier_unavailable" in causes:
+    if "classifier_unavailable" in causes or "classifier_unavailable" in extra:
         return "classifier_unavailable"
-    uses = act.get("tool_uses") if isinstance(act.get("tool_uses"), dict) else {}
-    calls = sum(n for n in uses.values() if isinstance(n, int) and n > 0)
-    if calls and all(c == "mode" for c in causes) and counts["total"] >= calls:
+    calls = act.get("attempt_tool_calls")
+    if not (isinstance(calls, int) and not isinstance(calls, bool)):
+        uses = act.get("tool_uses") if isinstance(act.get("tool_uses"), dict) else {}
+        calls = sum(n for n in uses.values() if isinstance(n, int) and n > 0)
+    if calls and extra == {"mode"} and by_cause.get("mode", 0) >= calls:
         return "mode"
     return None
 
@@ -3038,6 +3122,23 @@ def _blocked_fields(res) -> dict:
     if needs:
         out["owner_actions_count"] = len(res["owner_actions"]) if isinstance(res.get("owner_actions"), list) else 0
     return out
+
+
+def _requeue_wait_record(d: str):
+    """The runner's REQUEUE_FILE while it waits to retry (#166 stage C), as a dict, or None (absent, unreadable or not
+    a record). Read-only; never raises."""
+    try:
+        rq = _read_json(os.path.join(d, REQUEUE_FILE))
+    except (TaskError, OSError, ValueError):
+        return None
+    return rq if isinstance(rq, dict) and isinstance(rq.get("attempt"), int) else None
+
+
+def requeue_phase(rq: dict) -> str:
+    """The §3.3 phase string of a re-queued task: fixed per attempt (the epoch is the wait's end), so the watch's stall
+    fingerprint changes once per attempt and never while one wait runs."""
+    return (f"requeued: retry {rq.get('attempt')} of {rq.get('attempts_max', REQUEUE_MAX_ATTEMPTS)} at {rq.get('next_at')} "
+            f"(auto-mode classifier unavailable: {rq.get('denied', 0)} call(s) denied)")
 
 
 def _recover(d: str, meta: dict):
@@ -3064,6 +3165,10 @@ def _recover(d: str, meta: dict):
         # terminal state is published, or it could never be cancelled), and it never removed the settings file.
         child = _stop_recorded_child(d, RECOVERY_GRACE_S)
         removed = _remove_settings(d)
+        try:
+            os.unlink(os.path.join(d, REQUEUE_FILE))   # a runner that died in its re-queue wait: no stale phase
+        except OSError:
+            pass
         if os.path.exists(os.path.join(d, "cancelled")):
             res = {"cancelled": True, "settings_removed": removed, "ended_at": time.time(),
                    "error": "cancelled before the runner recorded a result; no child output"}
@@ -3114,7 +3219,12 @@ def _project_result_activity(d: str, res: dict, cwd, red: "Redactor", policy_inp
     denials = act.get("denials")
     if denials:
         act["denial_counts"] = denial_counts(denials)
+    last = act.get("attempt", 1)
+    act["last_attempt_denial_counts"] = denial_counts(
+        [x for x in denials or [] if isinstance(x, dict) and x.get("attempt", 1) == last])
     cause = blocked_cause(res)
+    for key in ("blocked_by", "needs_owner", "owner_actions", "owner_actions_error"):
+        res.pop(key, None)
     if cause:
         res["blocked_by"], res["needs_owner"] = cause, cause == "policy"
         try:
@@ -3123,6 +3233,27 @@ def _project_result_activity(d: str, res: dict, cwd, red: "Redactor", policy_inp
             res["owner_actions"] = []
             res["owner_actions_error"] = f"could not write {OWNER_ACTIONS_FILE}: {type(exc).__name__}"
     return {**act, "denials": denials[:MAX_ACTIVITY_PATHS]} if denials else act
+
+
+def _redact_prompts(d: str, res: dict, red: "Redactor") -> bool:
+    """All stored stdin belongs to one redaction boundary, on normal exits and recovery alike."""
+    res["prompt_redacted"] = False
+    try:
+        names = ["prompt.txt"] + sorted(n for n in os.listdir(d) if re.fullmatch(r"prompt-attempt-\d+\.txt", n))
+    except OSError as exc:
+        res["prompt_redact_error"] = f"could not list prompts: {type(exc).__name__}"
+        return False
+    ok = True
+    for name in names:
+        try:
+            redact_file(os.path.join(d, name), red)
+        except OSError as exc:
+            ok = False
+            res["prompt_redact_error"] = f"could not redact {name}: {type(exc).__name__}"
+    res["prompt_redacted"] = ok
+    if ok:
+        res.pop("prompt_redact_error", None)
+    return ok
 
 
 def _release_recovered_logs(d: str, meta: dict, res: dict, red: "Redactor") -> bool:
@@ -3139,11 +3270,15 @@ def _release_recovered_logs(d: str, meta: dict, res: dict, red: "Redactor") -> b
     except Exception as exc:                    # as in _run: recorded, and the raw pass below still runs
         unparsed, structural_error = 0, f"could not redact stdout.log structurally: {type(exc).__name__}"
     try:
-        for name in ("stdout.log", "stderr.log", "prompt.txt"):
+        for name in ("stdout.log", "stderr.log"):
             redact_file(os.path.join(d, name), red)
     except OSError:
         return False
-    res["prompt_redacted"] = True
+    if not _redact_prompts(d, res, red):
+        res["logs_unredacted"] = True
+        res["logs_redacted"] = False
+        _write_json(os.path.join(d, "result.json"), res)
+        return False
     if structural_error:
         res["redact_error"] = structural_error   # the task fails and its logs stay withheld
         _write_json(os.path.join(d, "result.json"), res)
@@ -3156,6 +3291,14 @@ def _release_recovered_logs(d: str, meta: dict, res: dict, red: "Redactor") -> b
             res["redact_unparsed_lines"] = res.get("redact_unparsed_lines", 0) + n
     except OSError as exc:
         res["activity_error"] = f"could not read stdout.log: {type(exc).__name__}"
+    if "output" in res or res.get("exit_code") == 0 or _attempts_problem(stdout, requeue=res.get("requeue")):
+        out, err = _parse_attempt_output(stdout, requeue=res.get("requeue"))
+        res.pop("output", None)
+        res.pop("output_error", None)
+        if out is not None and not err:
+            res["output"] = out
+        if err:
+            res["output_error"] = err
     res["logs_unredacted"] = False
     res["logs_redacted"] = True
     if isinstance(res.get("activity"), dict):
@@ -3234,8 +3377,17 @@ def status(task_id, red=None, provider_url="", token="", deadline=None) -> dict:
         out["workspace"] = {**meta["workspace"], "state": "preparing" if state == "running" else "not created"}
     if state == "running" and os.path.exists(os.path.join(d, QUEUED_MARKER)):
         out["phase"] = "queued: waiting for the host's Chrome (one browser task at a time)"
+    elif state == "running":
+        rq = _requeue_wait_record(d)
+        if rq:
+            # #166 stage C (§3.3, §4.4): the runner waits to retry; the phase is fixed per attempt (the watch's stall
+            # fingerprint changes once per attempt), last_output_at is left as it is
+            out["phase"] = requeue_phase(rq)
+            out["requeue"] = {k: rq.get(k) for k in ("attempt", "attempts_max", "next_at", "reason", "denied")}
     if state == "running":
         out["last_output_at"] = _last_output_at(d)    # progress signal for --watch (None until the child has written)
+    if "requeue" in meta:
+        out["requeue_enabled"] = bool(meta["requeue"])
     if meta.get("depth"):
         out["depth"] = meta["depth"]
     if meta.get("delegate"):
@@ -3273,6 +3425,16 @@ def status(task_id, red=None, provider_url="", token="", deadline=None) -> dict:
         if res.get("timed_out"):
             out["timed_out"] = True
         out["settings_removed"] = bool(res.get("settings_removed"))
+        if isinstance(res.get("requeue"), dict):
+            # #166 stage C: the attempts, their timings and why the re-queue stopped; a blocked task says how to run it
+            # again by hand (the runner's own retries are over)
+            out["requeue"] = dict(res["requeue"])
+            if res["requeue"].get("stopped_reason") and state == "blocked":
+                where = out.get("workspace") if isinstance(out.get("workspace"), dict) else {}
+                out["requeue"]["rerun"] = (
+                    f"the runner's own retries are over ({res['requeue']['stopped_reason']}): when the classifier is back, "
+                    "start the task again by hand with start_task (the same task text, repo and branch); do not hand-run "
+                    "its work" + (f". Its folder settled to {where.get('state')} at {where.get('path')}" if where.get("path") else ""))
         blocked = _blocked_fields(res)
         if blocked:
             # #166 §3.2: the cause, whatever the state (a failed run keeps failed, the cause is still said), and the
@@ -3563,6 +3725,10 @@ def _watch_row(task_id: str, st: dict, watched_s: float) -> dict:
     if isinstance(dn, dict) and isinstance(dn.get("by_cause"), dict):
         # #166: counts only (a denied Bash command can hold a secret); the items are task_status's
         row["denials"] = {"total": dn.get("total"), **{c: dn["by_cause"].get(c, 0) for c in DENIAL_CAUSES}}
+    rq = st.get("requeue")
+    if isinstance(rq, dict) and isinstance(rq.get("attempts"), int):
+        # #166 stage C: how many runs the re-queue made and why it stopped; the runs' timings are task_status's
+        row["requeue"] = {k: rq[k] for k in ("attempts", "stopped_reason") if k in rq}
     return row
 
 
@@ -3681,13 +3847,18 @@ def watch(task_ids, timeout_s=None, interval_s=WATCH_INTERVAL_S, stall_s=WATCH_S
             if mark != p["mark"]:
                 p["mark"], p["since"] = mark, now
                 continue
-            window = float(queued_stall_s if phase else stall_s)    # a queued task waits; its window is the long one
+            # A queued task waits for the Chrome lock; its window is the long one. A re-queued task (#166 stage C: its
+            # runner waits to retry, at most 15 min) has a phase too, but the ordinary window applies: the phase changes
+            # once per attempt, and a wait that outlives the window is a runner to look at.
+            queued = bool(phase) and str(phase).startswith("queued")
+            window = float(queued_stall_s if queued else stall_s)
             if now - p["since"] >= window:
                 row = {"task_id": tid, "state": "stalled", "last_state": p["state"], "host": st.get("host"),
                        "watched_s": round(now - start, 1), "stalled_after_s": round(now - p["since"], 1),
                        "elapsed_s": st.get("elapsed_s")}
                 if phase:
                     row["last_phase"] = phase
+                if queued:
                     row["error"] = (f"queued ({phase}) with no change for {round(now - p['since'])} s, longer than the "
                                     "runner's queue cap plus the stall window; the host's Chrome lock may be stuck "
                                     "(task_status / cancel_task to decide)")
@@ -3760,7 +3931,8 @@ def peek_local(task_id) -> dict | None:
     d = os.path.join(tasks_dir(), task_id)
     if not os.path.isdir(d) or os.path.exists(os.path.join(d, REMOTE_STUB)):
         return None
-    out = {"phase": "queued" if os.path.exists(os.path.join(d, QUEUED_MARKER)) else None,
+    out = {"phase": ("queued" if os.path.exists(os.path.join(d, QUEUED_MARKER)) else
+                     "requeued" if os.path.exists(os.path.join(d, REQUEUE_FILE)) else None),   # #166 stage C: the wait
            "ended": os.path.exists(os.path.join(d, "result.json")), "workspace": None}
     try:
         ws = _workspace_record(d, task_id)
@@ -4570,10 +4742,12 @@ def _stack_push(d: str, ws: dict, push_url=None):
         return workspaces.push_result("failed:error", f"{type(exc).__name__}: {exc}")
 
 
-def _settle_workspace(d: str, push_url=None):
+def _settle_workspace(d: str, push_url=None, blocked: bool = False):
     """Move the task's workspace out of active/ (workspaces.settle) once the child is over, and record it in the
     host's index.jsonl. `push_url`: the Stack push's URL as this runner decided it at start (_prepare_run); a settle
-    without it (recovery by another process) pushes nothing (`skipped:url_unverified`) and holds the work. Idempotent: a folder already settled (or a task with none) is left alone. Returns the
+    without it (recovery by another process) pushes nothing (`skipped:url_unverified`) and holds the work. `blocked`
+    (#166 stage C, §4.4): the task ended blocked, so a folder that is not pushed is held with the reason code
+    `blocked`. Idempotent: a folder already settled (or a task with none) is left alone. Returns the
     workspace record, or None when the task has no managed workspace. Never raises: the task's result stands."""
     ws = _read_json(os.path.join(d, WORKSPACE_FILE))
     spec = _read_json(os.path.join(d, "cmd.json")) or {}
@@ -4587,7 +4761,7 @@ def _settle_workspace(d: str, push_url=None):
         if push is not None:
             ws = {**ws, **push}
             _write_json(os.path.join(d, WORKSPACE_FILE), ws)    # the push happened: record it before the move
-        ws = workspaces.settle(ws, root, writers_alive=lambda: _child_group_alive(d))
+        ws = workspaces.settle(ws, root, writers_alive=lambda: _child_group_alive(d), blocked=blocked)
         _write_json(os.path.join(d, WORKSPACE_FILE), ws)
         workspaces.update_index(root, {**ws, "settled_from": "runner" if ws.get("state") != "active" else None})
     except (OSError, workspaces.WorkspaceError) as exc:
@@ -4932,9 +5106,10 @@ def _export_events(path: str, red: "Redactor", cap):
         legacy = json.loads(whole) if whole.strip() else None
     except (ValueError, RecursionError):
         legacy = None
-    lines = [None] if isinstance(legacy, dict) else whole.split("\n")
+    lines = [None] if isinstance(legacy, dict) else _attempt_lines(path)
 
     kept = 0
+    attempt = 1                              # #166 stage C (§4.3): the runner's ATTEMPT_EVENT lines delimit attempts
 
     def add(ev):
         nonlocal dropped, kept
@@ -4943,7 +5118,7 @@ def _export_events(path: str, red: "Redactor", cap):
             return
         kept += 1
         if cap is not None:
-            events.append(ev)
+            events.append({**ev, "attempt": attempt})
         counts[ev["type"]] = counts.get(ev["type"], 0) + 1
 
     if cap is None:
@@ -4970,6 +5145,15 @@ def _export_events(path: str, red: "Redactor", cap):
                 continue
         if isinstance(record, dict) and record.get("type") == "cortados_withheld":
             add({"type": "withheld"})            # the runner withheld it (already counted in redact_unparsed_lines)
+            continue
+        if isinstance(record, dict) and record.get("type") in (ATTEMPT_EVENT, ATTEMPT_FAILED_EVENT):
+            # the runner's own attempt marker (#166 stage C): the events after it belong to attempt n (a launch that
+            # produced nothing hands the pointer back); shown as an `attempt` event with its number and mode
+            n = record.get("n")
+            if isinstance(n, int) and not isinstance(n, bool) and n >= 1:
+                attempt = n if record["type"] == ATTEMPT_EVENT else max(1, n - 1)
+            add({"type": "attempt", "n": n if isinstance(n, int) else None, "mode": tree(record.get("mode")),
+                 "reason": tree(record.get("reason")) if record["type"] == ATTEMPT_EVENT else "launch_failed"})
             continue
         if cap is None:
             cleaned, n = record, 0               # counted, never shown: nothing to redact
@@ -5082,6 +5266,8 @@ def build_export_record(d: str, meta: dict, res: dict, red: "Redactor", router_r
            if isinstance(act.get("denials"), list) and act["denials"] else {}),
         "blocked_by": _blocked_fields(res).get("blocked_by"), "needs_owner": bool(_blocked_fields(res).get("needs_owner")),
         "owner_actions": res["owner_actions"] if isinstance(res.get("owner_actions"), list) else [],
+        # #166 stage C (§4.3): the re-queue's attempts with their timings and why it stopped; null when run once
+        "requeue": res["requeue"] if isinstance(res.get("requeue"), dict) else None,
     }
     error = res.get("error") or res.get("output_error") or res.get("redact_error")
     if isinstance(error, str):
@@ -5832,10 +6018,10 @@ def denial_counts(denials) -> dict:
     return {"total": n, "by_cause": by}
 
 
-def _sort_denials(record, events, results, inputs, names, sub_ids) -> list:
-    """The §2 list for one stream: one entry per denied tool_use_id, in the result record's order (then events the
-    record does not name), each sorted by classify_denial; plus the synthetic stopped_by_permission_check entry when
-    the record says the permission check ended the turn and names no denial."""
+def _sort_denials(record, events, results, inputs, names, sub_ids, attempt: int = 1) -> list:
+    """The §2 list for one attempt of a stream: one entry per denied tool_use_id, in the result record's order (then
+    events the record does not name), each sorted by classify_denial and tagged with the `attempt`; plus the synthetic
+    stopped_by_permission_check entry when the record says the permission check ended the turn and names no denial."""
     record = record if isinstance(record, dict) else {}
     listed = record.get("permission_denials") if isinstance(record.get("permission_denials"), list) else []
     order, rec_rows = [], {}
@@ -5858,12 +6044,13 @@ def _sort_denials(record, events, results, inputs, names, sub_ids) -> list:
         out.append({"tool": tool, "tool_use_id": tid, "cause": cause, "code": code, "type": typ,
                     "reason": reason[:DENIAL_REASON_CHARS] if isinstance(reason, str) and reason else None,
                     "category": category, "input": denial_input_summary(tool, inp),
-                    "in_subagent": tid in sub_ids or bool((ev or {}).get("agent_id")), "attempt": 1, "ends_turn": False})
+                    "in_subagent": tid in sub_ids or bool((ev or {}).get("agent_id")), "attempt": attempt,
+                    "ends_turn": False})
     if stopped and not out:
         # The circuit breaker ended the turn with no denial recorded: never read as success (§2 rule 4).
         out.append({"tool": None, "tool_use_id": None, "cause": "classifier_unavailable", "code": SYNTHETIC_DENIAL_CODE,
-                    "type": None, "reason": None, "category": None, "input": None, "in_subagent": False, "attempt": 1,
-                    "ends_turn": True})
+                    "type": None, "reason": None, "category": None, "input": None, "in_subagent": False,
+                    "attempt": attempt, "ends_turn": True})
     elif stopped:
         out[-1]["ends_turn"] = True
     return out
@@ -6050,7 +6237,12 @@ def summarize_stream(path: str, cwd: str) -> dict:
     errors, the permission mode it actually ran in (the last one a system event named), and its file writes. A write
     counts as done only when its tool_result (matched by tool_use id) came back without an error: `files_written` and
     `writes_outside_cwd` hold those; a write whose result was an error, or that never got one, is in
-    `write_attempts_unconfirmed` with its outcome. A `result` saying "done" proves nothing on its own; this does."""
+    `write_attempts_unconfirmed` with its outcome. A `result` saying "done" proves nothing on its own; this does.
+    Attempts (#166 stage C, §4.3): the runner's own ATTEMPT_EVENT line starts attempt n; every denial is tagged with
+    its attempt and the result record, denied events, tool results and inputs are scoped per attempt (a resumed session
+    may reuse tool_use ids), while `tool_uses` / `files_written` stay cumulative. `attempt` is the LAST attempt (the one
+    the §3.1 rule reads) and `attempt_tool_calls` its own number of tool calls; an ATTEMPT_FAILED_EVENT (a launch that
+    produced no result record) hands the pointer back to the attempt before it."""
     tool_uses: dict = {}
     errors = 0
     mode = None
@@ -6060,63 +6252,77 @@ def summarize_stream(path: str, cwd: str) -> dict:
     disconnected: dict = {}                 # chrome tool name -> results saying BROWSER_DISCONNECTED
     last_message = None                     # type of the child's OWN last message event (subagent events excluded)
     last_synthetic = None                   # ... and whether it is Claude Code's own (model "<synthetic>") message
-    denied_events: dict = {}                # tool_use id -> its system/permission_denied event (#166)
-    results: dict = {}                      # tool_use id -> (text, is_error) of its FIRST tool_result
-    inputs: dict = {}                       # tool_use id -> the call's input (for the denial's input summary)
-    sub_ids: set = set()                    # tool_use ids of calls made inside a subagent (parent_tool_use_id)
-    record = None                           # the result record (the stream's last `result` event)
     root = os.path.realpath(cwd)
-    with open(path, encoding="utf-8", errors="replace", newline="\n") as f:   # records end in "\n" only
-        for line in f:
-            try:
-                ev = json.loads(line)
-            except (ValueError, RecursionError):  # not an event, or nested too deep to be one: skipped
+
+    def new_scope():
+        return {"denied_events": {},        # tool_use id -> its system/permission_denied event (#166)
+                "results": {},              # tool_use id -> (text, is_error) of its FIRST tool_result
+                "inputs": {},               # tool_use id -> the call's input (for the denial's input summary)
+                "names": {},                # tool_use id -> tool name, this attempt's
+                "sub_ids": set(),           # tool_use ids of calls made inside a subagent (parent_tool_use_id)
+                "record": None,             # the attempt's result record (its last `result` event)
+                "calls": 0}                 # tool calls made in this attempt
+    scopes: dict = {1: new_scope()}         # attempt number -> its scope, in order of first sight
+    attempt = 1
+    for line in _attempt_lines(path):
+        try:
+            ev = json.loads(line)
+        except (ValueError, RecursionError):  # not an event, or nested too deep to be one: skipped
+            continue
+        if not isinstance(ev, dict):
+            continue
+        kind = ev.get("type")
+        if kind in (ATTEMPT_EVENT, ATTEMPT_FAILED_EVENT):
+            n = ev.get("n")
+            if isinstance(n, int) and not isinstance(n, bool) and n >= 1:
+                attempt = n if kind == ATTEMPT_EVENT else max(1, n - 1)
+                scopes.setdefault(attempt, new_scope())
+            continue
+        sc = scopes[attempt]
+        if kind == "system" and isinstance(ev.get("permissionMode"), str):
+            mode = ev["permissionMode"]
+        if kind == "system" and ev.get("subtype") == DENIAL_EVENT and isinstance(ev.get("tool_use_id"), str):
+            sc["denied_events"].setdefault(ev["tool_use_id"], ev)
+        if kind == "result":
+            sc["record"] = ev
+        if kind in ("assistant", "user") and not ev.get("parent_tool_use_id"):
+            # A conversation that ended answered ends with an assistant message; one whose last request failed
+            # ends with the tool results it delivered (a user message), or with no message at all (#97, rule c).
+            # A subagent's events carry parent_tool_use_id and say nothing about the child's own conversation.
+            # An assistant message the CLI wrote itself (its "API Error: ..." text) carries model "<synthetic>";
+            # that, not the text, is what lets result_error() call a result text an error.
+            last_message = kind
+            last_synthetic = kind == "assistant" and (ev.get("message") or {}).get("model") == SYNTHETIC_MODEL
+        content = (ev.get("message") or {}).get("content") if kind in ("assistant", "user") else None
+        for b in content if isinstance(content, list) else []:
+            if not isinstance(b, dict):
                 continue
-            if not isinstance(ev, dict):
-                continue
-            kind = ev.get("type")
-            if kind == "system" and isinstance(ev.get("permissionMode"), str):
-                mode = ev["permissionMode"]
-            if kind == "system" and ev.get("subtype") == DENIAL_EVENT and isinstance(ev.get("tool_use_id"), str):
-                denied_events.setdefault(ev["tool_use_id"], ev)
-            if kind == "result":
-                record = ev
-            if kind in ("assistant", "user") and not ev.get("parent_tool_use_id"):
-                # A conversation that ended answered ends with an assistant message; one whose last request failed
-                # ends with the tool results it delivered (a user message), or with no message at all (#97, rule c).
-                # A subagent's events carry parent_tool_use_id and say nothing about the child's own conversation.
-                # An assistant message the CLI wrote itself (its "API Error: ..." text) carries model "<synthetic>";
-                # that, not the text, is what lets result_error() call a result text an error.
-                last_message = kind
-                last_synthetic = kind == "assistant" and (ev.get("message") or {}).get("model") == SYNTHETIC_MODEL
-            content = (ev.get("message") or {}).get("content") if kind in ("assistant", "user") else None
-            for b in content if isinstance(content, list) else []:
-                if not isinstance(b, dict):
-                    continue
-                if kind == "assistant" and b.get("type") == "tool_use":
-                    name = str(b.get("name") or "?")
-                    tool_uses[name] = tool_uses.get(name, 0) + 1
-                    key = WRITE_TOOLS.get(name)
-                    target = (b.get("input") or {}).get(key) if key and isinstance(b.get("input"), dict) else None
-                    if isinstance(target, str) and target and isinstance(b.get("id"), str):
-                        attempts[b["id"]] = os.path.realpath(os.path.join(cwd, os.path.expanduser(target)))
-                    if isinstance(b.get("id"), str):
-                        names[b["id"]] = name
-                        inputs[b["id"]] = b.get("input")
-                        if ev.get("parent_tool_use_id"):
-                            sub_ids.add(b["id"])
-                elif kind == "user" and b.get("type") == "tool_result":
-                    if b.get("is_error"):
-                        errors += 1
-                    tid = b.get("tool_use_id")
-                    if isinstance(tid, str) and tid not in results:
-                        results[tid] = (_result_text(b), bool(b.get("is_error")))
-                    if tid in attempts and tid not in outcome:
-                        outcome[tid] = "failed" if b.get("is_error") else "ok"
-                    tool = names.get(tid)
-                    if (isinstance(tool, str) and tool.startswith(CHROME_TOOL_PREFIX)
-                            and _is_browser_disconnected(b)):
-                        disconnected[tool] = disconnected.get(tool, 0) + 1
+            if kind == "assistant" and b.get("type") == "tool_use":
+                name = str(b.get("name") or "?")
+                tool_uses[name] = tool_uses.get(name, 0) + 1
+                sc["calls"] += 1
+                key = WRITE_TOOLS.get(name)
+                target = (b.get("input") or {}).get(key) if key and isinstance(b.get("input"), dict) else None
+                if isinstance(target, str) and target and isinstance(b.get("id"), str):
+                    attempts[b["id"]] = os.path.realpath(os.path.join(cwd, os.path.expanduser(target)))
+                if isinstance(b.get("id"), str):
+                    names[b["id"]] = name
+                    sc["names"][b["id"]] = name
+                    sc["inputs"][b["id"]] = b.get("input")
+                    if ev.get("parent_tool_use_id"):
+                        sc["sub_ids"].add(b["id"])
+            elif kind == "user" and b.get("type") == "tool_result":
+                if b.get("is_error"):
+                    errors += 1
+                tid = b.get("tool_use_id")
+                if isinstance(tid, str) and tid not in sc["results"]:
+                    sc["results"][tid] = (_result_text(b), bool(b.get("is_error")))
+                if tid in attempts and tid not in outcome:
+                    outcome[tid] = "failed" if b.get("is_error") else "ok"
+                tool = names.get(tid)
+                if (isinstance(tool, str) and tool.startswith(CHROME_TOOL_PREFIX)
+                        and _is_browser_disconnected(b)):
+                    disconnected[tool] = disconnected.get(tool, 0) + 1
     written = [p for i, p in attempts.items() if outcome.get(i) == "ok"]
     unconfirmed = [{"path": p, "outcome": outcome.get(i, "unresolved")} for i, p in attempts.items()
                    if outcome.get(i) != "ok"]
@@ -6124,17 +6330,24 @@ def summarize_stream(path: str, cwd: str) -> dict:
     out = {"tool_uses": tool_uses, "tool_errors": errors, "effective_permission_mode": mode,
            "files_written": written[:MAX_ACTIVITY_PATHS], "writes_outside_cwd": outside[:MAX_ACTIVITY_PATHS],
            "write_attempts_unconfirmed": unconfirmed[:MAX_ACTIVITY_PATHS], "last_message": last_message,
-           "last_message_synthetic": last_synthetic}
+           "last_message_synthetic": last_synthetic,
+           "attempt": attempt, "attempt_tool_calls": scopes[attempt]["calls"]}   # the last attempt (#166 stage C)
     if disconnected:
         out["browser_disconnected"] = disconnected   # present only when seen: classify() fails the task on it
-    denials = _sort_denials(record, denied_events, results, inputs, names, sub_ids)
-    if denials:
-        out["denials"] = denials                     # present only when seen (#166): status, warnings, the export
+    denials, policy = [], {}
+    for n in sorted(scopes):
+        sc = scopes[n]
+        rows = _sort_denials(sc["record"], sc["denied_events"], sc["results"], sc["inputs"], sc["names"], sc["sub_ids"],
+                             attempt=n)
+        denials += rows
+        record = sc["record"]
         rec_inputs = {x.get("tool_use_id"): x.get("tool_input") for x in
                       ((record or {}).get("permission_denials") if isinstance((record or {}).get("permission_denials"), list) else [])
                       if isinstance(x, dict)}
-        policy = {d["tool_use_id"]: inputs.get(d["tool_use_id"], rec_inputs.get(d["tool_use_id"]))
-                  for d in denials if d.get("cause") == "policy" and isinstance(d.get("tool_use_id"), str)}
+        policy.update({d["tool_use_id"]: sc["inputs"].get(d["tool_use_id"], rec_inputs.get(d["tool_use_id"]))
+                       for d in rows if d.get("cause") == "policy" and isinstance(d.get("tool_use_id"), str)})
+    if denials:
+        out["denials"] = denials                     # present only when seen (#166): status, warnings, the export
         if policy:
             # the FULL inputs of the policy-denied calls, for the runner's owner-actions record (§5.1); the runner
             # pops this before the activity is published (it is redacted with the rest of the activity first)
@@ -6223,7 +6436,320 @@ def _log_deliveries(d: str, seen: set) -> None:
             log_event("steer_delivered", task_id=os.path.basename(d), steer_id=sid)
 
 
-def _run(d: str, lock_fd=None) -> int:
+# --- the runner's attempt loop (#166 stage C, docs/proposals/166-BLOCKED-STATE.md §4) --------------------------------
+
+SESSION_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,128}")   # a result record's session_id goes on argv (--resume): shape-checked
+ATTEMPT_PROMPT = "prompt-attempt-{n}.txt"               # in the task dir: the stdin of attempt n > 1 (0600, redacted at the end)
+
+
+def _requeue_wait(d: str, next_at: float, deadline: float, flag: dict, sleep=time.sleep, clock=time.time,
+                  mono=time.monotonic) -> str:
+    """The re-queue wait (§4.1): sleep until `next_at` (an epoch on `clock`), checking the cancelled marker (and a
+    SIGTERM the runner latched in flag["pre"]) and the task's max_s `deadline` (on `mono`) every REQUEUE_POLL_S.
+    Returns "ready", "cancelled" or "deadline". The clocks are seams for the tests' fake clock."""
+    while True:
+        if flag.get("pre") or os.path.exists(os.path.join(d, "cancelled")):
+            return "cancelled"
+        if mono() >= deadline:
+            return "deadline"
+        left = next_at - clock()
+        if left <= 0:
+            return "ready"
+        sleep(min(REQUEUE_POLL_S, left))
+
+
+def _requeue_delay(rq: dict, attempt: int) -> float:
+    """The backoff before the retry after `attempt` (1-based): the schedule's delay for that retry (the last one
+    repeated past the end), with ±jitter applied. Never negative."""
+    delays = rq.get("delays_s") if isinstance(rq.get("delays_s"), list) and rq["delays_s"] else list(REQUEUE_DELAYS_S)
+    base = float(delays[min(attempt - 1, len(delays) - 1)])
+    jitter = float(rq.get("jitter", REQUEUE_JITTER))
+    return max(0.0, base * (1.0 + random.uniform(-jitter, jitter)))
+
+
+def _requeue_refusal(rq: dict, attempt: int, denials: list, delay_s: float, left_s: float):
+    """Why the runner may NOT retry after `attempt` (§4.4; one of REQUEUE_STOPPED_REASONS), or None when it may.
+    `denials`: the last attempt's (all classifier_unavailable here); `left_s`: what is left of max_s now. A no-check
+    code (the check does not run for this session) is retried once: refused from the second attempt on."""
+    if not rq.get("enabled", True):
+        return "switched off"
+    if attempt >= int(rq.get("max_attempts", REQUEUE_MAX_ATTEMPTS)):
+        return "retries exhausted"
+    if attempt >= 2 and any(isinstance(x, dict) and x.get("code") in REQUEUE_NO_CHECK_CODES for x in denials):
+        return "no check in this session"
+    if left_s - delay_s < float(rq.get("min_remaining_s", REQUEUE_MIN_REMAINING_S)):
+        return "not enough time left"
+    return None
+
+
+def _resume_note(attempt: int, denials: list) -> str:
+    """The §4.2 note the resumed (or fresh) child reads on stdin: attempt number, the denied calls one per line as
+    `tool: input summary`, and the re-read-first rule."""
+    lines = []
+    for x in denials:
+        if not isinstance(x, dict):
+            continue
+        tool = x.get("tool") or "(a tool call the permission check ended the turn on)"
+        summary = x.get("input")
+        lines.append(f"{tool}: {summary}" if isinstance(summary, str) and summary else str(tool))
+    return RESUME_NOTE.format(n=attempt, calls="\n".join(lines) or "(none recorded)")
+
+
+def _attempt_input(d: str, attempt: int, mode: str, note: str) -> str:
+    """Write the stdin of attempt n > 1 (ATTEMPT_PROMPT, 0600): the resume note, or for a fresh start the original
+    prompt plus the note prefixed FRESH_NOTE_PREFIX. Returns its path. Redacted with prompt.txt when the task ends."""
+    path = os.path.join(d, ATTEMPT_PROMPT.format(n=attempt))
+    if mode == "fresh":
+        with open(os.path.join(d, "prompt.txt"), encoding="utf-8", errors="replace") as f:
+            text = f.read().rstrip("\n") + "\n\n" + FRESH_NOTE_PREFIX + note
+    else:
+        text = note
+    try:
+        os.unlink(path)                        # a fresh fallback rewrites the same attempt's file
+    except FileNotFoundError:
+        pass
+    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+        f.write(text)
+    return path
+
+
+def _append_stream_line(path: str, obj: dict) -> None:
+    """The runner's own line in stdout.log (ATTEMPT_EVENT / ATTEMPT_FAILED_EVENT, §4.3), on a line of its own: a child
+    that died mid-line gets its newline first, so neither record is lost to the parsers."""
+    with open(path, "a+b") as f:
+        f.seek(0, os.SEEK_END)
+        if f.tell() > 0:
+            f.seek(-1, os.SEEK_END)
+            last = f.read(1)
+            f.seek(0, os.SEEK_END)
+            if last != b"\n":
+                f.write(b"\n")
+        f.write(json.dumps(obj).encode("utf-8") + b"\n")
+
+
+ATTEMPT_INDEX = "attempt-boundaries.json"  # runner-owned line positions; never inferred from child-emitted markers
+
+
+ATTEMPT_INDEX_MAX_BYTES = 64 * 1024         # hundreds of boundaries; a re-queued task has a handful
+
+
+def _append_attempt_marker(path: str, obj: dict, journal: list) -> None:
+    """Journal the runner's boundary, durably, before appending its display marker. Line positions survive redaction.
+    `journal` is the runner's own list (extended here): the file is written from it, never from what is on disk."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except FileNotFoundError:
+        data = b""
+    line = data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
+    _write_json(os.path.join(os.path.dirname(path), ATTEMPT_INDEX), journal + [{"line": line, "event": obj}], durable=True)
+    journal.append({"line": line, "event": obj})
+    _append_stream_line(path, obj)
+
+
+def _marker(line: str):
+    """The line as an attempt marker (the runner's, or a lookalike a child printed), else None."""
+    try:
+        obj = json.loads(line)
+    except (ValueError, RecursionError):
+        return None
+    return obj if isinstance(obj, dict) and obj.get("type") in (ATTEMPT_EVENT, ATTEMPT_FAILED_EVENT) else None
+
+
+def _journal_entries(d: str):
+    """(entries, problem) of the task's ATTEMPT_INDEX: ([], None) when there is none (a single attempt), (None, why)
+    when it is not one the runner writes. Total: whatever is on disk, it never raises or blocks."""
+    try:
+        fd = os.open(os.path.join(d, ATTEMPT_INDEX), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return [], None
+    except OSError as exc:
+        return None, f"unreadable ({type(exc).__name__})"
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None, "not a regular file"
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            data = f.read(ATTEMPT_INDEX_MAX_BYTES + 1)
+        if len(data) > ATTEMPT_INDEX_MAX_BYTES:
+            return None, "too large"
+        index = json.loads(data.decode("utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
+        return None, f"unreadable ({type(exc).__name__})"
+    finally:
+        os.close(fd)
+    if not isinstance(index, list) or not index:
+        return None, "malformed"
+    prev_line, n, launched = -1, 1, False       # the attempt reached, and whether its launch may still be handed back
+    for x in index:
+        line, ev = (x.get("line"), x.get("event")) if isinstance(x, dict) else (None, None)
+        if type(line) is not int or line <= prev_line or not isinstance(ev, dict) or type(ev.get("n")) is not int \
+                or any(isinstance(v, (dict, list)) for v in ev.values()):
+            return None, "malformed"
+        if ev.get("type") == ATTEMPT_EVENT:
+            # the next attempt; or, after a failed launch, the same number again (the fresh start of §4.2)
+            ok = ev["n"] == n + 1 or (n > 1 and not launched and ev["n"] == n)
+            launched = True
+        else:
+            ok = ev.get("type") == ATTEMPT_FAILED_EVENT and launched and ev["n"] == n
+            launched = False
+        if not ok:
+            return None, "malformed"
+        prev_line, n = line, ev["n"]
+    return index, None
+
+
+def _attempt_boundaries(path: str):
+    """({line: event}, entries, problem) for the stdout.log at `path`. Every journaled boundary must be the runner's
+    marker at that line, except the last one at the very end (a crash between journal and marker: an empty attempt)."""
+    entries, problem = _journal_entries(os.path.dirname(path))
+    if problem is None and entries:
+        want = {x["line"]: x["event"] for x in entries}
+        left, n = dict(want), -1
+        try:
+            with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
+                for n, line in enumerate(f):
+                    ev = left.pop(n, None)
+                    if ev is not None:
+                        m = _marker(line)
+                        if m is None or (m.get("type"), m.get("n")) != (ev["type"], ev["n"]):
+                            problem = "not matching stdout.log"
+                            break
+        except FileNotFoundError:
+            pass
+        if problem is None and left and list(left) != [n + 1]:
+            problem = "not matching stdout.log"
+        if problem is None:
+            return want, entries, None
+    return {}, entries, problem
+
+
+def _attempt_lines(path: str):
+    """stdout.log with the runner's journaled boundaries in place of every marker line (a child can print one). No
+    journal: one attempt. A journal that cannot be trusted: read as one attempt here, so no denial is lost, and
+    _parse_attempt_output refuses the result."""
+    boundaries, _, _ = _attempt_boundaries(path)
+    with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
+        n = -1
+        for n, line in enumerate(f):
+            if n in boundaries:
+                yield json.dumps(boundaries[n]) + "\n"
+            if _marker(line) is None:
+                yield line
+        # A crash between journaling and writing the marker still starts an empty attempt.
+        if n + 1 in boundaries:
+            yield json.dumps(boundaries[n + 1]) + "\n"
+
+
+def _attempts_problem(path: str, expected=None, requeue=None):
+    """Why the attempts in stdout.log cannot be told apart, or None. `expected`: the journal the live runner wrote
+    (anything else on disk is not its record); `requeue`: a result's requeue block, whose attempt count must agree."""
+    _, entries, problem = _attempt_boundaries(path)
+    if problem is None and expected is not None and entries != expected:
+        problem = "not the one the runner wrote"
+    attempts = requeue.get("attempts") if isinstance(requeue, dict) else None
+    if problem is None and type(attempts) is int and max([1] + [x["event"]["n"] for x in entries]) != max(1, attempts):
+        problem = "not covering the recorded attempts"
+    return f"the task's re-queue cannot be reconstructed: {ATTEMPT_INDEX} is {problem}" if problem else None
+
+
+def _parse_attempt_output(path: str, expected=None, requeue=None):
+    """Only the effective last attempt may supply a result; a failed resume launch restores its predecessor. Attempts
+    that cannot be reconstructed supply none: the reason is the error, which fails the task (classify)."""
+    problem = _attempts_problem(path, expected, requeue)
+    if problem:
+        return None, problem
+    segments, attempt = {1: []}, 1
+    try:
+        for line in _attempt_lines(path):
+            try:
+                obj = json.loads(line)
+            except (ValueError, RecursionError):
+                obj = None
+            if isinstance(obj, dict) and obj.get("type") in (ATTEMPT_EVENT, ATTEMPT_FAILED_EVENT):
+                n = obj.get("n")
+                if isinstance(n, int) and not isinstance(n, bool) and n >= 1:
+                    attempt = n if obj["type"] == ATTEMPT_EVENT else max(1, n - 1)
+                    if obj["type"] == ATTEMPT_EVENT:
+                        segments[n] = []
+                continue
+            segments.setdefault(attempt, []).append(line)
+    except FileNotFoundError:
+        pass
+    return parse_output("".join(segments.get(attempt, [])))
+
+
+def _read_slice(path: str, offset: int) -> str:
+    """stdout.log from `offset` (the bytes one attempt wrote)."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(offset)
+            return f.read().decode("utf-8", errors="replace")
+    except FileNotFoundError:
+        return ""
+
+
+def _launch_failed(att: dict, stdout_path: str, offset: int, elapsed_s: float) -> bool:
+    """§4.2: a resumed (or fresh) launch that exited non-zero within REQUEUE_RESUME_FAIL_S and wrote no result record
+    did not run the session: the fallback applies. A cancel or a timeout is never that."""
+    code = att.get("exit_code")
+    if code in (0, None) or att.get("cancelled") or att.get("timed_out"):
+        return False
+    if elapsed_s >= REQUEUE_RESUME_FAIL_S:
+        return False
+    out, _ = parse_output(_read_slice(stdout_path, offset))
+    return out is None
+
+
+def _run_attempt(d: str, spec: dict, argv: list, stdin_path: str, flag: dict, holder: dict, deadline: float,
+                 grace: float, steer_seen: set, mono=time.monotonic) -> dict:
+    """One spawn of the child and the wait for it: the cancel marker and a SIGTERM (flag), the task's max_s `deadline`
+    (shared by every attempt), steering deliveries, and the group stop on every exit. Returns this attempt's
+    {exit_code, cancelled, timed_out?, error?}; raises _CancelledBeforeSpawn when the task was cancelled first."""
+    att = {"exit_code": None, "cancelled": False}
+    max_s = spec.get("max_s") or CHILD_MAX_S_DEFAULT
+    cancelled_marker = os.path.join(d, "cancelled")
+    with open(stdin_path, "rb") as stdin, \
+            open(os.path.join(d, "stdout.log"), "ab") as so, open(os.path.join(d, "stderr.log"), "ab") as se:
+        if flag["pre"] or os.path.exists(cancelled_marker):
+            raise _CancelledBeforeSpawn()
+        # claude leads its own process group, so stopping it also stops the tools and servers it spawned.
+        proc = subprocess.Popen(argv, cwd=spec["cwd"], stdin=stdin, stdout=so, stderr=se,
+                                start_new_session=True, preexec_fn=_child_record_writer(d))
+        holder["proc"] = proc
+        pgid = proc.pid
+        steer_next = 0.0
+        try:
+            if flag["pre"]:
+                flag["term"] = True         # the SIGTERM landed while Popen ran: stop the child now
+            _note_child(d, pgid)
+            while proc.poll() is None:
+                if mono() >= steer_next:
+                    steer_next = mono() + STEER_POLL_S
+                    _log_deliveries(d, steer_seen)
+                if not flag["term"] and os.path.exists(cancelled_marker):
+                    flag["term"] = True     # marked without a signal (a cancel while the task was starting)
+                if flag["term"] or mono() >= deadline:
+                    if not flag["term"]:
+                        att["timed_out"] = True
+                        att["error"] = (f"child exceeded {max_s} s ({spec.get('max_s_env') or MAX_S_ENV}) "
+                                        "and was terminated")
+                    _stop_group(proc, pgid, grace)
+                    break
+                time.sleep(0.1)
+            if _killpg(pgid, 0):
+                # On EVERY exit (clean, crash, stop): a tool process left in claude's group would be orphaned.
+                _stop_group(proc, pgid, grace)
+        except BaseException as exc:
+            # Anything failing after the spawn (even writing child.pid) must not orphan claude: stop its group first.
+            att["error"] = f"runner error after the child started: {type(exc).__name__}: {exc}"
+            _stop_group(proc, pgid, grace)
+        att["exit_code"] = proc.returncode
+        att["cancelled"] = flag["term"]
+        _log_deliveries(d, steer_seen)     # a note the child took in its last moments
+    return att
+
+
+def _run(d: str, lock_fd=None, sleep=time.sleep, clock=time.time, mono=time.monotonic) -> int:
     flag = {"term": False, "pre": False}
     holder = {"proc": None}
 
@@ -6240,6 +6766,13 @@ def _run(d: str, lock_fd=None) -> int:
     spec = _read_json(os.path.join(d, "cmd.json"))
     max_s, grace = spec.get("max_s") or CHILD_MAX_S_DEFAULT, spec.get("grace_s") or KILL_GRACE_S
     result = {"exit_code": None, "cancelled": False}
+    tid = os.path.basename(d)
+    # #166 stage C (§4): the re-queue schedule as the start decided it (cmd.json), and this run's record of attempts
+    rq_spec = spec.get("requeue") if isinstance(spec.get("requeue"), dict) else requeue_spec()
+    requeue = {"attempts": 0, "runs": []}
+    journal: list = []                          # the boundaries this runner wrote: ATTEMPT_INDEX, absent without any
+    stdout_path = os.path.join(d, "stdout.log")
+    requeue_file = os.path.join(d, REQUEUE_FILE)
     if spec.get("launchd"):
         # launchd spawned this runner, so start() could not record the pid; cancel() needs it (with the lock and the
         # command-line check, as for a spawned runner).
@@ -6256,46 +6789,92 @@ def _run(d: str, lock_fd=None) -> int:
         push_url = _prepare_run(d, spec)
         if spec.get("chrome_lock"):
             chrome_fd = _acquire_chrome_lock(d, spec["chrome_lock"], flag)
-        with open(os.path.join(d, "prompt.txt"), "rb") as stdin, \
-                open(os.path.join(d, "stdout.log"), "ab") as so, open(os.path.join(d, "stderr.log"), "ab") as se:
-            if flag["pre"] or os.path.exists(os.path.join(d, "cancelled")):
-                raise _CancelledBeforeSpawn()
-            # claude leads its own process group, so stopping it also stops the tools and servers it spawned.
-            proc = subprocess.Popen(spec["argv"], cwd=spec["cwd"], stdin=stdin, stdout=so, stderr=se,
-                                    start_new_session=True, preexec_fn=_child_record_writer(d))
-            holder["proc"] = proc
-            pgid = proc.pid
-            steer_seen, steer_next = set(), 0.0     # before the try: the final _log_deliveries below always has them
+        # The attempt loop (§4.1). Attempt 1 is today's argv with the prompt on stdin; a later attempt resumes the
+        # same Claude session (`--resume <session_id>`, the same flags, cwd and env) with the resume note on stdin, or
+        # starts fresh once with the original prompt plus the note when the session cannot be resumed (§4.2). The
+        # max_s deadline is the whole task's, across attempts; the settings file, the workspace and the task dir stay
+        # as they are between attempts (the finally below and the settle after the loop run once, at the end).
+        deadline = mono() + max_s
+        steer_seen: set = set()
+        attempt, mode, session_id, note = 1, "start", None, None
+        while True:
+            if attempt == 1:
+                stdin_path, argv = os.path.join(d, "prompt.txt"), list(spec["argv"])
+            else:
+                stdin_path = _attempt_input(d, attempt, mode, note)
+                argv = list(spec["argv"]) + (["--resume", session_id] if mode == "resume" else [])
+                _append_attempt_marker(stdout_path, {"type": ATTEMPT_EVENT, "n": attempt, "at": round(clock(), 3),
+                                                  "reason": "classifier_unavailable", "mode": mode}, journal)
+            offset = os.path.getsize(stdout_path) if os.path.exists(stdout_path) else 0
+            run_started = clock()
+            requeue["attempts"] = attempt       # the attempt number reached, a failed launch included
+            att = _run_attempt(d, spec, argv, stdin_path, flag, holder, deadline, grace, steer_seen, mono)
+            run_rec = {"n": attempt, "mode": mode, "started_at": round(run_started, 3), "ended_at": round(clock(), 3),
+                       "exit_code": att.get("exit_code")}
+            requeue["runs"].append(run_rec)
+            if attempt > 1 and _launch_failed(att, stdout_path, offset, run_rec["ended_at"] - run_rec["started_at"]):
+                # §4.2 fresh fallback: the resume did not run the session; one fresh start under the same attempt
+                # number. The fresh start failing the same way ends the task on the attempt before ("cannot resume").
+                run_rec["outcome"] = "launch_failed"
+                _append_attempt_marker(stdout_path, {"type": ATTEMPT_FAILED_EVENT, "n": attempt, "mode": mode,
+                                                  "exit_code": att.get("exit_code")}, journal)
+                if mode == "resume":
+                    mode = "fresh"
+                    log_event("resumed", task_id=tid, attempt=attempt, mode=mode)
+                    continue
+                requeue["stopped_reason"] = "cannot resume"
+                break
+            result.update(att)
+            if att.get("cancelled") or att.get("timed_out") or att.get("error"):
+                break                           # classify: cancelled / failed, never retried
+            # A provisional classification of this attempt, in memory only (the stream is redacted after the loop).
             try:
-                if flag["pre"]:
-                    flag["term"] = True         # the SIGTERM landed while Popen ran: stop the child now
-                _note_child(d, pgid)
-                deadline = time.monotonic() + max_s
-                cancelled_marker = os.path.join(d, "cancelled")
-                while proc.poll() is None:
-                    if time.monotonic() >= steer_next:
-                        steer_next = time.monotonic() + STEER_POLL_S
-                        _log_deliveries(d, steer_seen)
-                    if not flag["term"] and os.path.exists(cancelled_marker):
-                        flag["term"] = True     # marked without a signal (a cancel while the task was starting)
-                    if flag["term"] or time.monotonic() >= deadline:
-                        if not flag["term"]:
-                            result["timed_out"] = True
-                            result["error"] = (f"child exceeded {max_s} s ({spec.get('max_s_env') or MAX_S_ENV}) "
-                                               "and was terminated")
-                        _stop_group(proc, pgid, grace)
-                        break
-                    time.sleep(0.1)
-                if _killpg(pgid, 0):
-                    # On EVERY exit (clean, crash, stop): a tool process left in claude's group would be orphaned.
-                    _stop_group(proc, pgid, grace)
-            except BaseException as exc:
-                # Anything failing after the spawn (even writing child.pid) must not orphan claude: stop its group first.
-                result["error"] = f"runner error after the child started: {type(exc).__name__}: {exc}"
-                _stop_group(proc, pgid, grace)
-            result["exit_code"] = proc.returncode
-            result["cancelled"] = flag["term"]
-            _log_deliveries(d, steer_seen)     # a note the child took in its last moments
+                if _attempts_problem(stdout_path, expected=journal):
+                    break                       # the attempts cannot be told apart: never retried, failed below
+                act = summarize_stream(stdout_path, spec.get("cwd") or d)
+            except OSError:
+                break
+            out_n, err_n = parse_output(_read_slice(stdout_path, offset))
+            prov = {"exit_code": att.get("exit_code"), "output": out_n, "output_error": err_n, "activity": act}
+            cause = blocked_cause(prov)
+            last = [x for x in act.get("denials") or [] if isinstance(x, dict) and x.get("attempt", 1) == act.get("attempt", 1)]
+            run_rec["denied"] = len(last)
+            if classify(prov) != "blocked" or cause != "classifier_unavailable":
+                if cause == "policy":
+                    requeue["stopped_reason"] = "policy denial"    # the owner must see it; the re-queue is skipped
+                break
+            delay = _requeue_delay(rq_spec, attempt)
+            why = _requeue_refusal(rq_spec, attempt, last, delay, deadline - mono())
+            if why:
+                requeue["stopped_reason"] = why
+                break
+            sid = out_n.get("session_id") if isinstance(out_n, dict) else None
+            sid = sid if isinstance(sid, str) and SESSION_ID_RE.fullmatch(sid) else None
+            next_at = clock() + delay
+            note = _resume_note(attempt + 1, last)
+            _write_json(requeue_file, {"attempt": attempt + 1, "attempts_max": int(rq_spec.get("max_attempts", REQUEUE_MAX_ATTEMPTS)),
+                                       "next_at": round(next_at, 3), "reason": "classifier_unavailable",
+                                       "denied": len(last), "session_id": sid})
+            log_event("requeued", task_id=tid, attempt=attempt + 1, delay_s=round(delay, 1),
+                      reason="classifier_unavailable", denied=len(last))
+            holder["proc"] = None               # a SIGTERM during the wait latches flag["pre"]: the wait reads it
+            outcome = _requeue_wait(d, next_at, deadline, flag, sleep, clock, mono)
+            try:
+                os.unlink(requeue_file)
+            except FileNotFoundError:
+                pass
+            if outcome == "cancelled":
+                result["cancelled"] = True
+                result["error"] = ("cancelled while re-queued (waiting to retry after the auto-mode classifier gave no "
+                                   "verdict); the child was not resumed")
+                requeue["stopped_reason"] = "cancelled"
+                break
+            if outcome == "deadline":
+                requeue["stopped_reason"] = "not enough time left"
+                break
+            attempt += 1
+            session_id, mode = sid, ("resume" if sid else "fresh")
+            log_event("resumed", task_id=tid, attempt=attempt, mode=mode)
     except _CancelledBeforeSpawn:
         result["cancelled"] = True
         result["error"] = "cancelled before the child was started"
@@ -6312,6 +6891,12 @@ def _run(d: str, lock_fd=None) -> int:
         # The settings file holds the provider token; once the child has exited (normally, cancelled or timed out)
         # nothing needs it, so it does not stay at rest. (A SIGKILLed runner cannot do this; _state() does it then.)
         result["settings_removed"] = _remove_settings(d)
+        try:
+            os.unlink(requeue_file)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            result["error"] = f"could not remove {REQUEUE_FILE}: {type(exc).__name__}"
     # Redact the child's stored output with the exact launch credentials while the runner still has them: a later
     # status call only knows the token file as it is THEN (it may have been replaced or removed).
     red = Redactor([t for t in _launch_tokens() if len(t) >= MIN_TOKEN_LEN])
@@ -6331,20 +6916,9 @@ def _run(d: str, lock_fd=None) -> int:
     result["logs_redacted"] = not result.get("redact_error")
     # The prompt too (in place: temp file 0600, atomic rename): a late export (status after a crash, prune after the
     # credentials rotated) may only know other credentials, so nothing raw may stay for it to read (#91 review, P1).
-    try:
-        redact_file(os.path.join(d, "prompt.txt"), red)
-        result["prompt_redacted"] = True
-    except OSError as exc:
-        result["prompt_redacted"] = False
-        result["prompt_redact_error"] = f"could not redact prompt.txt: {type(exc).__name__}"
-    raw = ""
-    try:
-        with open(os.path.join(d, "stdout.log"), encoding="utf-8", errors="replace") as f:
-            raw = f.read()
-    except FileNotFoundError:
-        pass
-    out, err = parse_output(raw)
-    if out is not None:
+    _redact_prompts(d, result, red)
+    out, err = _parse_attempt_output(os.path.join(d, "stdout.log"), expected=journal)
+    if out is not None and not err:
         result["output"], n = redact_record(red, out)  # fails closed: what cannot be walked is WITHHELD, and counted
         if n:
             result["redact_unparsed_lines"] = result.get("redact_unparsed_lines", 0) + n
@@ -6390,12 +6964,18 @@ def _run(d: str, lock_fd=None) -> int:
             reason = unanswered_terminal_refusal(router_run, result.get("activity"))
         if reason is not None:
             result["error"] = reason
+    if requeue["attempts"] > 1 or requeue.get("stopped_reason"):
+        # #166 stage C (§4.4): what the re-queue did (attempts with timings) and why it stopped, when it has anything to
+        # say; a task run once with nothing to retry carries no block
+        result["requeue"] = {"attempts": requeue["attempts"], "runs": requeue["runs"],
+                             **({"stopped_reason": requeue["stopped_reason"]} if requeue.get("stopped_reason") else {})}
     if meta.get("delegate"):
         # after every other reason is known: the owner defaults depend on whether the run ended normally
         _children_report(d, result)
     # The child is over: its workspace leaves active/ (archive/ when pushed or no repository, else held/) before the
-    # result is published, so a caller that sees the final state also sees where the folder went.
-    ws = _settle_workspace(d, push_url)
+    # result is published, so a caller that sees the final state also sees where the folder went. A blocked task's
+    # folder is held with the reason code `blocked` unless it is pushed (§4.4): it is kept for a resume by hand.
+    ws = _settle_workspace(d, push_url, blocked=classify(result) == "blocked")
     if ws is not None:
         result["workspace"] = ws
     # Free text of the result redacted on disk with the launch credentials too: a late export only knows the
@@ -6416,6 +6996,9 @@ def _run(d: str, lock_fd=None) -> int:
         timed_out=bool(result.get("timed_out")),
         **({"blocked_by": cause, "needs_owner": result["needs_owner"]} if cause else {}),
         **({"denials_by_cause": denial_counts(denials)["by_cause"]} if denials else {}),
+        **({"requeue_attempts": result["requeue"]["attempts"],
+            **({"requeue_stopped": result["requeue"]["stopped_reason"]} if result["requeue"].get("stopped_reason") else {})}
+           if isinstance(result.get("requeue"), dict) else {}),
         workspace_state=ws.get("state") if isinstance(ws, dict) else None,
         **({"stack_push": ws["stack_push"]} if isinstance(ws, dict) and isinstance(ws.get("stack_push"), str) else {}),
         duration_s=round(result["ended_at"] - started, 1) if isinstance(started, (int, float)) else None)
@@ -6518,10 +7101,11 @@ def serve_remote(stdin=None, stdout=None) -> int:
                         playbook=args.get("playbook"), role=args.get("role"), overlay=args.get("overlay"),
                         exclude_models=args.get("exclude_models"), review_of=args.get("review_of"),
                         acceptance=args.get("acceptance"), owned_paths=args.get("owned_paths"),
-                        acceptance_paths=args.get("acceptance_paths"))
+                        acceptance_paths=args.get("acceptance_paths"), requeue=args.get("requeue", True))
         elif op == "capabilities":
             out = {"capabilities": list(REMOTE_CAPABILITIES) + [STACK_CAPABILITY, STACK_TASK_CAPABILITY,
-                                                                STACK_PUSH_CAPABILITY, REVIEW_CAPABILITY]}
+                                                                STACK_PUSH_CAPABILITY, REVIEW_CAPABILITY,
+                                                                REQUEUE_CAPABILITY]}
         elif op == "steer" and _absent_here(args):
             tid = args["task_id"]
             return reply(False, f"no such task {tid}", {"absent": True, "task_id": tid})

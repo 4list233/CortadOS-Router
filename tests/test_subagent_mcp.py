@@ -210,6 +210,20 @@ class ProtocolTests(IsolatedChildEnvironment):
         self.assertIn("denials", status["description"])
         self.assertIn("owner_actions", status["description"])
 
+    def test_start_task_schema_offers_requeue_and_the_texts_mention_the_wait(self):
+        """#166 stage C (§4.4, §6): `requeue: false` is the per-start opt-out of the runner's automatic re-queue (default
+        on); the watch_command and task_status texts say a re-queued task may take ~25 min longer and shows a phase."""
+        [start] = [t for t in m.CHILD_TOOLS if t["name"] == "start_task"]
+        prop = start["inputSchema"]["properties"]["requeue"]
+        self.assertEqual(prop["type"], "boolean")
+        self.assertIn("default", prop["description"])
+        self.assertIn("classifier", prop["description"])
+        self.assertIn("re-queue", start["description"])
+        self.assertIn("25 min", start["description"])
+        [status] = [t for t in m.CHILD_TOOLS if t["name"] == "task_status"]
+        self.assertIn("requeue", status["description"])
+        self.assertIn("phase", status["description"])
+
     def test_tools_list_has_route_task(self):
         r = m.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, self.CFG)
         names = [t["name"] for t in r["result"]["tools"]]

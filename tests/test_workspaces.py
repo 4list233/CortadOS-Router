@@ -337,6 +337,31 @@ class SettleTests(_Base):
         self.assertFalse(ok)
         self.assertIn("not on any remote", why)
 
+    def test_a_blocked_tasks_folder_is_held_with_reason_code_blocked_unless_pushed(self):
+        """#166 stage C (docs/proposals/166-BLOCKED-STATE.md §4.4): the folder of a task that ended `blocked` settles as
+        every other does, pushed -> archive/, else held/ with the path-free reason code `blocked` (kept for a resume by
+        hand; the original reason stays in the text). Every task that is not blocked settles exactly as before."""
+        rec = self.prepare(repo=self.origin, branch="feature")       # clean and pushed: archived as ever
+        settled = ws.settle(rec, self.root, blocked=True)
+        self.assertEqual((settled["state"], settled["reason"], settled["reason_code"]), ("archived", "pushed", "pushed"))
+        rec = self.prepare(TID2, repo=self.origin)                   # partial work: held, with the code blocked
+        with open(os.path.join(rec["path"], "wip.txt"), "w") as f:
+            f.write("partial\n")
+        settled = ws.settle(rec, self.root, blocked=True)
+        self.assertEqual((settled["state"], settled["reason_code"]), ("held", "blocked"))
+        self.assertIn("blocked", settled["reason"])
+        self.assertIn("untracked", settled["reason"])                 # the reason it would have been held for anyway
+        self.assertIn("wip.txt", settled["held_paths"])
+        self.assertTrue(os.path.exists(os.path.join(self.root, "held", TID2, "wip.txt")))
+        tid3, tid4 = "t20261108120200-0000000c", "t20261108120300-0000000d"
+        folder = self.prepare(tid3)                                   # a plain folder of a blocked task: held too
+        settled = ws.settle(folder, self.root, blocked=True)
+        self.assertEqual((settled["state"], settled["reason_code"]), ("held", "blocked"))
+        self.assertEqual(ws.reason_code(ws._Reason("blocked", "x")), "blocked")
+        folder = self.prepare(tid4)                                   # not blocked: unchanged
+        settled = ws.settle(folder, self.root)
+        self.assertEqual((settled["state"], settled["reason_code"]), ("archived", "no_repository"))
+
     def test_index_has_one_line_per_task(self):
         rec = self.prepare()
         ws.update_index(self.root, rec)

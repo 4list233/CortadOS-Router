@@ -1458,10 +1458,15 @@ def pushed(path: str, deadline=None):
 
 
 def settle(rec: dict, root: str, lock_wait=SETTLE_LOCK_WAIT_S, recheck_delays=SETTLE_RECHECK_DELAYS_S,
-           writers_alive=None) -> dict:
+           writers_alive=None, blocked: bool = False) -> dict:
     """Move a finished task's folder out of active/: to archive/ when it is pushed or had no repository, else to
     held/. Returns the updated record (state archived|held, or still active with `error` if the move failed, in which
     case the folder stays where it is and nothing is deleted).
+
+    `blocked` (#166 stage C, docs/proposals/166-BLOCKED-STATE.md §4.4): the task ended `blocked` (its denied tool calls
+    mean the work was not done, and the runner's own retries are over). Its folder is kept for a resume by hand: held/
+    with the path-free reason code `blocked` unless it is pushed (then archive/, as pushed work is safe). Every other
+    reason, and every task that is not blocked, settles exactly as before.
 
     The move runs under cleanup.lock (waited for at most `lock_wait` seconds; see the lock order in the module
     docstring), so a cleanup never acts on a registry it listed before the move. When the lock stays busy the folder
@@ -1498,6 +1503,11 @@ def settle(rec: dict, root: str, lock_wait=SETTLE_LOCK_WAIT_S, recheck_delays=SE
         ok = not _contains_git_entry(path)
         reason = _Reason("no_repository", "no repository") if ok else \
             _Reason("nested_git", "plain folder contains a nested .git entry")
+    if blocked and not (ok and str(reason) == "pushed"):
+        # #166 stage C: a blocked task's folder is held for a resume by hand unless its work is pushed; the reason it
+        # would have been settled for stays in the text, the code is `blocked`
+        ok, reason, snap = False, _Reason("blocked", "the task ended blocked (its denied tool calls mean the work was "
+                                                     f"not done): kept for a resume by hand; {reason}"), None
     try:
         with _cleanup_lock(root, timeout=lock_wait):
             if ok and _writers_running(writers_alive):

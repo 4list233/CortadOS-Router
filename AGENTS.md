@@ -51,7 +51,11 @@ is the long form.
   the runner appends each finished run, redacted, to the append-only `$CORTADOS_HOME/exports/task-runs.jsonl` for
   Grounds (#91, README "Task run export"); a task dir whose export failed is never pruned; `steer()` queues a steering
   note for a running child, main session any task, a sub-orchestrator its own workers, remote by the `steer` op;
-  sub-orchestrators have a 6 h cap, every other child 3 h; docs/STEER-TASK.md),
+  sub-orchestrators have a 6 h cap, every other child 3 h; docs/STEER-TASK.md; the runner's attempt loop re-queues a
+  child the auto-mode classifier left without a verdict — 3 retries at 2/5/15 min ±20 % under the task's max_s,
+  `--resume <session_id>` in the same workspace, one fresh start when it cannot resume, `requeue.json` + the
+  `requeued: ...` phase while it waits, `CORTADOS_CHILD_REQUEUE=off` / `requeue: false` (host capability `requeue`)
+  as opt-outs, policy/mode denials never retried; #166 stage C, README "Automatic re-queue"),
   `steer.py` (standalone: a task's `steer.jsonl` note store and the child's PostToolUse/PostToolUseFailure hook that
   hands pending notes to its main loop as `additionalContext`, once; installed by `session.py --steer-dir`),
   `stack.py` (#133 stage 1, opt-in: a `start_task` with `profile`/`playbook`/`role` resolves the CortadOS Stack bundle

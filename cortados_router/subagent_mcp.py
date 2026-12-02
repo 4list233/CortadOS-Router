@@ -154,8 +154,11 @@ CHILD_TOOLS = [
                      "woken instead of polling task_status / wait_task. Exit 0 is not yet a checked result: read the "
                      "line's `warnings` count and `workspace` state (`held` = unpushed work), or call task_status, "
                      "before trusting it. Watching several ids in ONE command costs less than one watch per task "
-                     "(each remote poll is one ssh call). Put everything the child needs in `task`: it does not see "
-                     "this conversation."),
+                     "(each remote poll is one ssh call). A child whose tool calls the auto-mode safety classifier "
+                     "left without a verdict is re-queued by its runner (3 retries at 2, 5, 15 min, resuming the same "
+                     "session and folder), so such a task may take ~25 min longer to end; meanwhile task_status / "
+                     "wait_task say `running` with a `requeued: ...` phase and the watch keeps waiting. Put everything "
+                     "the child needs in `task`: it does not see this conversation."),
      "inputSchema": {"type": "object", "properties": {
          "task": {"type": "string", "description": "The complete, self-contained task prompt."},
          "repo": {"type": "string", "description": "Optional: a clone URL (https://github.com/owner/name.git, "
@@ -263,14 +266,23 @@ CHILD_TOOLS = [
                          "backslashes; at most 64."},
          "acceptance_paths": {"type": "array", "items": {"type": "string"}, "description": "Optional, with profile: "
                               "repo-relative paths or globs of the verifier-owned exam and fixtures, read-only to "
-                              "the worker (Stack task file). Same rules as owned_paths."}},
+                              "the worker (Stack task file). Same rules as owned_paths."},
+         "requeue": {"type": "boolean", "description": "On by default (true): when the auto-mode safety classifier gives "
+                     "no verdict on the child's tool calls (an outage), the runner keeps the task's folder and session "
+                     "and retries up to 3 times at 2, 5, 15 min (±20 %), resuming the same session with a note naming "
+                     "the denied calls; false opts this task out, so it ends `blocked` at the first such denial. A "
+                     "policy or mode denial is never retried either way."}},
          "required": ["task"]}},
     {"name": "task_status",
      "description": "State of a child task (running/succeeded/failed/cancelled/blocked), elapsed time, models used, and "
                     "the final result text when done (bounded; the full log path is included). `blocked`: its denied "
                     "tool calls mean the work was not done, whatever the result text says: `blocked_by` "
                     "(classifier_unavailable | policy | mode), `denials` by cause with the denied calls, `needs_owner` "
-                    "and `owner_actions` (the exact policy-denied calls, for the owner to decide; never run them).",
+                    "and `owner_actions` (the exact policy-denied calls, for the owner to decide; never run them). A "
+                    "child the classifier left without a verdict is retried by its runner (up to ~25 min of waiting): "
+                    "while it waits the state is `running` with a `requeued: retry N of 4 at <epoch>` phase and a "
+                    "`requeue` block; when it ends, `requeue` lists the attempts and, if the retries stopped, why "
+                    "(`stopped_reason`) and how to run the task again by hand.",
      "inputSchema": {"type": "object", "properties": {"task_id": {"type": "string"}}, "required": ["task_id"]}},
     {"name": "wait_task"},              # built at tools/list time by _wait_task_tool(): its cap comes from the env
     {"name": "list_tasks",
@@ -507,7 +519,8 @@ def call_child_tool(name: str, a: dict, cfg: dict) -> dict:
                            profile=a.get("profile"), playbook=a.get("playbook"), role=a.get("role"),
                            overlay=a.get("overlay"), exclude_models=a.get("exclude_models"),
                            review_of=a.get("review_of"), acceptance=a.get("acceptance"),
-                           owned_paths=a.get("owned_paths"), acceptance_paths=a.get("acceptance_paths"))
+                           owned_paths=a.get("owned_paths"), acceptance_paths=a.get("acceptance_paths"),
+                           requeue=a.get("requeue", True))
             if isinstance(out, dict) and out.get("origin_session") is None and cfg.get("client") != \
                     ct.BOT_ORIGIN and "origin_note" not in out:
                 # a nested task may have inherited its parent's origin (then origin_session is set): only a task that

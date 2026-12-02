@@ -98,6 +98,51 @@ NESTED_FAKE = textwrap.dedent('''\
                 break
         dump("wait-codes.json", {{"codes": codes, "last": p.stdout, "cmd": r["out"]["wait_command"]}})
         result("worker " + gid + ": " + json.loads(p.stdout.strip().splitlines()[-1])["state"])
+    if mode == "suborch-requeue":
+        # #166 stage C (§3.4): run 1 starts a worker, then ends with its own Bash denied (classifier unavailable); the
+        # runner re-queues this sub-orchestrator while the worker runs on; run 2 (--resume) waits for the worker in the
+        # foreground as the directive says, and reports
+        counter = os.path.join(cwd, "suborch-runs.json")
+        runs = json.load(open(counter)) if os.path.exists(counter) else []
+        runs.append({{"argv": argv, "prompt": prompt}})
+        dump("suborch-runs.json", runs)
+        if len(runs) == 1:
+            r = start_child({{"task": "piece", "cwd": os.environ["FAKE_GC_CWD"]}},
+                            {{"FAKE_CLAUDE_MODE": os.environ.get("FAKE_GC_MODE", "ok"),
+                              "FAKE_SLEEP": os.environ.get("FAKE_GC_SLEEP", "6")}})
+            dump("start-result.json", r)
+            if not r["ok"]:
+                result("could not start: " + r["error"])
+            def ev(e):
+                print(json.dumps(e)); sys.stdout.flush()
+            ev({{"type": "system", "subtype": "init", "permissionMode": "auto"}})
+            ev({{"type": "assistant", "message": {{"content": [{{"type": "tool_use", "id": "toolu_1", "name": "Bash",
+                "input": {{"command": "make plan"}}}}]}}}})
+            ev({{"type": "system", "subtype": "permission_denied", "tool_name": "Bash", "tool_use_id": "toolu_1",
+                "decision_reason_type": "classifier", "decision_reason_code": "auto_mode_stop_no_verdict",
+                "message": "Classifier unavailable - blocking for safety"}})
+            ev({{"type": "user", "message": {{"content": [{{"type": "tool_result", "tool_use_id": "toolu_1", "is_error": True,
+                "content": "denied"}}]}}}})
+            ev({{"type": "result", "subtype": "success", "is_error": False, "result": "I could not plan",
+                "session_id": "sub-sess-1", "stopped_by_permission_check": True,
+                "permission_denials": [{{"tool_name": "Bash", "tool_use_id": "toolu_1", "tool_input": {{"command": "make plan"}}}}]}})
+            sys.exit(0)
+        if "--resume" not in argv or argv[argv.index("--resume") + 1] != "sub-sess-1":
+            print(json.dumps({{"type": "result", "subtype": "error_during_execution", "is_error": True,
+                               "result": "fake: run 2 expected --resume sub-sess-1, got " + json.dumps(argv)}}))
+            sys.stdout.flush()
+            sys.exit(1)
+        r = json.load(open(os.path.join(cwd, "start-result.json")))
+        gid = r["out"]["task_id"]
+        cmd = r["out"]["wait_command"].replace(" --timeout 540", " --timeout 1 --interval 0.2")
+        codes = []
+        for _ in range(120):
+            p = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=120)
+            codes.append(p.returncode)
+            if p.returncode != 3:
+                break
+        dump("wait-codes.json", {{"codes": codes, "last": p.stdout}})
+        result("worker " + gid + ": " + json.loads(p.stdout.strip().splitlines()[-1])["state"])
     if mode in ("classifier-unavailable", "policy-denied"):
         # #166: a worker whose Bash the auto-mode classifier denied (2.1.333 shape): no verdict, or a policy verdict
         time.sleep(float(os.environ.get("FAKE_SLEEP", "1.0")))
@@ -434,7 +479,9 @@ class ProcessTreeTests(NestedBase):
                                       ("policy-denied", "policy", True)):
             with self.subTest(gc_mode=gc_mode):
                 gc = self.folder("gc-" + gc_mode)
-                out, w, w1 = self.run_child("suborch", delegate=True, FAKE_GC_MODE=gc_mode, FAKE_GC_CWD=gc)
+                # one run of the worker: stage C's re-queue (minutes of backoff) is opted out for this single-run check
+                out, w, w1 = self.run_child("suborch", delegate=True, FAKE_GC_MODE=gc_mode, FAKE_GC_CWD=gc,
+                                            FAKE_GC_ARGS=json.dumps({"requeue": False}))
                 gid = _load(os.path.join(w1, "start-result.json"))["out"]["task_id"]
                 self.assertEqual(w["state"], "succeeded", w)          # the sub-orchestrator itself did its job
                 self.assertEqual(w["result"], f"worker {gid}: blocked")   # its foreground wait saw the state
@@ -456,6 +503,48 @@ class ProcessTreeTests(NestedBase):
                     self.assertNotIn("children_needs_owner", w)
                     self.assertFalse([x for x in w.get("warnings", []) if "needs the owner" in x], w.get("warnings"))
                 os.rename(w1, w1 + "-" + gc_mode)
+
+    def test_a_sub_orchestrator_in_its_requeue_wait_does_not_cancel_its_workers(self):
+        """#166 stage C (docs/proposals/166-BLOCKED-STATE.md §3.4): a sub-orchestrator's own re-queue wait is not its
+        end: its workers keep running (the end-of-run report runs only at the final end), and the resumed session finds
+        them, waits for them and finishes."""
+        for name, val in (("REQUEUE_DELAYS_S", (1.0, 1.0, 1.0)), ("REQUEUE_MIN_REMAINING_S", 0)):
+            p = mock.patch.object(ct, name, val)
+            p.start()
+            self.addCleanup(p.stop)
+        gc = self.folder("gc")
+        w1 = self.folder("w1")
+        with mock.patch.dict(os.environ, {"FAKE_CLAUDE_MODE": "suborch-requeue", "FAKE_GC_MODE": "slow-ok",
+                                          "FAKE_GC_SLEEP": "6", "FAKE_GC_CWD": gc}):
+            out = self.start_task(cwd=w1, delegate=True)
+        sub = out["task_id"]
+        deadline = time.time() + 60
+        while not os.path.exists(os.path.join(w1, "start-result.json")) and time.time() < deadline:
+            time.sleep(0.1)
+        gid = _load(os.path.join(w1, "start-result.json"))["out"]["task_id"]
+        end = time.time() + 30
+        while time.time() < end:
+            st = ct.status(sub)
+            if str(st.get("phase") or "").startswith("requeued:"):
+                break
+            self.assertEqual(st["state"], "running", st)
+            time.sleep(0.05)
+        else:
+            self.fail("the sub-orchestrator never reached its re-queue wait")
+        self.assertEqual(ct.status(gid)["state"], "running")             # the wait cancelled nothing
+        self.assertEqual(st["children"], [{"task_id": gid}])
+        self.assertEqual(self.wait_done(gid)["state"], "succeeded")
+        w = self.wait_done(sub, timeout=120)
+        self.assertEqual(w["state"], "succeeded", w)
+        self.assertEqual(w["result"], f"worker {gid}: succeeded")
+        self.assertEqual(w["requeue"]["attempts"], 2)
+        self.assertEqual([c["state"] for c in w["children"]], ["succeeded"])
+        self.assertNotIn("children_cancelled", w)
+        self.assertNotIn("outcome", w)
+        runs = _load(os.path.join(w1, "suborch-runs.json"))
+        self.assertEqual(len(runs), 2)
+        self.assertIn("--resume", runs[1]["argv"])
+        self.assertEqual([e for e in self.events() if e.get("event") == "cancelled" and e.get("task_id") == gid], [])
 
     def test_a_sub_orchestrator_that_leaves_a_worker_running_unnamed_is_incomplete_and_the_worker_cancelled(self):
         # owner default: listing the worker's id and state is not a handoff; only a HANDOFF line is

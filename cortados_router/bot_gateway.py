@@ -65,9 +65,12 @@ EXPOSED = ("start_task", "wait_task", "task_status", "list_tasks", "cancel_task"
 # local/parent_task_id (#163): forwarded as sent. child_tasks applies the owner's own checks (`local` must be one of
 # session.LOCAL_MODES and not with chrome; parent_task_id must be a task id), so the bot gains nothing the owner has
 # not; dropped, a task the bot marked sensitive would run on cloud models, and a bot's run export would show no parent.
+# requeue (#166 stage C): forwarded as sent. It only opts a task out of the runner's automatic re-queue after a
+# classifier_unavailable denial; no outward effect, so a bot gains nothing the owner has not by setting it.
 START_PASSTHROUGH = ("cwd", "repo", "branch", "host", "title", "orchestrator", "permission_mode", "chrome",
                      "connectors", "allowed_tools", "profile", "playbook", "role", "overlay", "review_of",
-                     "exclude_models", "acceptance", "owned_paths", "acceptance_paths", "local", "parent_task_id")
+                     "exclude_models", "acceptance", "owned_paths", "acceptance_paths", "local", "parent_task_id",
+                     "requeue")
 # start_task arguments of the owner's schema the bot may NOT use: left out of the bot's copy of the schema (tool_list)
 # and, when a bot sends one anyway, the call is REFUSED naming the field, never started with the field dropped.
 # delegate (#163): a sub-orchestrator starts its own tasks (docs/NESTED-TASKS.md). #86 gave the bot the owner's START

@@ -2,7 +2,9 @@
 
 Status: **approved by the owner 2026-12-01 with the recommended (first-listed) answer to all 13 [ESCALATE] items of
 §7; stages A and B (report by cause, the `blocked` state) built on branch fix-166-blocked-state-ab (task
-t20261201142501-fb08f5ad); stages C (re-queue) and D (owner path) follow.** Drafted 2026-12-01 by task
+t20261201142501-fb08f5ad); stage C (the automatic re-queue, §4) built on branch fix-166-stage-c (task
+t20261201184411-d838c7d6; the §4.2 build-time checks (a)–(c) verified with the fake claude only, the one real child on
+the Air is the owner's call); stage D (owner path) follows.** Drafted 2026-12-01 by task
 t20261201131606-c0ce8916 (read-only; this file was its only output). Issue: 4list233/CortadOS-Router#166. Related: #162 (closed 2026-11-30: the
 classifier's calls are now pinned to a Claude subscription route; the outage cause was the API credit lane, #167),
 #140 (all calls denied by the mode: a warning), #97 (API error as result text), #87 (`--watch`), #91 (run export),
@@ -155,7 +157,10 @@ learns **one** new value, and the owner path is a flag on it. **[ESCALATE 1]** n
 `MAX_ACTIVITY_PATHS`; the export carries them all), `needs_owner`, `owner_actions` (§5), `requeue` (§4). The `finished`
 event gets `status: blocked`, `blocked_by` and `denials_by_cause` counts. The result projection stores
 `activity.denials` (at most 50 items) alongside `activity.denial_counts: {total, by_cause}`, counted over ALL denials;
-status and classification use those full counts. The runner exports its full redacted in-memory list; a later export
+status uses those full counts. Classification uses `activity.last_attempt_denial_counts: {total, by_cause}`,
+computed over the LAST attempt before capping (including zero counts for a clean last attempt), together with
+`attempt_tool_calls`. Older records without this field use their uncapped attempt-tagged denials; status rebuilds
+older multi-attempt projections from the retained stream before release. The runner exports its full redacted in-memory list; a later export
 rebuilds it from the retained redacted stream and checks its counts before publishing.
 
 ### 3.2 `task_status`
@@ -256,8 +261,19 @@ settings file holds the provider token the resumed child needs) and `_settle_wor
 The runner appends one line of its own between attempts: `{"type": "cortados_attempt", "n": 2, "at": <epoch>,
 "reason": "classifier_unavailable"}`. `summarize_stream` tags every later event with `attempt: n`; the §3.1 rule reads
 the last attempt's denials; `tool_uses`/`files_written` stay cumulative (what the child really did overall); the export
-carries `attempt` per event. One file keeps redaction, recovery (`_recover`) and the export unchanged. Alternative:
-one file per attempt and a merge step; more code, the same result.
+carries `attempt` per event. The runner journals its own marker line positions in `attempt-boundaries.json`
+(synced to disk) before appending each marker; parsers use only that journal, ignoring lookalike markers emitted by a
+child. Line positions survive structural redaction. The file exists only once a boundary was recorded: no journal
+means a single attempt. A crash between journal and marker leaves an empty last attempt. A journal that is malformed,
+unreadable, over 64 KiB, not matching the markers in `stdout.log`, not the one the live runner wrote, or not covering
+the recorded `requeue.attempts` (a missing one included) never raises: the log is read as one attempt and the task is
+`failed` with `output_error` saying its re-queue cannot be reconstructed.
+Final output is parsed only from the effective last attempt; an empty or invalid result fails, never inherits a
+previous attempt's result. A failed resume/fresh launch restores its predecessor as §4.2 specifies.
+All `prompt-attempt-N.txt` stdin files share `prompt.txt`'s redaction boundary, including crash recovery;
+`prompt_redacted` is true only after every prompt is redacted. Settings and `requeue.json` are removed at final
+exit or recovery; the boundary journal contains only runner metadata and is retained with the redacted log for
+late status/export until the ordinary prune removes the task directory.
 
 ### 4.4 Policy
 

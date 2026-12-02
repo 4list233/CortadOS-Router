@@ -106,7 +106,11 @@ HEARTBEAT_MAX_BYTES = 49152
 HB_TASKS_MAX = 40
 HB_TASK_STATES = ("running", "queued", "succeeded", "failed", "cancelled", "blocked", "unknown")
 # the phases tasks_section itself writes, the only ones a heartbeat may carry (a fixed vocabulary, never free text)
-HB_TASK_PHASES = ("waiting for the host's Chrome", "ended on its host; no end event logged", "no end event after 10 h")
+# #166 stage C: a running child whose runner waits to retry it (child_tasks.peek_local phase "requeued") keeps state
+# running and shows REQUEUE_PHASE; the attempt number and the wait's end are task_status's, never the view's
+REQUEUE_PHASE = "waiting to retry: the auto-mode safety classifier was unavailable"
+HB_TASK_PHASES = ("waiting for the host's Chrome", "ended on its host; no end event logged", "no end event after 10 h",
+                  REQUEUE_PHASE)
 _HB_TASK_KEYS = {"task_id", "title", "state", "phase", "host", "lane", "model", "started_at", "ended_at", "workspace",
                  "browser", "origin_session", "origin_project", "origin_device", "origin_machine", "origin_via",
                  "parent_task_id",
@@ -989,6 +993,8 @@ def tasks_section(events: list[dict[str, Any]], office_view: dict[str, Any] | No
                     state, phase = "unknown", "ended on its host; no end event logged"
                 elif p.get("phase") == "queued":
                     state, phase = "queued", "waiting for the host's Chrome"
+                elif p.get("phase") == "requeued":
+                    phase = REQUEUE_PHASE                    # still running: its runner holds the task for a retry
             if state != "unknown" and c["started_at"] is not None and now - c["started_at"] > STALE_RUNNING_S:
                 state, phase = "unknown", "no end event after 10 h"
         started = c["started_at"]
