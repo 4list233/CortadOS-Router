@@ -1,3 +1,51 @@
+# #107 slice 1: the build contract (supersedes everything below for this build)
+
+Source: design review t20261202175749-a7f3a117 (REQUEST_CHANGES on the full design; this is its buildable slice, with
+the amendments marked A1-A3). Everything after this section is target architecture and is NOT approved to build.
+
+**Guarantee.** With `CORTADOS_PROVIDER_RESTART_SURVIVAL=on` (default off), a CLI or Codex conversation whose last reply
+was committed, and whose client holds that reply as its last anchor, continues after the provider restarts. A graceful
+stop (SIGTERM) drains turns so a planned restart reaches that state. The frozen route is reused, never re-scored. Not
+promised: first turns, lost replies, a turn in flight at SIGKILL, local/API/vendor lanes, per-run isolation (same shared
+bearer trust as today; the flag's documentation says so), orphan-backend cleanup.
+
+**Slice 1a, store and recovery.** Files: `provider/recovery.py` (new, stdlib sqlite3), `provider/server.py`,
+`tests/test_restart_survival.py`. Not `session.py` / `child_tasks.py`.
+- Store: process-lifetime exclusive lock taken before listening; dir 0700, files 0600, no symlink; one transaction per
+  state change, synchronous=FULL; schema version; limits only from existing RECOVERABLE_MAX / recovery TTL / child run
+  deadline. Corrupt, unknown-schema or unsafe store: logged by category, refused, never replaced by an empty store.
+- Record: schema version, conversation id, wire, client name, scope digest, current anchor + history length, previous
+  anchor (refusal only), allowlisted frozen binding (provider, lane, model, account id, config dir, Codex home, pool /
+  route / window / pick ids, pin and review exclusions, context limit), lineage id, budget used + pending, quota floor,
+  run id, run_since, route_logged, was_local, state, timestamps. No prompts, replies, tool arguments, credentials, URLs.
+- Commit points: (1) a later turn marks RUNNING_UNKNOWN before backend dispatch; (2) COMMITTED after `_remember_reply`
+  and `cur.history.append`, before any response byte (store failure fails the turn); (3) lineage budget reserved before
+  the backend starts in `Registry.rebuild`, used before `_publish`; pending left by a crash counts as used; (4) retire /
+  expire / fail recorded before the in-memory record goes.
+- After a restart: current anchor → rebuild; previous anchor → terminal 400 `lost_reply`; RUNNING_UNKNOWN → terminal 400
+  `inflight_unknown`; both with x-should-retry: false; never a fresh route.
+- **A1 (amends the review's commit point 1): no durable opening intent.** An opening request has no anchor, so it could
+  only be matched by its content, and two parallel subagents with identical openings would be refused wrongly. An
+  opening resent after a crash opens fresh, exactly as today. Its only exposure is a second billed inference.
+- **A2: a RUNNING turn that failed in this process** (not a crash) returns the record to its last COMMITTED state, so
+  today's in-process retry behaviour is unchanged.
+- **A3: flag off** writes nothing and takes no lock; existing records are still honoured (read only), as reviewed.
+
+**Slice 1b, drain.** SIGTERM: stop admission (503 overloaded_error, Retry-After: 1); let in-flight turns commit up to a
+bounded drain (an existing timeout where one fits, else [ESCALATE] with a recommendation); then close backends and
+release the lock last. Past the deadline the turn stays RUNNING_UNKNOWN. An opt-in test drives the installed CLI against
+a fake endpoint and records its retry behaviour (no paid calls).
+
+**Tests:** the review's 18 names, less the two opening-intent ones (A1), plus `test_identical_openings_are_not_refused`,
+`test_in_process_failure_keeps_committed_anchor`, `test_flag_off_writes_nothing`, `test_sigterm_drains_then_restart`.
+kill -9 E2E: a real provider subprocess with a fake backend; between turns the child finishes; mid-turn it is refused
+and no replacement backend starts.
+
+**For the owner (none blocks slice 1):** E1 encrypted replay, E2 per-run capability, E3 promised outage, E4 buffering on
+streaming lanes, E5 new limits, the backend guardian, turning the flag on.
+
+---
+
 # #107 — provider restart survival (proposed; not build-approved)
 
 ## Contract and evidence
