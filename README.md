@@ -878,8 +878,9 @@ older checkout that does not confirm it adds a warning to the result; `docs/LOCA
   No entry naming this machine is an error, never another host. The Pro has no `ssh` (nothing ssh-es into the laptop),
   so its tasks are started on the Pro itself with `here`. A local start uses the entry's `claude` when
   `CORTADOS_CHILD_CLAUDE_BIN` is unset. Chrome serves one client at a time per machine: while a `here` chrome task runs,
-  the orchestrator does not use Chrome itself. Set a machine up with `scripts/install_exec_host.sh <host> [--ssh ALIAS]
-  [--no-gui] [--dry-run]` run ON it: it creates `~/CortadOS/{active,archive,held}`, installs the daily
+  the orchestrator does not use Chrome itself. Set a machine up with `scripts/install_exec_host.sh <host> [--root PATH] [--ssh ALIAS]
+  [--no-gui] [--dry-run]` run ON it: the root comes from `--root`, then that host's `exec-hosts.json` entry, else
+  `~/CortadOS`; it creates `{active,archive,held}` there, installs the daily
   `com.cortados.archive-cleanup` LaunchAgent as the Air has it, checks (read-only) that `claude` is installed and logged
   in and that `provider-url` / `provider-token` exist, and prints the machine's entry; exit 1 lists what is left (TODO
   lines). It never prints the token.
