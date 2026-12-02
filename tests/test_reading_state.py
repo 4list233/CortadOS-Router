@@ -75,6 +75,69 @@ class ReadingStateTests(unittest.TestCase):
         self.assertTrue(reading_state("codex", v, 3600, NOW)["failed"])
         self.assertFalse(reading_state("codex", v, 3600, NOW)["held"])
 
+    def test_select_binding_is_rolls_rule(self):
+        # #170 round 3, ENG-03: one canonical binding-window rule, shared by scarcity._roll and reading_state. The
+        # tightest (highest-scarcity) window binds, unless it is <= 0.3 and some window is negative: then the expiring
+        # credit (the lowest) binds — a 5-hour window at 0 never hides a week at -0.9.
+        from cortados_router.reading_state import select_binding
+        week = {"window": "week", "scarcity": -.9, "used_pct": 5}
+        five = {"window": "5-hour", "scarcity": 0., "used_pct": 10}
+        tight = {"window": "week", "scarcity": .8, "used_pct": 90}
+        self.assertIs(select_binding([five, week]), week)
+        self.assertIs(select_binding([five, tight, week]), tight)
+        self.assertIs(select_binding([{"scarcity": .2}, low := {"scarcity": -.5}]), low)
+        self.assertIs(select_binding([pos := {"scarcity": .4}, {"scarcity": -.5}]), pos)
+        self.assertIsNone(select_binding([]))
+        # A window without a numeric scarcity can still be the sole pick (a reading without pacing figures).
+        only = {"used_pct": 99, "reset_epoch": NOW + 60}
+        self.assertIs(select_binding([only]), only)
+        self.assertIs(select_binding([only, five]), five)
+        # The very same rule is _roll's tightest, by identity (no second implementation).
+        for wins in ([five, week], [five, tight, week], [{"window": "week", "scarcity": .2, "used_pct": 1},
+                                                           {"window": "week", "scarcity": -.5, "used_pct": 1}]):
+            self.assertIs(scarcity._roll(wins)["tightest"], select_binding(wins))
+
+    def test_hold_binds_to_the_window_roll_binds_to(self):
+        # Review t20261202103830-7e298131 repro 1: a week at -0.9 (already reset) plus a five-hour window at 0
+        # (resetting later): _roll binds the lane's figure to the WEEK (expiring credit wins when nothing is tight),
+        # so the hold must expire with the week's reset — not survive on the five-hour window's.
+        week = {"window": "week", "pool": "all", "scarcity": -.9, "used_pct": 5, "reset_epoch": NOW - 1}
+        five = {"window": "5-hour", "pool": "all", "scarcity": 0., "used_pct": 10, "reset_epoch": NOW + 3600}
+        state = reading_state("claude", record(refusing=False, scarcity=-.9, windows=[five, week]), 3600, NOW)
+        self.assertTrue(state["failed"])
+        self.assertFalse(state["held"])
+        # The converse: the binding week is live, the five-hour window has reset — held, bound to the week.
+        week["reset_epoch"], five["reset_epoch"] = NOW + 3600, NOW - 1
+        self.assertTrue(reading_state("claude", record(refusing=False, scarcity=-.9, windows=[five, week]), 3600, NOW)["held"])
+        # When something IS tight, the tightest binds (and only its reset matters).
+        tight = {"window": "week", "pool": "all", "scarcity": .8, "used_pct": 90, "reset_epoch": NOW + 3600}
+        low = {"window": "5-hour", "pool": "all", "scarcity": -.5, "used_pct": 1, "reset_epoch": NOW - 1}
+        self.assertTrue(reading_state("claude", record(refusing=False, windows=[low, tight]), 3600, NOW)["held"])
+        tight["reset_epoch"], low["reset_epoch"] = NOW - 1, NOW + 3600
+        self.assertFalse(reading_state("claude", record(refusing=False, windows=[low, tight]), 3600, NOW)["held"])
+
+    def test_binding_window_without_reset_epoch_means_no_hold(self):
+        # The binding window is chosen FIRST, then its reset_epoch is read: a binding window without one gives no
+        # hold, even when another (non-binding) window carries a future reset_epoch (never pre-filtered away).
+        tight = {"window": "week", "pool": "all", "scarcity": .8, "used_pct": 90}
+        other = {"window": "5-hour", "pool": "all", "scarcity": .1, "used_pct": 10, "reset_epoch": NOW + 3600}
+        self.assertFalse(reading_state("claude", record(refusing=False, windows=[other, tight]), 3600, NOW)["held"])
+        tight["reset_epoch"] = NOW + 60
+        self.assertTrue(reading_state("claude", record(refusing=False, windows=[other, tight]), 3600, NOW)["held"])
+
+    def test_binding_uses_lane_scarcitys_general_set(self):
+        # General windows (pool "all") bind when the lane has any; a lane without one (antigravity's two groups) binds
+        # over all its windows — the same set lane_scarcity rolls the lane's tightest from.
+        gem = {"window": "week", "pool": "gemini", "scarcity": .7, "used_pct": 70, "reset_epoch": NOW - 1}
+        cg = {"window": "week", "pool": "claude-gpt", "scarcity": .5, "used_pct": 50, "reset_epoch": NOW + 3600}
+        self.assertFalse(reading_state("antigravity", record(refusing=False, windows=[gem, cg]), 3600, NOW)["held"])
+        gem["reset_epoch"], cg["reset_epoch"] = NOW + 3600, NOW - 1
+        self.assertTrue(reading_state("antigravity", record(refusing=False, windows=[gem, cg]), 3600, NOW)["held"])
+        # With a general window present, a tighter pool window never binds the lane.
+        gen = {"window": "week", "pool": "all", "scarcity": .2, "used_pct": 20, "reset_epoch": NOW - 1}
+        fable = {"window": "week", "pool": "fable", "scarcity": .9, "used_pct": 90, "reset_epoch": NOW + 3600}
+        self.assertFalse(reading_state("claude", record(refusing=False, windows=[gen, fable]), 3600, NOW)["held"])
+
     def test_reading_freshness_shape_unchanged(self):
         for v, expected in ((record(error=None), (True, False)),
                             (record(), (False, True)),

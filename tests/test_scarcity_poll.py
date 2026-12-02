@@ -259,3 +259,198 @@ class PollTests(unittest.TestCase):
             sc.current()
             thread.assert_not_called()
         self.assertEqual(json.loads(sc.CACHE.read_text())["fetched_at"], now[0])
+
+
+NOW = time.time()
+PAST, FUTURE = NOW - 1, NOW + 3600
+
+
+def window(pool, scarcity, used, reset, name="week", expiring=15):
+    return {"window": name, "pool": pool, "used_pct": used, "scarcity": scarcity, "expiring_pct": expiring,
+            "reset_epoch": reset}
+
+
+class HoldPoolTests(unittest.TestCase):
+    """#170 round 3 (review t20261202103830-7e298131, defect 2): under hold every pool is evaluated against ITS OWN
+    binding window's reset and its own spent windows' resets, independently of the lane's general hold. Fakes only: a
+    throwaway cache, no vendor probe, no thread."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        for key, value in (("STATE", root), ("CACHE", root / "scarcity.json"),
+                           ("HISTORY", root / "history.jsonl"), ("PROBE_DIR", root / "probes")):
+            p = patch.object(sc, key, value)
+            p.start()
+            self.addCleanup(p.stop)
+        p = patch.dict("os.environ", {"CORTADOS_SCARCITY_REFRESH": "off", "CORTADOS_LOCAL_RESOURCES_CONFIG": ""})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def publish(self, lane, windows, **extra):
+        """A failed try (tried_at > fetched_at) over the last good reading `finish` would have written for `windows`."""
+        rec = sc.finish(lane, {"windows": windows})
+        rec.update(fetched_at=NOW - 1200, tried_at=NOW - 10, error="RuntimeError", **extra)
+        sc.CACHE.write_text(json.dumps({"fetched_at": 0, "learned_at": NOW, "lanes": {lane: rec}}))
+        return rec
+
+    def row(self, lane, hold=True):
+        return sc.lane_scarcity(refresh=False, hold=hold)[lane]
+
+    def test_a_reset_fable_pool_is_not_published_spent_while_the_general_hold_runs(self):
+        # Repro 2a: general week live (binding, .8); Fable's own week spent (99 %) but ALREADY RESET. The cached pool
+        # says scarcity 1.0 / spent — under the general hold it must be re-rolled from the windows that have not reset.
+        cached = self.publish("claude", [window("all", .8, 80, FUTURE), window("fable", .5, 99, PAST)])
+        self.assertTrue(cached["pools"]["fable"]["spent"])          # the cached figure the old code copied unchanged
+        row = self.row("claude")
+        self.assertTrue(row["held"])
+        self.assertEqual(row["scarcity"], .8)
+        self.assertFalse(row["refusing"])
+        fable = row["pools"]["fable"]
+        self.assertFalse(fable["spent"])
+        self.assertEqual(fable["scarcity"], .8)                    # the general week it still draws on
+        self.assertEqual(fable["tightest"]["pool"], "all")
+        self.assertEqual(fable["expiring_pct"], 0)
+
+    def test_an_unreset_spent_fable_pool_survives_the_general_holds_expiry(self):
+        # Repro 2b: general week reset (lane hold over); Fable's spent week (99 %) has NOT reset: the lane goes None,
+        # but the Fable pool keeps its spent standing — never dropped with the lane's hold, never published fresh.
+        self.publish("claude", [window("all", .8, 80, PAST), window("fable", .5, 99, FUTURE)])
+        row = self.row("claude")
+        self.assertFalse(row["held"])
+        self.assertIsNone(row["scarcity"])
+        self.assertFalse(row["refusing"])                           # the lane's own general window has reset
+        fable = row["pools"]["fable"]
+        self.assertTrue(fable["spent"])
+        self.assertEqual(fable["tightest"]["pool"], "fable")
+        self.assertEqual(fable["expiring_pct"], 0)
+        self.assertFalse(fable["scarcity"] is not None and fable["scarcity"] < 1.0)   # never below spent
+
+    def test_fable_pool_bound_by_its_own_tighter_window(self):
+        # Fable's week (.95, spent) is the pool's binding window and live; the general week (.8) has reset.
+        self.publish("claude", [window("all", .8, 80, PAST), window("fable", .95, 99, FUTURE)])
+        row = self.row("claude")
+        self.assertFalse(row["held"])
+        self.assertIsNone(row["scarcity"])
+        self.assertEqual(row["pools"]["fable"]["scarcity"], 1.0)
+        self.assertTrue(row["pools"]["fable"]["spent"])
+        # Not spent: the pool holds its own figure, rolled from its own live window only.
+        self.publish("claude", [window("all", .8, 80, PAST), window("fable", .9, 90, FUTURE)])
+        row = self.row("claude")
+        self.assertIsNone(row["scarcity"])
+        self.assertEqual(row["pools"]["fable"]["scarcity"], .9)
+        self.assertFalse(row["pools"]["fable"]["spent"])
+        self.assertEqual(row["pools"]["fable"]["expiring_pct"], 0)
+
+    def test_fable_resets_first_not_spent(self):
+        # Fable's week (.9, the pool's binding) reset; the general week (.8) live: the pool re-rolls to the general
+        # figure it still draws on; the lane is held on the general week.
+        self.publish("claude", [window("all", .8, 80, FUTURE), window("fable", .9, 90, PAST)])
+        row = self.row("claude")
+        self.assertTrue(row["held"])
+        self.assertEqual(row["scarcity"], .8)
+        self.assertEqual(row["pools"]["fable"]["scarcity"], .8)
+        self.assertFalse(row["pools"]["fable"]["spent"])
+        # Both reset: nothing to hold on, nothing published (today's None / {}).
+        self.publish("claude", [window("all", .8, 80, PAST), window("fable", .9, 90, PAST)])
+        row = self.row("claude")
+        self.assertFalse(row["held"])
+        self.assertIsNone(row["scarcity"])
+        self.assertEqual(row["pools"], {})
+
+    def test_nothing_reset_matches_the_cached_figures_minus_expiring(self):
+        cached = self.publish("claude", [window("all", .8, 80, FUTURE), window("fable", .9, 90, FUTURE)])
+        row = self.row("claude")
+        self.assertTrue(row["held"])
+        self.assertEqual(row["scarcity"], cached["scarcity"])
+        self.assertEqual(row["expiring_pct"], 0)
+        for p, cached_pool in cached["pools"].items():
+            self.assertEqual(row["pools"][p], {**cached_pool, "expiring_pct": 0})
+
+    def test_lanes_own_spent_window_resets_independently_of_its_binding_window(self):
+        # The general week (.8, binding) is live; a general 5-hour window at 99 % (scarcity .5) has reset: the lane
+        # is held at .8 and no longer refusing (its spent window reset). With the 5-hour live: refusing, 1.0.
+        cached = self.publish("claude", [window("all", .8, 80, FUTURE), window("all", .5, 99, PAST, name="5-hour")])
+        self.assertTrue(cached["refusing"])
+        row = self.row("claude")
+        self.assertTrue(row["held"])
+        self.assertFalse(row["refusing"])
+        self.assertEqual(row["scarcity"], .8)
+        self.publish("claude", [window("all", .8, 80, FUTURE), window("all", .5, 99, FUTURE, name="5-hour")])
+        row = self.row("claude")
+        self.assertTrue(row["held"])
+        self.assertTrue(row["refusing"])
+        self.assertEqual(row["scarcity"], 1.0)
+
+    def test_antigravity_two_groups_without_a_general_window(self):
+        # No general window: the lane binds over all its windows (gemini .7 binds); each group holds on its own.
+        self.publish("antigravity", [window("gemini", .7, 70, PAST), window("claude-gpt", .5, 50, FUTURE)])
+        row = self.row("antigravity")
+        self.assertFalse(row["held"])
+        self.assertIsNone(row["scarcity"])
+        self.assertEqual(set(row["pools"]), {"claude-gpt"})
+        self.assertEqual(row["pools"]["claude-gpt"]["scarcity"], .5)
+        self.assertEqual(row["pools"]["claude-gpt"]["expiring_pct"], 0)
+        self.publish("antigravity", [window("gemini", .7, 70, FUTURE), window("claude-gpt", .5, 50, PAST)])
+        row = self.row("antigravity")
+        self.assertTrue(row["held"])
+        self.assertEqual(row["scarcity"], .7)
+        self.assertEqual(row["tightest"]["pool"], "gemini")
+        self.assertEqual(set(row["pools"]), {"gemini"})
+        self.assertEqual(row["pools"]["gemini"]["scarcity"], .7)
+
+    def test_a_pool_window_without_reset_epoch_cannot_hold(self):
+        self.publish("claude", [window("all", .8, 80, PAST), window("fable", .9, 90, None)])
+        row = self.row("claude")
+        self.assertFalse(row["held"])
+        self.assertEqual(row["pools"], {})
+        # ... but with the general week live, the pool still draws on it (rolled without the unbound window).
+        self.publish("claude", [window("all", .8, 80, FUTURE), window("fable", .9, 90, None)])
+        row = self.row("claude")
+        self.assertEqual(row["pools"]["fable"]["scarcity"], .8)
+
+    def test_cursor_overflow_rule_applies_under_hold(self):
+        # cursor-models spent and live, other-models held: the overflow rule (finish) holds the same way.
+        self.publish("cursor", [window("all", .6, 60, FUTURE, name="month"), window("cursor-models", .5, 99, FUTURE, name="month"),
+                                window("other-models", .4, 40, FUTURE, name="month")])
+        row = self.row("cursor")
+        self.assertTrue(row["held"])
+        self.assertFalse(row["pools"]["cursor-models"]["spent"])
+        self.assertEqual(row["pools"]["cursor-models"]["scarcity"], .6)
+        self.assertIn("overflow", row["pools"]["cursor-models"]["note"])
+
+    def test_hold_false_still_yields_none_and_no_pools(self):
+        for windows in ([window("all", .8, 80, FUTURE), window("fable", .5, 99, PAST)],
+                        [window("all", .8, 80, PAST), window("fable", .5, 99, FUTURE)],
+                        [window("gemini", .7, 70, FUTURE), window("claude-gpt", .5, 50, PAST)]):
+            lane = "antigravity" if windows[0]["pool"] == "gemini" else "claude"
+            self.publish(lane, windows)
+            strict = self.row(lane, hold=False)
+            self.assertFalse(strict["held"])
+            self.assertIsNone(strict["scarcity"])
+            self.assertEqual(strict["pools"], {})
+            self.assertEqual(strict["refusing"], False)
+
+    def test_candidate_health_for_a_fable_pin_in_both_orderings(self):
+        from cortados_router import core
+        fable_pin = {"provider": "claude-cli", "lane": "claude", "model": "claude-fable-5-1"}
+        sonnet = {"provider": "claude-cli", "lane": "claude", "model": "claude-sonnet-5-5"}
+        with patch.object(core, "_scarcity_module", return_value=sc):
+            # Fable's spent week reset, the general week live: Fable is routable again at the general figure.
+            self.publish("claude", [window("all", .8, 80, FUTURE), window("fable", .5, 99, PAST)])
+            health = core.lane_health(refresh=False)
+            cand = core.candidate_health(fable_pin, health)
+            self.assertTrue(cand["ok"], cand)
+            self.assertEqual(cand["pool"], "fable")
+            self.assertEqual(cand["scarcity"], .8)
+            self.assertTrue(core.candidate_health(sonnet, health)["ok"])
+            # The general week reset, Fable's spent week live: Fable stays spent; the lane itself is unknown, not spent.
+            self.publish("claude", [window("all", .8, 80, PAST), window("fable", .5, 99, FUTURE)])
+            health = core.lane_health(refresh=False)
+            cand = core.candidate_health(fable_pin, health)
+            self.assertFalse(cand["ok"], cand)
+            self.assertEqual(cand["pool"], "fable")
+            other = core.candidate_health(sonnet, health)
+            self.assertTrue(other["ok"])
+            self.assertIsNone(other["scarcity"])
