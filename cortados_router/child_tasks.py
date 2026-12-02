@@ -73,7 +73,7 @@ if __name__ == "__main__" and not __package__:
     # environment (it would shadow `tests`, `s1`, `cortados_router` in unrelated repos); put the root on sys.path here.
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from cortados_router import exec_hosts, paths, redact, session, stack, task_admission, steer as steer_notes, workspaces  # noqa: E402
+from cortados_router import exec_hosts, hosting_control, paths, redact, session, stack, task_admission, steer as steer_notes, workspaces  # noqa: E402
 from cortados_router.safe_text import escape_controls, quoted  # noqa: E402
 from cortados_router.provider import routing as _routing  # noqa: E402  (model names only; session loads it anyway)
 
@@ -2036,14 +2036,21 @@ def _start(progress, task, cwd=None, orchestrator="cortados", permission_mode=No
                                   token_file, chrome, red, connectors, client, title, session_tag, repo, branch, host,
                                   parent_task_id, local, origin, delegate, new_depth, caller, task_id, stack_req, review,
                                   target)
-        except BaseException:
+        except BaseException as exc:
             tid = progress.get("recorded")
             if tid and _parent_cancelled(caller):
                 _cancel_late_child(caller, tid)
+            if getattr(exc, "hosting_refused", False):
+                raise TaskError(str(exc) + hosting_control.alternatives(sys.modules[__name__])) from None
             raise
     if _parent_cancelled(caller):
         _cancel_late_child(caller, out["task_id"])
     return out
+
+
+def host_switch(state="status", host=None):
+    """Owner hosting control; executor-owned switch and task-count snapshot."""
+    return hosting_control.switch(sys.modules[__name__], state, host)
 
 
 def _origin_arg(o: dict):
@@ -6069,6 +6076,8 @@ def serve_remote(stdin=None, stdout=None) -> int:
                         exclude_models=args.get("exclude_models"), review_of=args.get("review_of"),
                         acceptance=args.get("acceptance"), owned_paths=args.get("owned_paths"),
                         acceptance_paths=args.get("acceptance_paths"))
+        elif op == "host_switch":
+            out = host_switch(args.get("state", "status"), req.get("host"))
         elif op == "capabilities":
             out = {"capabilities": list(REMOTE_CAPABILITIES) + [STACK_CAPABILITY, STACK_TASK_CAPABILITY,
                                                                 STACK_PUSH_CAPABILITY, REVIEW_CAPABILITY,

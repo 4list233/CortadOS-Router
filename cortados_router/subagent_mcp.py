@@ -138,7 +138,19 @@ LOCAL_TOOL = {
 # holding a signed-in browser) cannot reach the provider through this server.
 NESTED_ENV = "CORTADOS_CHILD_TASK"
 
-# Whole-task delegation: a separate headless Claude Code session on this machine (cortados_router/child_tasks.py).
+HOST_TOOL = {
+    "name": "host_switch",
+    "description": ("Read all execution hosts' hosting switches and slot availability, or let the owner's main "
+                    "session switch one host on/off. Off refuses new sessions without killing existing ones. "
+                    "Air is the main host; Studio is on with a recommended cap of 1 for S1 protection. "
+                    "No task is silently redirected. A status snapshot does not reserve a slot."),
+    "inputSchema": {"type": "object", "properties": {
+        "state": {"type": "string", "enum": ["on", "off", "status"]},
+        "host": {"type": "string", "description": "Configured host name; omit for status of all hosts."}},
+        "required": ["state"], "additionalProperties": False}
+}
+
+# Whole-task delegation: a separate headless Claude Code session on the execution host.
 _MODES = ["auto", "acceptEdits", "manual", "plan", "dontAsk"]   # mirrors child_tasks.PERMISSION_MODES (checked by a test)
 CHILD_TOOLS = [
     {"name": "start_task",
@@ -813,16 +825,23 @@ def handle(msg: dict, cfg: dict) -> dict | None:
         return {**base, "result": {"protocolVersion": version, "capabilities": {"tools": {}},
                                     "serverInfo": {"name": "cortados-route", "version": "0"}}}
     if method == "tools/list":
-        return {**base, "result": {"tools": [TOOL] + _child_tools() + [LOCAL_TOOL]}}
+        return {**base, "result": {"tools": [TOOL] + _child_tools() + [LOCAL_TOOL, HOST_TOOL]}}
     if method == "tools/call":
         a = params.get("arguments")
         if not isinstance(a, dict):
             a = {}
-        refused = unknown_args(params.get("name"), a, [TOOL] + _child_tools() + [LOCAL_TOOL])
+        refused = unknown_args(params.get("name"), a, [TOOL] + _child_tools() + [LOCAL_TOOL, HOST_TOOL])
         if refused:
             return {**base, "result": _err(refused)}
         if params.get("name") in _CHILD_NAMES:
             return {**base, "result": call_child_tool(params["name"], a, cfg)}
+        if params.get("name") == "host_switch":
+            from cortados_router import child_tasks
+            try:
+                result = child_tasks.host_switch(a.get("state"), a.get("host"))
+                return {**base, "result": {"content": [{"type": "text", "text": json.dumps(result)}]}}
+            except (child_tasks.TaskError, child_tasks.exec_hosts.HostError, OSError, ValueError):
+                return {**base, "result": _err("host_switch refused: hosting status/control unavailable or not owner-authorized")}
         if params.get("name") == "local_switch":
             if cfg.get("url_error"):
                 return {**base, "result": _err(cfg["url_error"])}

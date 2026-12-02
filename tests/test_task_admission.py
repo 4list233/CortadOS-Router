@@ -123,6 +123,36 @@ class HostAdmissionTests(ChildTaskBase):
         ct.host_switch("on", "here")
         self.start()
 
+    def test_remote_host_switch_controls_executor_and_refusal_names_room(self):
+        self._air()
+        self.assertEqual(ct.host_switch("off", "air")["switch"], "off")
+        r, _ = self.call("start_task", task="off remote", cwd=None)
+        self.assertTrue(r.get("isError"), r)
+        self.assertIn("hosting is off", r["content"][0]["text"])
+        # The fixture executor knows only itself; never invent availability for requester-only hosts.
+        self.assertIn("none confirmed", r["content"][0]["text"])
+        self.assertEqual(ct.host_switch("on", "air")["switch"], "on")
+        tid = self.start(cwd=None)
+        ct.wait(tid, timeout_s=10)
+
+    def test_refusal_names_a_configured_host_confirmed_on_with_room(self):
+        self.write_hosts({"default": "here", "hosts": {
+            "here": {"root": self.ws_root, "max_concurrent_tasks": 1},
+            "air": {"root": self.ws_root}}})
+        os.environ["FAKE_CLAUDE_MODE"] = "sleep"
+        self.start()
+        r, _ = self.call("start_task", task="full", cwd=self.work)
+        self.assertTrue(r.get("isError"), r)
+        self.assertIn("Available hosts (on with room at this snapshot): air.", r["content"][0]["text"])
+
+    def test_mcp_owner_switch_is_listed_and_dispatches(self):
+        from tests.test_child_tasks import m
+        tools = m.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, self.cfg)["result"]["tools"]
+        self.assertIn("host_switch", [t["name"] for t in tools])
+        r, row = self.call("host_switch", state="off", host="here")
+        self.assertFalse(r.get("isError"), r)
+        self.assertEqual(row["switch"], "off")
+
     def test_child_cannot_flip_owner_host_switch(self):
         caller = {"task_id": "t20261202000000-aaaaaaaa", "depth": 1, "delegate": True}
         with mock.patch.object(ct, "caller_identity", return_value=caller):

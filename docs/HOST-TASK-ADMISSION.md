@@ -7,7 +7,10 @@ The Air is the default and sole session powerhouse; the Studio is protected for 
 are for heavy local-model work only, not general build/test parallelism.
 
 `exec-hosts.json` accepts optional `max_concurrent_tasks` on each host:
-a positive integer, or omitted/null for no cap from this feature. Zero, booleans,
+a positive integer, or omitted/null for no cap from this feature. Each host also has
+`hosting_enabled` (boolean, default true), the initial hosting toggle. The same modular
+policy applies to Air, Pro, Studio and future hosts (including the home PC); there
+are no hard-coded host-name admission rules. Zero, booleans,
 negative numbers and strings refuse configuration loading. The default remains
 configurable (`default`, then `CORTADOS_EXEC_HOST`, then an explicit `host`).
 Nested workers now use that same default, not an implicit `here` override.
@@ -41,15 +44,18 @@ runner is still a running child and consumes a slot. Completed/recovered dead ru
 do not consume slots. No second counter/slot ledger needs reconciliation.
 
 An exclusive flock on `<tasks_dir>/host-task-admission.lock` spans count, validation,
-publication and launch. All capped starts on that host and its aliases share it;
+publication and launch. All starts and owner switch writes on that host and its aliases share it;
 separate RPC processes cannot both observe the last free slot. A crash releases
 the lock; task state recovery handles an interrupted start. Completed task pruning
 can race the scan, so a vanished completed record is ignored. Other read/lock errors
 refuse rather than admit. The existing private tasks root protects this file.
 All serving processes must share that tasks root and the same configuration.
 
-At capacity, start_task refuses with host, limit and running count, suggesting
-`host: "air"`. It never queues or redirects. A remote refusal is acknowledged as
+When hosting is off or at capacity, start_task refuses with host, switch/limit and
+running count. It names hosts confirmed on with room (or says none confirmed/unknown),
+with the Air identified as the main host. This is an advisory snapshot, not a reservation.
+Status probes use at most four parallel host RPCs with a 3 s bound per host, never vendor
+CLIs. It never queues or redirects. A remote refusal is acknowledged as
 `start_failed`, not an ambiguous launch. Replay of an existing requester-chosen task
 id bypasses the capacity test and reaches the existing idempotency/depth checks;
 it never starts an extra child. A failed pre-launch attempt rolls back its ordinary
@@ -68,9 +74,9 @@ existing file on **all three machines**, preserving every other host field:
 {
   "default": "air",
   "hosts": {
-    "pro": {"max_concurrent_tasks": 2},
-    "air": {"max_concurrent_tasks": null},
-    "studio": {"max_concurrent_tasks": 1}
+    "pro": {"hosting_enabled": true, "max_concurrent_tasks": 2},
+    "air": {"hosting_enabled": true, "max_concurrent_tasks": null},
+    "studio": {"hosting_enabled": true, "max_concurrent_tasks": 1}
   }
 }
 ```
@@ -78,6 +84,25 @@ existing file on **all three machines**, preserving every other host field:
 This is a **merge snippet, not a replacement hosts file**. The full non-live example
 is [tables/exec-hosts.example.json](../tables/exec-hosts.example.json).
 Nothing in this task changes live configuration or deploys code.
+
+## Owner hosting switch and Live
+
+Use MCP `host_switch` with `state: "status"` to read all hosts, or name `host` for one.
+The owner's main session can set `state: "on"` or `"off"` for a named host; child
+sessions are read-only. This uses a host-owned `host_switch` RPC, analogous to the
+local-model switch, not a requester-side estimate. The executor persists an override
+in `<tasks_dir>/hosting-switch.json` (`{"on": true|false}`), atomically with file and
+directory fsync under the admission lock. This override wins `hosting_enabled`.
+Malformed/unreadable override state refuses admission. Switching off stops new starts,
+not existing tasks; replays remain idempotent even while off.
+
+The host heartbeat carries the validated `hosting` block (`switch`,
+`max_concurrent_tasks`, `running`, `available`). `GET /v1/cortados/live` publishes it
+at `hosts.items[].hosting`, and the dashboard host card shows it. No fresh hosting
+heartbeat means **unknown**, never inferred on or room available. The dashboard is
+read-only for this control; the owner flips it through MCP. The same guard and task
+record lifecycle must govern future container slots (#138), not an independent cap.
+No containers are implemented by this change.
 
 To change a cap, edit the same host field in each machine's
 `~/.config/cortados/exec-hosts.json` (or `CORTADOS_EXEC_HOSTS_FILE`) after an approved
