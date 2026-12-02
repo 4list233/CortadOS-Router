@@ -162,9 +162,10 @@ class CollectTest(unittest.TestCase):
         self.assertNotIn("/Users/", blob); self.assertNotIn(str(Path.home()), blob)
         self.assertNotIn("example.com", blob); self.assertNotIn("100.64.", blob); self.assertNotIn("digest", blob)
 
-    def test_freshness_rule_marks_failed_retry_stale(self):
+    def test_freshness_rule_marks_failed_retry_held(self):
         lanes = {l["lane"]: l for l in self.collect(fixture_home(), freshness=scarcity.reading_freshness)["lanes"]}
-        self.assertTrue(lanes["codex#b"]["stale"])                   # error + tried_at > fetched_at: stale at once
+        self.assertFalse(lanes["codex#b"]["stale"])                 # #170: retain failed-retry figures within hold age
+        self.assertTrue(lanes["codex#b"]["held"])
         self.assertFalse(lanes["claude"]["stale"])
 
     def test_reading_for_other_login_shows_no_numbers(self):
