@@ -412,8 +412,10 @@ FAKE = textwrap.dedent('''\
             ev({{"type": "result", "subtype": "error_during_execution", "is_error": True,
                 "result": "fake: unexpected run %d (%s): argv=%r prompt=%r" % (n, why, sys.argv[1:], prompt[:300])}})
             sys.exit(1)
-        note_ok = ("Attempt %d of this task" % n in prompt and "Bash: python3 -m unittest" in prompt
-                   and "redo only what was denied" in prompt)
+        def note_for(k):      # the §4.2 note of attempt k (a fresh fallback keeps the failed resume's attempt number)
+            return ("Attempt %d of this task" % k in prompt and "Bash: python3 -m unittest" in prompt
+                    and "redo only what was denied" in prompt)
+        note_ok = note_for(n)
         fresh_ok = "A previous attempt left partial work in this folder" in prompt and prompt.startswith("hello")
         if mode == "stream-requeue-exhausted":
             denied_run(code="auto_mode_no_check_in_session" if os.environ.get("FAKE_NO_CHECK") else "auto_mode_stop_no_verdict")
@@ -431,7 +433,7 @@ FAKE = textwrap.dedent('''\
         if mode == "stream-requeue-resume-fails":
             if n == 2 and "--resume" in sys.argv:
                 sys.exit(2)                      # the resume fails at once, no result record
-            if n == 3 and "--resume" not in sys.argv and note_ok and fresh_ok:
+            if n == 3 and "--resume" not in sys.argv and note_for(2) and fresh_ok:
                 if os.environ.get("FAKE_FRESH_FAILS"):
                     sys.exit(2)                  # the fresh start fails too: the task ends blocked
                 success_run()
@@ -4387,12 +4389,14 @@ class StartTaskErrorTextTests(ChildTaskBase):
 class _DenialHelpers:
     """Stream builders and runs for the #166 suites below (a mixin, so each suite runs its own tests once)."""
 
-    def _denial_run(self, mode, **env):
+    def _denial_run(self, mode, requeue=False, **env):
+        """One run of a denying fake. `requeue` False (the default): the stage A/B tests read a single run's denials, so
+        the stage C re-queue (which would retry a classifier_unavailable fake three times, minutes apart) is opted out."""
         os.environ["FAKE_CLAUDE_MODE"] = mode
         os.environ.update(env)
         for k in env:
             self.addCleanup(os.environ.pop, k, None)
-        tid = self.start()
+        tid = self.start(**({} if requeue else {"requeue": False}))
         _, w = self.call("wait_task", task_id=tid, timeout_s=30)
         return tid, w
 
@@ -5066,15 +5070,15 @@ class RequeueTests(_DenialHelpers, ChildTaskBase):
 
     def test_requeue_not_for_policy_mode_other_or_no_check_in_session(self):
         self._fast()
-        tid, w = self._denial_run("stream-policy-denied")
+        tid, w = self._denial_run("stream-policy-denied", requeue=True)
         self.assertEqual((w["state"], w["blocked_by"]), ("blocked", "policy"))
         self.assertEqual((w["requeue"]["attempts"], w["requeue"]["stopped_reason"]), (1, "policy denial"))
         self.assertEqual(self._tid_events(tid, "requeued"), [])
-        tid, w = self._denial_run("stream-denied")
+        tid, w = self._denial_run("stream-denied", requeue=True)
         self.assertEqual((w["state"], w["blocked_by"]), ("blocked", "mode"))
         self.assertNotIn("requeue", w)
         self.assertEqual(self._tid_events(tid, "requeued"), [])
-        tid, w = self._denial_run("stream-other-denial")
+        tid, w = self._denial_run("stream-other-denial", requeue=True)
         self.assertEqual(w["state"], "succeeded")
         self.assertNotIn("requeue", w)
         self.assertEqual(self._tid_events(tid, "requeued"), [])

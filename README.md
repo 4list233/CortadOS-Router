@@ -835,6 +835,30 @@ older checkout that does not confirm it adds a warning to the result; `docs/LOCA
   lists `children_blocked` and `children_needs_owner`. Children get a directive sentence to stop on such a denial and
   say which calls were denied.
 
+- Automatic re-queue (#166 stage C, proposal §4; owner decisions 5 and 6, 2026-12-01): a child whose denials are
+  `classifier_unavailable` is not published `blocked` at once. Its runner keeps the task dir, the token-bearing
+  settings file and the workspace in `active/`, waits with backoff (2, 5, 15 min, each ±20 %; 3 retries, 4 runs in
+  all; under the task's own `max_s`, a retry needing ≥ 10 min left) and resumes the SAME Claude session
+  (`--resume <session_id>`, the same flags, cwd and env) with a note on stdin naming the denied calls and telling it
+  to re-read what it edited and redo only what was denied; a session that cannot be resumed (no `session_id`, or the
+  resume exits non-zero within 30 s with no result record) gets ONE fresh start with the original prompt plus the
+  note prefixed "A previous attempt left partial work in this folder", under the same attempt number. Only then does
+  the task settle and publish. While it waits, `task_status` / `wait_task` say `running` with the phase
+  `requeued: retry N of 4 at <epoch> (auto-mode classifier unavailable: K call(s) denied)` (fixed per attempt, so
+  `--watch`'s stall fingerprint changes once per attempt and the ordinary 30 min window applies) and a `requeue`
+  block; the lifecycle log gets `requeued` and `resumed` events (ids, numbers and the mode only). One `stdout.log`
+  holds every attempt, delimited by the runner's own `cortados_attempt` line; `summarize_stream` tags each denial
+  with its attempt, the `blocked` rule reads the LAST attempt's, `tool_uses` / `files_written` stay cumulative, and
+  the export carries `attempt` on every event, an `attempt` event per marker and a `requeue` block (attempts with
+  timings). Never retried: `policy` (`requeue.stopped_reason: "policy denial"`), `mode`, `other`,
+  `classifier_transcript_too_long`; a no-check-in-this-session code is retried once ("no check in this session"); a
+  cancel during the wait ends the task `cancelled`. Exhausted, the task ends `blocked` with `requeue: {attempts: 4,
+  stopped_reason: "retries exhausted"}` (other reasons: "not enough time left", "switched off", "cannot resume"), its
+  folder is held with the workspace reason code `blocked` unless pushed, and `task_status.requeue.rerun` says how to
+  run it again by hand. Default on; off per host with `CORTADOS_CHILD_REQUEUE=off`, per start with `requeue: false`
+  (an opt-out sent to an execution host without the `requeue` capability is refused before anything is sent). Chrome
+  (login-mode) children follow the same policy. No health probe: blind backoff. A task can take up to ~25 min longer.
+
 - Execution host (owner decision 2026-11-08, #89/#86; `cortados_router/exec_hosts.py`): `~/.config/cortados/exec-hosts.json`
   (`CORTADOS_EXEC_HOSTS_FILE`; copy `tables/exec-hosts.example.json`, which holds the pro, air and studio entries)
   names the hosts and the `default` new tasks run on; `host` picks another; `CORTADOS_EXEC_HOST` overrides the default.

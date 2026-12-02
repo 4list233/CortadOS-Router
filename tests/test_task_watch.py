@@ -90,7 +90,7 @@ class WatchTests(ChildTaskBase):
         """#166 stage B (owner decision 4): a child whose calls the unavailable classifier denied is `blocked`, exit 1
         (not a new code); the row carries blocked_by, needs_owner and denial counts by cause, never a denied command."""
         os.environ["FAKE_CLAUDE_MODE"] = "stream-classifier-unavailable"
-        tid = self.start()
+        tid = self.start(requeue=False)                       # one run: stage C's re-queue is opted out here
         rc, rows, text = self.watch(tid)
         self.assertEqual(rc, 1, text)
         [row] = rows

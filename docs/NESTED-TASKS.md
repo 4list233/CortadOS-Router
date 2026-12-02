@@ -215,6 +215,12 @@ not see that child's runner as the caller of every in-process start. Not an env 
     verdict in `children_needs_owner` (`{task_id, owner_actions_count}`) with a warning: the exact denied call is in
     that worker's `task_status.owner_actions`, for the owner to decide; a sub-orchestrator reports it up and never runs
     it itself. The foreground wait (`--watch`) exits 1 for a blocked worker, as for a failed one.
+  - A sub-orchestrator's own `classifier_unavailable` denials follow the same re-queue as every child's (#166 stage C,
+    proposal §4: its runner waits with backoff and resumes its session). That wait is NOT its end: its workers keep
+    running untouched, the end-of-run report (and with it the cancel of unfinished workers) runs only at the final end,
+    and the resumed session finds its workers where it left them (`task_status` / the foreground wait). A worker's own
+    re-queue wait likewise shows `running` with a `requeued: ...` phase to its sub-orchestrator's wait, which keeps
+    waiting (the phase changes once per attempt, under the stall window).
 - **The run-time cap** (owner decision 2026-11-27, docs/STEER-TASK.md "A"): a sub-orchestrator has 6 h
   (`SUB_ORCHESTRATOR_MAX_S_DEFAULT`, override `CORTADOS_SUB_ORCHESTRATOR_MAX_S`); its workers and every other child keep
   3 h (`CORTADOS_CHILD_MAX_S`). Hitting it still cancels the sub-orchestrator's workers.

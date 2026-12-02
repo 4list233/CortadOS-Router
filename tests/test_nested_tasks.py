@@ -479,7 +479,9 @@ class ProcessTreeTests(NestedBase):
                                       ("policy-denied", "policy", True)):
             with self.subTest(gc_mode=gc_mode):
                 gc = self.folder("gc-" + gc_mode)
-                out, w, w1 = self.run_child("suborch", delegate=True, FAKE_GC_MODE=gc_mode, FAKE_GC_CWD=gc)
+                # one run of the worker: stage C's re-queue (minutes of backoff) is opted out for this single-run check
+                out, w, w1 = self.run_child("suborch", delegate=True, FAKE_GC_MODE=gc_mode, FAKE_GC_CWD=gc,
+                                            FAKE_GC_ARGS=json.dumps({"requeue": False}))
                 gid = _load(os.path.join(w1, "start-result.json"))["out"]["task_id"]
                 self.assertEqual(w["state"], "succeeded", w)          # the sub-orchestrator itself did its job
                 self.assertEqual(w["result"], f"worker {gid}: blocked")   # its foreground wait saw the state

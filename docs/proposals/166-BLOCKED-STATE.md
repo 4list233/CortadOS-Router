@@ -2,7 +2,9 @@
 
 Status: **approved by the owner 2026-12-01 with the recommended (first-listed) answer to all 13 [ESCALATE] items of
 §7; stages A and B (report by cause, the `blocked` state) built on branch fix-166-blocked-state-ab (task
-t20261201142501-fb08f5ad); stages C (re-queue) and D (owner path) follow.** Drafted 2026-12-01 by task
+t20261201142501-fb08f5ad); stage C (the automatic re-queue, §4) built on branch fix-166-stage-c (task
+t20261201184411-d838c7d6; the §4.2 build-time checks (a)–(c) verified with the fake claude only, the one real child on
+the Air is the owner's call); stage D (owner path) follows.** Drafted 2026-12-01 by task
 t20261201131606-c0ce8916 (read-only; this file was its only output). Issue: 4list233/CortadOS-Router#166. Related: #162 (closed 2026-11-30: the
 classifier's calls are now pinned to a Claude subscription route; the outage cause was the API credit lane, #167),
 #140 (all calls denied by the mode: a warning), #97 (API error as result text), #87 (`--watch`), #91 (run export),
