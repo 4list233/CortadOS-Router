@@ -36,8 +36,8 @@ from cortados_router.subagent_mcp import resolve_provider_url, ProviderURLError
 ORCHESTRATORS = {name: routing.SUB_PREFIX + model for name, model in routing.SUB_ALIASES.items()}
 DEFAULT_ORCHESTRATOR = "fable"
 DEFAULT_TOKEN_FILE = "~/.config/cortados/provider-token"
-# Side calls (titles, summaries) skip S1: they are tiny, and S1 scoring would add latency to every one.
-SMALL_FAST_MODEL = routing.SUB_PREFIX + routing.SUB_ALIASES["haiku"]
+# #170: internal defaults are routed work, never implicit owner model pins.
+SMALL_FAST_MODEL = "cortados"
 DIRECTIVE_FILE = Path(__file__).resolve().parent.parent / "integrations" / "orchestrator-directive.md"
 # Same list the plugin blanks (integrations/claude-mod/cortados-routed-subagents/hooks/register.ts) so no
 # alternative provider in the user's env can take the session away from ANTHROPIC_BASE_URL.
@@ -355,6 +355,10 @@ def launcher_env(provider_url: str, token: str, delegate_budget: int = 3, run_id
             "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "1",
             "CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL": "cortados",
             "ANTHROPIC_SMALL_FAST_MODEL": SMALL_FAST_MODEL,
+            "ANTHROPIC_DEFAULT_OPUS_MODEL": "cortados",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": "cortados",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "cortados",
+            "ANTHROPIC_DEFAULT_FABLE_MODEL": "cortados",
             "ANTHROPIC_CUSTOM_HEADERS": custom_headers(run_id, office_headers, local, avoid_models),
             "CLAUDE_CODE_ENTRYPOINT": "cli",
             "CORTADOS_WHOLE_SESSION": "1",

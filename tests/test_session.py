@@ -13,6 +13,17 @@ SECRET = "tok-SECRET-123"
 
 
 class SessionTests(unittest.TestCase):
+    def test_all_internal_model_defaults_route_and_login_drops_them(self):
+        from cortados_router import child_tasks
+        keys = ("ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_FABLE_MODEL",
+                "ANTHROPIC_SMALL_FAST_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL")
+        env = session.launcher_env("http://localhost:8432", "fake-token")
+        for key in keys:
+            self.assertEqual(env.get(key), "cortados", key)
+            self.assertNotIn(key, child_tasks.login_env(env))
+        self.assertNotIn("CLAUDE_CODE_AUTO_MODE_MODEL", env)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -157,7 +168,7 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(env["CLAUDE_CODE_SUBAGENT_MODEL"], "cortados")
         self.assertEqual(env["CLAUDE_CODE_SUBAGENT_MODEL_FORCE"], "1")
         self.assertEqual(env["CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL"], "cortados")
-        self.assertEqual(env["ANTHROPIC_SMALL_FAST_MODEL"], "sub/claude-haiku-4-5-20251001")
+        self.assertEqual(env["ANTHROPIC_SMALL_FAST_MODEL"], "cortados")
         self.assertIn("x-cortados-reveal: 1", env["ANTHROPIC_CUSTOM_HEADERS"])
         self.assertEqual(env["CORTADOS_WHOLE_SESSION"], "1")
         self.assertEqual(env["CLAUDE_CODE_ENTRYPOINT"], "cli")
@@ -417,7 +428,7 @@ class SessionTests(unittest.TestCase):
         served = {m for p, m in routing.served_routes(core) if p.split("#")[0] == "claude-cli"}
         names = {n: session.resolve_model(n) for n in session.ORCHESTRATORS}
         names["default"] = session.resolve_model(session.DEFAULT_ORCHESTRATOR)
-        names["small-fast"] = session.SMALL_FAST_MODEL
+        self.assertEqual(session.SMALL_FAST_MODEL, "cortados")
         for label, model in names.items():
             with self.subTest(name=label, model=model):
                 self.assertTrue(model.startswith("sub/"))

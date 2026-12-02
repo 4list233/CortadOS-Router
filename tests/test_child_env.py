@@ -45,6 +45,25 @@ def _allowed_or_injected(name: str, backend: str) -> bool:
 
 
 class BackendEnvTests(unittest.TestCase):
+    def test_child_session_model_routing_env_never_reaches_a_backend_cli(self):
+        # #170: the whole-session launcher points every model name a child's Claude Code resolves (its default
+        # Opus/Sonnet/Haiku/Fable aliases, the small fast model, subagents) at `cortados`, so the provider scores them.
+        # The provider's OWN backend Claude CLIs (bridge.claude_env: the ~/.claude-acct* logins that serve routed turns)
+        # must never inherit those names: a backend asked for model `cortados` would fail. Pinned here against the
+        # launcher's actual variable list, so a new one added there is caught too.
+        from cortados_router import session
+        launcher = session.launcher_env("http://127.0.0.1:8432", "tok")
+        model_vars = {k: v for k, v in launcher.items()
+                      if k.endswith("_MODEL") or k.endswith("_MODEL_FORCE") or k.startswith("ANTHROPIC_DEFAULT_")}
+        self.assertTrue({"ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                         "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_FABLE_MODEL", "ANTHROPIC_SMALL_FAST_MODEL",
+                         "CLAUDE_CODE_SUBAGENT_MODEL"} <= set(model_vars), sorted(model_vars))
+        for backend in ("codex", "claude"):
+            env = child_env.backend_env(backend, environ={**PASSED, **model_vars})
+            for name in model_vars:
+                self.assertNotIn(name, env, (backend, name))
+                self.assertFalse(child_env.allowed(name, backend), (backend, name))
+
     def test_secrets_are_dropped_and_infrastructure_is_kept(self):
         for backend in ("codex", "claude"):
             env = child_env.backend_env(backend, environ={**SECRETS, **PASSED, **CODEX_CA, "KEEP_ME": "1"})
