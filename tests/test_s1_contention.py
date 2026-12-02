@@ -122,6 +122,45 @@ class BaselineRobustness(unittest.TestCase):
         self.assertEqual((g.baseline, g.baseline_p90), (0.9, 1.0))
 
 
+class RequiredAnchor(unittest.TestCase):
+    # A host measurement is required: guessing from one fast probe can permanently shrink the budget.
+    def test_missing_or_invalid_anchor_refuses_guard(self):
+        for raw in (None, "", "bad", "nan", "inf", "0", "-1"):
+            with self.subTest(raw=raw), patch.dict(os.environ, {}, clear=True):
+                if raw is not None:
+                    os.environ["CORTADOS_S1_BASELINE_S"] = raw
+                with self.assertRaisesRegex(ValueError, "CORTADOS_S1_BASELINE_S"):
+                    night.Guard()
+
+    def test_anchor_is_host_specific(self):
+        with patch.dict(os.environ, {"CORTADOS_S1_BASELINE_S": "3.7"}):
+            g = night.Guard()
+        self.assertEqual((g.baseline, g.baseline_p90), (3.7, 3.7))
+
+
+class RunningUnreadable(unittest.TestCase):
+    # A previous good reading or a release hold-off cannot authorize running blind.
+    def test_running_tree_pauses_records_and_alerts_on_missing_reading(self):
+        for hold in (False, True):
+            with self.subTest(hold=hold), patch.dict(os.environ, {"CORTADOS_S1_BASELINE_S": "1.1"}):
+                clock, sig, alerts = Clock(0), [], []
+                values = iter([1.1, None])
+                g = guard(lambda: next(values), clock=clock, sig=sig)
+                g.alerter = lambda name, detail: alerts.append(name)
+                g.in_cycle = True
+                g.tick(100)
+                self.assertFalse(g.paused)
+                if hold:
+                    g.hold_until = 2000
+                    g.blind = True
+                clock.t += 30
+                g.tick(100)
+                self.assertTrue(g.paused)
+                self.assertEqual(sig, [(100, signal.SIGSTOP)])
+                self.assertEqual(g.state()["reason"], "refused")
+                self.assertIn("guard_scorer_unreadable", alerts)
+
+
 class UnreadableFailsClosed(unittest.TestCase):
     """Review t20261201173114-f2e3b435 finding 2: a cycle that may train is never released without a scorer reading."""
 
