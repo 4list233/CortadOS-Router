@@ -1,0 +1,83 @@
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "scripts" / "container_suite.sh"
+
+
+class ContainerSuiteLauncherTests(unittest.TestCase):
+    def _fake_docker(self, directory, exit_code=0):
+        log = Path(directory) / "docker-argv"
+        fake = Path(directory) / "docker"
+        fake.write_text(
+            "#!/bin/sh\n"
+            "printf '%s\\n' \"$@\" > \"$FAKE_DOCKER_LOG\"\n"
+            f"exit {exit_code}\n"
+        )
+        fake.chmod(0o755)
+        return fake, log
+
+    def _run(self, fake, log, *args):
+        env = os.environ.copy()
+        env["CORTADOS_DOCKER_BIN"] = str(fake)
+        env["FAKE_DOCKER_LOG"] = str(log)
+        return subprocess.run(
+            [str(SCRIPT), "--image", "test-image", *args],
+            cwd=ROOT,
+            env=env,
+            text=True,
+            capture_output=True,
+        )
+
+    def test_builds_isolated_suite_argv(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fake, log = self._fake_docker(directory)
+            result = self._run(fake, log)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            argv = log.read_text().splitlines()
+            self.assertEqual(argv[0], "run")
+            self.assertIn("--rm", argv)
+            self.assertIn("--read-only", argv)
+            self.assertIn("--cap-drop", argv)
+            self.assertIn("ALL", argv)
+            self.assertIn("--security-opt", argv)
+            self.assertIn("no-new-privileges", argv)
+            self.assertIn("--network", argv)
+            self.assertIn("none", argv)
+            self.assertIn("--tmpfs", argv)
+            self.assertTrue(any(item.startswith("/tmp:") for item in argv))
+            self.assertIn("--memory", argv)
+            self.assertIn("1536m", argv)
+            self.assertIn("--cpus", argv)
+            self.assertIn("1.5", argv)
+            self.assertIn("--pids-limit", argv)
+            self.assertIn("512", argv)
+            self.assertTrue(any(item.startswith("--name=cortados-suite-") for item in argv))
+            self.assertIn("CORTADOS_HOME=/tmp/cortados-home", argv)
+            self.assertIn("CORTADOS_TASKS_DIR=/tmp/cortados-tasks", argv)
+            self.assertIn("CORTADOS_SCARCITY_REFRESH=off", argv)
+            self.assertIn("CORTADOS_VENDOR_LANES_CONFIG=/nonexistent", argv)
+            self.assertEqual(argv[-5:], ["python3", "-B", "-m", "unittest", "discover"])
+
+    def test_docker_failure_is_reported(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fake, log = self._fake_docker(directory, exit_code=17)
+            result = self._run(fake, log)
+            self.assertEqual(result.returncode, 17)
+            self.assertIn("container suite failed", result.stderr)
+
+    def test_rejects_invalid_resource_values_before_docker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fake, log = self._fake_docker(directory)
+            result = self._run(fake, log, "--memory", "0m")
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("memory", result.stderr)
+            self.assertFalse(log.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
