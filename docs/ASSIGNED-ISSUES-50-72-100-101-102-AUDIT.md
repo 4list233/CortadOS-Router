@@ -158,6 +158,11 @@ Tests use fake processes/services, not subscription probes.
 6. `python3 -B scripts/tracker_check.py`: **clean**, exit 0.
 7. `git diff --check`: clean. No configured static type checker: N/A, not type-check evidence.
 
+Delivery: pushing task/t20261202174910-ddf92e68 was attempted once and BLOCKED by Stack rule
+custom.cstack-outward-git/git-push: "Workers do not push; hand back to the integrator."
+No retry or workaround was attempted. The branch is committed locally and must be published by an authorized
+integrator. This was a role restriction, not tracker drift (the tracker check was clean).
+
 The full accumulated suite, independent task review, verify-router post-suite checks and all live
 acceptance checks are NOT RUN here. The parent owns the serialized review/full-suite sequence.
 No acceptance receipt or independent PASS is claimed.
