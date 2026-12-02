@@ -63,6 +63,16 @@ class PollTests(unittest.TestCase):
         scheduler.tick()
         self.assertEqual(len(calls), 1)
 
+    def test_a_multi_lane_backlog_is_one_sample_call_per_lane(self):
+        # After a sleep, several lanes can be due at once: one tick() still clears the whole backlog, but as
+        # separate sample() calls (one per lane), not one call naming the whole backlog (#170 round 2, risk 5).
+        now = [10000.]
+        self.cache["lanes"] = {"claude": {"tried_at": 1.0}, "codex": {"tried_at": 1.0}}
+        self.save()
+        scheduler, calls = self.scheduler(now, ["claude", "codex"])
+        scheduler.tick()
+        self.assertEqual(calls, [{"only": ["claude"], "serial": True}, {"only": ["codex"], "serial": True}])
+
     def test_offsets_stagger_the_first_round(self):
         now = [10000.]
         lanes = ["claude", "codex", "claude#b", "cursor", "antigravity"]
