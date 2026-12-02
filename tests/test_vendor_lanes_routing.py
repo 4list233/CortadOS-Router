@@ -320,11 +320,23 @@ class VendorEndpointR2Tests(VendorEndpointBase):
     def vendor_sessions(self):
         return [x for x in self.reg.sessions.values() if isinstance(x, provider_server.VendorSession)]
 
+    def reap_all(self):
+        """Reap every conversation. The client gets its reply before the server thread releases the turn lock, and
+        reap() skips a conversation whose lock it cannot take, so a reap right after post() can lose that race under
+        load (seen once in the stop gate's run): reap until the registry is empty, bounded, then assert it is."""
+        import time
+        for _ in range(500):
+            self.reg.reap(-1)
+            if not self.reg.sessions:
+                break
+            time.sleep(0.01)
+        self.assertEqual(self.reg.sessions, {})
+
     def test_finding3_reaped_auto_conversation_reroutes_when_switch_off(self):
         body = dict(self.body, model="cortados", tools=[{"name": "Read", "input_schema": {"type": "object"}}])
         self.post(body)
         self.assertEqual(self.complete.call_count, 1)
-        self.reg.reap(-1)
+        self.reap_all()
         self.assertEqual(self.reg.sessions, {})
         self.path.write_text("{}")
         later = dict(body, messages=body["messages"] + [{"role": "assistant", "content": self.reply["content"]},
@@ -337,15 +349,55 @@ class VendorEndpointR2Tests(VendorEndpointBase):
         self.assertEqual(self.vendor_sessions(), [])
 
     def test_finding3_reaped_pin_keeps_the_error(self):
+        # #175 finding 1: a reaped PINNED conversation whose pins switch is now off gets the same 400 a live pinned
+        # session gets (settings-refused is permanent for a pin), never a retryable 503 the client backs off on.
         body = dict(self.body, tools=[{"name": "Read", "input_schema": {"type": "object"}}])
         self.post(body)
-        self.reg.reap(-1)
+        self.reap_all()
         self.path.write_text("{}")
         later = dict(body, messages=body["messages"] + [
             {"role": "assistant", "content": self.reply["content"]}, {"role": "user", "content": "again"}])
-        self.assertIn(self.status_of(later), (400, 503))
+        status, message = self.error_of(later)
+        self.assertEqual(status, 400)
+        self.assertIn("vendor lane cursor: settings-refused", message)
         self.assertFalse(any(c.get("_no_vendor_lanes") for c in self.calls))
         self.assertEqual(self.complete.call_count, 1)
+        self.assertEqual(self.vendor_sessions(), [])
+
+    def test_175_reaped_pin_unreadable_switch_file_is_a_client_error(self):
+        # The switch file failing to load is "pins off" (fails closed), so the same terminal 400. (With tools: a
+        # tool-less request is a one-shot, never kept, so there would be nothing to reap and rebuild.)
+        body = dict(self.body, tools=[{"name": "Read", "input_schema": {"type": "object"}}])
+        self.post(body)
+        self.reap_all()
+        self.assertEqual(self.reg.sessions, {})
+        self.path.write_text("not json")
+        later = dict(body, messages=body["messages"] + [
+            {"role": "assistant", "content": self.reply["content"]}, {"role": "user", "content": "again"}])
+        self.assertEqual(self.error_of(later)[0], 400)
+        self.assertEqual(self.complete.call_count, 1)
+
+    def test_175_reaped_pin_with_switch_on_is_rebuilt_on_its_lane(self):
+        # The guard is only for a switched-off pin: a reaped pin whose lane is still on continues as before.
+        body = dict(self.body, tools=[{"name": "Read", "input_schema": {"type": "object"}}])
+        self.post(body)
+        self.reap_all()
+        self.assertEqual(self.reg.sessions, {})
+        later = dict(body, messages=body["messages"] + [
+            {"role": "assistant", "content": self.reply["content"]}, {"role": "user", "content": "again"}])
+        self.assertEqual(self.post(later)["content"], self.reply["content"])
+        self.assertEqual(self.complete.call_count, 2)
+        self.assertFalse(any(c.get("_no_vendor_lanes") for c in self.calls))
+        self.assertEqual(len(self.vendor_sessions()), 1)
+
+    def error_of(self, body):
+        """(status, error message) of a refused request."""
+        import urllib.error
+        try:
+            self.post(body)
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read().decode()).get("error", {}).get("message", "")
+        self.fail("request was served")
 
     def test_finding5_unexpected_relay_exception_pinned_answers_503_and_drops(self):
         self.complete.side_effect = RuntimeError("private")

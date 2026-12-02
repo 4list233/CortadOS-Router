@@ -46,7 +46,14 @@ Stateless vendor lanes: Messages-only wiring, default-off auto/pin switches and 
   reply of a reaped conversation, an identity-less request, another client or identity, another wire, a return past
   the window, and every conversation closed for any other reason (failed, exited, dropped, rebuilt) stay `no_writer`.
   The route's eligibility is rechecked as on any continuation (the quota floor, the local continuation re-check, a
-  backend this endpoint no longer serves is a 503); there is no mid-conversation re-route (SEAM #43). Log line:
+  backend this endpoint no longer serves is a 503); there is no mid-conversation re-route (SEAM #43), with the API
+  credit lane's exception: a later turn of a conversation routing bound to that lane which no longer passes the lane's
+  continuation gate (`routing.api_continuation_admission`: S1 degraded or not admitting it, the lane off, a grant out
+  of its window, a detector mark, an `x-cortados-local` header, no re-check), or that meets the lane's key hold after an
+  HTTP 401, is MOVED (#179, owner 2026-12-01; `server.Handler._move_off_api`): routed again as an opening would be from
+  the history the request carries, with the lane kept out of that re-open (`routing.NO_API_LANE_KEY`), the old binding
+  dropped (`moved`) and the new routes row noted with the gate's metadata reason (`moved off anthropic-api: ...`); a
+  re-open the router refuses keeps the binding; a malformed `x-cortados-local` header stays a terminal 400. Log line:
   `conversation <old> recovered as <new> after its idle reap <n>s ago (rebuild n of 5; ...)`.
 - `CORTADOS_PROVIDER_MAX_SESSIONS` (128): bound held conversations/processes and their replay memory (at most
   1 MiB of replay per session). Capacity pressure (#132 item 6, review round 1): when one more conversation (a new
@@ -253,6 +260,7 @@ Not yet in P1, each needing a decision or another phase:
   | `no_writer` | no live session of this scope wrote the request's last reply, and no idle-reaped one within the tool window did (restart, a reap past the window, an edited last reply) | 400 | no |
   | `ambiguous` / `ambiguous_writer` | more than one live session of this scope has the exact history / wrote the last reply | 400 | no |
   | the same, while a rebuild in that scope is in flight | its old and new sessions overlap for a moment | 529 | yes |
+  | the same, or `no_identity`'s double match, while one of the matches is being moved off the API credit lane (`Handler._move_off_api`) | the move's old and new conversations overlap for a moment; an identity-less request too (#169) | 529 | yes |
   | `limit` | the lineage committed `REBUILD_MAX` rebuilds | 400 | no |
   | limit held only by pending starts | another rebuild of the lineage is still starting | 529 | yes |
   | replay too large | seed + new turn exceed the route's `context_length` (before the rebuild, or at its first turn) | 400 | no |

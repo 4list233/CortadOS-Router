@@ -123,9 +123,15 @@ is the long form.
 
 ## Commands
 - Full suite (run before calling any change done):
-  `python3 -B -m unittest discover -s tests -t .`
-  Baseline 2026-10-21 on the M5 Max, system Python 3.9, branch p2-codex: 334 run, OK, 7 skipped
-  (Hermes integration). The README's "155 / 1 failing" is stale.
+  `CORTADOS_HOME=$(mktemp -d) python3 -B -m unittest discover -s tests -t .`
+  The throwaway home is still the rule (the live `~/.cortados` state). The suite itself forces
+  `CORTADOS_SCARCITY_REFRESH=off` and guards `pty.fork` against every vendor CLI (`tests/__init__.py`, #171), so the
+  switch is no longer needed for safety; setting it in the shell as well stays recommended (it also covers ad-hoc
+  scripts run next to the suite). The suite isolates machine-local tables/config itself in `tests/__init__.py` (#88),
+  so routing tests give a true result on a configured host (config-specific tests supply temporary fixtures).
+  Baseline 2026-12-01 on the Air, system Python 3.9.6, #88: 5508 run, OK, 19 skipped (7 integration modules,
+  4 missing Node, 5 opt-in real Stack, 1 missing hashlib.scrypt, 2 installed-Claude checks with vendor binaries
+  excluded from PATH). The README's "155 / 1 failing" is stale.
 - Provider tests alone (fakes only; no vendor CLI is opened):
   `python3 -B -m unittest tests.test_provider tests.test_provider_codex tests.test_provider_responses tests.test_provider_routing tests.test_responses_wire`
 - Table check: `python3 -B cortados_router/core.py table` → `table v <N> ok`
@@ -169,8 +175,12 @@ into the handback / PR. Codex and Cursor: read that file and follow it the same 
   `python3 -B scripts/tracker_check.py`
   It is read-only (`gh issue list` / `gh issue view` and local git refs) and reports open issues whose branch is
   already merged, unmerged local branches that no open issue mentions, and the age of the Live status date (warning
-  past 2 days). Exit 0 clean, 1 drift, 2 the check could not run; a failed check is never a clean result. Tests:
-  `tests/test_tracker_check.py` (fakes only, no GitHub call).
+  past 2 days). Merged means on GitHub main (#174): a branch is merged when it is an ancestor of the local `main` or
+  of `origin/main` when that ref exists (no fetch; a task runner's shared clone never moves its local main). Task-runner
+  branches — named `task/t<task id>` or recorded for the clone in the workspace index `<root>/index.jsonl`, any state —
+  are exempt from the unmerged-branch finding and shown as a count in the header line, never silently; a missing index
+  exempts nothing, a malformed one warns and exempts nothing. Exit 0 clean, 1 drift, 2 the check could not run; a
+  failed check is never a clean result. Tests: `tests/test_tracker_check.py` (fakes only, no GitHub call).
 
 ## Standards for every task
 Owner rule 2026-11-28: every build task follows the owner's engineering standard

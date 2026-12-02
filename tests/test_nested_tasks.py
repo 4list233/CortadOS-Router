@@ -22,13 +22,15 @@ CLAIMS = ("CORTADOS_CHILD_TASK", "CORTADOS_TASK_ID", "CORTADOS_TASK_DEPTH", "COR
 NESTED_FAKE = textwrap.dedent('''\
     #!{py}
     import json, os, subprocess, sys, time
+    sys.path.insert(0, {fixture_dir!r})
+    from fake_output import atomic_output
     prompt = sys.stdin.read()
     mode = os.environ.get("FAKE_CLAUDE_MODE", "ok")
     cwd = os.getcwd()
     argv = sys.argv[1:]
 
     def dump(name, obj):
-        with open(os.path.join(cwd, name), "w") as f:
+        with atomic_output(os.path.join(cwd, name)) as f:
             json.dump(obj, f)
 
     dump("fake-argv.json", {{"argv": argv, "prompt": prompt,
@@ -110,7 +112,8 @@ class NestedBase(ChildTaskBase):
         super().setUp()
         fake = os.path.join(self.tmp, "fake-nested-claude")
         with open(fake, "w") as f:
-            f.write(NESTED_FAKE.format(py=sys.executable, claims=CLAIMS))
+            f.write(NESTED_FAKE.format(py=sys.executable, claims=CLAIMS,
+                                      fixture_dir=os.path.join(os.path.dirname(__file__), "fixtures")))
         os.chmod(fake, 0o755)
         p = mock.patch.dict(os.environ, {"CORTADOS_CHILD_CLAUDE_BIN": fake, "FAKE_REPO": str(ct.REPO_ROOT),
                                          "FAKE_CFG": json.dumps(self.cfg)})

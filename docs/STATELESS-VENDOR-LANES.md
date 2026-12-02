@@ -233,7 +233,8 @@ also blocks agy's self-update (it cannot replace `~/.local/bin/agy`).
 - **Loopback (finding 2c), residual risk.** Seatbelt cannot restrict loopback to the port agy binds itself. After
   the loopback allow, the agy profile denies outbound loopback to the known local services: S1 8431, the provider
   8432, Ollama 11434, the local gate 11435 (`local_gate.DEFAULT_PORT`, or `CORTADOS_LOCAL_GATE_PORT` when set in the
-  provider's env). A service on any other loopback port (a provider started with `--port`, a developer server) stays
+  provider's env), and, since #175, this repo's vllm-mlx backend (8000 and the node's configured port, "Follow-ups
+  (#175)" below). A service on any other loopback port (a provider started with `--port`, a developer server) stays
   reachable from agy's sandbox.
 - **Runner cost (finding 4).** Patterns are searched over a rolling tail of each stream (the previous
   `SCAN_WINDOW` = 4096 bytes plus the new chunk); every refusal pattern must fit in that window. The full buffer is
@@ -267,6 +268,40 @@ also blocks agy's self-update (it cannot replace `~/.local/bin/agy`).
   could read Keychain items whose ACL trusts `/usr/bin/security`, and open outbound TCP 443 (e.g. bash `/dev/tcp`)
   to any host. The Seatbelt profile does not prevent either; it is a stated assumption, not a guarantee.
 
+## Follow-ups (#175, 2026-12-01)
+
+The minors and nits the final review (t20261130103522-8e14a10e) left, each pinned by a regression test written before
+its fix (branch `fix-175-vendor-lane-minors`):
+
+- **Reaped pin, switch off: 400, not 503 (finding 1).** A pinned vendor conversation that was reaped and whose lane's
+  `pins` switch is then turned off (or whose switch file no longer loads) used to be rebuilt on its stored route, where
+  `Registry._new` has no backend for it: `UnservedProvider`, a retryable 503 Claude Code backs off on for a failure
+  only the owner can fix. `Handler._vendor_pin_off` (next to `_vendor_lane_retired`) names such a conversation's lane
+  and `Handler._rebuild` answers the same fixed-word 400 a live pinned session gets (`cortados: vendor lane <lane>:
+  settings-refused`) before any rebuild work. A pin whose lane is still on rebuilds as before; an automatic
+  conversation keeps finding 3's re-route. `test_finding3_reaped_pin_keeps_the_error` now asserts 400.
+- **vllm-mlx port in agy's loopback deny list (finding 2).** `vendor_sandbox.LOCAL_SERVICE_PORTS` gains 8000
+  (`local_backend.SERVE_DEFAULTS`), and `_backend_ports` adds the node's configured `vllm_mlx.serve.port` and the port
+  of its `upstream` address, read through `local_backend.load` (the one config reader; `CORTADOS_LOCAL_BACKEND_CONFIG`
+  or the default path), the way `CORTADOS_LOCAL_GATE_PORT` is added. A missing or invalid local-backend config, or any
+  failure reading it, adds nothing: the default stays denied and the profile never fails open. Only a loopback profile
+  (agy's) reads the config; cursor's never does.
+- **Preflight on the real workdir (nit 3): code, not docs.** `vendor_sandbox.run` takes `before_start`, called with
+  the fresh workdir's path after it is made and before the process starts (whatever it raises ends the run as the
+  runner's own failures do: nothing started, workdir and profile removed, `.workdir` set). The driver passes
+  `adapter.preflight(workdir=…)` as that hook, so agy's dotenv guard covers the turn's own directory, as agy_lane's
+  docstring and docs/AGY-LANE.md said it must; the up-front `preflight()` stays (it refuses before a prompt is
+  rendered). Both adapters take `preflight(workdir=None)`; cursor ignores it (no dotenv). Chosen over a docs-only
+  correction because the seam already existed (mkdtemp → Popen) and `agy_isolation.run_models` already checks its own
+  per-run folder the same way; the cost is one extra read-only preflight per run.
+- **Tool schema shapes refused up front (nit 4).** `text_tools._tools` refuses a tool whose `required` is not a list
+  of strings or whose `properties` is not an object as `unsupported` / `invalid tools` (fixed words), so both
+  `render_prompt` and `parse_reply` refuse it before any run instead of a TypeError / AttributeError inside parsing
+  that surfaced as the transient `vendor-error` (re-route, or 503 for a pin). A pin now gets 400.
+- **Left for the owner (nit 5).** Both lanes may still write anywhere under `~/Library/Caches` (pip's cache
+  included). The review asks to narrow it only once a live check shows the lanes work with less; no live check was
+  available to this fix, so it is unchanged.
+
 ## Build contract (the interfaces the workers code against)
 
 Modules (all stdlib; tests use fakes only, never a real vendor CLI, never `sandbox-exec` for real in the unit suite):
@@ -299,8 +334,9 @@ Modules (all stdlib; tests use fakes only, never a real vendor CLI, never `sandb
    - `build_profile(spec, *, workdir: str, home: str) -> str`: the profile text above, generated; refuses (ValueError)
      a path that is not absolute or holds `"`, `\`, a newline or NUL.
    - `run(argv, *, spec, env, timeout_s, refusal_patterns=(), stdin_text=None, tmp_root=None,
-     sandbox_exec="/usr/bin/sandbox-exec", max_output_bytes=4_000_000) -> RunResult(stdout, stderr, exit_code,
-     elapsed_s, workdir)`: fresh 0700 workdir (`mkdtemp` under `tmp_root` or the realpath of the system temp dir),
+     sandbox_exec="/usr/bin/sandbox-exec", max_output_bytes=4_000_000, before_start=None) -> RunResult(stdout, stderr,
+     exit_code, elapsed_s, workdir)`: fresh 0700 workdir (`mkdtemp` under `tmp_root` or the realpath of the system temp
+     dir), `before_start(workdir)` if given (the driver's per-turn check on that directory, #175),
      profile file 0600 OUTSIDE the workdir, `sandbox-exec -f <profile> <argv…>` with `cwd=workdir`,
      `start_new_session=True`, stdin closed (or `stdin_text`), stdout/stderr read in threads with the cap; any
      `refusal_patterns` `(compiled regex, kind)` matching stdout/stderr → kill the process group at once → `LaneError(kind)`;

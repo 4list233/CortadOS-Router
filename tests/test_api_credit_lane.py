@@ -44,6 +44,7 @@ class FakeAPI(BaseHTTPRequestHandler):
     seen: list = []
     usage = {"input_tokens": 1000, "output_tokens": 100}
     status = 200
+    content = None                             # the reply's content blocks; None: one text block "answer <n>"
     gate = None                                # a threading.Event: set: every request waits for it (concurrency tests)
     inflight = 0
     peak = 0
@@ -71,7 +72,7 @@ class FakeAPI(BaseHTTPRequestHandler):
                 self.wfile.write(raw)
                 return
             n = len(cls.seen)
-            content = [{"type": "text", "text": f"answer {n}"}]
+            content = cls.content or [{"type": "text", "text": f"answer {n}"}]
             if body.get("stream"):
                 self.send_response(200)
                 self.send_header("content-type", "text/event-stream")
@@ -104,7 +105,7 @@ class FakeAPI(BaseHTTPRequestHandler):
     @classmethod
     def reset(cls):
         cls.seen, cls.status, cls.gate, cls.inflight, cls.peak = [], 200, None, 0, 0
-        cls.usage = {"input_tokens": 1000, "output_tokens": 100}
+        cls.usage, cls.content = {"input_tokens": 1000, "output_tokens": 100}, None
 
 
 class BurstServer(ThreadingHTTPServer):
@@ -384,16 +385,23 @@ class RoutedConversationTests(LaneHarness):
         super().setUp()
         self.routed: list = []
         self.executed: list = []
+        self.notes: list = []
+        self.opened: list = []                    # (routing body, router kwargs) of every routing decision
 
         def router(body, client, **kw):
             rid = uuid.uuid4().hex
             self.routed.append(rid)
+            self.opened.append((body, kw))
+            if body.get(routing.NO_API_LANE_KEY):
+                # The re-open of a moved conversation (#179): routing keeps the API lane out, so it lands elsewhere.
+                return {"provider": "claude-cli", "model": "claude-test-model", "band": "R2", "route_id": rid}
             return {"router": "test", "provider": routing.API_PROVIDER, "model": "claude-sonnet-5", "route_id": rid,
                     "band": "R2", "bind_reason": routing.API_BIND_REASON,
                     "route": {"chosen": {"lane": routing.API_PROVIDER, "provider": routing.API_PROVIDER,
                                          "model": "claude-sonnet-5"}}}
         self.reg.router = router
         self.reg.executed = lambda route: self.executed.append(route["route_id"])
+        self.reg.route_note = lambda rid, rule: self.notes.append((rid, rule)) or True
         # The preference only exists for an expiring grant: two days left, inside the 3-day window.
         self.write_config(config(2))
         self.rechecks: list = []
@@ -408,9 +416,9 @@ class RoutedConversationTests(LaneHarness):
         return {"model": "cortados", "max_tokens": 200, "tools": self.TOOLS, "stream": stream,
                 "messages": [{"role": "user", "content": "hi"}]}
 
-    def follow(self, first, content):
+    def follow(self, first, content, text="more"):
         return {**first, "messages": first["messages"] + [{"role": "assistant", "content": content},
-                                                          {"role": "user", "content": "more"}]}
+                                                          {"role": "user", "content": text}]}
 
     def test_a_routed_conversation_runs_on_the_api_and_continues_there(self):
         first = self.opener()
@@ -445,68 +453,162 @@ class RoutedConversationTests(LaneHarness):
         self.assertEqual(len(self.reg.sessions), 0)
         self.assertEqual(self.ledger_totals(), (0.0, 0))
 
-    def test_a_continuation_past_the_stop_line_is_refused_and_nothing_is_sent(self):
+    def test_a_continuation_past_the_stop_line_is_moved_and_nothing_is_sent(self):
         first = self.opener()
         got = self.post(first)
         self.write_config(config(2, amount=0.001))           # now over the stop line
-        code, msg = self.error_of(self.follow(first, got["content"]))
-        self.assertEqual(code, 400)
-        self.assertIn("hard stop", msg)
-        self.assertEqual(len(FakeAPI.seen), 1)
-        (session,) = self.reg.sessions.values()
-        self.assertEqual(len(session.history), 1)            # the conversation is where it was
+        rule = self.moved_continuation(first, got)
+        self.assertIn("hard stop", rule)
 
-    # #114 review round 1, finding 2: every continuation passes the gate BEFORE anything is forwarded.
-    def refused_continuation(self, headers=None):
+    # #114 review round 1, finding 2: every continuation passes the gate BEFORE anything is forwarded. #179 (owner
+    # 2026-12-01): a turn the gate no longer admits for a STATE reason is not refused but MOVED, as the 401 key hold
+    # moves one (RejectedKeyMoveTests): routed again from the history it carries with the API lane kept out, the old
+    # binding dropped, the new routes row noted. A headless child cannot "start a new conversation", so a terminal 400
+    # killed the whole task (t20261201131605-bdd90e1c).
+    def moved_continuation(self, first, got, headers=None):
+        """Post the follow-up of `first` (answered `got` on the API) and assert it was moved; the route note's text."""
+        (old,) = self.reg.sessions.values()
+        self.assertIsInstance(old, server.ApiSession)
+        old_rid = old.route["route_id"]
+        follow = self.follow(first, got["content"])
+        reply = self.post(follow, headers=headers)
+        text = reply["content"][0]["text"]
+        self.assertTrue(text.startswith("echo: [cortados relay]"), text)   # the fake CLI got the history as a seed
+        self.assertIn("answer 1", text)
+        self.assertTrue(text.endswith("more"), text)
+        self.assertEqual(len(FakeAPI.seen), 1)                # only the opening turn ever reached the API
+        (new,) = self.reg.sessions.values()                   # the old binding is gone, the new one holds the turn
+        self.assertNotIsInstance(new, server.ApiSession)
+        self.assertIsNot(new, old)
+        self.assertEqual([r for _, r, _h, _n in self.reg.closed], ["moved"])
+        self.assertEqual(len(self.routed), 2)                 # the re-open was one routing decision
+        self.assertTrue(self.opened[1][0].get(routing.NO_API_LANE_KEY))   # with the API lane kept out
+        (note,) = self.notes
+        self.assertEqual(note[0], new.route["route_id"])
+        rule = note[1]
+        self.assertIn(f"moved off {routing.API_PROVIDER}", rule)
+        self.assertIn("no longer qualifies", rule)
+        self.assertIn(old_rid, rule)
+        self.assertNotIn(KEY, rule)
+        self.assertNotIn("\n", rule)
+        self.assertLessEqual(len(rule), 400)                  # core.log_route_note's one-line limit
+        # It continues on its new lane, without another routing decision or any byte to the API.
+        third = self.post(self.follow(follow, reply["content"], "again"))
+        self.assertEqual(third["content"], [{"type": "text", "text": "echo: again"}])
+        self.assertEqual(len(self.routed), 2)
+        self.assertEqual(len(FakeAPI.seen), 1)
+        return rule
+
+    def test_a_continuation_marked_sensitive_is_moved_before_it_is_sent(self):
+        # The review's case: the opening was cleared, the next turn carries x-cortados-local: sensitive.
+        first = self.opener()
+        got = self.post(first)
+        rule = self.moved_continuation(first, got, {"x-cortados-local": "sensitive"})
+        self.assertIn("sensitive", rule)
+        self.assertEqual(self.opened[1][1].get("local"), "sensitive")   # the re-open sees the header: the normal rules
+
+    def test_a_continuation_asking_for_local_is_moved(self):
+        first = self.opener()
+        got = self.post(first)
+        rule = self.moved_continuation(first, got, {"x-cortados-local": "prefer"})
+        self.assertIn("prefer", rule)
+
+    def test_a_continuation_a_detector_marks_is_moved(self):
+        first = self.opener()
+        got = self.post(first)
+        with mock.patch.object(routing, "request_sensitivity", return_value="keyword"):
+            rule = self.moved_continuation(first, got)
+        self.assertIn("sensitivity detector", rule)
+
+    def test_a_continuation_with_an_outward_effect_is_moved(self):
+        first = self.opener()
+        got = self.post(first)
+        self.recheck_answer = (False, "outward effect (S1 outward=true): never local")
+        rule = self.moved_continuation(first, got)
+        self.assertIn("outward", rule)
+        self.assertEqual(len(self.rechecks), 1)                # S1 rescored the continuation (the opening was routed)
+
+    def test_a_continuation_under_a_degraded_scorer_is_moved(self):
+        # #179's live case: S1 went down mid-task; the child's next turn died on the terminal 400.
+        first = self.opener()
+        got = self.post(first)
+        self.recheck_answer = (False, "S1 is degraded (a degraded scorer never routes local) (part 3 of 4)")
+        rule = self.moved_continuation(first, got)
+        self.assertIn("S1 is degraded", rule)
+
+    def test_a_continuation_after_the_grant_left_its_preference_window_is_moved(self):
+        first = self.opener()
+        got = self.post(first)
+        self.write_config(config(20))                          # a new grant: nothing about to expire any more
+        rule = self.moved_continuation(first, got)
+        self.assertIn("preference window", rule)
+
+    def test_a_continuation_without_a_recheck_is_moved(self):
+        first = self.opener()
+        got = self.post(first)
+        self.reg.local_recheck = None
+        rule = self.moved_continuation(first, got)
+        self.assertIn("re-check", rule)
+
+    def test_a_long_gate_reason_is_cut_to_the_route_note_limit(self):
+        first = self.opener()
+        got = self.post(first)
+        self.recheck_answer = (False, "S1 is degraded: " + "x" * 600 + "\nsecond line")
+        rule = self.moved_continuation(first, got)
+        self.assertIn("S1 is degraded: xxx", rule)
+
+    def test_a_malformed_local_header_on_a_later_turn_is_still_a_400(self):
+        # A client bug, not state: nothing to move. The conversation is untouched for a corrected retry.
         first = self.opener()
         got = self.post(first)
         follow = self.follow(first, got["content"])
         req = urllib.request.Request(self.url + "/v1/messages", data=json.dumps(follow).encode(), method="POST",
                                      headers={"content-type": "application/json", "authorization": f"Bearer {TOKEN}",
-                                              **self.HEADERS, **(headers or {})})
+                                              **self.HEADERS, "x-cortados-local": "bogus"})
         with self.assertRaises(urllib.error.HTTPError) as cm:
             urllib.request.urlopen(req, timeout=30)
         self.assertEqual(cm.exception.code, 400)
         self.assertEqual(cm.exception.headers.get("x-should-retry"), "false")
-        msg = json.loads(cm.exception.read())["error"]["message"]
-        self.assertEqual(len(FakeAPI.seen), 1)                # only the opening turn ever reached the API
+        self.assertIn("malformed", json.loads(cm.exception.read())["error"]["message"])
+        self.assertEqual(len(FakeAPI.seen), 1)
         (session,) = self.reg.sessions.values()
+        self.assertIsInstance(session, server.ApiSession)
         self.assertEqual(len(session.history), 1)             # untouched: the same history may continue later
-        return msg, follow
+        self.assertEqual((self.notes, list(self.reg.closed), len(self.routed)), ([], [], 1))
+        self.assertEqual(self.post(follow)["content"][0]["text"], "answer 2")   # the corrected retry continues
 
-    def test_a_continuation_marked_sensitive_is_refused_before_it_is_sent(self):
-        # The review's case: the opening was cleared, the next turn carries x-cortados-local: sensitive.
-        msg, _ = self.refused_continuation({"x-cortados-local": "sensitive"})
-        self.assertIn("sensitive", msg)
-
-    def test_a_continuation_asking_for_local_is_refused(self):
-        msg, _ = self.refused_continuation({"x-cortados-local": "prefer"})
-        self.assertIn("prefer", msg)
-
-    def test_a_continuation_a_detector_marks_is_refused(self):
-        with mock.patch.object(routing, "request_sensitivity", return_value="keyword"):
-            msg, _ = self.refused_continuation()
-        self.assertIn("sensitivity detector", msg)
-
-    def test_a_continuation_with_an_outward_effect_is_refused(self):
-        self.recheck_answer = (False, "outward effect (S1 outward=true): never local")
-        msg, _ = self.refused_continuation()
-        self.assertIn("outward", msg)
-        self.assertEqual(len(self.rechecks), 1)                # S1 rescored the continuation (the opening was routed)
-
-    def test_a_continuation_after_the_grant_left_its_preference_window_is_refused(self):
+    def test_a_move_the_new_route_refuses_keeps_the_binding_for_a_later_retry(self):
         first = self.opener()
         got = self.post(first)
-        self.write_config(config(20))                          # a new grant: nothing about to expire any more
-        code, msg = self.error_of(self.follow(first, got["content"]))
-        self.assertEqual(code, 400)
-        self.assertIn("preference window", msg)
+        (old,) = self.reg.sessions.values()
+        follow = self.follow(first, got["content"])
+        self.recheck_answer = (False, "S1 is degraded (a degraded scorer never routes local)")
+        inner = self.reg.router
+        self.reg.router = lambda body, client, **kw: {"router": "test", "error": "no route is available"}
+        self.assertEqual(self.error_of(follow)[0], 503)        # retryable, and the binding stays
+        self.assertEqual(list(self.reg.sessions.values()), [old])
+        self.assertEqual((self.notes, list(self.reg.closed), len(FakeAPI.seen)), ([], [], 1))
+        self.reg.router = inner
+        self.assertTrue(self.post(follow)["content"][0]["text"].startswith("echo: [cortados relay]"))
+        self.assertNotIn(old, self.reg.sessions.values())
         self.assertEqual(len(FakeAPI.seen), 1)
 
-    def test_a_continuation_without_a_recheck_fails_closed(self):
-        self.reg.local_recheck = None
-        msg, _ = self.refused_continuation()
-        self.assertIn("re-check", msg)
+    def test_the_re_open_never_picks_the_api_lane_while_it_is_on(self):
+        # The lane is on and would take the re-open as an opening (it is offered as a scored candidate, and the expiry
+        # preference would move cost-bound local work to it): the move's flag keeps it out on both paths.
+        first = self.opener()
+        got = self.post(first)
+        self.recheck_answer = (False, "outward effect (S1 outward=true): never local")
+        self.moved_continuation(first, got)
+        opener_body, reopen_body = self.opened[0][0], self.opened[1][0]
+        served = [("claude-cli", "claude-opus-5-5"), ("claude-cli", "claude-sonnet-5")]
+        self.assertTrue(routing.api_lane_pairs(None, opener_body, served, local=None))   # on: offered for an opening
+        self.assertEqual(routing.api_lane_pairs(None, reopen_body, served, local=None), [])
+        with mock.patch("cortados_router.api_credits.state", return_value=ON):
+            r = local_route()
+            self.assertEqual(routing.prefer_api_credit(FakeCore(), opener_body, r, client="t",
+                                                       conversation_id="c")["provider"], routing.API_PROVIDER)
+            self.assertIs(routing.prefer_api_credit(FakeCore(), reopen_body, r, client="t", conversation_id="c"), r)
 
     def test_an_admitted_continuation_was_rescored_first(self):
         first = self.opener()
@@ -514,6 +616,32 @@ class RoutedConversationTests(LaneHarness):
         self.post(self.follow(first, got["content"]))
         self.assertEqual(len(FakeAPI.seen), 2)
         self.assertEqual(self.rechecks, [self.routed[0]])
+
+    def test_each_turn_is_logged_with_office_tags_like_the_cli_lanes(self):
+        # #168: the API lane's routes rows must carry the same Office columns (office_session/_run/_origin/_via) and
+        # tok_* counts a CLI-lane turn gets — this is the API-lane twin of test_provider.py TokenLogTests
+        # (test_each_turn_is_logged_on_its_route_with_the_session_tag / test_the_work_split_keys_are_the_ones_the_
+        # provider_observed). On the unfixed code _relay_api never calls _log_turn_tokens at all, so `logged` stays
+        # empty and the `done` wait below times out.
+        logged: list = []
+        done = threading.Semaphore(0)
+
+        def record(route_id, usage, tag, **keys):
+            logged.append((route_id, usage, tag, keys))
+            done.release()
+        self.reg.log_tokens = record
+        first = self.opener()
+        headers = {"x-cortados-session": "c0ffeec0ffee0001", "x-cortados-origin": "aaaaaaaaaaaaaaa1",
+                   "x-cortados-run-id": "t20261116160946-4437347b", "x-cortados-via": "route_task"}
+        self.post(first, headers=headers)
+        self.assertTrue(done.acquire(timeout=10), "the API lane's turn tokens were never logged")
+        route_id, usage, tag, keys = logged[0]
+        self.assertEqual(route_id, self.routed[0])
+        self.assertEqual(tag, "c0ffeec0ffee0001")
+        self.assertEqual(keys, {"office_origin": "aaaaaaaaaaaaaaa1", "office_run": "t20261116160946-4437347b",
+                                "office_via": "route_task"})
+        self.assertEqual(usage.get("input_tokens"), FakeAPI.usage["input_tokens"])
+        self.assertEqual(usage.get("output_tokens"), FakeAPI.usage["output_tokens"])
 
 
 class ScoredConversationTests(RoutedConversationTests):
@@ -525,7 +653,8 @@ class ScoredConversationTests(RoutedConversationTests):
         inner = self.reg.router
 
         def router(body, client, **kw):
-            return {**inner(body, client, **kw), "bind_reason": routing.API_SCORED_REASON}
+            r = inner(body, client, **kw)
+            return {**r, "bind_reason": routing.API_SCORED_REASON} if r.get("provider") == routing.API_PROVIDER else r
         self.reg.router = router
         self.write_config(config(20))                            # 20 days left: far outside the preference window
 
@@ -533,7 +662,7 @@ class ScoredConversationTests(RoutedConversationTests):
         super().test_a_routed_conversation_runs_on_the_api_and_continues_there()
         self.assertEqual(len(self.rechecks), 1)                  # the continuation was re-scored first
 
-    def test_a_continuation_after_the_grant_left_its_preference_window_is_refused(self):
+    def test_a_continuation_after_the_grant_left_its_preference_window_is_moved(self):
         # Not this bind's rule: a scored conversation needs the lane on, not a grant about to expire. It continues.
         first = self.opener()
         got = self.post(first)
@@ -659,6 +788,75 @@ class RejectedKeyMoveTests(LaneHarness):
         self.assertNotIn(old, self.reg.sessions.values())
         self.assertEqual(len(FakeAPI.seen), 2)
 
+    def test_an_identity_less_duplicate_during_the_move_is_told_busy_not_refused(self):
+        """#169: for a moment the move holds two live conversations with the same replies (the new one is published
+        before the old binding is dropped). An identity-less duplicate of the moving request (no conversation identity
+        header, so Registry.find has no scope; the tool_use id in its history is its proof) arriving in that moment
+        must get the retryable busy answer (BUSY_STATUS), never the terminal no_identity refusal (400). The moment is
+        pinned deterministically: the registry's drop of the old binding waits for the test, never a timed race."""
+        self.HEADERS = {}                                           # no conversation identity: scope None
+        FakeAPI.content = [{"type": "tool_use", "id": "toolu_move", "name": "Read", "input": {}}]
+        first = self.opener()
+        got = self.post(first)
+        (old,) = self.reg.sessions.values()
+        self.assertIsInstance(old, server.ApiSession)
+        self.assertIsNone(getattr(old, "scope", None))
+        second = {**first, "messages": first["messages"] + [
+            {"role": "assistant", "content": got["content"]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_move", "content": "ok"}]}]}
+        FakeAPI.status = 401
+        self.assertEqual(self.error_of(second)[0], 503)             # the key is held off; the retry is a move
+        self.assertEqual(list(self.reg.sessions.values()), [old])
+        published, resume = threading.Event(), threading.Event()
+        real_drop = self.reg.drop
+
+        def drop(s, reason="dropped"):
+            if s is old:                                            # the move's own drop: the new one is published
+                published.set()
+                resume.wait(10)
+            real_drop(s, reason=reason)
+        patch = mock.patch.object(self.reg, "drop", drop)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.addCleanup(resume.set)
+        mover: dict = {}
+
+        def move():
+            try:
+                mover["got"] = self.post(second)
+            except urllib.error.HTTPError as e:
+                mover["error"] = (e.code, e.read().decode())
+        thread = threading.Thread(target=move)
+        thread.start()
+        self.assertTrue(published.wait(10), "the move never reached the drop of the old binding")
+        self.assertEqual(len(self.reg.sessions), 2)                 # the window: old and new both registered
+        code, msg = self.error_of(second)                           # the identity-less duplicate, inside the window
+        self.assertEqual(code, server.BUSY_STATUS, msg)
+        self.assertIn("busy", msg)
+        resume.set()
+        thread.join(10)
+        self.assertFalse(thread.is_alive())
+        self.assertIn("got", mover, mover)                          # the move itself completed on the new lane
+        self.assertTrue(mover["got"]["content"][0]["text"].startswith("echo: [cortados relay]"), mover["got"])
+        (new,) = self.reg.sessions.values()
+        self.assertNotIsInstance(new, server.ApiSession)
+        self.assertEqual([rid for rid, _ in self.notes], ["r2"])    # the move is still recorded on the new row
+
+    def test_the_move_is_recorded_only_after_the_old_binding_is_dropped(self):
+        """#169: the new routes row's note (Registry.route_note: a SQLite write in production) must not sit between
+        the new conversation's publication and the old binding's drop; it is written after the drop, so no I/O widens
+        the moment both are registered."""
+        first = self.opener()
+        got = self.post(first)
+        (old,) = self.reg.sessions.values()
+        second = self.follow(first, got["content"])
+        FakeAPI.status = 401
+        self.assertEqual(self.error_of(second)[0], 503)
+        still_registered: list = []
+        self.reg.route_note = lambda rid, rule: still_registered.append(old.id in self.reg.sessions) or True
+        self.assertTrue(self.post(second)["content"][0]["text"].startswith("echo: [cortados relay]"))
+        self.assertEqual(still_registered, [False])
+
 
 class RouteNoteTests(unittest.TestCase):
     """core.log_route_note on a throwaway router.db: one rule line appended to hard_rules, nothing else changed."""
@@ -764,6 +962,10 @@ class PreferenceRuleTests(unittest.TestCase):
             self.assertIs(out, r, (r.get("bind_reason"), st))
             self.assertEqual(core.logged, [])
         r = local_route()
+        # #179: the re-open of a conversation moved off the lane carries the flag that keeps it out
+        out, core = self.prefer(r, body={**BODY, routing.NO_API_LANE_KEY: True})
+        self.assertIs(out, r)
+        self.assertEqual(core.logged, [])
         self.assertIs(self.prefer(r, excluded=lambda m: m == "claude-sonnet-5")[0], r)
         # server-side fallbacks (#114 review round 1): never moved, the request stays local
         self.assertIs(self.prefer(r, body={**BODY, "fallbacks": [{"model": "claude-opus-5"}]})[0], r)
