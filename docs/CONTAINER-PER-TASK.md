@@ -43,11 +43,11 @@ Owner decisions of 2026-12-01 that replace the PRD's older text, and that this c
 | `enabled` | bool, `false` | the switch |
 | `runtime` | `docker-desktop` \| `colima` \| `engine` \| `engine-wsl2` | a label (heartbeat, runbook); the CLI contract is the same. Required when enabled |
 | `docker` | absolute normalised path | the docker CLI. Required when enabled |
-| `vm_memory_mib`, `vm_cpus` | int > 0, number > 0 | the VM's size. Required when enabled |
-| `vm_overhead_mib` | int ≥ 0, 512 | the VM's own use |
-| `egress_reserve_mib` | int ≥ 0, 128 | held for the egress proxy (stage 3) |
+| `vm_memory_mib`, `vm_cpus` | int in [1, 1048576], number in (0, 256] | the VM's size. Required when enabled |
+| `vm_overhead_mib` | int in [0, 65536], 512 | the VM's own use |
+| `egress_reserve_mib` | int in [0, 65536], 128 | held for the egress proxy (stage 3) |
 | `cpu_overcommit` | number in (0, 8], 1.0 | |
-| `max_containers` | int ≥ 1 or absent | an extra cap on the count |
+| `max_containers` | int in [1, 241], absent or `null` | an extra cap on the count (241: one address each, `.10`–`.250`) |
 | `queue_max_s` | number in (0, 21600], 3600 | the longest queue wait (6 h: the sub-orchestrator's cap) |
 | `subnet` | private IPv4 /24, `10.77.0.0/24` | task addresses `.10`–`.250` |
 | `host_alias` | host name, `host.docker.internal` | how a container names the host (Colima: `host.lima.internal`) |
@@ -57,9 +57,16 @@ Budget: memory `vm_memory_mib − vm_overhead_mib − egress_reserve_mib`; CPUs 
 egress share). A block whose budget is ≤ 0 is invalid. `isolation_default` ∈ `host` \| `container`, default `host`; any
 other value is a `HostError` for the whole host, like every other host field.
 
-**How the switch works.** The block never fails the host: an unknown key, a wrong type or a missing required field
-disables containers on that host only, with the fixed reason `container_config_invalid` (`Host.container_error` names
-the field; no secrets are ever in it). No block, or `enabled: false`, gives `container_disabled`. `Host.default_isolation()`
+**Absent versus null.** A field left out takes its default (and `runtime`, `docker`, `vm_memory_mib`, `vm_cpus` may be
+left out of a disabled block). An explicit `null` is a value: only `max_containers` accepts it (no count cap); `null`
+anywhere else is invalid, enabled or not. Every number must be a finite JSON number of the right kind (no bool, NaN or
+±Infinity) inside the range above.
+
+**How the switch works.** The block never fails the host: an unknown key, a wrong type, an invalid null, a non-finite
+or out-of-range number or a missing required field disables containers on that host only, with the fixed reason
+`container_config_invalid` (`Host.container_error` names the field; no secrets are ever in it), also when the block
+says `enabled: false`. `ContainerConfig` raises `HostError` for each of these itself; `Host` additionally turns an
+unforeseen `TypeError`/`ValueError`/`ArithmeticError` from the block into the same reason, so host loading survives. No block, or `enabled: false`, gives `container_disabled`. `Host.default_isolation()`
 is `container` only when `isolation_default` is `container` **and** the block is valid and enabled; otherwise `host`.
 An explicit `isolation: "container"` on a host that refuses is refused, never run on the host.
 
@@ -80,8 +87,8 @@ Example numbers (all `enabled: false`): the Air, measured 2026-12-01 (hw.memsize
 
 - `require_enabled(host) -> ContainerConfig` — `IsolationError(container_disabled | container_config_invalid)`.
   The first check of `_start_task` for `isolation: "container"`.
-- `docker_bin(block=None) -> str` — `CORTADOS_DOCKER_BIN`, else `block.docker`. Under unittest only a fake under
-  `tests/fixtures` or the temp dir, else `AssertionError("test isolation: ...")`.
+- `docker_bin(block=None) -> str` — `CORTADOS_DOCKER_BIN`, else `block.docker`. Under unittest only
+  `tests/fixtures/fake-docker` itself (resolved path), else `AssertionError("test isolation: ...")`.
 - `version(block) -> str` — `IsolationError(container_runtime_unavailable)` when the daemon is down, the answer is not
   a version, or the major is outside `SUPPORTED_MAJORS` (24–30).
 - `image_pins_ok(image, block, expected=None) -> True` — compares the image's `cortados.pins` label with
@@ -115,7 +122,8 @@ Example numbers (all `enabled: false`): the Air, measured 2026-12-01 (hw.memsize
   `env_value_refused` for a value with a newline, CR or NUL. Nothing is written on a refusal.
 - `container_name(task_id) -> "cortados-<id>"`
 - `stop(name, grace, block) / kill(name, block) -> "ok" | "gone" | "error"`; `exists(name, block) -> True | False |
-  None` (None: cannot tell, never read as gone); `inspect(name, block) -> {running, exit_code, oom_killed, status} |
+  None` (None: cannot tell, never read as gone); `container_gone_check(block) -> container_gone(task_id) -> True |
+  False | None` (True only when docker says `cortados-<id>` does not exist; the check the capacity ledger takes); `inspect(name, block) -> {running, exit_code, oom_killed, status} |
   None`; `terminate(name, grace, block) -> "stopped" | "killed" | "gone" | "error"` (stop, then kill if it still runs:
   `_stop_group` and `_recover` in part b); `list_by_label(label, block) -> [names]`;
   `prune(label, older_than_s, block, now=None) -> [removed names]` (the daily cleanup).
@@ -127,39 +135,89 @@ Example numbers (all `enabled: false`): the Air, measured 2026-12-01 (hw.memsize
 - `Request(memory_mib, cpus)`, `Budget(memory_mib, cpus, max_containers=None, subnet="10.77.0.0/24")`
 - `load_requests(path=None) -> {key: Request}`; `request_for(host_or_block, key) -> Request` (host override, then the
   table; `container_request_unknown` otherwise); `budget_for(host_or_block) -> Budget`
-- `try_admit(root, task_id, request, budget, now=None, runner=None, alive=None) -> Admitted(task_id, request,
-  ip_index, ip) | Queued(task_id, position, enqueued_at) | Refused(reason, detail)`
+`container_gone` below is always `isolation.container_gone_check(block)` in part b: `container_gone(task_id) -> True
+| False | None`; only True (confirmed gone) frees a reservation. Left out, every answer is "unknown" and nothing is
+reclaimed (fail-safe).
+
+- `try_admit(root, task_id, request, budget, now=None, runner=None, alive=None, container_gone=None) ->
+  Admitted(task_id, request, ip_index, ip) | Queued(task_id, position, enqueued_at) | Refused(reason, detail)` —
+  `Refused(container_reclaim_pending)` when `task_id`'s own reservation is reclaim_pending (never admitted twice).
 - `wait_admit(root, task_id, request, budget, max_s, poll=1.0, on_progress=None, clock=time.time, sleep=time.sleep,
-  runner=None, alive=None, should_stop=None) -> Admitted | Refused` — `queue_timeout` after `max_s`,
-  `queue_cancelled` when `should_stop()`; the ticket is withdrawn in both. `on_progress(Queued)` runs after every
-  queued poll (part b refreshes `queued_s` in `meta.json` from it at its own pace).
-- `release(root, task_id) -> bool` — at the end of every container task (and after a refusal); idempotent.
-- `snapshot(root) -> {reservations, queue, used}` — read-only, for status and the live view.
-- `process_start(pid)`, `runner_alive(pid, start)`, `this_runner()`.
+  runner=None, alive=None, should_stop=None, container_gone=None) -> Admitted | Refused` — before **every** attempt it
+  checks `should_stop()` (→ `queue_cancelled`) and then the deadline (→ `queue_timeout`, even when capacity has just
+  freed); the ticket is withdrawn in both. Right after an admission it checks `should_stop()` once more: a cancel that
+  raced the admission releases the new, never-launched reservation and answers `queue_cancelled`. Once it returns
+  `Admitted` the caller owns the reservation (see the handoff below). `on_progress(Queued)` runs after every queued
+  poll (part b refreshes `queued_s` in `meta.json` from it at its own pace).
+- `release(root, task_id, container_gone=None, now=None) -> bool` — without `container_gone`: removes the reservation
+  and ticket outright, **only** for a task whose container never started. With `container_gone`: removes it only when
+  the container is confirmed gone; otherwise marks it reclaim_pending (kept, counted, address held) and returns False.
+  Idempotent.
+- `reclaim(root, container_gone, alive=None, now=None) -> {"reclaimed": [ids], "pending": [ids]}` — one reclaim pass
+  without admitting (the daily prune, after removing containers).
+- `snapshot(root, runner_state=None) -> {reservations, queue, used}` — read-only, for status and the live view. Each
+  reservation carries `runner`: `live` (pid and start time match) | `unknown` (the pid exists but its identity cannot be
+  proven: ps failed, or no start was recorded) | `gone`; `used` has `memory_mib`, `cpus`, `containers` and
+  `reclaim_pending` (pending reservations are counted in the sums).
+- `process_start(pid)`, `runner_state(pid, start) -> "live" | "unknown" | "gone"`, `runner_alive(pid, start)` (not
+  gone), `this_runner()`.
 
 `root` is the execution host's tasks root (`child_tasks.tasks_dir()`). The ledger is `<root>/container-capacity.json`
 under the flock `<root>/container-capacity.lock` (both 0600); its rules are in the module docstring. The `runner`
-recorded is the task's runner process (`(pid, ps lstart)`); part b calls `try_admit`/`wait_admit` **from the runner**
-so that a crashed runner's reservation is reclaimed by the next admission.
+recorded is the task's runner process (`(pid, ps lstart)`); part b calls `try_admit`/`wait_admit` **from the runner**.
 
-Intended part b sequence (runner side): `require_enabled` → `version` → `image_pins_ok` → `request_for` +
-`budget_for` → `wait_admit` (phase `queued`) → write the env file → `Popen(run_command(...))` (the `max_s` deadline
-starts here) → on cancel/timeout `terminate(name, grace)` → `inspect(name)` for `exit_code`/`oom_killed` →
-`release(root, task_id)` in a `finally`.
+### Ledger schema (version 2)
+
+`{"version": 2, "seq": <int>, "reservations": {<task id>: {memory_mib, cpus, ip_index, runner_pid, runner_start,
+since, reclaim_pending}}, "queue": [{task_id, seq, request: {memory_mib, cpus}, runner_pid, runner_start,
+enqueued_at}]}`. `reclaim_pending` is `null` for a live reservation, else the time it was marked. Version 1 (part a
+before fix round 1, never deployed) does not validate and refuses with `capacity_ledger_corrupt`.
+
+### A dead runner's reservation (review B1, fix round 1)
+
+A container is a separate process: it can outlive its runner. So a reservation whose runner is gone (no such pid, or
+another start time) is **never** freed on that ground alone. The next lock holder marks it `reclaim_pending`; it stays
+counted in the budget and keeps its address (its `--ip`, later its egress identity), so nothing can over-commit the VM
+or reuse a live container's address. Every lock holder (each `try_admit`, `release`, `reclaim`) asks `container_gone`
+about every pending reservation and frees one only on True. False (still there) and None (unknown: daemon down, any
+docker error, a check that raises) keep it.
+
+Who removes the container, so the check can turn True: **the dead runner's recovery** (part b's `_recover` of that task,
+which terminates `cortados-<id>` by name) or **the daily prune** (`isolation.prune` by label, then `reclaim`). Each
+removes by name; the next lock holder then reclaims. Until one of them succeeds the capacity stays held: a stuck
+container is visible (`snapshot`'s `reclaim_pending`, `runner`) and costs queue time, never an over-commit.
+
+### Intended part b sequence (runner side)
+
+`require_enabled` → `version` → `image_pins_ok` → `request_for` + `budget_for` → `wait_admit(...,
+should_stop=<cancel marker>, container_gone=container_gone_check(block))` (phase `queued`) → **check the cancel
+marker again; if cancelled, `release(root, task_id)` (never started) and stop** → write the env file →
+`Popen(run_command(...))` (the `max_s` deadline starts here) → on cancel/timeout `terminate(name, grace)` →
+`inspect(name)` for `exit_code`/`oom_killed` → `release(root, task_id, container_gone=container_gone_check(block))`.
+
+The release rule: **a runner releases unconditionally only when its container never started** (refused, timed out or
+cancelled in the queue, or cancelled between admission and `Popen`, or `Popen` itself failed before docker created the
+container — only if `exists` says False). Once `docker run` may have created the container, the runner releases only
+with `container_gone`, i.e. only after the container is confirmed gone; a `finally` that releases without the check is
+wrong. If the check cannot confirm, the reservation stays reclaim_pending and the recovery or the daily prune finishes
+it.
 
 ## Fixed reasons
 
 `isolation.REASONS`: `container_disabled`, `container_config_invalid`, `container_runtime_unavailable`,
 `image_missing`, `image_pins_mismatch`, `resources_exceed_host`, `queue_timeout`, `queue_cancelled`,
 `capacity_ledger_corrupt`, `container_request_unknown`, `mount_outside_root`, `env_name_refused`,
-`env_value_refused`. The brief's nine are all there; the four extra ones (`container_config_invalid`,
-`queue_cancelled`, `container_request_unknown`, `env_value_refused`) name cases the nine did not cover.
+`env_value_refused`, `container_reclaim_pending`. The brief's nine are all there; the five extra ones
+(`container_config_invalid`, `queue_cancelled`, `container_request_unknown`, `env_value_refused`, and from fix round 1
+`container_reclaim_pending`: a task asking again for a reservation that awaits proof its container is gone) name cases
+the nine did not cover.
 
 ## Tests never run a real docker
 
 `tests/__init__.py` sets `CORTADOS_DOCKER_BIN` to `tests/fixtures/fake-docker` (set, not setdefault). While unittest is
-loaded, `isolation.docker_bin` accepts only a binary under `tests/fixtures` or the temp dir and raises
-`AssertionError` for an unset value or anything else (`/usr/local/bin/docker`, a bare `docker`): asserted in
+loaded, `isolation.docker_bin` accepts only that file (an identity check on the resolved path: a symlink to the fake is
+accepted, any other executable, in a temp dir or anywhere, is not) and raises `AssertionError` for an unset value or
+anything else (`/usr/local/bin/docker`, a bare `docker`, a script in a temp dir): asserted in
 `tests/test_isolation.py` (`DockerBinTests`). The fake records each argv to `$FAKE_DOCKER_LOG` and answers from
 `$FAKE_DOCKER_STATE` (format in its docstring).
 

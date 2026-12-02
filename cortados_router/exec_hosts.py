@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import math
 import os
 import re
 import shlex
@@ -80,11 +81,21 @@ REQUEST_MEMORY_MIB = (64, 65536)
 REQUEST_CPUS = (0.05, 64.0)
 QUEUE_MAX_S_LIMIT = 6 * 3600
 CPU_OVERCOMMIT_LIMIT = 8.0
+# A VM no host here can give (1 TiB / 256 CPUs) is a typo, not a size; the VM's own overheads cannot exceed 64 GiB.
+VM_MEMORY_MIB_LIMIT = 1024 * 1024
+VM_CPUS_LIMIT = 256
+OVERHEAD_MIB_LIMIT = 65536
+MAX_CONTAINERS_LIMIT = 241   # the address pool .10-.250 (container_capacity.IP_FIRST..IP_LAST): one address each
 EGRESS_CPUS = 0.25          # the egress proxy's CPU share (stage 3), held back from the budget now
 
 
 def _num(v) -> bool:
-    return isinstance(v, (int, float)) and not isinstance(v, bool)
+    """A JSON number that is a real, finite value (not a bool, not NaN or ±Infinity, which json.loads accepts)."""
+    if isinstance(v, bool):
+        return False
+    if isinstance(v, int):
+        return True
+    return isinstance(v, float) and math.isfinite(v)
 
 
 def _int(v) -> bool:
@@ -113,6 +124,7 @@ class ContainerConfig:
     FIELDS = ("enabled", "runtime", "docker", "vm_memory_mib", "vm_cpus", "vm_overhead_mib", "egress_reserve_mib",
               "cpu_overcommit", "max_containers", "queue_max_s", "subnet", "host_alias", "requests")
     REQUIRED_WHEN_ENABLED = ("runtime", "docker", "vm_memory_mib", "vm_cpus")
+    NULLABLE = ("max_containers",)            # null = no count cap, the same as leaving it out
 
     def __init__(self, cfg):
         if not isinstance(cfg, dict):
@@ -120,6 +132,11 @@ class ContainerConfig:
         unknown = sorted(set(cfg) - set(self.FIELDS) - {"_comment"})
         if unknown:
             raise HostError(f"container: unknown field(s) {', '.join(unknown)}; known: {', '.join(self.FIELDS)}")
+        # An absent key takes its default; an explicit null is a value, and only NULLABLE fields accept it (review B2:
+        # a null reaching float()/arithmetic would escape as TypeError and break the whole host's loading).
+        nulls = sorted(k for k in self.FIELDS if k in cfg and cfg[k] is None and k not in self.NULLABLE)
+        if nulls:
+            raise HostError(f"container: {', '.join(nulls)} cannot be null (leave a field out for its default)")
         self.enabled = cfg.get("enabled", False)
         if not isinstance(self.enabled, bool):
             raise HostError("container.enabled must be true or false")
@@ -134,17 +151,13 @@ class ContainerConfig:
         if self.docker is not None and not (isinstance(self.docker, str) and os.path.isabs(self.docker)
                                             and os.path.normpath(self.docker) == self.docker):
             raise HostError("container.docker must be an absolute, normalised path")
-        self.vm_memory_mib = self._get(cfg, "vm_memory_mib", None, _int, 1)
-        self.vm_cpus = self._get(cfg, "vm_cpus", None, _num, 0, strict=True)
-        self.vm_overhead_mib = self._get(cfg, "vm_overhead_mib", 512, _int, 0)
-        self.egress_reserve_mib = self._get(cfg, "egress_reserve_mib", 128, _int, 0)
-        self.cpu_overcommit = float(self._get(cfg, "cpu_overcommit", 1.0, _num, 0, strict=True))
-        if self.cpu_overcommit > CPU_OVERCOMMIT_LIMIT:
-            raise HostError(f"container.cpu_overcommit must be at most {CPU_OVERCOMMIT_LIMIT:g}")
-        self.max_containers = self._get(cfg, "max_containers", None, _int, 1)
-        self.queue_max_s = self._get(cfg, "queue_max_s", 3600, _num, 0, strict=True)
-        if self.queue_max_s > QUEUE_MAX_S_LIMIT:
-            raise HostError(f"container.queue_max_s must be at most {QUEUE_MAX_S_LIMIT}")
+        self.vm_memory_mib = self._get(cfg, "vm_memory_mib", None, _int, 1, VM_MEMORY_MIB_LIMIT)
+        self.vm_cpus = self._get(cfg, "vm_cpus", None, _num, 0, VM_CPUS_LIMIT, strict=True)
+        self.vm_overhead_mib = self._get(cfg, "vm_overhead_mib", 512, _int, 0, OVERHEAD_MIB_LIMIT)
+        self.egress_reserve_mib = self._get(cfg, "egress_reserve_mib", 128, _int, 0, OVERHEAD_MIB_LIMIT)
+        self.cpu_overcommit = float(self._get(cfg, "cpu_overcommit", 1.0, _num, 0, CPU_OVERCOMMIT_LIMIT, strict=True))
+        self.max_containers = self._get(cfg, "max_containers", None, _int, 1, MAX_CONTAINERS_LIMIT)
+        self.queue_max_s = self._get(cfg, "queue_max_s", 3600, _num, 0, QUEUE_MAX_S_LIMIT, strict=True)
         self.subnet = cfg.get("subnet", "10.77.0.0/24")
         try:
             net = ipaddress.IPv4Network(self.subnet, strict=True) if isinstance(self.subnet, str) else None
@@ -165,13 +178,18 @@ class ContainerConfig:
             raise HostError(f"container: vm_cpus x cpu_overcommit leaves no CPU after the egress share {EGRESS_CPUS}")
 
     @staticmethod
-    def _get(cfg, key, default, check, minimum, strict=False):
-        v = cfg.get(key, default)
+    def _get(cfg, key, default, check, minimum, maximum, strict=False):
+        """The field's value: `default` when absent (None only where the field has no default or is NULLABLE: the
+        constructor refused every other explicit null already); otherwise a finite number of the right kind in
+        (minimum, maximum] (strict) or [minimum, maximum], else HostError."""
+        if key not in cfg:
+            return default
+        v = cfg[key]
         if v is None:
-            return None
-        if not check(v) or (v <= minimum if strict else v < minimum):
-            raise HostError(f"container.{key} must be a {'number' if check is _num else 'whole number'} "
-                            f"{'>' if strict else '>='} {minimum}")
+            return None                       # only NULLABLE fields get here
+        if not check(v) or (v <= minimum if strict else v < minimum) or v > maximum:
+            raise HostError(f"container.{key} must be a {'number' if check is _num else 'whole number'} in "
+                            f"{'(' if strict else '['}{minimum:g}, {maximum:g}]")
         return v
 
     @property
@@ -240,6 +258,10 @@ class Host:
                 self.container = ContainerConfig(cfg["container"])
             except HostError as exc:
                 self.container_error = f"exec host {name!r}: {exc}"
+            except (TypeError, ValueError, ArithmeticError) as exc:
+                # ContainerConfig turns every malformed value into HostError itself (review B2); this is the backstop
+                # that keeps an unforeseen one from failing the host's loading. Containers stay off either way.
+                self.container_error = f"exec host {name!r}: container block malformed ({type(exc).__name__})"
 
     def container_refusal(self):
         """None when this host may launch container tasks; otherwise the fixed reason every container launch is refused

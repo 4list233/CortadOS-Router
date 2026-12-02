@@ -17,14 +17,13 @@ import os
 import re
 import subprocess
 import sys
-import tempfile
 import time
 from dataclasses import dataclass, field
 from typing import Mapping
 
 from cortados_router import exec_hosts
 from cortados_router.container_capacity import (CAPACITY_LEDGER_CORRUPT, QUEUE_CANCELLED, QUEUE_TIMEOUT,
-                                                REQUEST_UNKNOWN, RESOURCES_EXCEED_HOST)
+                                                RECLAIM_PENDING, REQUEST_UNKNOWN, RESOURCES_EXCEED_HOST)
 
 CAPABILITY = "isolation-container"      # part b adds it to the host capabilities (child_tasks capability list)
 
@@ -39,7 +38,7 @@ ENV_NAME_REFUSED = "env_name_refused"
 ENV_VALUE_REFUSED = "env_value_refused"
 REASONS = (CONTAINER_DISABLED, CONTAINER_CONFIG_INVALID, CONTAINER_RUNTIME_UNAVAILABLE, IMAGE_MISSING,
            IMAGE_PINS_MISMATCH, RESOURCES_EXCEED_HOST, QUEUE_TIMEOUT, QUEUE_CANCELLED, CAPACITY_LEDGER_CORRUPT,
-           REQUEST_UNKNOWN, MOUNT_OUTSIDE_ROOT, ENV_NAME_REFUSED, ENV_VALUE_REFUSED)
+           REQUEST_UNKNOWN, MOUNT_OUTSIDE_ROOT, ENV_NAME_REFUSED, ENV_VALUE_REFUSED, RECLAIM_PENDING)
 
 DOCKER_BIN_ENV = "CORTADOS_DOCKER_BIN"
 # Docker Engine majors this code was written against (the CLI flags used here exist in all of them). Docker Desktop
@@ -93,28 +92,26 @@ def _under_unittest() -> bool:
     return "unittest" in sys.modules
 
 
-_FIXTURES = os.path.realpath(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tests",
-                                          "fixtures"))
+_FAKE_DOCKER = os.path.realpath(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tests",
+                                             "fixtures", "fake-docker"))
 
 
 def _test_fake(path: str) -> bool:
-    if not os.path.isabs(path):
-        return False
-    real = os.path.realpath(path)
-    roots = (_FIXTURES, os.path.realpath(tempfile.gettempdir()), os.path.realpath("/tmp"))
-    return any(real.startswith(r + os.sep) for r in roots)
+    """True only for the repo's own fake, tests/fixtures/fake-docker (an identity check on the resolved path: a symlink
+    to it is it; any other executable, in a temp dir or anywhere, is not)."""
+    return isinstance(path, str) and os.path.isabs(path) and os.path.realpath(path) == _FAKE_DOCKER
 
 
 def docker_bin(block=None, environ=None) -> str:
     """The docker CLI to run: CORTADOS_DOCKER_BIN when set, else the host block's `docker`. While unittest is loaded
-    only a fake under tests/fixtures or the temp dir is accepted and an unset variable is refused (AssertionError: the
-    suite must never reach the owner's real docker, as tests/__init__.py's pty guard for vendor CLIs)."""
+    only the repo's fake (tests/fixtures/fake-docker) is accepted and an unset variable is refused (AssertionError:
+    the suite must never reach the owner's real docker, as tests/__init__.py's pty guard for vendor CLIs)."""
     env = os.environ if environ is None else environ
     override = env.get(DOCKER_BIN_ENV) or None
     if _under_unittest():
         if not override or not _test_fake(override):
-            raise AssertionError(f"test isolation: {DOCKER_BIN_ENV} must name a fake docker under tests/fixtures or "
-                                 f"the temp dir while unittest runs (got {override!r}); no test runs a real docker")
+            raise AssertionError(f"test isolation: {DOCKER_BIN_ENV} must name tests/fixtures/fake-docker while "
+                                 f"unittest runs (got {override!r}); no test runs a real docker")
         return override
     if override:
         if not os.path.isabs(override):
@@ -439,6 +436,16 @@ def exists(name: str, block=None):
     if rc == 0:
         return True
     return False if _no_such(err) else None
+
+
+def container_gone_check(block=None):
+    """The `container_gone(task_id)` check container_capacity's try_admit / wait_admit / release / reclaim take:
+    True only when docker says there is no container `cortados-<task_id>`; False when it exists; None when it cannot
+    tell (daemon down, any other error). Only True frees a reclaim_pending reservation (review B1)."""
+    def gone(task_id):
+        e = exists(container_name(task_id), block)
+        return None if e is None else (not e)
+    return gone
 
 
 def inspect(name: str, block=None):
