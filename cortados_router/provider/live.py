@@ -71,7 +71,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable
 
-from cortados_router import child_tasks, router_db
+from cortados_router import child_tasks, router_db, s1_breaker
 from cortados_router.provider import office, work_split
 
 logger = logging.getLogger("cortados.provider.live")
@@ -1897,17 +1897,18 @@ def subscriptions_section(u: dict[str, Any], now: float,
     return _section(as_of, _status(errors, bool(lanes)), errors, lanes=lanes, lowest=lowest)
 
 
-_S1_WINDOW_KEYS = ("calls", "degraded", "degraded_pct", "s1_ms_p50", "s1_ms_p90", "degraded_wait_ms_p50")
+_S1_WINDOW_KEYS = ("calls", "degraded", "degraded_pct", "skipped", "s1_ms_p50", "s1_ms_p90", "degraded_wait_ms_p50")
 
 
 def s1_routing(u: dict[str, Any] | None) -> dict[str, Any]:
     """#132: S1 as the routes saw it (usage's s1_routes: per 5 and 60 minutes, the share of routed calls S1 did not
     score and its scoring time), with `status` "warn" when a window with at least min_calls calls has a degraded share
     above warn_above_pct, "ok" otherwise, "unknown" without a route log. /health alone said "up" on 2026-11-22 while
-    98 % of calls degraded. Numbers only, re-validated."""
+    98 % of calls degraded. `breaker`: the S1 breaker's state (s1_breaker), "warn" while open; `skipped` per window: the
+    degraded calls it answered without asking S1. Numbers and that state only, re-validated."""
     r = (u or {}).get("s1_routes")
     if not isinstance(r, dict) or not isinstance(r.get("windows"), list):
-        return {"status": "unknown", "windows": [], "warn_above_pct": None, "warning": None}
+        return {"status": "unknown", "windows": [], "warn_above_pct": None, "warning": None, "breaker": None}
     warn_at = r.get("warn_above_pct") if _num(r.get("warn_above_pct")) else 20.0
     min_calls = r.get("min_calls") if _num(r.get("min_calls")) else 3
     wins, hot = [], []
@@ -1918,7 +1919,10 @@ def s1_routing(u: dict[str, Any] | None) -> dict[str, Any]:
         wins.append(row)
         if _num(row["calls"]) and row["calls"] >= min_calls and _num(row["degraded_pct"]) and row["degraded_pct"] > warn_at:
             hot.append(f"{row['degraded_pct']:g}% of {row['calls']:g} calls degraded in {row['window']}")
-    return {"status": "warn" if hot else "ok", "windows": wins, "warn_above_pct": warn_at,
+    breaker = r.get("breaker") if r.get("breaker") in s1_breaker.STATES else None
+    if breaker == "open":
+        hot.append("S1 breaker open: S1 is skipped")
+    return {"status": "warn" if hot else "ok", "breaker": breaker, "windows": wins, "warn_above_pct": warn_at,
             "warning": "; ".join(hot) or None}
 
 

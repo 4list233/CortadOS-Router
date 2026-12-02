@@ -29,6 +29,8 @@ class _Resp:
 class S1RetryTests(unittest.TestCase):
     def setUp(self):
         self._keep = (core.urllib.request.urlopen, core.S1_RETRIES, core.S1_RETRY_BACKOFF_S)
+        core.S1_BREAKER.reset()
+        self.addCleanup(core.S1_BREAKER.reset)
         core.S1_RETRIES, core.S1_RETRY_BACKOFF_S = 1, 0.0   # deterministic: one retry, no sleep
 
     def tearDown(self):
@@ -43,6 +45,7 @@ class S1RetryTests(unittest.TestCase):
                 raise eff
             return _Resp(eff)
         core.urllib.request.urlopen = fake
+        core.S1_BREAKER.reset()                                  # each case alone: repeated timeouts open it (#132)
         return core.decide_s1("do a thing"), calls["n"]
 
     def test_transient_then_success_is_not_degraded(self):

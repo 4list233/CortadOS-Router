@@ -75,7 +75,7 @@ class BreakerTests(BreakerBase):
         self.assertIsNone(res["answers"])
         self.assertTrue(res["error"].startswith(s1_breaker.SKIPPED))
         self.assertTrue(core.decide("x")["error"].startswith(s1_breaker.SKIPPED))        # the route row's engine_error
-        self.assertEqual(self.breaker.state()["state"], "open")
+        self.assertEqual(self.breaker.state(), "open")
 
     def test_one_probe_after_the_scoring_timeout_and_a_score_closes_it(self):
         self.trip()
@@ -91,7 +91,7 @@ class BreakerTests(BreakerBase):
             self.assertFalse(self.ask(probe)["degraded"])
         self.assertTrue(seen[0].startswith(s1_breaker.SKIPPED))
         self.assertIn("closed", "\n".join(logs.output))
-        self.assertEqual(self.breaker.state()["state"], "closed")
+        self.assertEqual(self.breaker.state(), "closed")
         self.assertFalse(self.ask(GOOD)["degraded"])
 
     def skipped_inside(self):
@@ -118,7 +118,7 @@ class BreakerTests(BreakerBase):
         self.ask(*[socket.timeout()] * n)
         self.clock.t += s1_breaker.WINDOW_S + 1
         self.ask(*[socket.timeout()] * n)
-        self.assertEqual(self.breaker.state()["state"], "closed")
+        self.assertEqual(self.breaker.state(), "closed")
         self.assertFalse(self.ask(GOOD)["degraded"])
 
     def test_a_timeout_of_a_request_sent_before_the_last_score_is_not_counted(self):
@@ -127,7 +127,7 @@ class BreakerTests(BreakerBase):
         self.breaker.answered()
         for _ in range(s1_breaker.TIMEOUTS):
             self.breaker.timed_out(self.clock.t - 1, 15)
-        self.assertEqual(self.breaker.state()["state"], "closed")
+        self.assertEqual(self.breaker.state(), "closed")
 
     def test_only_spent_deadlines_count(self):
         # S1's own words for a spent deadline: 504, and 503 {"dropped": true} (s1/serve.py). Shed at once (503 backlog
@@ -140,7 +140,7 @@ class BreakerTests(BreakerBase):
             with self.subTest(failure=repr(make())):
                 self.breaker.reset()
                 self.ask(*[make() for _ in range(s1_breaker.TIMEOUTS)])
-                self.assertEqual(self.breaker.state()["state"], "open" if opens else "closed")
+                self.assertEqual(self.breaker.state(), "open" if opens else "closed")
 
     def test_a_half_read_reply_that_times_out_counts(self):
         class Slow(_Resp):
@@ -149,7 +149,7 @@ class BreakerTests(BreakerBase):
         with mock.patch.object(core.urllib.request, "urlopen", lambda *a, **k: Slow({})):
             for _ in range(s1_breaker.TIMEOUTS):
                 core.decide_s1("x")
-        self.assertEqual(self.breaker.state()["state"], "open")
+        self.assertEqual(self.breaker.state(), "open")
 
     def test_the_real_clock_is_monotonic(self):
         import time
@@ -208,7 +208,7 @@ class ViewTests(unittest.TestCase):
         b = s1_breaker.Breaker(clock=Clock())
         for _ in range(s1_breaker.TIMEOUTS):
             b.timed_out(1000.0, 15)
-        with mock.patch.object(core, "S1_BREAKER", b):
+        with mock.patch.object(s1_breaker, "BREAKER", b):
             s = usage._s1_routes(d / "router.db", now)
         self.assertEqual([w["skipped"] for w in s["windows"]], [1, 2])
         self.assertEqual(s["breaker"], "open")
@@ -224,7 +224,7 @@ class ViewTests(unittest.TestCase):
     def test_dashboard_shows_the_breaker(self):
         html = (Path(usage.__file__).parent / "dashboard.html").read_text()
         self.assertIn("w.skipped", html)
-        self.assertIn("r.breaker", html)
+        self.assertIn("s1r.breaker", html)
 
     def test_task_row_says_why_it_was_degraded(self):
         d = tt.home()

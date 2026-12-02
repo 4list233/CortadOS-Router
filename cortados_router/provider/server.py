@@ -3477,8 +3477,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(503, "overloaded_error", f"cortados: {route['error']}", wire,
                                    reason="no route of the route pick is available" if route.get("pick_refused") else
                                    "no route is available")
-            logger.info("route %s: %s/%s band %s%s", route["route_id"], route["provider"], route["model"],
-                        route["band"], " (S1 degraded)" if route.get("degraded") else "")
+            # A degraded fallback is a warning (#132: at INFO, an hour of 98 % degraded calls went unnoticed).
+            logger.log(logging.WARNING if route.get("degraded") else logging.INFO, "route %s: %s/%s band %s%s",
+                       route["route_id"], route["provider"], route["model"], route["band"],
+                       " (S1 degraded)" if route.get("degraded") else "")
             # The conversation's route pick (its window-only form is the band window's label), part of its identity
             # (_in_window); None when the request asked for none. What it asked for, also when E3 escalated the route.
             route = dict(route, **{ASKED_WINDOW_KEY: _pick_label(pick)})
