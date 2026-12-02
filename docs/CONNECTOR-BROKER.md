@@ -10,7 +10,7 @@ branch `prd-hybrid-harness-containers`, being amended in parallel), #55 (owner c
 growth), #164 (token rotation).
 
 Reader's map: §0 review repair · §1 what exists today · §2 goals and non-goals · §3 architecture and principals ·
-§4 identity: tiers, task tokens, the sockets · §5 policy · §6 the HTTP MCP interface · §7 adapters (GitHub through
+§4 identity: tiers, task tokens, the sockets · §5 policy · §6 the HTTP MCP interface (§6.3: audit lifecycle state table) · §7 adapters (GitHub through
 the existing `gh` login) · §8 the secrets controller · §9 threat model · §10 containers and the isolation prerequisite ·
 §11 host wiring, the switch and install · §12 failure modes · §13 stages 2–4 · §14 decisions · §15 downstream interfaces ·
 §16 honest limits · §17 sources.
@@ -53,6 +53,23 @@ refuses on two distinct, non-overlapping conditions instead of one: no checkpoin
 loss, unchanged meaning). The daemon never creates, repairs or reinitializes a genesis, on a crash or otherwise, so
 no boot path can mistake "deleted" for "blank slate." §13 adds `test_fresh_install_starts` and
 `test_no_genesis_refuses` and tightens `test_corrupt_start`; §14 adds D-B27. Rounds 1–3 above are unchanged.
+
+**Round 5 repair** (reviewer `t20261201191852-1cb175b4`): round 4's install step 8 had an "otherwise: write a new
+genesis" branch, so a re-run of install on a host whose checkpoint had moved past genesis appended a second `seq: 0`
+record (live log present) or silently restarted history (log rotated away or deleted). Four rounds each found one more
+edge of the same class, so this round replaces the case-by-case text with **one invariant** (top of §6.1), defines the
+mechanics that make it true (lock, write order, tail rule, two-phase rotation and pruning, disk-full, versions: §6.3)
+and adds a **lifecycle state table** (§6.3) that maps every event × broker state to one behaviour, one fixed reason and
+one acceptance test, with no blank cell and no "otherwise". Concretely: install never writes audit state when any
+prior audit state exists — it only verifies, and refuses with a fixed reason; genesis is written only by
+`cortados-broker audit init`, which refuses on any prior state (`audit_prior_state`); a new history after a loss is
+only the owner's `audit init --after-loss`, which archives the old state and records `prev_terminal_checkpoint` in the
+new genesis (the round-4 minor: that field and mode now exist, D-B29). §6.2, §11.3, §12, §13.1 and §14 were rewritten
+to the invariant; the special cases it makes redundant (round 4's half-written-genesis completion in install, the
+"lone genesis" no-op) are removed. New fixed reasons: `audit_locked`, `audit_checkpoint_missing`, `audit_prior_state`,
+`audit_version_unsupported`, `audit_disk_full:<phase>`, `audit_dir_invalid:<path>`, `audit_intact`. New tests include
+`test_reinstall_after_serving_no_change`, `test_reinstall_log_deleted_refuses` and `test_init_refuses_prior_state`.
+Rounds 1–4 above are unchanged in substance; round 4's D-B27 is superseded in its install wording by D-B28.
 
 ## 1. What exists today
 
@@ -301,33 +318,50 @@ absent**); never cleared; shown on every pending ask and recorded in the export 
 
 ### 6.1 AUDIT LOG: durable, redacted, write-ahead
 
-`<broker state>/audit.jsonl` is append-only, one canonical JSON object plus newline per event, broker-owned 0600
-under a 0700 directory; owner-uid children cannot read it. A single serialized writer opens with `O_APPEND`
-(no symlinks; owner/mode checked), writes the whole record, flushes and `fsync`s **before** the action takes effect
-or its success is acknowledged. Creation/rotation also fsyncs the directory. No adapter dispatch, token delivery,
-approval activation/consumption, revocation acknowledgement or secret mutation precedes its durable event.
-A partial write, short write, disk-full, flush/fsync error or checkpoint failure latches the broker unavailable
-(`audit_write_failed`); the action is refused, no successful acknowledgement, no further dispatch. Revocation
-failure cannot leave a usable token: the latch blocks all calls. Already-dispatched effects cannot be undone;
-their outcomes remain uncertain until recovery. Error reporting is a fixed reason only, never the failed payload;
-an unavailable audit cannot record its own failure, so stderr/health reports that reason without claiming durability.
+**The invariant (round 5; every other audit rule in this document follows from it).** The audit log is an
+append-only, hash-chained sequence of fsynced **segments** plus one root-owned **checkpoint** (history id, last seq,
+last record hash, live-segment byte length, the manifest of closed segments, the retention anchor and at most one
+recorded pending rotation or prune). Genesis is written **only** by the explicit root command
+`cortados-broker audit init`, which refuses (`audit_prior_state`) if **any** prior audit state exists (§6.3 defines
+the set: a checkpoint, a checkpoint temp file, any segment or partial segment, any archived history). Install calls
+`init` only when it observes no prior audit state at all; otherwise install **only verifies** and writes no audit
+state. The daemon never writes genesis; it starts only if the checkpoint verifies against the chain tail, after at
+most the bounded repairs §6.3 lists (truncate one torn trailing line, adopt the one record past the checkpoint,
+finish a recorded rotation or prune); in every other case it refuses with a fixed reason (§12) and writes nothing.
+Nothing ever silently resets history: a new history is only the owner's `cortados-broker audit init --after-loss`,
+which archives the old state and records `prev_terminal_checkpoint` in the new genesis. §6.3 gives the mechanics and
+the lifecycle state table that checks this invariant against every event.
 
-**Genesis, not an empty startup state.** `audit.jsonl` and its root checkpoint are never created by the daemon.
-The install script (§11.3 step 8) durably writes one genesis record (`event: audit_genesis`, `seq: 0`, the host's
-epoch 0) and the matching root checkpoint, atomically and idempotently, before any socket is ever bound on that
-host. A host that was never installed therefore has no checkpoint at all, and the daemon refuses to start with
-`audit_not_initialized` (owner: run the install step) rather than writing its own genesis. Once a checkpoint
-exists, the chain it anchors must be present and verify every time the daemon starts; its absence or breakage —
-including the whole file having disappeared — is `audit_corrupt` (§6.2), never read as a fresh start. This is the
-one secure initial-state distinction the design draws: "no genesis yet" (install's job, explicit and one-time) and
-"genesis existed, now gone or broken" (always abnormal) are disjoint, so the daemon itself needs no case that
-treats a missing log as normal.
+Who may write what: the **daemon** (broker principal, holding the audit lock) appends records to the live segment,
+truncates a torn tail, renames and creates segments during rotation and unlinks pruned ones; the **checkpoint
+helper** (root, reachable only by the broker principal) replaces the checkpoint and refuses any checkpoint that lowers
+the seq, drops a listed segment outside a recorded prune, or changes the history id; **`audit init`** (root, holding
+the audit lock) is the only code that creates a checkpoint where none exists or starts a new history id. Install is a
+caller of `audit init` and of the read-only verifier, nothing else. `audit verify` (below) never writes.
+
+Segments live in `<broker state>/audit/` (broker-owned 0700 directory; files 0600; owner-uid children cannot read
+them): the live segment `audit.jsonl` and closed segments `audit-<first seq, 12 digits>.jsonl`. One record is one
+canonical JSON object plus newline (JSON escapes newlines, so a record never contains a raw newline byte). A single
+serialized writer opens with `O_APPEND` (no symlinks; owner/mode checked), writes the whole record, flushes and
+`fsync`s, then has the helper checkpoint it, **before** the action takes effect or its success is acknowledged (write
+order: §6.3). No adapter dispatch, token delivery, approval activation/consumption, revocation acknowledgement or
+secret mutation precedes its durable, checkpointed event. Any audit write failure — a partial or short write, an
+`fsync` error, a checkpoint failure, a rotation or prune step, or disk full — refuses the action (no successful
+acknowledgement, no dispatch), and the daemon closes every listener and exits with `audit_write_failed:<phase>` or
+`audit_disk_full:<phase>`; launchd restarts it and the next start re-verifies (§6.3). Revocation failure therefore
+cannot leave a usable token: no listener survives it, and restart revokes every token (§6.2). Already-dispatched
+effects cannot be undone; their outcomes remain uncertain until recovery. Error reporting is a fixed reason only,
+never the failed payload; an unavailable audit cannot record its own failure, so stderr/health report that reason
+without claiming durability. Records are never dropped, skipped, or held in memory to be written later.
 
 Closed record schema (non-applicable fields are null, never arbitrary caller strings):
 
 | Fields | Meaning |
 |---|---|
-| `seq, wall_time, event, epoch` | Strictly increasing integer across rotations/restarts; UTC wall time; allowlisted event; broker boot id |
+| `v, history_id` | Record schema version (integer, starts at 1; upgrade rule §6.3); the 128-bit random id `audit init` gave this history, the same in every record of it |
+| `seq, wall_time, event, epoch` | Strictly increasing integer across rotations/restarts (the **only** order; `wall_time` is metadata, §6.3 clock rows); UTC wall time; allowlisted event; broker boot id (0 for genesis) |
+| `genesis_mode, prev_terminal_checkpoint` | Genesis only: `install` (plain `audit init`) or `after_loss` (`audit init --after-loss`); for `after_loss`, `{archive_id, history_id, seq, record_hash}` of the archived checkpoint (the last three null when no checkpoint existed to archive); null for `install` |
+| `segment, anchor_seq, anchor_hash, repair` | `audit_rotated`: the closed segment's name; `audit_retained`: the new retention anchor (first retained seq and its `prev_hash`) and, in `segment`, the last pruned segment; `audit_repaired`: the fixed repair code of §6.3 (`torn_tail_truncated`, `record_adopted`, `rotation_completed`, `prune_completed`) |
 | `task_id, token_id, principal` | Validated task id; full SHA-256 fingerprint of the random token (never bearer material); authenticated role `runner/owner/broker` plus fixed peer principal/uid |
 | `server, tool, call_hash, call_id, approval_id` | Validated bounded names, SHA-256 of canonical `[server, tool, args]` (the policy's exact-call encoding); broker-generated correlation ids |
 | `decision, reason, approving_principal, approved_at` | Allowlisted decision and fixed reason code; authenticated `cortadosadmin` identity and grant time on grant/consume and linked decisions, never a caller's claim |
@@ -336,8 +370,10 @@ Closed record schema (non-applicable fields are null, never arbitrary caller str
 Event vocabulary: `audit_genesis`, `token_minted`, `token_revoked`, `token_expired`, `approval_requested`,
 `approval_granted`, `approval_denied`, `approval_consumed`, `approval_expired`, `call_decision`, `call_outcome`,
 `secret_set`, `secret_removed`, `secret_outcome`, `broker_start`, `broker_stop`, `broker_recovered`, `audit_rotated`,
-`audit_retained`. `audit_genesis` is written exactly once, by install (§11.3 step 8), never by the daemon; it
-carries no other fields. Token mint events include validated scope/tier/expiry metadata, never a token. Revocations
+`audit_retained`, `audit_repaired`. `audit_genesis` is `seq: 0` of a history and is written only by
+`cortados-broker audit init` (plain, called by install §11.3 step 8, or `--after-loss` by the owner), never by the
+daemon; besides the common fields (`v`, `history_id`, `seq`, `wall_time`, `event`, `epoch: 0`, `prev_hash: null`,
+`record_hash`) it carries exactly `genesis_mode` and `prev_terminal_checkpoint`, every other field null. Token mint events include validated scope/tier/expiry metadata, never a token. Revocations
 carry one of `task_end|cancel|cap|owner|expiry|restart`; expiry records `token_expired` then `token_revoked`
 before acknowledging refusal. Approval reasons are `requested|owner|consumed|expiry|task_end|restart` or a fixed
 policy refusal from §12; admin denial text is not logged. Call decisions are `allowed|ask|denied`, outcomes
@@ -354,23 +390,27 @@ represent calls. Unknown names are bounded validated identifiers (invalid names 
 secret events contain the name, never a value or value hash. Pending-ask argument files (§5.2) are private transient
 approval-display data, not audit logs; removed on expiry/revoke/restart. Planted canary strings test every log path.
 
-Daily UTC rotation renames the closed file to `audit-<date>-<first-seq>.jsonl`; the next file continues seq/hash.
-Keep at least 30 days (one monthly incident-review window; less loses recent evidence, more grows private disk use)
-**and** all events needed for still-live tokens/asks/unresolved operations, even if older.
-Rotation and retention are serialized, audited and directory-fsynced. Before pruning an eligible prefix, durably
-write a retention anchor (last removed seq/hash and next file) and preserve its checkpoint; never silently reset
-to a new genesis. A separate root-owned checkpoint helper, reachable only by the broker principal, atomically
-fsyncs the latest seq/hash before action acknowledgement/dispatch. The root-owned retention anchor and checkpoint
-are unreadable/unwritable to owner-uid children. This is install plumbing, not a mint or approve endpoint.
+Rotation closes the live segment once its UTC open date has passed (a new file name by **first seq**, never by
+date, so a wrong clock cannot collide two names); the next segment continues seq/hash. Keep at least 30 days (one
+monthly incident-review window; less loses recent evidence, more grows private disk use) **and** all events needed
+for still-live tokens/asks/unresolved operations, even if older. Rotation and pruning are the two-phase steps of
+§6.3: each is first recorded (an `audit_rotated` / `audit_retained` record, then a checkpoint naming the pending step)
+and only then performed, so a crash at any point leaves a state the next start either finishes or refuses. Pruning
+moves the retention anchor forward; it never resets to a new genesis. The checkpoint (with its manifest and anchor)
+lives in the root-owned `/var/db/cortados-broker/` (0750 root:`cortadosbroker`, file 0640), readable to the broker for
+verification, writable only by the helper and `audit init`, unreadable/unwritable to owner-uid children. This is
+install plumbing, not a mint or approve endpoint.
 
-Proposed owner command `sudo -u cortadosadmin cortados-broker-admin audit verify` asks the broker/helper to check
-schema/redaction fields, complete newline records, contiguous seq, every record hash and `prev_hash` across files,
-retention anchor, and final checkpoint. Exit 0 only for a complete verified chain; mismatch/truncation exits nonzero.
-When the daemon cannot start, the same verify command uses a read-only offline verifier through the helper; it
-never starts serving or repairs the log. A hash chain alone cannot detect deleting its tail: the independently protected checkpoint detects that; neither
-protects against trusted root rewriting both, and a broker-uid compromise can forge future events (R-STDIO remains).
-An append fsynced before checkpoint completion may survive a crash: startup verifies any complete continuation
-from the checkpoint and advances it before recovery, but never ignores a partial line or mismatch.
+Owner command `sudo -u cortadosadmin cortados-broker-admin audit verify` checks the record versions and schema,
+redaction fields, complete newline records, contiguous seq, every record hash and `prev_hash` across segments, the
+manifest (every listed segment present with its recorded length and last hash; no unlisted file), the retention anchor
+and the final checkpoint. It never writes. While the daemon runs, it asks the daemon, which verifies under its writer
+mutex; otherwise it runs the offline verifier, which takes the audit lock (§6.3) and reads. Exit 0: the chain verifies
+exactly. Exit 3: it verifies apart from one recoverable condition of §6.3 (torn tail, one unchecked record, a recorded
+rotation or prune) that the next daemon start repairs; the condition is named. Exit 1: a fixed refusal reason of §12,
+printed. A hash chain alone cannot detect deleting its tail: the independently protected checkpoint detects that;
+neither protects against trusted root rewriting both, and a broker-uid compromise can forge future events (R-STDIO
+remains).
 
 ### 6.2 CRASH AND RESTART
 
@@ -378,19 +418,17 @@ Persisted: the audit chain/checkpoints, secret store, validated configuration, d
 transient private ask files. Not persisted as authority: live token acceptance, grants, upstream sessions,
 in-flight execution or taint state. Audit replay is recovery/accounting only, **never** an approval loader.
 
-Before binding HTTP or admin/mint sockets, verify the whole retained chain and anchor/checkpoint, starting from the
-install-created genesis (§6.1, §11.3). No root checkpoint at all → `audit_not_initialized`, refuse to serve: this
-host's install step (§11.3) never ran, or its state was removed before any genesis existed; the daemon does not
-create one itself, so there is nothing to "resume" and nothing to lose by refusing. A root checkpoint present but
-the chain it anchors is gone or broken — corrupt JSON, partial final line, a missing segment (including the whole
-file having disappeared), broken hash/seq, or a checkpoint mismatch — → `audit_corrupt`, refuse to serve: once a
-genesis has been durably recorded, its disappearance is never again read as "nothing written yet." Neither refusal
-repairs, truncates or reinitializes anything automatically, on a crash or otherwise: the daemon has no code path
-that writes a genesis record, so a crash cannot leave it inferring "no genesis yet" about a host that already had
-one, and the replay below (reached only once the chain verifies) never runs ahead of that check. The owner inspects
-and archives the evidence under sudo; an explicit owner-authorized new genesis references the archived terminal
-checkpoint, never silently discards history, and is itself run as an install-time step (§11.3), never a side effect
-of starting the daemon. Write `broker_start`, then replay and durably reconcile:
+Before binding HTTP or admin/mint sockets the daemon runs the **start sequence** of §6.3 and nothing else: check
+directory owners/modes, take the audit lock, classify the audit state, verify the whole retained chain against the
+checkpoint, perform at most the bounded repairs §6.3 lists, then write `broker_start`. Every classification that is
+not "verifies" or "verifies with a listed recoverable condition" is a refusal with its fixed §12 reason
+(`audit_not_initialized`, `audit_checkpoint_missing`, `audit_corrupt`, `audit_version_unsupported`, `audit_locked`,
+`audit_dir_invalid`), no socket is bound and nothing is written; the lifecycle state table (§6.3) is the complete
+list. The daemon has no code path that writes a genesis record or a first checkpoint, so no crash, deletion or
+truncation can make it infer "nothing written yet" about a host that already had history. The owner inspects and
+archives the evidence under sudo and, only if history is truly lost, runs `audit init --after-loss` (§6.3), which
+records `prev_terminal_checkpoint`; that is never a side effect of starting the daemon or of install. After
+`broker_start`, replay and durably reconcile:
 
 1. Every minted token without a revocation receives `token_revoked` reason `restart`, including expired ones
    (also `token_expired` if due). Token files cannot override replay. Retain fingerprints/tombstones for their
@@ -413,10 +451,12 @@ they fail closed, do not retry outward calls, and never fall back to vendor cred
 A revoke unavailable at task end remains pending in the runner; relay binding is removed immediately and the runner
 retries revocation only, not calls. Recovery revokes it in any case.
 
-Clock policy: wall time is audit metadata, not a source of renewed authority. Within a boot, token/approval TTL
-uses a monotonic deadline capped by the mint's wall expiry. Backward wall movement never extends TTL; a forward
-jump past wall expiry expires it. Clock rollback detected against the last audit wall time refuses new mints/grants
-`clock_untrusted` until owner correction; restart invalidation applies regardless of clock.
+Clock policy: wall time is audit metadata, not a source of renewed authority and never the audit order (seq is).
+Within a boot, token/approval TTL uses a monotonic deadline capped by the mint's wall expiry. Backward wall movement
+never extends TTL; a forward jump past wall expiry expires it. Clock rollback detected against the last audit wall
+time, or a forward jump of more than 24 h against the monotonic clock within a boot, refuses new mints/grants
+`clock_untrusted` and suspends retention pruning until owner correction; audit appends, verification and restart
+invalidation continue regardless of clock (§6.3 clock rows).
 
 Secret writes use a write-ahead `secret_set/secret_removed` intent with generated operation id before the store
 mutation, then `secret_outcome` before CLI success. Keychain writes are atomic **per item**, not a transaction with
@@ -426,6 +466,184 @@ never a half-value; a durable intent is not proof the mutation happened. Unfinis
 until the owner explicitly sets/removes it again. No value is recovered from audit. CLI disconnect/write failure
 reports failure or `secret_state_unknown`, never claims success; it instructs owner reconciliation by name.
 This also applies to OAuth store updates; no uncertain credential is injected.
+
+### 6.3 AUDIT MECHANICS AND LIFECYCLE STATE TABLE
+
+This section is the single place the audit lifecycle is decided; §6.1's invariant is its summary, and §6.2, §11.3,
+§12 and §13.1 refer here instead of restating cases. Every actor runs the same read-only **classification** first and
+acts only on its result; no actor has an "otherwise" branch that writes.
+
+**Paths and "prior audit state".** Root-owned `/var/db/cortados-broker/` (0750 root:`cortadosbroker`) holds
+`audit.lock` (empty, 0640), `checkpoint.json` (0640), the helper's `checkpoint.json.tmp` and `archive/` (0700 root).
+The broker-owned `<broker state>/audit/` (0700) holds the segments. **Prior audit state** is any of: `checkpoint.json`,
+`checkpoint.json.tmp`, any file of any name in `<broker state>/audit/`, any entry in `archive/`. The empty directories
+and the empty lock file are not audit state. A path that is a symlink, or has the wrong owner or mode, is
+`audit_dir_invalid:<path>` for every actor, before anything else is read.
+
+**The lock.** Every actor that reads or writes audit state — the daemon, install, `audit init` (plain and
+`--after-loss`) and the offline verifier — first takes `flock(LOCK_EX | LOCK_NB)` on `audit.lock`; failure is
+`audit_locked` and the actor stops having written nothing. The daemon holds it for its whole life; install from step
+1 to the end of step 8 (§11.3; it runs `init` in-process under the lock it holds); `init` and the offline verifier for
+their run. The kernel releases it when the holder exits or crashes, so there is no stale lock to clear. Owner-uid
+processes cannot open the file (0640, not in the group), so they cannot hold it to deny service.
+
+**Write order (every record).** W1: one `write()` of the whole record on the `O_APPEND` live segment (a short write is
+a failure). W2: `fsync` the segment. W3: the helper writes `checkpoint.json.tmp` (`O_TRUNC`), `fsync`s it, renames it
+over `checkpoint.json` and `fsync`s the directory. W4: only then act or acknowledge. A new segment is always created
+with `O_CREAT | O_EXCL`, `fsync`ed, and its directory `fsync`ed. The writer appends record *n + 1* only after *n* is
+checkpointed, so at most **one** record, or one torn fragment of one, can ever lie past the checkpoint. The checkpoint
+records the live segment's byte length `live_bytes`. Before each W3 the daemon also checks that the live path's inode
+is still the one its descriptor writes (a deleted or replaced live segment while serving is `audit_corrupt`, exit).
+`checkpoint.json.tmp` is never read; while a checkpoint exists, a stale temp file is ignored and overwritten by the
+next W3.
+
+**Classification (read-only; the same code in daemon, install, `init` and verify).** In this order, the first match
+wins and each result is exactly one of:
+
+| Result | Condition |
+|---|---|
+| `none` | no prior audit state |
+| `audit_checkpoint_missing` | prior audit state but no `checkpoint.json` (an interrupted `init`, or a deleted checkpoint; the two cannot be told apart, so both need the owner) |
+| `audit_version_unsupported` | the checkpoint's format version, or any record's `v`, is outside the running code's read set, or `v` decreases along seq |
+| `audit_corrupt` | anything in the chain differs from the checkpoint and is not one of the three recoverable conditions below: a record that fails schema/hash/`prev_hash`/seq/`history_id`; a listed segment missing, of another length or another last hash; an unlisted file in `<broker state>/audit/`; the live segment absent (outside rotation phase R3) or shorter than `live_bytes`; a tail other than the two allowed |
+| recoverable: `torn_tail` | the bytes past `live_bytes` are non-empty and contain **no** newline byte (one incomplete trailing line) |
+| recoverable: `unchecked_record` | the bytes past `live_bytes` are exactly one newline-terminated record with seq = checkpoint seq + 1, `prev_hash` = checkpoint hash, the same `history_id` and a readable `v` |
+| recoverable: `pending_step` | the checkpoint records a pending rotation or prune and the files match one of its phases (below) |
+| `clean` | the chain, manifest, anchor and checkpoint match exactly, no tail, no pending step |
+
+Only one recoverable condition can hold at a time (the write order allows one record or one fragment past the
+checkpoint, and no record is appended while a step is pending), except that an adopted `audit_rotated` or
+`audit_retained` record continues directly into its pending step.
+
+**Tail rule.** Exactly one incomplete trailing line past the checkpoint may be truncated (`torn_tail`); exactly one
+complete record past it may be adopted (`unchecked_record`). Everything else past the checkpoint, and anything at
+or before it that differs, is `audit_corrupt`. Truncation never reaches below `live_bytes`.
+
+**Rotation and pruning: two-phase, crash-safe.** Rotation: R1 append `audit_rotated` (its `segment` names the target
+`audit-<first seq>.jsonl`; it is always the last record of its segment); R2 checkpoint it with the pending rotation
+(target, first/last seq, length, last hash); R3 rename `audit.jsonl` to the target (the target's absence is checked
+under the lock first) and `fsync` the directory; R4 create the new empty `audit.jsonl` (`O_EXCL`) and `fsync` file and
+directory; R5 checkpoint: the target joins the manifest, `live_bytes = 0`, no pending step. Recovery from the recorded
+phase: live has exactly the recorded length and no target → redo R3–R5; no live and the target matches → R4–R5; live
+empty and the target matches → R5. Pruning (oldest closed segments only): P1 append `audit_retained` (new anchor and
+last pruned segment); P2 checkpoint the new anchor, the shortened manifest and the pending prune list; P3 unlink the
+listed segments and `fsync` the directory; P4 checkpoint with no pending step. Recovery: unlink any still-present
+listed segment, then P4. Any other file combination while a step is recorded is `audit_corrupt`. A segment is
+eligible for pruning only if its last record is ≥ 30 days old by the wall clock, at least 30 newer closed segments
+exist, no live token, ask or unresolved operation reaches back into it, and the clock is not `clock_untrusted`; so one
+wrong clock reading cannot prune retained evidence.
+
+**Disk full and other write errors.** No record is ever dropped or deferred. `ENOSPC` in any phase is
+`audit_disk_full:<phase>`, any other write/fsync/rename error `audit_write_failed:<phase>`, with phase ∈ `append`,
+`checkpoint`, `rotate`, `prune`, `repair`, `init`. The daemon refuses the action that needed the record, acknowledges
+nothing, closes every listener and exits; launchd restarts it, and the next start classifies again: partial bytes are
+a `torn_tail`, an fsynced record without its checkpoint is an `unchecked_record`, an unfinished rotation or prune is a
+`pending_step`. While space is still short, that start's first write fails and it refuses with the same reason,
+having changed nothing beyond a completed truncation (which frees space and loses no record: the fragment was never a
+record). `init` that hits an error removes the files it created in that run (by inode), `fsync`s the directory and
+refuses; if that cleanup also fails, the residue is classified `audit_checkpoint_missing` (row L14).
+
+**Versions and upgrade.** Every record has `v`; the checkpoint has its own format version. The code declares a read
+set and one write version for each. Records are never rewritten: an upgrade appends at the new write version after the
+old records, so `v` is non-decreasing along seq, and each record is hashed in its own version's canonical encoding.
+The helper writes the new checkpoint format at its next normal W3 and reads the old one until then. A version outside
+the read set (a downgraded binary meeting newer records, or a read version dropped while a retained segment still
+holds it) is `audit_version_unsupported` for every actor, and nothing is written; a read version may leave the code
+only in a release after the last segment holding it has been pruned.
+
+**`audit init` (root; the only genesis writer).** Plain: create the lock directory and lock file if absent, take the
+lock, classify; anything but `none` → `audit_prior_state`, nothing written. On `none`: create `<broker state>/audit/`
+if absent, I1 create `audit.jsonl` (`O_EXCL`) holding the genesis record (`genesis_mode: install`, a fresh
+`history_id`), `fsync` file and directory; I2 write the first checkpoint by W3. A crash before I2 is durable leaves
+residue that classifies `audit_checkpoint_missing`. `--after-loss` (owner only, `sudo`): take the lock, classify;
+`none` → refuse `audit_not_initialized` (use plain `init`); `clean` or recoverable → refuse `audit_intact`;
+`audit_version_unsupported` → refuse with it (install the code that reads it; nothing is lost); only
+`audit_checkpoint_missing` or `audit_corrupt` proceed: write `archive/<archive_id>/manifest.json` naming what will
+move, move every segment, temp and the checkpoint (if any) into `archive/<archive_id>/` (moves, never deletes;
+`fsync` each directory), then I1–I2 with `genesis_mode: after_loss` and `prev_terminal_checkpoint` =
+`{archive_id, history_id, seq, record_hash}` of the archived checkpoint (the last three null when there was none).
+A crash during `--after-loss` leaves `audit_checkpoint_missing` or `audit_corrupt`; re-running it continues with a
+new archive id, and every archive keeps what it moved.
+
+**Start sequence (daemon).** S1 path checks (`audit_dir_invalid:<path>`; the lock file absent with no prior audit
+state is `audit_not_initialized`, absent with prior audit state is `audit_dir_invalid:audit.lock`). S2 the lock. S3
+classify: `none` → `audit_not_initialized`; a refusal result → that reason; no socket bound and nothing written in
+any of these. S4 only for a recoverable result, its repair: truncate the torn tail to `live_bytes` and `fsync`;
+or adopt the one record by W3; or finish the recorded step; then append `audit_repaired` with the repair code. S5
+`broker_start`, the replay of §6.2, `broker_recovered`, then bind. The daemon never runs `init` and has no other
+write path at start.
+
+**Install (§11.3).** Step 1 runs S1–S3 under the lock it then keeps: `none` → step 8 runs plain `init` (which
+classifies again under the same lock); `clean` or recoverable → install continues and writes **no** audit state
+(verify exit 0 or 3; a recoverable condition is printed and left for the daemon's S4); any refusal result → install
+stops before step 2 with that reason, having written nothing except the lock file and its directory if they were
+absent.
+
+**Lifecycle state table.** Broker states (the state **before** the event): **N** no prior audit state; **G** genesis
+only (checkpoint at seq 0, no `broker_start` yet); **V** serving: checkpoint past genesis, no closed segment, last
+stop not clean (the daemon runs and holds the lock, or was killed); **C** stopped cleanly: last record
+`broker_stop`, no closed segment; **R** after rotation: at least one closed segment (running or stopped). "Writes"
+means audit state; the lock file is never counted.
+
+| Row | Event | States | Required behaviour | Writes | Reason (§12) | Acceptance test (§13.1) |
+|---|---|---|---|---|---|---|
+| L1 | Install (first ever) | N | step 1 classifies `none`; steps 2–7; step 8 plain `init`; step 9 loads the daemons, which start (L9) | genesis segment + first checkpoint | — | `test_fresh_install_starts` |
+| L2 | Install again (same code, or upgrade within the read set), daemon stopped | G, V killed with no tail, C, R | step 1 classifies `clean`; install changes no audit byte; exit 0 | nothing | — | `test_reinstall_after_serving_no_change` |
+| L3 | Install again, daemon stopped, a recoverable condition present | V killed, R | step 1 classifies `torn_tail` / `unchecked_record` / `pending_step`; install prints it, writes no audit state, exit 0; the daemon's S4 repairs it (L10–L12) | nothing | — | `test_reinstall_recoverable_tail_no_change` |
+| L4 | Any actor while another holds the lock: two daemons; daemon + install (either order); two installs; `init` + `init` (incl. install's); `--after-loss` or offline verify + any | G, V, C, R; in N the first holder is install or `init` | the later actor stops before reading or writing; launchd retries a refused daemon, install loads the daemons only after releasing the lock (step 9) | nothing by the refused actor | `audit_locked` | `test_audit_lock_exclusive` |
+| L5 | Install over prior state that does not verify | any state after L13/L16/L17 damage, or an out-of-read-set version | step 1 classification refuses; install stops before step 2 | nothing | `audit_corrupt` / `audit_checkpoint_missing` / `audit_version_unsupported` / `audit_dir_invalid:<path>` | `test_reinstall_log_deleted_refuses` |
+| L6 | Upgrade with every retained version in the new read set | G, V, C, R | install verifies with the new code (L2/L3); the daemon then appends at the new write version; the checkpoint format changes at its next W3; no record rewritten | nothing at install; normal appends | — | `test_upgrade_mixed_versions_verify` |
+| L7 | A version outside the read set (downgrade; dropped read version still retained; decreasing `v`) | G, V, C, R | daemon, install and verify refuse | nothing | `audit_version_unsupported` | `test_version_unsupported_refuses` |
+| L8 | Daemon start with nothing installed | N | S1/S3 refuse; no socket bound | nothing | `audit_not_initialized` | `test_no_genesis_refuses` |
+| L9 | Daemon start, chain clean | G, C, R stopped; V killed with no tail | S5: `broker_start`, replay, `broker_recovered`, bind | normal records | — | `test_fresh_install_starts`, `test_restart_tokens` |
+| L10 | Crash mid-append: torn last line | G, V, C, R (the torn line is the event being written, e.g. `broker_start` from G or C) | S4 truncates exactly the fragment to `live_bytes`, `audit_repaired: torn_tail_truncated`, then S5; install/verify: exit 0/3, no write | truncation + records | — | `test_torn_tail_truncated_once` |
+| L11 | Crash between append and checkpoint | G, V, C, R | S4 adopts the one record (W3), `audit_repaired: record_adopted`, then S5, whose replay treats an unacknowledged mint as revoked and an `allowed` call as outcome unknown; an adopted `audit_rotated`/`audit_retained` continues as L12 | checkpoint + records | — | `test_unchecked_record_adopted` |
+| L12 | Crash during rotation (after R1–R4) or pruning (after P1–P3), including by `ENOSPC` | V, R | S4 finishes the recorded step from its phase, `audit_repaired: rotation_completed` / `prune_completed`, then S5 | the step's remaining file operations + records | — | `test_rotation_crash_each_phase`, `test_prune_crash_each_phase` |
+| L13 | A tail or file set not allowed by the tail rule or a recorded phase (two fragments, a torn fragment followed by bytes, a newline-terminated non-record, a record with the wrong seq/hash/history, files matching no phase) | G, V, C, R | every actor refuses | nothing | `audit_corrupt` | `test_corrupt_start` |
+| L14 | Crash during plain `init` (after I1, before I2 durable) or during `--after-loss` | N (plain `init` writes only from N); a refused state (`--after-loss`) | the residue classifies `audit_checkpoint_missing` (or `audit_corrupt`): daemon and install refuse, plain `init` refuses `audit_prior_state`; the owner runs `--after-loss` (L24) | nothing until the owner acts | `audit_checkpoint_missing` | `test_init_crash_needs_after_loss` |
+| L15 | Plain `init` on prior state | G, V, C, R, and any residue | refuses before writing | nothing | `audit_prior_state` | `test_init_refuses_prior_state` |
+| L16 | Live segment deleted or replaced; a closed segment deleted; a segment truncated below its recorded length; an unlisted file added | G, V, C, R (a running daemon detects a deleted live segment at its next W3 inode check and exits) | every actor refuses; never read as "nothing written yet" | nothing | `audit_corrupt` | `test_reinstall_log_deleted_refuses`, `test_corrupt_start` |
+| L17 | Checkpoint deleted | G, V, C, R (a running daemon's next W3 finds no checkpoint; the helper never creates one, and the daemon exits) | every actor refuses; plain `init` refuses `audit_prior_state`; only `--after-loss` | nothing | `audit_checkpoint_missing` | `test_checkpoint_deleted_refuses` |
+| L18 | Wall clock moves backwards | N, G, V, C, R | seq stays the only order; verify never compares wall times; the daemon starts and appends; new mints/grants refused; rotation waits for the live segment's open date to pass; no pruning | normal records | `clock_untrusted` | `test_clock_skew_seq_order` |
+| L19 | Wall clock moves forwards | N, G, V, C, R | TTLs expire early, never later; rotation may come early (names by seq, no collision); a within-boot jump > 24 h → mints/grants refused and pruning suspended; pruning also needs 30 newer closed segments | normal records | `clock_untrusted` (jump > 24 h only) | `test_clock_skew_seq_order` |
+| L20 | `ENOSPC` / I/O error on append | G, V, C, R | refuse the action, acknowledge nothing, close listeners, exit; next start: L10 for partial bytes, else L9; refuses again while space is short | at most a torn fragment | `audit_disk_full:append` / `audit_write_failed:append` | `test_enospc_fail_closed` |
+| L21 | `ENOSPC` / I/O error on checkpoint | G, V, C, R | as L20; the fsynced record is adopted at the next start (L11) | the one unchecked record | `audit_disk_full:checkpoint` / `audit_write_failed:checkpoint` | `test_enospc_fail_closed` |
+| L22 | `ENOSPC` / I/O error on rotation, pruning or a start repair | V, R (rotation, pruning); G, V, C, R (repair) | exit; the recorded step or repair is redone at the next start (L10–L12) | the step's partial file operations, all recorded first | `audit_disk_full:rotate\|prune\|repair` / `audit_write_failed:<same>` | `test_enospc_fail_closed` |
+| L23 | `ENOSPC` / I/O error during plain `init` | N | `init` removes what it created in that run and refuses; N stays N; install stops; failed cleanup → L14 | nothing | `audit_disk_full:init` / `audit_write_failed:init` | `test_init_failure_leaves_no_state` |
+| L24 | Owner runs `audit init --after-loss` | N → refuse `audit_not_initialized`; G, V, C, R verifying (clean or recoverable) → refuse `audit_intact`; out-of-read-set → refuse `audit_version_unsupported`; after L13/L14/L16/L17 → proceed | proceeding: archive by move, then a new genesis with `genesis_mode: after_loss` and `prev_terminal_checkpoint` | archive + new genesis + checkpoint (proceeding only) | `audit_not_initialized` / `audit_intact` / `audit_version_unsupported` | `test_after_loss_genesis` |
+| L25 | An event that cannot happen in the state: deleting a file the state does not have (any file in N; a closed segment in N, G, V, C); a rotation/prune crash or `ENOSPC` while no daemon is serving (N, G, C: a daemon started from G or C is in V before it can rotate) | as listed | the state is unchanged, so its own rows apply (start L8/L9, install L1/L2) | nothing | that row's | `test_lifecycle_table_complete` |
+
+**Coverage matrix.** Every event × state cell names its row; there is no blank cell and no "otherwise".
+`test_lifecycle_table_complete` encodes this matrix as data and fails if any cell is missing or names a row whose
+test does not exist. "+L4" means: if the daemon is running (V or R running), the event first meets the lock (L4).
+
+| Event | N | G | V | C | R |
+|---|---|---|---|---|---|
+| Daemon start | L8 | L9 | L9 / L10 / L11 (killed), L4 (running) | L9 | L9–L12 (stopped or killed), L4 (running) |
+| Fresh install | L1 | L2 (not fresh: verify only) | L2 / L3, +L4 | L2 | L2 / L3, +L4 |
+| Reinstall | L1 | L2 | L2 / L3, +L4 | L2 | L2 / L3, +L4 |
+| Upgrade (record/checkpoint version change) | L1 | L6 / L7 | L6 / L7, +L4 | L6 / L7 | L6 / L7, +L4 |
+| Crash mid-write: torn last line | L14 (only `init` writes in N) | L10 | L10 | L10 | L10 |
+| Crash between append and checkpoint | L14 | L11 | L11 | L11 | L11 |
+| Crash during rotation | L25 | L25 | L12 | L25 | L12 |
+| Crash during `init` | L14 | L15 (refused before any write) | L15 | L15 | L15 |
+| Live log deleted | L25 | L16 | L16 | L16 | L16 |
+| Rotated segment deleted | L25 | L25 | L25 | L25 | L16 |
+| Checkpoint deleted | L25 | L17 | L17 | L17 | L17 |
+| Log truncated | L25 | L16 | L16 (L10 if only bytes past `live_bytes` are cut) | L16 | L16 (L10 likewise) |
+| Clock backwards | L18 | L18 | L18 | L18 | L18 |
+| Clock forwards | L19 | L19 | L19 | L19 | L19 |
+| `ENOSPC` on append | L23 (`init`'s append) | L20 | L20 | L20 | L20 |
+| `ENOSPC` on checkpoint | L23 (`init`'s checkpoint) | L21 | L21 | L21 | L21 |
+| `ENOSPC` on rotation | L25 | L25 | L22 | L25 | L22 |
+| Two daemons | L8 (both; or L4 + L8 if a lock file exists) | L4 + L9 | L4 + L9 / L10 / L11 | L4 + L9 | L4 + L9–L12 |
+| Daemon + install | L1, then L9 at step 9 (a daemon trying earlier: L8 before the lock file exists, L4 after) | L4 for the later; the first: L9 or L2 | L4 for the later; the first: L9–L11 or L2 / L3 | L4 for the later; the first: L9 or L2 | L4 for the later; the first: L9 / L12 or L2 / L3 |
+| Two installs | L4 + L1 | L4 + L2 | L4 + L2 / L3 | L4 + L2 | L4 + L2 / L3 |
+| `init` racing `init` | L4 + L1, rerun L15 | L4 / L15 | L4 / L15 | L4 / L15 | L4 / L15 |
+| Owner `--after-loss` | L24 | L24 | L24 | L24 | L24 |
+
+The table is the specification: §6.1, §6.2, §11.3 and §12 add no case it lacks, and a build that finds an event or
+state it cannot place in a row stops and reports it (`[ESCALATE]`) rather than choosing a behaviour.
 
 ## 7. Adapters
 
@@ -707,7 +925,12 @@ client for broker tasks (stub task dir with `runner: "broker"`, state mirrored f
 Prints every step, then with `--apply` under sudo performs, idempotently, never printing or reading a secret:
 
 1. Preconditions: `sudo -n -l` as the owner requires a password (else abort `nopasswd_rule_present`); FileVault on
-   (warn if off); macOS version recorded.
+   (warn if off); macOS version recorded. Then the audit gate (§6.3 "Install"): create `/var/db/cortados-broker/` and
+   the empty `audit.lock` if absent (root-only until step 2 has created the group; neither is audit state), take the
+   audit lock (`audit_locked` → stop; a running broker must be booted out first), and classify the audit state with
+   the code being installed. `none` → step 8 will run `audit init`; `clean` or recoverable → install continues and
+   will write no audit state; any refusal result → stop here with that §12 reason, before step 2 changes anything.
+   The lock is held until the end of step 8.
 2. Users and groups: `cortadosbroker`, `cortadosrunner`, `cortadosadmin` (`sysadminctl -addUser … -shell /usr/bin/false`,
    hidden, no GUI login); groups `cortadosmint` {cortadosrunner}, `cortadosadmin` {cortadosadmin}, `cortadossubmit`
    {owner}, `cortadosghread` {cortadosbroker} (`dseditgroup`).
@@ -718,23 +941,23 @@ Prints every step, then with `--apply` under sudo performs, idempotently, never 
    mode is wrong (`socket_dir_invalid`).
 5. LaunchDaemons `com.cortados.connector-broker` (`UserName cortadosbroker`) and `com.cortados.broker-runner`
    (`UserName cortadosrunner`), `KeepAlive`, programs from the install copy; the owner-side LaunchAgent
-   `com.cortados.gh-read` in `gui/<owner uid>`.
+   `com.cortados.gh-read` in `gui/<owner uid>`. Their plists are written here and **loaded at step 9**, after the
+   audit lock is released.
 6. Sudoers drop-in `/etc/sudoers.d/cortados-broker-admin`: `<owner> ALL=(cortadosadmin) /usr/local/libexec/cortados-broker/current/cortados-broker-admin`
    and `Defaults!/usr/local/libexec/cortados-broker/current/cortados-broker-admin timestamp_timeout=0`, validated with
    `visudo -cf` before install; no NOPASSWD. Recommends (prints, does not edit) `pam_tid` for Touch ID.
 7. Configs: broker config with `store` **unset** (the owner sets it after the keychain spike), runner principal config,
    `gh-read.json` with an empty `allowed_repos` (the owner fills it), and the switch file at `enabled: false`.
-8. Audit genesis (§6.1): if the root checkpoint already references a valid lone genesis record, no-op (idempotent
-   rerun; nothing is overwritten). Otherwise, atomically and in this order: write `audit.jsonl`'s first record
-   (`audit_genesis`, `seq: 0`, epoch 0) with `O_APPEND`, flush, `fsync`, then directory-`fsync` (§6.1); only then
-   have the root-owned checkpoint helper atomically create (temp file + rename + fsync) the checkpoint referencing
-   that record's hash. A crash between the two steps leaves at most an `audit.jsonl` holding a genesis record with
-   no checkpoint yet pointing at it — never a checkpoint pointing at a record that was never written. A rerun
-   finding that exact half-written state does not touch `audit.jsonl`: it verifies the one existing record is a
-   well-formed genesis and only completes the missing checkpoint. A rerun finding `audit.jsonl` present but not a
-   single valid genesis record aborts (`audit_corrupt`) and tells the owner to inspect/archive under sudo, exactly
-   as a live daemon's startup verify would (§6.2); install never truncates or replaces an existing file to
-   "start fresh," and no step here is reachable from the daemon's own startup path.
+8. Audit state (§6.1 invariant, §6.3): exactly two outcomes, decided by step 1's classification under the lock still
+   held. Step 1 found `none` → run plain `cortados-broker audit init` in-process (it classifies again and refuses
+   `audit_prior_state` if anything appeared; it writes the genesis segment, then the first checkpoint). Step 1 found
+   `clean` or a recoverable condition → **verify only**: no audit file, checkpoint, temp or archive is created,
+   changed, truncated, renamed or removed, whatever the checkpoint's seq (genesis or long past it), and whether or not
+   segments have rotated. There is no third outcome: every other classification already stopped install at step 1.
+   Install never repairs, never completes a half-written state and never starts a new history; those belong to the
+   daemon's bounded S4 repairs and the owner's `audit init --after-loss` respectively. Release the lock.
+9. Load the LaunchDaemons and LaunchAgent of step 5 (`launchctl bootstrap`); the broker's own start sequence (§6.3)
+   then verifies the audit state again.
 
 Never: `gh auth …`, creating any PAT or token, reading `hosts.yml` or the Keychain, `secrets set`, signing in, starting a
 task, flipping the switch. The owner flips the switch after the live evidence of §13 stage 4.
@@ -758,11 +981,18 @@ task, flipping the switch. The owner flips the switch after the live evidence of
 | `too_many_pending` | 21st pending ask | denied |
 | `upstream_timeout` / `upstream_error` / `result_truncated` | adapter | tool error / marked result |
 | `token_expired` / `token_revoked` / `relay_stamp_mismatch` | token after its life / missing or wrong stamp | 401 / 403 |
-| `audit_write_failed` | append, flush, fsync, rotation or checkpoint failure | refuse action; latch all serving unavailable; fixed health/stderr reason if audit cannot be written |
-| `audit_not_initialized` | startup finds no root checkpoint at all (install's genesis step, §11.3, never ran or its state was removed before any genesis existed) | refuse start; owner runs the install step; never self-created by the daemon |
-| `audit_corrupt` | startup or verify finds a root checkpoint whose chain is corrupt/partial/broken/missing (including the whole file gone) once a genesis was durably recorded | refuse start; owner inspect/archive, no silent repair, no reinitialization |
+| `audit_write_failed:<phase>` | a write, short write, `fsync` or rename error other than `ENOSPC`; phase `append`, `checkpoint`, `rotate`, `prune`, `repair` or `init` (§6.3) | refuse the action, acknowledge nothing; the daemon closes every listener and exits, the next start re-classifies (L20–L22); `init` removes what it created and refuses (L23); fixed health/stderr reason |
+| `audit_disk_full:<phase>` | `ENOSPC` in the same phases | as `audit_write_failed:<phase>`; never a dropped or deferred record (L20–L23) |
+| `audit_not_initialized` | no prior audit state at all (§6.3) at daemon start, or `audit init --after-loss` with nothing to archive | daemon refuses (L8), owner runs install; `--after-loss` refuses (L24), owner runs plain `init` via install; never self-created by the daemon |
+| `audit_checkpoint_missing` | prior audit state exists but no checkpoint: an interrupted `init`/`--after-loss`, or a deleted checkpoint (L14, L17) | daemon and install refuse, plain `init` refuses `audit_prior_state`; only `audit init --after-loss` proceeds |
+| `audit_corrupt` | a checkpoint exists and the chain, manifest, anchor or tail differs from it beyond the tail rule or a recorded phase: a deleted, replaced or truncated segment, an unlisted file, a broken record (L13, L16) | every actor refuses, writes nothing; owner inspects; only `--after-loss` starts a new history |
+| `audit_version_unsupported` | a record or checkpoint version outside the running code's read set, or `v` decreasing (L7) | every actor refuses, writes nothing; install the code that reads it |
+| `audit_locked` | another daemon, install, `init` or offline verify holds the audit lock (L4) | the later actor stops having written nothing; launchd retries a daemon |
+| `audit_prior_state` | plain `audit init` finds any prior audit state (L15) | refused, nothing written |
+| `audit_intact` | `audit init --after-loss` on a chain that verifies (clean or recoverable) (L24) | refused, nothing written: there is no loss to start over from |
+| `audit_dir_invalid:<path>` | an audit path is a symlink or has the wrong owner/mode; the lock file absent while prior audit state exists (§6.3 S1) | every actor refuses before reading |
 | `broker_restarted` | old token or unresolved dispatched call after recovery | 401; task fails, no automatic re-mint; call outcome unknown, no retry |
-| `clock_untrusted` | wall rollback across persisted audit time | no new mints/grants until owner correction; no expiry extension |
+| `clock_untrusted` | wall rollback across persisted audit time, or a within-boot forward jump > 24 h (L18, L19) | no new mints/grants and no pruning until owner correction; no expiry extension; audit appends continue |
 | `secret_state_unknown` | uncompleted secret operation at crash or uncertain CLI outcome | no injection of affected name; explicit owner reconciliation |
 
 If the broker is down, sessions and relay also use `broker_unreachable`, with no credentials/legacy fallback.
@@ -795,7 +1025,9 @@ network call happens in tests.
 ### 13.1 Concrete acceptance tests (future build stages; not implemented by this design task)
 
 These named modules/cases extend the stage table, not replace its exams. Add them to each stage's owned paths;
-stage 2 additionally owns `broker/audit.py` and its verifier/checkpoint protocol; stage 4 owns the root checkpoint
+stage 2 additionally owns `broker/audit.py` (the §6.3 classification, write order, tail rule, two-phase rotation and
+pruning, the `cortados-broker audit init` / `init --after-loss` / `verify` entry points) and its verifier/checkpoint
+protocol; stage 4 owns the root checkpoint
 helper install plumbing. Stage 2 tests use an injectable fake helper. No live install is needed to test the core.
 Commands below are runnable **after their stage is built**, not evidence that these nonexistent modules pass today.
 Every test uses throwaway state and fakes; clocks, crash points, audit writer and peer checks are injectable.
@@ -805,15 +1037,30 @@ Every test uses throwaway state and fakes; clocks, crash points, audit writer an
 
 - `test_write_ahead_order`: mint/grant/consume/revoke/call with fake writer + adapter -> append, flush, fsync and checkpoint precede activation, acknowledgement or dispatch.
 - `test_redaction`: planted bearer, OAuth, secret, argument and prompt canaries in calls/errors -> none appear in `audit.jsonl`, rotations, projections or ordinary logs.
-- `test_chain_verify`: valid multi-file chain + anchor/checkpoint -> verifier exit 0; changed byte, reordered record, deleted middle/tail or partial line -> nonzero.
-- `test_retention`: 31-day logs with a live token/unresolved call -> only eligible prefix removed, anchored chain verifies and seq continues.
-- `test_audit_failure`: short write, ENOSPC, flush/fsync/checkpoint failure before each action -> `audit_write_failed`, no effect/success, all subsequent dispatch blocked.
+- `test_chain_verify`: valid multi-segment chain + manifest/anchor/checkpoint -> `audit verify` exit 0; one recoverable condition of §6.3 -> exit 3 naming it; changed byte, reordered record, deleted middle/tail, a partial line at or before `live_bytes` -> exit 1 `audit_corrupt`; verify never writes (state tree byte-identical).
+- `test_retention`: 31-day logs with a live token/unresolved call -> only the eligible oldest prefix removed through P1–P4, the anchored chain verifies and seq continues.
+- `test_audit_failure`: short write, flush/fsync/checkpoint failure before each action -> `audit_write_failed:<phase>`, no effect/success, listeners closed and the daemon exits; the restarted daemon re-classifies before any dispatch.
 - `test_restart_tokens`: multiple minted/live/expired tokens and forged token metadata -> every unrevoked mint revoked with restart reason before serving; old tokens get `broker_restarted`.
 - `test_restart_approvals`: pending, granted-unconsumed and consumed asks at crash -> first two expired with restart reason, private files removed, consumed never reused.
 - `test_mid_call_crash`: crash after allowed record, before/after fake dispatch, before outcome -> `call_outcome: unknown`, zero recovery dispatches; second recovery adds no duplicate outcome.
-- `test_fresh_install_starts`: install's genesis record + matching checkpoint (§11.3) and nothing else -> startup verifies, binds sockets, serves; no `audit_corrupt`, no `audit_not_initialized`.
-- `test_no_genesis_refuses`: no root checkpoint at all (install's genesis step never ran) -> `audit_not_initialized`, refuse to serve, no sockets bound, no genesis or checkpoint written by the daemon itself.
-- `test_corrupt_start`: a genesis/checkpoint already exists, then bad JSON/chain, a broken checkpoint, a torn last line, or the whole file missing -> `audit_corrupt` (never `audit_not_initialized`), no bound serving sockets, no silent truncation and no reinitialization.
+- `test_fresh_install_starts` (L1, L9): plain `audit init` on no prior state, then daemon start -> genesis (`genesis_mode: install`, `prev_terminal_checkpoint: null`) + first checkpoint; startup classifies `clean`, writes `broker_start`, binds, serves.
+- `test_no_genesis_refuses` (L8): no prior audit state, with and without the lock file -> `audit_not_initialized`, no socket bound, no genesis, checkpoint or segment written by the daemon.
+- `test_corrupt_start` (L13, L16): with a checkpoint past genesis and after a rotation: bad JSON, changed byte, broken hash/seq/history id, two torn fragments, a fragment followed by bytes, a newline-terminated non-record, live segment deleted or replaced (at start and, via the W3 inode check, while running), a closed segment deleted, a segment truncated below its recorded length, an unlisted file, files matching no recorded phase -> `audit_corrupt` (never `audit_not_initialized`), no socket bound, a byte-identical state tree after the refusal.
+- `test_init_refuses_prior_state` (L15): for each kind of prior audit state alone — `checkpoint.json`, `checkpoint.json.tmp`, a complete genesis segment, a partial genesis segment, any other file in the audit directory, an archive entry — plain `audit init` -> `audit_prior_state`, state tree byte-identical.
+- `test_init_crash_needs_after_loss` (L14): crash injected after I1 and before I2 is durable, and at each step of `--after-loss` -> daemon and install `audit_checkpoint_missing` (or `audit_corrupt`), plain `init` `audit_prior_state`; `--after-loss` then succeeds and its archive holds every moved file.
+- `test_init_failure_leaves_no_state` (L23): `ENOSPC` / EIO injected at each `init` write -> `audit_disk_full:init` / `audit_write_failed:init`, the created files removed, classification `none` again; with the removal also failing -> L14's state.
+- `test_after_loss_genesis` (L24): `--after-loss` on N -> `audit_not_initialized`; on a clean and on a recoverable chain -> `audit_intact`; on an out-of-read-set version -> `audit_version_unsupported`; on a corrupt chain and on a missing checkpoint -> old state moved (never deleted) to `archive/<archive_id>/` and a genesis with `genesis_mode: after_loss` and `prev_terminal_checkpoint` = the archived checkpoint's `{archive_id, history_id, seq, record_hash}` (nulls when none); the new history id differs.
+- `test_audit_lock_exclusive` (L4): each pair of daemon, install, plain `init`, `--after-loss`, offline verify -> the later gets `audit_locked` and writes nothing; a crashed holder's lock is free to the next actor.
+- `test_torn_tail_truncated_once` (L10): a fragment without newline past `live_bytes` (from G, V, C, R) -> truncated to exactly `live_bytes`, `audit_repaired: torn_tail_truncated`, then `broker_start`; never below `live_bytes`; a second crash during repair converges.
+- `test_unchecked_record_adopted` (L11): one fsynced record past the checkpoint (an ordinary event, an unacknowledged `token_minted`, an `allowed` decision, an `audit_rotated`) -> checkpoint advanced, `audit_repaired: record_adopted`, mint revoked by restart replay, call outcome unknown, a rotation continued.
+- `test_rotation_crash_each_phase` / `test_prune_crash_each_phase` (L12): a crash after each of R1–R4 / P1–P3 -> the next start finishes the step exactly once and the chain verifies; each phase's file set with one file changed -> `audit_corrupt`.
+- `test_checkpoint_deleted_refuses` (L17): checkpoint removed in G, V (also while running), C, R -> `audit_checkpoint_missing`; the helper refuses to create a checkpoint; nothing written.
+- `test_upgrade_mixed_versions_verify` (L6): a chain with `v` 1 records then `v` 2 records and a checkpoint in the old format -> verifies with the new code, no record rewritten, the next W3 writes the new checkpoint format.
+- `test_version_unsupported_refuses` (L7): a record or checkpoint version outside the read set, and a decreasing `v` -> daemon, install and verify `audit_version_unsupported`, nothing written.
+- `test_clock_skew_seq_order` (L18, L19): wall clock backwards and forwards across records, restarts and rotations -> verification uses seq only, segment names never collide, rollback and a > 24 h forward jump give `clock_untrusted` (no mint/grant, no pruning), appends continue; a forward jump never prunes a segment with fewer than 30 newer closed segments.
+- `test_enospc_fail_closed` (L20–L22): `ENOSPC` and EIO injected at append, checkpoint, each rotation and prune phase and each start repair -> fixed reason, no acknowledgement or dispatch, listeners closed, no record dropped; the next start with space restored reaches L10/L11/L12 and verifies; with space still short it refuses again with nothing else changed.
+- `test_helper_never_resets`: the checkpoint helper asked to lower the seq, change the history id, drop a listed segment outside a recorded prune, or create a checkpoint where none exists -> refused.
+- `test_lifecycle_table_complete`: the §6.3 coverage matrix encoded as data -> every event × state cell names a row, every row names a test that exists in the stage's modules, and every L25 cell leaves the state tree byte-identical.
 - `test_exact_single_use`: approved call with changed task/server/tool/args/class or two concurrent consumers -> mismatch refused; only one identical authorized dispatch with linked approver/time.
 - `test_unknown_outward`: unknown tool and read-tier task -> outward ask, never silent allow.
 - `test_child_socket_boundary`: fake owner-uid child and sandbox route table -> mint/approve sockets unreachable/refused; runner cannot approve, admin cannot mint.
@@ -851,7 +1098,10 @@ test -s docs/runbooks/BROKER-KEYCHAIN-SPIKE.md && test -s docs/runbooks/BROKER-R
 - `test_broker_down`: sessions/relay/runner lose broker or revoke connection -> fail closed with fixed reason, pending revoke retried only, no vendor credential/legacy fallback.
 - `test_relay_boundary`: sandbox requests mint/admin path or forges task stamp -> refused or stamp replaced; only allowed MCP route reaches broker.
 - `test_install_dry_run`: install print mode with fake dscl/sysadminctl/dseditgroup/launchctl/sudo/visudo/security and temporary filesystem root -> plan only, no mutating fake calls, zero real host paths/users/jobs touched.
-- `test_install_fake_apply`: apply against fake filesystem and command allowlist -> correct principals/modes, root-owned checkpoint/anchor helper, OFF config, no auth/token/secret read; rerun idempotent; includes the atomic genesis record + checkpoint pair (step 8) — a fresh apply creates both, a rerun no-ops, a fault injected between the two leaves the half-written state and a further rerun completes only the checkpoint without touching the existing record, and a corrupted existing record aborts `audit_corrupt` rather than being overwritten.
+- `test_install_fake_apply` (L1): apply against fake filesystem and command allowlist -> correct principals/modes, root-owned checkpoint helper, lock file and checkpoint directory, OFF config, no auth/token/secret read; step 8 runs plain `audit init` exactly once (genesis + first checkpoint); the daemons are loaded only at step 9, after the lock is released.
+- `test_reinstall_after_serving_no_change` (L2): install, then the fake daemon serves N events (N ≥ 3, mints, asks, calls), rotates once and stops; re-run install (same code, and again with a new build in the read set) -> exit 0 and the audit state tree (checkpoint, every segment, archive, temp files) is byte-identical by SHA-256 manifest; the same for G and C; `audit init` is never called.
+- `test_reinstall_recoverable_tail_no_change` (L3): a torn tail, an unchecked record, and each recorded rotation/prune phase present at re-install -> install exits 0, prints the condition, state byte-identical; the next fake daemon start repairs it.
+- `test_reinstall_log_deleted_refuses` (L5, L16): after serving and one rotation, delete the live segment; separately delete the rotated segment; separately truncate the live segment below `live_bytes`; separately delete the checkpoint; re-run install -> refuses at step 1 with `audit_corrupt` (or `audit_checkpoint_missing` for the checkpoint) before step 2: no user, group, file, plist, sudoers or audit write, state tree byte-identical, `audit init` never called.
 - `test_install_no_privilege_bypass`: fake NOPASSWD rule or invalid sudoers -> abort before changes; checkpoint helper cannot mint/approve and refuses wrong peer.
 
 Stage 4 acceptance command (install script written/tested with fakes, **NOT run on the host**):
@@ -866,7 +1116,7 @@ After each build stage, the full suite acceptance command is:
 CORTADOS_HOME=$(mktemp -d) CORTADOS_VENDOR_LANES_CONFIG=/nonexistent python3 -B -m unittest discover -s tests -t .
 ```
 
-No stage command authorizes live sign-in, user creation, installation or enabling the switch. Stage 1 round 3 is
+No stage command authorizes live sign-in, user creation, installation or enabling the switch. Stage 1 (rounds 1–5) is
 documentation-only: its acceptance checks file presence, the audit/recovery/test contracts and `git diff --check`;
 the full suite and future test modules are not claimed as executed here.
 
@@ -900,7 +1150,13 @@ the full suite and future test modules are not claimed as executed here.
 | D-B24 | Uncertain effects | Unknown call/secret outcome, no automatic call retry; owner reconciles secret name before injection | Infer success from intent or retry outward calls | A write-ahead intent cannot prove an external effect happened; prevent duplicates and false success |
 | D-B25 | Audit/clock failure | Refuse serving on audit failure/corruption; rollback blocks new grants/mints, never extends TTL | Best-effort audit or wall-only expiry | An unaudited effect or extended grant defeats accountability and bounded life |
 | D-B26 | Approval lifetime | 15 min capped by task/token end; monotonic deadline, no replay authority | Task-long grants restored after restart | Bounds stale approval use while allowing the owner's exact-call interaction |
-| D-B27 | Audit genesis vs. "missing" (**repaired**, round 4) | Installation durably writes one genesis record + root checkpoint, atomically and idempotently, before any socket binds (§6.1, §11.3); the daemon never creates, repairs or reinitializes a genesis. No checkpoint at all → `audit_not_initialized` (never installed); a checkpoint whose chain is gone or broken → `audit_corrupt` (tamper or loss) | The daemon writes its own genesis on first boot whenever `audit.jsonl` is absent (candidate; this is exactly what let a disappeared log restart as a blank slate) | A boot-time "if missing, create" rule cannot tell "never installed" from "installed, then deleted"; moving genesis to a one-time, atomic, owner-run install step makes every later absence abnormal, so `audit_corrupt` keeps meaning tamper/loss rather than a routine, exploitable startup path |
+| D-B27 | Audit genesis vs. "missing" (**repaired**, round 4) | Installation durably writes one genesis record + root checkpoint, atomically and idempotently, before any socket binds (§6.1, §11.3); the daemon never creates, repairs or reinitializes a genesis. No checkpoint at all → `audit_not_initialized` (never installed); a checkpoint whose chain is gone or broken → `audit_corrupt` (tamper or loss) | The daemon writes its own genesis on first boot whenever `audit.jsonl` is absent (candidate; this is exactly what let a disappeared log restart as a blank slate) | A boot-time "if missing, create" rule cannot tell "never installed" from "installed, then deleted"; moving genesis to a one-time, atomic, owner-run install step makes every later absence abnormal, so `audit_corrupt` keeps meaning tamper/loss rather than a routine, exploitable startup path. Its install wording ("if the checkpoint references a lone genesis, no-op; otherwise write a genesis") is **superseded by D-B28** (round 5) |
+| D-B28 | One audit invariant (round 5) | §6.1's invariant: genesis only from `cortados-broker audit init`, which refuses on any prior audit state; install calls it only on `none` and otherwise only verifies; the daemon starts only on a verifying checkpoint after the bounded S4 repairs; every other case is a fixed refusal. The §6.3 lifecycle state table and coverage matrix are the specification | Keep patching install/start branches case by case (rounds 3–4) | Four rounds each found one more case of the same class; a single classification shared by every actor, with no writing "otherwise", closes the class and is testable as a matrix |
+| D-B29 | New history after loss (round-4 minor) | An explicit owner command `audit init --after-loss`, allowed only on `audit_corrupt` or `audit_checkpoint_missing`, which moves the old state to a root-owned archive and writes a genesis with `genesis_mode: after_loss` and `prev_terminal_checkpoint` | Drop the reference and let the owner delete the state and re-run install | A deleted-then-reinstalled history would be indistinguishable from a first install; the field keeps the link to the archived evidence and makes the reset visible in the chain itself |
+| D-B30 | Concurrency | One exclusive, non-blocking `flock` on root-owned `audit.lock` for daemon, install, `init` and offline verify; refusal `audit_locked`; install holds it from step 1 to step 8 and loads the daemons at step 9 | PID files; launchd alone as the mutual exclusion | A kernel lock is released on crash (no stale lock) and covers actors launchd does not run (install, `init`, verify) |
+| D-B31 | Crash recovery bounds | Write order record → `fsync` → checkpoint (temp, `fsync`, rename, directory `fsync`) → act; at start only: truncate one torn trailing line, adopt one record past the checkpoint, finish a recorded rotation/prune; all else `audit_corrupt` | Any best-effort salvage of a damaged tail; install-side repair | The write order allows at most one record or fragment past the checkpoint, so anything beyond it is evidence of tampering or loss, not of a crash; one repairing actor (the daemon) avoids two code paths drifting |
+| D-B32 | Disk full | Fail closed: refuse the action, exit, re-classify at the next start; records are never dropped or deferred; `audit_disk_full:<phase>` distinct from other write errors | Keep serving read-only calls without audit; buffer records in memory | Every call and mint needs its record (§6.1); a separate reason tells the owner the fix is space, not tampering |
+| D-B33 | Versions | Integer `v` per record and a checkpoint format version; never rewrite records; non-decreasing `v`; outside the read set → `audit_version_unsupported`; a read version leaves the code only after its last segment is pruned | Migrate old segments on upgrade | Rewriting would break the hash chain and the checkpoint's protection; refusing on an unknown version keeps a downgraded binary from extending a chain it cannot verify |
 
 ## 15. Downstream interfaces (for other tasks; reported, not edited here)
 
@@ -922,6 +1178,9 @@ the full suite and future test modules are not claimed as executed here.
   `cortadosrunner`, the root-owned code copy and the absence of NOPASSWD sudo (P-ISO). Any of them missing → broker tasks
   refused.
 - Root and anyone with the owner's password are trusted; a compromise of the owner's own terminal is out of scope.
+  In particular, root deleting **every** piece of audit state (segments, checkpoint, temp files and the archive)
+  produces a state indistinguishable from a host never installed, and install would then write a first genesis
+  (§6.3 L1): the audit design detects loss and tampering by anyone below root, not by root.
 - Owner-uid processes keep everything the owner uid has today: the owner's `gh` login, the owner's Keychain, the legacy
   connector path's tokens until the owner removes them. The broker does not reduce today's exposure of those; it gives
   connector tasks a path that does not widen it.
