@@ -805,9 +805,11 @@ def _freshness_state(sc: Any, lane: str, v: dict[str, Any], now: float) -> dict[
 def local_gate_reports(prices: dict[str, float] | None = None) -> list[dict[str, Any]]:
     """The local nodes' gate capacity reports as standard_usage.capacity_pool takes them (#170 item 4): one per node
     with a fresh report (provider/local_lane.gate_report, kept in this process from the gate's own answers; no network
-    here): {node, limit, inflight, tokens_per_s, price, age_s}. tokens_per_s and price are the node's first configured
-    model that the catalogue (model-scores local_models, matched by local_id) gives both for; without them the pool is
-    unsized. Never raises: [] when there is no local config or it cannot be read."""
+    here): {node, limit, inflight, tokens_per_s, price, age_s}. tokens_per_s is the node's first configured model's
+    verified deployment `measured_tokens_per_second` (scarcity.lane_scarcity's local lane, cache-only, matched by node
+    membership and exact model id, docs/LOCAL-RESOURCES.md "Per-model admission"), else the catalogue's
+    (model-scores local_models, matched by local_id); price is the catalogue's blended price, or `prices`. Without a
+    tokens_per_s and price the pool is unsized. Never raises: [] when there is no local config or it cannot be read."""
     try:
         from cortados_router.provider import local_lane
         nodes = local_lane.nodes()
@@ -817,6 +819,10 @@ def local_gate_reports(prices: dict[str, float] | None = None) -> list[dict[str,
     for m in (model_scores() or {}).get("local_models") or []:
         if isinstance(m, dict) and isinstance(m.get("local_id"), str):
             cat.setdefault(m["local_id"].casefold(), m)
+    try:
+        deployments = (_scarcity_module().lane_scarcity(refresh=False).get("local") or {}).get("deployments") or {}
+    except Exception:
+        deployments = {}
     prices = prices or {}
     out = []
     for node in nodes:
@@ -828,9 +834,13 @@ def local_gate_reports(prices: dict[str, float] | None = None) -> list[dict[str,
             age = max(0.0, time.monotonic() - stamp) if isinstance(stamp, (int, float)) else None
             tps = price = None
             for m in node.get("models") or []:
-                c = cat.get(str(m.get("id") or "").casefold()) or {}
-                t = c.get("measured_tokens_per_second") or c.get("tokens_per_s")
-                p = c.get("price_1m_blended_usd") or prices.get(str(m.get("id") or ""))
+                mid = str(m.get("id") or "")
+                c = cat.get(mid.casefold()) or {}
+                deployment = deployments.get(mid) or {}
+                if node["node"] not in (deployment.get("nodes") or []):
+                    deployment = {}
+                t = deployment.get("measured_tokens_per_second") or c.get("measured_tokens_per_second") or c.get("tokens_per_s")
+                p = c.get("price_1m_blended_usd") or prices.get(mid)
                 if t and p:
                     tps, price = t, p
                     break
