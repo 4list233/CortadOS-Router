@@ -36,6 +36,7 @@ export default {
       "succeeded": 1,
       "failed": 1,
       "cancelled": 1,
+      "blocked": 0,
       "unknown": 1
     },
     "running": [
@@ -396,6 +397,7 @@ export default {
           "waiting": 0,
           "done": 1,
           "failed": 0,
+          "blocked": 0,
           "unknown": 0
         },
         "attention": 0,
@@ -549,6 +551,7 @@ export default {
           "waiting": 1,
           "done": 0,
           "failed": 1,
+          "blocked": 0,
           "unknown": 1
         },
         "attention": 2,
@@ -656,6 +659,7 @@ export default {
           "waiting": 0,
           "done": 1,
           "failed": 0,
+          "blocked": 0,
           "unknown": 0
         },
         "attention": 0,

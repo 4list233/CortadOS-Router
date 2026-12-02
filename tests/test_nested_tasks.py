@@ -98,6 +98,29 @@ NESTED_FAKE = textwrap.dedent('''\
                 break
         dump("wait-codes.json", {{"codes": codes, "last": p.stdout, "cmd": r["out"]["wait_command"]}})
         result("worker " + gid + ": " + json.loads(p.stdout.strip().splitlines()[-1])["state"])
+    if mode in ("classifier-unavailable", "policy-denied"):
+        # #166: a worker whose Bash the auto-mode classifier denied (2.1.333 shape): no verdict, or a policy verdict
+        time.sleep(float(os.environ.get("FAKE_SLEEP", "1.0")))
+        def ev(e):
+            print(json.dumps(e)); sys.stdout.flush()
+        ev({{"type": "system", "subtype": "init", "permissionMode": "auto"}})
+        ev({{"type": "assistant", "message": {{"content": [{{"type": "tool_use", "id": "toolu_1", "name": "Bash",
+            "input": {{"command": "make test"}}}}]}}}})
+        if mode == "classifier-unavailable":
+            ev({{"type": "system", "subtype": "permission_denied", "tool_name": "Bash", "tool_use_id": "toolu_1",
+                "decision_reason_type": "classifier", "decision_reason_code": "auto_mode_stop_no_verdict",
+                "message": "Classifier unavailable - blocking for safety"}})
+        else:
+            ev({{"type": "system", "subtype": "permission_denied", "tool_name": "Bash", "tool_use_id": "toolu_1",
+                "decision_reason_type": "classifier", "decision_reason": "Data Exfiltration: sends the tests somewhere",
+                "message": "Data Exfiltration: sends the tests somewhere"}})
+        ev({{"type": "user", "message": {{"content": [{{"type": "tool_result", "tool_use_id": "toolu_1", "is_error": True,
+            "content": "denied"}}]}}}})
+        print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "result": "I could not run it",
+                           "permission_denials": [{{"tool_name": "Bash", "tool_use_id": "toolu_1",
+                                                   "tool_input": {{"command": "make test"}}}}]}}))
+        sys.stdout.flush()
+        sys.exit(0)
     if mode == "slow-ok":
         time.sleep(float(os.environ.get("FAKE_SLEEP", "2.5")))
         result("piece done")
@@ -403,6 +426,36 @@ class ProcessTreeTests(NestedBase):
             with ct._children_guard(caller):
                 pass
         self.assertIn("is being cancelled", str(cm.exception))
+
+    def test_sub_orchestrator_report_lists_blocked_and_needs_owner_workers(self):
+        """#166 stage B (§3.4): a blocked worker is terminal: never cancelled, never a handoff; the report names it in
+        children_blocked, and a policy-blocked one in children_needs_owner with its owner_actions count and a warning."""
+        for gc_mode, cause, needs in (("classifier-unavailable", "classifier_unavailable", False),
+                                      ("policy-denied", "policy", True)):
+            with self.subTest(gc_mode=gc_mode):
+                gc = self.folder("gc-" + gc_mode)
+                out, w, w1 = self.run_child("suborch", delegate=True, FAKE_GC_MODE=gc_mode, FAKE_GC_CWD=gc)
+                gid = _load(os.path.join(w1, "start-result.json"))["out"]["task_id"]
+                self.assertEqual(w["state"], "succeeded", w)          # the sub-orchestrator itself did its job
+                self.assertEqual(w["result"], f"worker {gid}: blocked")   # its foreground wait saw the state
+                codes = _load(os.path.join(w1, "wait-codes.json"))["codes"]
+                self.assertEqual(codes[-1], 1, codes)                 # --watch: blocked exits 1
+                self.assertEqual(w["children"], [{"task_id": gid, "state": "blocked", "host": "here",
+                                                  "blocked_by": cause, "needs_owner": needs,
+                                                  **({"owner_actions_count": 1} if needs else {})}])
+                self.assertEqual(w["children_blocked"], [gid])
+                self.assertNotIn("children_cancelled", w)
+                self.assertNotIn("children_running", w)
+                self.assertNotIn("outcome", w)
+                g = self.wait_done(gid)
+                self.assertEqual((g["state"], g["blocked_by"]), ("blocked", cause))
+                if needs:
+                    self.assertEqual(w["children_needs_owner"], [{"task_id": gid, "owner_actions_count": 1}])
+                    self.assertTrue([x for x in w["warnings"] if "needs the owner" in x and gid in x], w.get("warnings"))
+                else:
+                    self.assertNotIn("children_needs_owner", w)
+                    self.assertFalse([x for x in w.get("warnings", []) if "needs the owner" in x], w.get("warnings"))
+                os.rename(w1, w1 + "-" + gc_mode)
 
     def test_a_sub_orchestrator_that_leaves_a_worker_running_unnamed_is_incomplete_and_the_worker_cancelled(self):
         # owner default: listing the worker's id and state is not a handoff; only a HANDOFF line is
