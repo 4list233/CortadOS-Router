@@ -57,11 +57,14 @@ class ContainerSuiteLauncherTests(unittest.TestCase):
             self.assertIn("--pids-limit", argv)
             self.assertIn("512", argv)
             self.assertTrue(any(item.startswith("--name=cortados-suite-") for item in argv))
+            self.assertIn("PATH=/usr/bin:/bin", argv)
             self.assertIn("CORTADOS_HOME=/tmp/cortados-home", argv)
+            self.assertNotIn("OPENAI_API_KEY", "\\n".join(argv))
+            self.assertNotIn("ANTHROPIC_API_KEY", "\\n".join(argv))
             self.assertIn("CORTADOS_TASKS_DIR=/tmp/cortados-tasks", argv)
             self.assertIn("CORTADOS_SCARCITY_REFRESH=off", argv)
             self.assertIn("CORTADOS_VENDOR_LANES_CONFIG=/nonexistent", argv)
-            self.assertEqual(argv[-5:], ["python3", "-B", "-m", "unittest", "discover"])
+            self.assertEqual(argv[-9:], ["python3", "-B", "-m", "unittest", "discover", "-s", "tests", "-t", "/workspace"])
 
     def test_docker_failure_is_reported(self):
         with tempfile.TemporaryDirectory() as directory:
