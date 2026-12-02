@@ -109,6 +109,10 @@ is delegated through the `cortados-route` MCP server. Three parts:
   or engine fork: those Agent calls are routed as before) nor to a CortadOS child task (it runs with this plugin
   disabled via its settings file, and its directive says to do the work itself).
 - The **orchestrator gate** (`balanced` by default; below) refuses delegatable work on the main loop.
+  With edit budget zero and the effective gate on, every prompt composition also includes a short **delegate-first**
+  reminder: do not draft Edit/Write/MultiEdit calls for project files; send the goal to start_task immediately
+  (host "here" for local files). Session memory and the active plan file remain exempt. The reminder does not hide
+  tools, change permissions, probe the provider, or prove model compliance; a live first-try check is still required.
 
 The result: the top model is the brain and work flows through CortadOS child tasks; the brain keeps only what it alone
 can do (reading and inspection, connectors, Chrome, decisions). Turn the whole thing off with `orchestratorMode: false`
@@ -312,12 +316,15 @@ session delegates with `mcp__cortados-route__start_task`.
 These pass through to a normal in-process subagent on your direct model:
 
 - **`fork`** — a fork inherits the parent's context and model and cannot run on another provider.
-- **isolated agents** (`isolation: worktree` / `remote`) — the native runner owns the worktree/remote semantics;
-  routing locally would silently drop them and let parallel isolated agents clobber each other.
 - **named agents** (`Agent({ name })`, including teammates) — the parent registers the name for `SendMessage`; a
   subprocess can't join that registry, so it would lose its messaging lifecycle.
 - **background subagents, only when `routeBackground` is off** (it is on by default).
 - **when no provider token is available** — better a working native subagent than a failed call.
+
+**Isolated routed Agent calls are refused**, rather than silently passed to the native model or run without
+isolation. Use `mcp__cortados-route__start_task` with `repo` (and optionally `branch`) for a routed worktree.
+Native isolated Agent routing itself is not implemented. Explicit native paths (fork, a routed child with this mod
+disabled, or `routeBackground: false` for background calls) remain native.
 
 Once a routed subagent has been launched it has already acted, so if it does not finish cleanly (nonzero exit, a
 terminal error, truncated output, or a result the Agent schema would reject) the mod returns a **refusal** with the
@@ -392,7 +399,7 @@ model; the provider refuses an ambiguous or unknown name with the candidates, so
 the line from the prompt the child sees and launches it with `--model sub/<name>` (spaces become dashes, case folds:
 `sub/gpt-6.1`). Only this bracketed first-line form fires: "compare GPT 6.1 with Sonnet", or the tag quoted mid-sentence,
 is prose and pins nothing. Later lines, including pasted or fenced content, are left alone. `api/` directives are refused to prevent unexpected API bills. Only the first line is metadata; it ends at the first line terminator of any kind (`\n`, `\r`, `\r\n`, U+2028, U+2029), so fetched or pasted content cannot smuggle a directive onto it, and later directive-shaped lines remain task data. Calls the mod passes
-through natively (fork, worktree/remote isolation, named agents) keep their prompt as written and ignore the directive.
+through natively (fork, named agents) keep their prompt as written and ignore the directive.
 A review directive still goes through the independent-review exclusion: pinning a review onto an excluded model is
 refused without retrying or dropping the exclusion header. The retry for an owner-configured global pin is unchanged.
 

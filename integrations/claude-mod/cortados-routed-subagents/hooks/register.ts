@@ -19,8 +19,8 @@
  *
  * Passes through to the native in-process subagent when the work cannot or should not be routed:
  *   - fork: inherits the parent's context and model; it cannot run on another provider.
- *   - isolation (worktree/remote): the native runner owns the worktree/remote semantics; routing locally would
- *     silently drop them and let parallel isolated agents clobber one another.
+ * Isolated calls are refused with a start_task alternative: passing through would silently bypass routing, while
+ * routing in the current folder would drop isolation and let parallel isolated agents clobber one another.
  *   - a named agent: the parent registers it for SendMessage; a subprocess cannot join that registry.
  *   - no provider token available: better a working native subagent than a failed call.
  *
@@ -2593,7 +2593,9 @@ export const register: Register = (on, options) => {
     // through call keeps its prompt as written: a model directive in it is the native runner's to ignore.
     if (subagentType === 'fork' || !rawPrompt.trim()) return next(e)
     if (background && !cfg.routeBackground) return next(e)
-    if (e.isolation) return next(e) // worktree/remote: let the native runner own isolation
+    if (e.isolation) return { deny: 'routed-subagents: Agent isolation cannot be routed by this hook; refusing ' +
+      'instead of silently using the native model or dropping isolation. Use mcp__cortados-route__start_task ' +
+      'with repo (and branch if needed) for a routed worktree on an execution host.' }
     if (e.name) return next(e) // a named agent stays addressable by SendMessage only if the parent spawns it
 
     // The prompt's own model directive (`[cortados: model=<name>]` on a line of its own, see MODEL_DIRECTIVE_RE)
@@ -3264,6 +3266,13 @@ export const register: Register = (on, options) => {
     const sections = [...r.sections, { id: 'cortados-routed-subagents:background-data', text: BACKGROUND_DATA_BOUNDARY, scope: 'session' }]
     if (cfg.orchestratorMode && !(Array.isArray(e?.traits) && e.traits.includes('teammate'))) {
       sections.push({ id: 'cortados-routed-subagents:orchestrator', text: ORCHESTRATOR_DIRECTIVE, scope: 'session' })
+      if (editBudget === 0 && await gateLevelOf($, gctx) !== 'off') {
+        sections.push({ id: 'cortados-routed-subagents:delegate-first', scope: 'session', text:
+          'Before drafting an edit: this main loop plans and delegates. Do not compose Edit, Write or MultiEdit ' +
+          'calls for project files; send the goal straight to mcp__cortados-route__start_task, host "here" and cwd ' +
+          'for files on this machine. Your own session memory and active plan file remain allowed. ' +
+          'If delegation fails, report that failure before using the documented fallback.' })
+      }
     }
     return { sections }
   }).catch(($: any, e: any, next: any) => (next.called ? undefined : next(e)))
