@@ -901,6 +901,36 @@ def _scarcity_v2_pick(cands: list[dict[str, Any]], key: str | None, qualifies: C
         return {"error": type(exc).__name__}
 
 
+def scarcity_v2_account_weights(model: str, accounts: list[dict[str, Any]], key: str | None) -> dict[str, Any]:
+    """Controller rates for already-admitted Claude pin accounts; cache-only, never raises.
+    Allocation and selection are the same primitives as scored routing. A separately metered
+    model also needs its own usable sub-pool; account prices are identical for a fixed pin.
+    """
+    from cortados_router import scarcity_v2 as sv2
+    from cortados_router import standard_usage as su
+    try:
+        pools, got = standard_usage_pools()
+        alloc = sv2.allocate(pools, got["demand"]["flex_eq_h"], scarcity_v2_cfg())
+        by_pool = {p["pool"]: p for p in pools}
+        prices = su.prices_from_scores(model_scores())
+        sc = _scarcity_module()
+        base = {}
+        for account in accounts:
+            lane = account["lane"]
+            sub = _v2_sub_pool(sc, {**account, "model": model})
+            if sub:
+                p = by_pool.get(su.pool_key(lane, sub))
+                if p is None or p.get("excluded") or (p.get("gate") or {}).get("gated"):
+                    continue
+            base[lane] = prices.get(model)
+        pk = sv2.pick(base, key, alloc, split_pick)
+        return {"weights": pk["weights"] if pk else {}, "alloc": sv2.summary(alloc),
+                "pick": pk["pool"] if pk else None,
+                "why": pk["why"] if pk else "no planned pool has a qualifying route"}
+    except Exception as exc:
+        return {"error": type(exc).__name__}
+
+
 def _scarcity_v2_record(v2: dict[str, Any], chosen: dict[str, Any] | None) -> dict[str, Any]:
     """The shadow record resolve returns as `scarcity_v2` (and log_route writes to v2_pick / v2_shadow): metadata only.
       pick   {"lane", "model"} the controller would route to, None when it has none (no planned pool qualifies);

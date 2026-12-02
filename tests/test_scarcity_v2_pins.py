@@ -15,12 +15,11 @@ class PinBase(ShadowBase):
         self.inputs = copy.deepcopy(INPUTS)
         self.inputs["owner_pct_h"] = {}
         self.inputs["demand"]["flex_eq_h"] = 30
-        self._inputs.return_value = self.inputs
-        # patcher.start() returned the mock; replace the existing inputs patch explicitly.
+        # Replace, rather than nest, the shared patch so teardown restores the real function.
         from cortados_router import standard_usage
-        p = mock.patch.object(standard_usage, "inputs", return_value=self.inputs)
-        p.start()
-        self.addCleanup(p.stop)
+        self._inputs.stop()
+        self._inputs = mock.patch.object(standard_usage, "inputs", return_value=self.inputs)
+        self._inputs.start()
         for lane, used in (("claude", 69), ("claude#b", 40)):
             core._sc_mod.lanes[lane]["windows"][0]["used_pct"] = used
         p = mock.patch.object(core, "log_route")
@@ -53,7 +52,8 @@ class Pins(PinBase):
         self.assertEqual(self.pin()["account"], "a")
 
     def test_client_floor_and_reservation_apply_to_executing_account(self):
-        with mock.patch.object(routing.floor, "check", side_effect=lambda c, a, *x: "floor" if a["account"] == "b" else None), \
+        with mock.patch.object(core, "subscription_readings", return_value={}), \
+             mock.patch.object(routing.floor, "check", side_effect=lambda c, a, *x: "floor" if a["account"] == "b" else None), \
              mock.patch.object(routing.floor, "reserve", return_value=None) as reserve:
             r = self.pin(min_left_pct=10)
         self.assertEqual(r["account"], "a")

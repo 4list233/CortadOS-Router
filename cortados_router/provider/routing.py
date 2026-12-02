@@ -1122,6 +1122,17 @@ def choose_pinned(core, body: dict[str, Any], model: str, *, client: str, conver
         hint = f"; pin api/{model} to spend API credit instead" if spent and provider == "claude-cli" else ""
         return {"router": execution_routing.ROUTER, **({"quota_blocked": True} if floored else {}),
                 "error": f"sub/{model}: no {family} subscription account can take this request ({' | '.join(parts)}){hint}"}
+    v2 = None
+    v2_rule = None
+    if provider == "claude-cli" and core.scarcity_v2_cfg().get("enabled"):
+        v2 = core.scarcity_v2_account_weights(model, live, conversation_id)
+        if v2.get("error"):
+            v2_rule = f"scarcity v2 pin: controller failed ({v2['error']}); today's ranking stands"
+        elif v2.get("pick"):
+            live.sort(key=lambda c: c["lane"] != v2["pick"])  # stable: remaining accounts keep static rank
+            v2_rule = f"scarcity v2 pin: {v2['pick']} ({v2['why']})"
+        else:
+            v2_rule = f"scarcity v2 pin: {v2['why']}; today's ranking stands"
     chosen = {**live[0], "pool": ch_of[id(live[0])].get("pool")}
     if min_left_pct is not None:
         # Reserve the turn on the account that will execute it, atomically with its floor recheck (floor.reserve): a
@@ -1139,6 +1150,11 @@ def choose_pinned(core, body: dict[str, Any], model: str, *, client: str, conver
     route = {"band": "pin", "chosen": chosen, "answers": None, "subagents": 0, "verifier": False,
              "hard_rules": [f"pinned by the client: sub/{model}"] + [f"{c['provider']}: {why_of(c)}" for c in excluded],
              "skipped": skipped or None}
+    if v2 is not None:
+        route["hard_rules"].append(v2_rule)
+        picked = {"lane": v2["pick"], "model": model} if v2.get("pick") else None
+        route["scarcity_v2"] = core._scarcity_v2_record(
+            {**v2, "route": picked, "pick": {"why": v2.get("why")}}, chosen)
     # engine_ms None, not 0: S1 was never asked, so the row carries no S1 latency (core.usage_summary skips pin rows).
     decision = {"answers": None, "degraded": False, "engine": "pin", "engine_ms": None}
     core.log_route(route_id, {"session_id": conversation_id, "platform": f"provider:{client}", "unit_kind": "interactive",
