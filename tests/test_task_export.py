@@ -1,6 +1,7 @@
 """Task run export (#91): the finalized, redacted, append-only record of each child run, for Grounds to capture.
 Fakes only (the fake claude of tests/test_child_tasks.py, a throwaway CORTADOS_HOME and tasks dir): no real child, no
 provider, never ~/.cortados."""
+import io
 import json
 import os
 import signal
@@ -154,6 +155,44 @@ class TaskExportTests(ChildTaskBase):
         ct._write_json(os.path.join(d, ct.OWNER_ACTIONS_FILE), first)
         self.assertEqual(project(0), first)
         self.assertEqual(stat.S_IMODE(os.stat(os.path.join(d, ct.OWNER_ACTIONS_FILE)).st_mode), 0o600)
+
+    def test_corrupt_owner_actions_do_not_break_status_or_watch(self):
+        cases = [b"{", b"42", b"{}", b"[null, 42, []]",
+                 b'[{"decision":"approved"}]', b'[{"id":42,"decision":"approved"}]',
+                 b" " * (1024 * 1024 + 1), b"\xff",
+                 json.dumps([{"id": "retained", "decision": "rejected"}, None]).encode()]
+        for raw in cases:
+            for entrypoint in ("status", "watch"):
+                with self.subTest(raw=raw[:80], entrypoint=entrypoint):
+                    tid, d = self._manual_task("stream-export")
+                    ct._write_json(os.path.join(d, "meta.json"),
+                                   {"task_id": tid, "cwd": self.work, "cred_fingerprints": []})
+                    res = {"exit_code": 0, "ended_at": 2, "logs_unredacted": True,
+                           "output": {"type": "result", "result": "done"},
+                           "activity": {"denials": [{"cause": "policy", "tool": "Bash",
+                                                    "tool_use_id": "denied"}]}}
+                    ct._write_json(os.path.join(d, "result.json"), res)
+                    path = os.path.join(d, ct.OWNER_ACTIONS_FILE)
+                    with open(path, "wb") as f:
+                        f.write(raw)
+                    if entrypoint == "status":
+                        row = ct.status(tid)
+                    else:
+                        buf = io.StringIO()
+                        self.assertEqual(ct.watch([tid], out=buf, interval_s=0.1), 1)
+                        row = json.loads(buf.getvalue())
+                    self.assertEqual(row["state"], "blocked")
+                    self.assertTrue(row["needs_owner"])
+                    actions = _load(path)
+                    self.assertIsNone(actions[0]["decision"])
+                    if b"retained" in raw:
+                        self.assertEqual(actions[-1], {"id": "retained", "decision": "rejected"})
+                    else:
+                        self.assertEqual(len(actions), 1)
+                    with open(path + ".corrupt", "rb") as f:
+                        self.assertEqual(f.read(), raw)
+                    self.assertEqual(stat.S_IMODE(os.stat(path + ".corrupt").st_mode), 0o600)
+                    self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
 
     def test_owner_action_hash_collisions_are_resolved_stably(self):
         tid, d = self._manual_task("stream-export")
