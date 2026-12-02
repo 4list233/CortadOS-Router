@@ -13,6 +13,17 @@ SECRET = "tok-SECRET-123"
 
 
 class SessionTests(unittest.TestCase):
+    def test_all_internal_model_defaults_route_and_login_drops_them(self):
+        from cortados_router import child_tasks
+        keys = ("ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_FABLE_MODEL",
+                "ANTHROPIC_SMALL_FAST_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL")
+        env = session.launcher_env("http://localhost:8432", "fake-token")
+        for key in keys:
+            self.assertEqual(env.get(key), "cortados", key)
+            self.assertNotIn(key, child_tasks.login_env(env))
+        self.assertNotIn("CLAUDE_CODE_AUTO_MODE_MODEL", env)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)

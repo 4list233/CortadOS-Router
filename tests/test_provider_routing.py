@@ -1085,6 +1085,41 @@ class SideQueryTests(unittest.TestCase):
         return routing.choose(core, body, client="claude-cli", conversation_id="conv", claude_bin="python3",
                               codex_bin="python3", **kw)
 
+    def test_child_bare_claude_is_scored_with_family_floor_and_non_claude_winner(self):
+        core.lane_health = lambda: {"claude": {"ok": False, "why": "spent"}}
+        for tools in ([], [{"name": "Read", "input_schema": {"type": "object"}}]):
+            with self.subTest(tools=bool(tools)), mock.patch.object(routing, "api_lane_pairs", return_value=[]):
+                r = self.choose(self.classifier(tools=tools), run_id="test-run-170")
+            self.assertNotIn("error", r)
+            self.assertEqual(r["pin_demoted"], "claude-sonnet-5")
+            self.assertNotEqual(r["band"], "pin")
+            self.assertGreaterEqual(r["band"], "R2")
+            self.assertEqual(r["provider"], "codex-cli")
+            with sqlite3.connect(core.STATE / "router.db") as db:
+                row = db.execute("SELECT engine, hard_rules FROM routes WHERE turn_id=?", (r["route_id"],)).fetchone()
+            self.assertNotEqual(row[0], "pin")
+            self.assertIn("pin_demoted: claude-sonnet-5", row[1])
+        self.assertTrue(self.scored)
+
+    def test_child_haiku_side_query_keeps_sonnet_floor(self):
+        r = self.choose(self.classifier(model="claude-haiku-4-5[1m]"), run_id="test-run-170")
+        self.assertNotIn("error", r)
+        self.assertGreaterEqual(r["band"], "R2")
+        self.assertTrue(self.scored)
+
+    def test_child_explicit_pin_is_unchanged(self):
+        r = self.choose(self.classifier(model="sub/claude-sonnet-5"), run_id="test-run-170")
+        self.assertEqual(r["band"], "pin")
+        self.assertNotIn("pin_demoted", r)
+        self.assertEqual(self.scored, [])
+
+    def test_child_classifier_selection_refusal_falls_back_to_subscription(self):
+        with mock.patch.object(routing.execution_routing, "select", return_value={"error": "lane unavailable"}):
+            r = self.choose(self.classifier(), run_id="test-run-170")
+        self.assertEqual(r["band"], "pin")
+        self.assertEqual(r["provider"], "claude-cli")
+        self.assertEqual(r["pin_demoted"], "claude-sonnet-5")
+
     def test_the_classifier_request_runs_on_the_named_claude_model_without_s1_or_the_api_lane(self):
         lanes = mock.Mock(return_value=[(routing.API_PROVIDER, "claude-sonnet-5")])
         with mock.patch.object(routing, "api_lane_pairs", lanes):
