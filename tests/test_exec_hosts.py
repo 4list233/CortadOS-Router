@@ -221,3 +221,107 @@ class CallTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---- stage 2a (container PRD): the host's optional `container` block and `isolation_default` ----
+
+GOOD_BLOCK = {"enabled": True, "runtime": "docker-desktop", "docker": "/usr/local/bin/docker",
+              "vm_memory_mib": 8192, "vm_cpus": 7}
+
+
+class ContainerBlockTests(unittest.TestCase):
+    def host(self, **extra):
+        return eh.Host("air", {**AIR, **extra})
+
+    def test_absent_block_is_off_and_default_is_host(self):
+        h = self.host()
+        self.assertIsNone(h.container)
+        self.assertEqual(h.container_refusal(), eh.CONTAINER_DISABLED)
+        self.assertEqual(h.isolation_default, "host")
+        self.assertEqual(h.default_isolation(), "host")
+
+    def test_enabled_defaults_to_false(self):
+        h = self.host(container={k: v for k, v in GOOD_BLOCK.items() if k != "enabled"})
+        self.assertIsNotNone(h.container)
+        self.assertFalse(h.container.enabled)
+        self.assertEqual(h.container_refusal(), eh.CONTAINER_DISABLED)
+
+    def test_a_valid_enabled_block_parses_with_defaults(self):
+        h = self.host(container=GOOD_BLOCK)
+        c = h.container
+        self.assertIsNone(h.container_refusal())
+        self.assertTrue(c.enabled)
+        self.assertEqual((c.runtime, c.docker), ("docker-desktop", "/usr/local/bin/docker"))
+        self.assertEqual((c.vm_memory_mib, c.vm_cpus), (8192, 7))
+        self.assertEqual((c.vm_overhead_mib, c.egress_reserve_mib, c.cpu_overcommit), (512, 128, 1.0))
+        self.assertIsNone(c.max_containers)
+        self.assertEqual(c.queue_max_s, 3600)
+        self.assertEqual(c.subnet, "10.77.0.0/24")
+        self.assertEqual(c.host_alias, "host.docker.internal")
+        self.assertEqual(c.requests, {})
+        self.assertEqual(c.memory_budget_mib, 8192 - 512 - 128)
+        self.assertAlmostEqual(c.cpu_budget, 7 * 1.0 - 0.25)
+
+    def test_every_field_and_a_request_override(self):
+        h = self.host(container={**GOOD_BLOCK, "runtime": "colima", "vm_overhead_mib": 256, "egress_reserve_mib": 64,
+                                 "cpu_overcommit": 1.5, "max_containers": 2, "queue_max_s": 600,
+                                 "subnet": "10.88.0.0/24", "host_alias": "host.lima.internal",
+                                 "requests": {"claude": {"memory_mib": 1024, "cpus": 0.5}}})
+        c = h.container
+        self.assertEqual(c.max_containers, 2)
+        self.assertEqual(c.requests, {"claude": (1024, 0.5)})
+        self.assertAlmostEqual(c.cpu_budget, 7 * 1.5 - 0.25)
+        self.assertEqual(c.memory_budget_mib, 8192 - 256 - 64)
+
+    def test_bad_blocks_disable_the_container_with_a_fixed_reason_not_the_host(self):
+        bad = [{**GOOD_BLOCK, "slots": 4},                         # unknown key (the PRD's old field)
+               {**GOOD_BLOCK, "enabled": "yes"},
+               {**GOOD_BLOCK, "runtime": "podman"},
+               {**GOOD_BLOCK, "docker": "docker"},                 # not absolute
+               {**GOOD_BLOCK, "docker": "/usr/../bin/docker"},     # not normalised
+               {**GOOD_BLOCK, "vm_memory_mib": "8g"},
+               {**GOOD_BLOCK, "vm_memory_mib": True},              # a bool is not an int here
+               {**GOOD_BLOCK, "vm_cpus": 0},
+               {**GOOD_BLOCK, "vm_overhead_mib": -1},
+               {**GOOD_BLOCK, "cpu_overcommit": 0},
+               {**GOOD_BLOCK, "max_containers": 0},
+               {**GOOD_BLOCK, "queue_max_s": "1h"},
+               {**GOOD_BLOCK, "subnet": "10.77.0.0/16"},
+               {**GOOD_BLOCK, "subnet": "nonsense"},
+               {**GOOD_BLOCK, "host_alias": "a b"},
+               {**GOOD_BLOCK, "requests": {"claude": {"memory_mib": 0, "cpus": 1}}},
+               {**GOOD_BLOCK, "requests": {"claude": {"memory_mib": 512}}},
+               {**GOOD_BLOCK, "requests": {"claude": {"memory_mib": 512, "cpus": 1, "x": 1}}},
+               {**GOOD_BLOCK, "requests": []},
+               {**GOOD_BLOCK, "vm_memory_mib": 600},               # budget <= 0 after the overhead and egress
+               {k: v for k, v in GOOD_BLOCK.items() if k != "docker"},   # enabled needs the docker path
+               "on"]
+        for block in bad:
+            h = self.host(container=block)                         # never a HostError: the host still runs host tasks
+            self.assertIsNone(h.container, block)
+            self.assertEqual(h.container_refusal(), eh.CONTAINER_CONFIG_INVALID, block)
+            self.assertTrue(h.container_error, block)
+            self.assertEqual(h.default_isolation(), "host", block)
+
+    def test_isolation_default_container_only_applies_while_enabled(self):
+        self.assertEqual(self.host(container=GOOD_BLOCK, isolation_default="container").default_isolation(),
+                         "container")
+        off = {**GOOD_BLOCK, "enabled": False}
+        self.assertEqual(self.host(container=off, isolation_default="container").default_isolation(), "host")
+        self.assertEqual(self.host(isolation_default="container").default_isolation(), "host")
+        with self.assertRaises(eh.HostError) as cm:
+            self.host(isolation_default="vm")
+        self.assertIn("isolation_default", str(cm.exception))
+
+    def test_example_file_ships_every_container_block_off(self):
+        hosts = eh.load(str(eh.EXAMPLE_FILE))
+        for name, h in hosts.hosts.items():
+            self.assertIsNotNone(h.container, name)                # parsed, valid
+            self.assertFalse(h.container.enabled, name)
+            self.assertEqual(h.container_refusal(), eh.CONTAINER_DISABLED, name)
+            self.assertEqual(h.default_isolation(), "host", name)
+        air, studio, pro = hosts.hosts["air"].container, hosts.hosts["studio"].container, hosts.hosts["pro"].container
+        self.assertEqual((air.vm_memory_mib, air.vm_cpus, air.runtime), (8192, 7, "docker-desktop"))
+        self.assertEqual((studio.vm_memory_mib, studio.vm_cpus, studio.max_containers, studio.runtime),
+                         (4096, 2, 2, "colima"))
+        self.assertEqual(pro.max_containers, 1)
