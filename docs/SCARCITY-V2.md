@@ -221,14 +221,18 @@ the scheduler; until then the lazy path continues. Fixed-model providers start n
    window, unless it is ≤ 0.3 and some window is negative — then the lowest (the expiring credit) binds. It is chosen
    first and its `reset_epoch` read second: a week at −0.9 binds over a five-hour window at 0, so the hold ends with the
    week's reset; a binding window with no `reset_epoch` gives no hold. Under hold the figures are re-rolled from the
-   windows that have **not** reset: the lane's `scarcity`/`tightest` from its general windows (else all, as
-   `lane_scarcity` always rolled them), `refusing` from its own unreset spent windows only. Each pool is evaluated on
+   windows that have **not** reset: the lane's `scarcity`/`tightest` from its general windows, else its default routing
+   pool (Cursor's cursor-models, Antigravity's gemini), exactly as `finish` rolls the fresh figure. This window set is
+   shared through `reading_state.binding_windows`; display-only `info` never contributes, even when it is the only
+   window (round 4, review t20261202125546-2a6411c1). `refusing` comes from its own unreset spent windows only. Each pool is evaluated on
    its own windows (the general ones plus its own), against its own binding window's reset and its own spent windows'
    resets, independently of the lane's hold: a Fable week that reset is never still published spent on the cached
    figure while the all-models week is held (it re-rolls to the general figure it still draws on), and an unreset spent
    Fable week is never dropped — or published fresh — because the all-models week reset (it stays `spent: true`,
    `scarcity: None`, until its own reset). A hold never outlives a reset and never improves a standing (`expiring_pct`
-   is 0 while held).
+   is 0 while held). A pool with no unreset windows remains published as independent unknown health
+   (`scarcity: None`, `spent: false`, `expiring_pct: 0`, `tightest: {}`, `held: false`), so a reset group never
+   inherits a sibling group's lane refusal. An unreset general window still contributes to every pool drawing on it.
 
    **Holding is opt-in** (`scarcity.lane_scarcity(..., hold: bool = False)`): the default stays today's behaviour
    byte for byte, because `s1/outcome/quota.py`'s quota door (`lane_scarcity(max_reading_age_s=3600)`, refuses on
