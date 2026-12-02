@@ -482,7 +482,7 @@ TIER_PATTERN = re.compile(r"<account>[ \t]*\([ \t]*Google[ \t]+AI[ \t]+(Pro|Ultr
 # not pinned and refuses until seen live. PROVISIONAL: reconstructed, not captured; the live verification pins it
 # (docs/AGY-LANE.md "1.5.22"). False refuses this form in one line, as TIER_PATTERN_CONFIRMED does the other.
 PLAN_PATTERN_CONFIRMED = True
-LOGGED_IN_PATTERN = re.compile(r"\bLogged in as[ \t]+<account>[ \t]*\.?", re.I)
+LOGGED_IN_PATTERN = re.compile(r"\bLogged in as[ \t]+<account>[ \t]*\.", re.I)
 PLAN_PATTERN = re.compile(r"\bYour Plan:[ \t]*Google[ \t]+AI[ \t]+(Pro|Ultra)\b[ \t.]*(?=[\r\n]|$)", re.I)
 # The two lines by name only, whatever follows them: counted in a refusal's facts (scarcity.agy_refusal_facts) so a
 # live banner that differs from the reconstruction is told apart from a signed-out screen without a hand run.
