@@ -156,3 +156,10 @@ _pty.fork = _guarded_pty_fork
 # not exist (every lane off, "config-missing"); tests/test_vendor_lanes_routing.py points it at its own file per test.
 os.environ["CORTADOS_VENDOR_LANES_CONFIG"] = os.path.join(tempfile.mkdtemp(prefix="cortados-test-vendor-lanes-"),
                                                           "vendor-lanes.json")
+
+# Container PRD stage 2a: no test runs a real `docker`. Every docker call goes through cortados_router/isolation.py,
+# whose docker_bin() takes CORTADOS_DOCKER_BIN first and, while unittest is loaded, refuses an unset value or a binary
+# outside tests/fixtures and the temp dir (AssertionError naming "test isolation"). Set, not setdefault: the
+# environment the suite was started from cannot point it at a real docker. Guard test: tests/test_isolation.py
+# (DockerBinTests).
+os.environ["CORTADOS_DOCKER_BIN"] = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "fake-docker")
