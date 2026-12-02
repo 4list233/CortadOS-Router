@@ -1135,6 +1135,27 @@ class SideQueryTests(unittest.TestCase):
         self.assertEqual(r["provider"], "claude-cli")
         self.assertEqual(r["pin_demoted"], "claude-sonnet-5")
 
+    def test_child_subscription_fallback_prefers_non_avoided_model(self):
+        with mock.patch.object(routing.execution_routing, "select", return_value={"error": "lane unavailable"}):
+            r = self.choose(self.classifier(), run_id="test-run-170", avoid_model="claude-sonnet-5")
+        self.assertNotIn("error", r)
+        self.assertNotEqual(r["model"], "claude-sonnet-5")
+        self.assertNotIn("exclude_relaxed", r)
+
+    def test_child_subscription_fallback_records_necessary_avoidance_relaxation(self):
+        with mock.patch.object(routing.execution_routing, "select", return_value={"error": "lane unavailable"}), \
+                mock.patch.object(routing, "pinnable_models", return_value=[("claude-cli", "claude-sonnet-5")]):
+            r = self.choose(self.classifier(), run_id="test-run-170", avoid_model="sub/sonnet")
+        self.assertNotIn("error", r)
+        self.assertEqual(r["model"], "claude-sonnet-5")
+        relaxed = r["exclude_relaxed"]
+        self.assertEqual(relaxed["model"], r["model"])
+        self.assertEqual(relaxed["avoided"], ["claude-sonnet-5"])
+        self.assertEqual(relaxed["reason"], "no other route available")
+        with sqlite3.connect(core.STATE / "router.db") as db:
+            row = db.execute("SELECT exclude_relaxed FROM routes WHERE turn_id=?", (r["route_id"],)).fetchone()
+        self.assertEqual(json.loads(row[0]), relaxed)
+
     def test_the_classifier_request_runs_on_the_named_claude_model_without_s1_or_the_api_lane(self):
         lanes = mock.Mock(return_value=[(routing.API_PROVIDER, "claude-sonnet-5")])
         with mock.patch.object(routing, "api_lane_pairs", lanes):
