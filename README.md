@@ -622,8 +622,17 @@ on the API instead (`routing.prefer_api_credit`), on S1's own Claude choice or e
 routing table. Such a conversation stays on the API (`server.ApiSession`, relayed per turn like a local one), and EVERY
 later turn passes a continuation gate before anything is sent (`routing.api_continuation_admission`): no
 `x-cortados-local` header, no sensitivity detector marking it, S1 admitting it under the local gate (no outward effect,
-blast radius 0-1, not degraded), the lane on and a grant still inside its preference window. A turn that fails it is
-refused (terminal 400, nothing sent, the conversation untouched); moving it to another lane mid-way is #43's seam.
+blast radius 0-1, not degraded), the lane on and a grant still inside its preference window. A turn that no longer
+qualifies is MOVED to another lane (#179, owner 2026-12-01; the same move an established conversation gets under the
+key hold above, `server.Handler._move_off_api`): nothing is sent to the API, the conversation is routed again from the history the
+request carries with the API lane kept out of that re-open (`routing.NO_API_LANE_KEY`, honoured by the scored-candidate
+path and the expiry preference alike), the old binding is dropped (`moved`) and the new routes row carries a route
+note `moved off anthropic-api: this turn no longer qualifies for the API credit lane (<the gate's metadata reason>);
+routed again with the conversation's history (was route <old>)` (one line, within `core.ROUTE_NOTE_MAX`, never request
+text). A re-open the router refuses keeps the binding for a later retry. Only a client bug stays a terminal 400: a
+malformed `x-cortados-local` header (the conversation is untouched for a corrected retry). An `api/<model>` pin is one
+stateless turn with no session (`_serve_api_lane`), so no gate and no move apply to it. Before #179 every failed gate
+was a terminal 400, which killed a headless child whose S1 went degraded mid-task (t20261201131605-bdd90e1c).
 
 **A scored candidate too (#143, owner 2026-11-23).** Whenever the lane is on (a counting grant, budget left above the
 stop line, more than an hour before expiry), `routing.choose` offers its Claude models to `core.resolve` as

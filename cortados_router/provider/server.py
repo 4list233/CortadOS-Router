@@ -526,6 +526,21 @@ def _min_left_header(headers) -> tuple[float | None, bool]:
 _LOCAL_BAD = "cortados: x-cortados-local must be `sensitive` or `prefer`"
 
 
+def _route_note_line(text: str, trailer: str = "") -> str:
+    """`text` + `trailer` as the one printable line core.log_route_note accepts (core.ROUTE_NOTE_MAX): whitespace runs,
+    newlines included, collapsed to one space, unprintable characters dropped, and `text` cut with an ellipsis so the
+    whole fits, the trailer kept whole. For a note that embeds a gate's metadata reason (never request text) whose
+    length the provider does not control, ahead of the ids the note must keep."""
+    from cortados_router import core
+    limit = int(getattr(core, "ROUTE_NOTE_MAX", 400))
+
+    def clean(s: str) -> str:
+        return " ".join("".join(ch for ch in s if ch.isprintable() or ch.isspace()).split())
+    text, trailer = clean(text), clean(trailer)
+    room = max(limit - len(trailer), 1)
+    return (text if len(text) <= room else text[:room - 1] + "…") + trailer
+
+
 def _local_header(headers) -> tuple[str | None, bool]:
     """(mode, valid) of the x-cortados-local header (routing.LOCAL_MODES, case-insensitive); (None, True) when absent
     or empty. Read for a new conversation only: the route is chosen once per conversation."""
@@ -3295,9 +3310,11 @@ class Handler(BaseHTTPRequestHandler):
         statelessly by _api_turn (the client sends the whole history), under the conversation's lock and the same
         history rules as a local relay (_relay_local): the reply's fingerprint is recorded just before its terminal
         bytes reach the client, and undone if the turn did not complete. An opening turn that fails drops the
-        conversation. A later turn the lane can no longer take (stop line, expiry, ledger) is refused with the reason;
-        moving the conversation to another lane mid-way is #43's re-route seam, not built here, with one exception: while
-        the lane's key is held off after an HTTP 401, a continuation is moved by _move_off_api before it gets here."""
+        conversation. A later turn gets here only once the dispatch admitted it: while the lane's key is held off after
+        an HTTP 401, or when it no longer passes the lane's continuation gate (_api_continuation_why, #179), the
+        conversation is moved to another lane by _move_off_api first, routed again from the history it carries. What
+        the relay itself can no longer take at send time (the stop line, the ledger, a reservation that does not fit)
+        is refused with the reason."""
         reg = self.server.registry
         route = session.route or {}
         if not session.lock.acquire(timeout=TURN_TIMEOUT_S):
@@ -3634,20 +3651,26 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def _move_off_api(self, old: "ApiSession", turn, body: dict[str, Any], wire: Wire, *, floor: float | None,
-                      scope: str | None, pick: "routing.Pick | None"):
-        """Move a conversation bound to the API credit lane to another lane while the lane's key is held off after the
-        API rejected it (api_credits.key_rejection): the new conversation is routed afresh from the history this
-        request carries (seeded as a fork is: Registry.new(seed=...); the route's own S1 decision, floor and pick, and
-        the lane is off so it is never chosen), the old binding is dropped (reason "moved") the moment the new one is
-        returned, and only then the new routes row records the move (Registry.route_note, a SQLite write): no I/O sits
-        in the moment both are registered (#169). Nothing of this turn was sent to the API. Under a gate keyed by the
-        old conversation (Registry._gate, key ("api-move", old.id): a concurrent identical request waits, then finds
-        the old one gone and is told to retry; while it is held, find() answers a momentary double match as busy, not
-        ambiguous, for a request with a conversation identity (_rebuild_in_flight) and for one without
-        (_move_in_flight, #169)) and the old conversation's turn lock. Returns the new session, or None when the answer
-        is already sent: busy (retryable), a history that moved on (409), or the new route's own refusal (the old
-        binding is then kept, so a retry may move it again)."""
+                      scope: str | None, pick: "routing.Pick | None", cause: str | None = None,
+                      exclude_api: bool = False):
+        """Move a conversation bound to the API credit lane to another lane: the new conversation is routed afresh from
+        the history this request carries (seeded as a fork is: Registry.new(seed=...); the route's own S1 decision,
+        floor and pick), the old binding is dropped (reason "moved") the moment the new one is returned, and only then
+        the new routes row records the move (Registry.route_note, a SQLite write: `moved off anthropic-api: <cause>;
+        routed again ... (was route <old>)`, one printable line within core.ROUTE_NOTE_MAX): no I/O sits in the moment
+        both are registered (#169). Nothing of this turn was sent to the API. Two callers: while the lane's key is held
+        off after the API rejected it (api_credits.key_rejection; the default `cause`; the lane is off, so it is never
+        chosen), and when a later turn no longer passes the lane's continuation gate (#179: `cause` names the gate's
+        metadata reason, `exclude_api` flags the routing body routing.NO_API_LANE_KEY, since the lane may be on). Under
+        a gate keyed by the old conversation (Registry._gate, key ("api-move", old.id): a concurrent identical request
+        waits, then finds the old one gone and is told to retry; while it is held, find() answers a momentary double
+        match as busy, not ambiguous, for a request with a conversation identity (_rebuild_in_flight) and for one
+        without (_move_in_flight, #169)) and the old conversation's turn lock. Returns the new session, or None when the
+        answer is already sent: busy (retryable), a history that moved on (409), or the new route's own refusal (the
+        old binding is then kept, so a retry may move it again)."""
         reg = self.server.registry
+        cause = cause or "the API rejected its credit key (HTTP 401) and the lane is held off"
+        open_body = dict(body, **{routing.NO_API_LANE_KEY: True}) if exclude_api else body
         key = (scope, self.path.split("?")[0], ("api-move", old.id))
         busy = "cortados: conversation busy: it is being moved off the API credit lane; retry"
         try:
@@ -3668,7 +3691,7 @@ class Handler(BaseHTTPRequestHandler):
                         return self._error(400, "invalid_request_error", f"cortados: the history cannot be replayed: "
                                            f"{exc}", wire, reason="the request does not parse on this wire")
                     old_rid = (old.route or {}).get("route_id")
-                    new = self._open_conversation(turn, body, wire, one_shot=False, floor=floor, scope=scope,
+                    new = self._open_conversation(turn, open_body, wire, one_shot=False, floor=floor, scope=scope,
                                                   pick=pick, seed=seed)
                     if new is None:
                         return None                     # refused; the answer is sent, the old binding kept
@@ -3676,11 +3699,11 @@ class Handler(BaseHTTPRequestHandler):
                     # so a duplicate looked up now finds one match. The log and the routes-row write follow.
                     reg.drop(old, reason="moved")
                     new_rid = (getattr(new, "route", None) or {}).get("route_id")
-                    rule = (f"moved off {routing.API_PROVIDER}: the API rejected its credit key (HTTP 401) and the lane "
-                            f"is held off; routed again with the conversation's history (was route {old_rid})")
-                    logger.warning("conversation %s (route %s): the API credit lane's key is held off; moved to %s/%s "
-                                   "(route %s)", str(old.id)[:8], old_rid, (new.route or {}).get("provider"),
-                                   (new.route or {}).get("model"), new_rid)
+                    rule = _route_note_line(f"moved off {routing.API_PROVIDER}: {cause}",
+                                            f"; routed again with the conversation's history (was route {old_rid})")
+                    logger.warning("conversation %s (route %s): %s; moved to %s/%s (route %s)", str(old.id)[:8],
+                                   old_rid, cause, (new.route or {}).get("provider"), (new.route or {}).get("model"),
+                                   new_rid)
                     if new_rid and reg.route_note is not None:
                         try:
                             if not reg.route_note(str(new_rid), rule):
@@ -3693,33 +3716,52 @@ class Handler(BaseHTTPRequestHandler):
         except ConversationBusy as exc:
             return self._error(BUSY_STATUS, "overloaded_error", str(exc), wire)
 
-    def _api_continuation_refused(self, session: "ApiSession", body: dict[str, Any], wire: Wire) -> bool:
-        """The continuation gate of a conversation the API credit expiry preference moved to the API (#114 review round
-        1), run on EVERY later turn before anything is forwarded. The opening turn was moved only because it was
-        local-eligible COST work that every sensitivity detector cleared, under an expiring grant
-        (routing.prefer_api_credit); a later turn is forwarded only while all of that still holds
-        (routing.api_continuation_admission): no x-cortados-local header (sensitive, or the client's own prefer for
-        local), no sensitivity detector marking the turn, S1 admitting it under the local gate (no outward effect, blast
-        radius 0-1, not degraded: Registry.local_recheck, the local continuation's own check), and the lane still on
-        with a grant inside its prefer window. Not admitted, the turn is refused with a terminal 400 before anything was
-        sent (the conversation is untouched; a new conversation is routed again). Moving it mid-way is #43's seam.
-        Logs the route id and a metadata reason only. Returns True when it answered (refused)."""
+    def _api_continuation_why(self, session: "ApiSession", body: dict[str, Any], wire: Wire,
+                              local: str | None) -> str | None:
+        """The continuation gate of a conversation routing bound to the API credit lane (the expiry preference, #114
+        review round 1, or a scored win, #143), run on EVERY later turn before anything is forwarded. The opening turn
+        was taken only because it was local-eligible work that every sensitivity detector cleared while the lane was on;
+        a later turn is forwarded only while all of that still holds (routing.api_continuation_admission): no
+        x-cortados-local header (`local`: sensitive, or the client's own prefer for local), no sensitivity detector
+        marking the turn, S1 admitting it under the local gate (no outward effect, blast radius 0-1, not degraded:
+        Registry.local_recheck, the local continuation's own check), and the lane still on (with a grant inside its
+        prefer window for an expiry-preference conversation). None when admitted, else the gate's metadata reason (a
+        checker bug fails closed, as a degraded scorer does). Logs the route id and the metadata reason only."""
         route = getattr(session, "route", None) or {}
         rid = route.get("route_id")
-        local, valid = _local_header(self.headers)
-        if not valid:
-            ok, why = False, "the x-cortados-local header is malformed"
-        else:
-            try:
-                ok, why = routing.api_continuation_admission(wire.routing_body(body), route, local=local,
-                                                             recheck=self.server.registry.local_recheck)
-            except Exception as exc:                    # a checker bug fails closed
-                logger.exception("api credit continuation gate failed for %s", rid)
-                ok, why = False, f"the gate failed ({type(exc).__name__})"
+        try:
+            ok, why = routing.api_continuation_admission(wire.routing_body(body), route, local=local,
+                                                         recheck=self.server.registry.local_recheck)
+        except Exception as exc:                        # a checker bug fails closed
+            logger.exception("api credit continuation gate failed for %s", rid)
+            ok, why = False, f"the gate failed ({type(exc).__name__})"
         if ok is True:
             logger.info("api credit continuation admitted for %s: %s", rid, why)
+            return None
+        logger.warning("api credit continuation not admitted for %s: %s", rid, why)
+        return str(why)
+
+    def _api_continuation_refused(self, session: "ApiSession", body: dict[str, Any], wire: Wire) -> bool:
+        """The terminal refusals of a later turn of an API-credit conversation, answered with a 400 (`x-should-retry:
+        false`) before anything is sent, the conversation untouched: a malformed x-cortados-local header (a client bug,
+        not state: nothing to move; the same history with a valid header continues), and a conversation the gate does
+        not know as routing's (a `pinned` route, or a bind reason outside routing.API_BIND_REASONS: no such ApiSession
+        is opened today, since an api/ pin is one stateless turn with no session, _serve_api_lane; kept as it was).
+        Everything else the gate does not admit is a STATE reason and is MOVED to another lane by the dispatch
+        (_api_continuation_why → _move_off_api, #179), never refused: a headless child cannot start a new
+        conversation, so the former terminal 400 failed the whole task (t20261201131605-bdd90e1c). Returns True when
+        it answered (refused)."""
+        route = getattr(session, "route", None) or {}
+        local, valid = _local_header(self.headers)
+        if not valid:
+            why = "the x-cortados-local header is malformed"
+        elif route.get("pinned") or route.get("bind_reason") not in routing.API_BIND_REASONS:
+            why = self._api_continuation_why(session, body, wire, local)
+            if why is None:
+                return False
+        else:
             return False
-        logger.warning("api credit continuation refused for %s: %s", rid, why)
+        logger.warning("api credit continuation refused for %s: %s", route.get("route_id"), why)
         self._note_refusal(400, "invalid_request_error",
                            reason="a turn of an API-credit conversation failed its continuation gate")
         self._json(400, wire.error_json(
@@ -4251,6 +4293,27 @@ class Handler(BaseHTTPRequestHandler):
                 self._relay_local(session, turn, body, created=True, one_shot=one_shot, wire=wire, reroute=False,
                                   findable=True)
                 return
+        if isinstance(session, ApiSession) and not created:
+            # The lane's continuation gate (#114 review round 1, #143), on every later turn before anything is forwarded.
+            # A client bug or a binding the gate does not know is a terminal 400 as before; a STATE reason (S1 degraded
+            # or not admitting the turn, the lane off, a grant out of its window, a detector mark, an x-cortados-local
+            # header, a wire the relay does not serve, no re-check) MOVES the conversation (#179, owner 2026-12-01):
+            # routed again from the history it carries with the API lane kept out (routing.NO_API_LANE_KEY), the old
+            # binding dropped, the new routes row noted with the gate's reason. Nothing of this turn reaches the API.
+            if self._api_continuation_refused(session, body, wire):
+                return
+            why = self._api_continuation_why(session, body, wire, _local_header(self.headers)[0])
+            if why is not None:
+                session = self._move_off_api(session, turn, body, wire, floor=floor, scope=scope, pick=pick,
+                                             cause=f"this turn no longer qualifies for the API credit lane ({why})",
+                                             exclude_api=True)
+                if session is None:
+                    return                              # refused or busy; the answer is sent, the binding kept
+                created = findable = True
+                if isinstance(session, LocalSession) and not isinstance(session, ApiSession):
+                    self._relay_local(session, turn, body, created=True, one_shot=one_shot, wire=wire, reroute=False,
+                                      findable=True)
+                    return
         if isinstance(session, VendorSession):
             kind = self._serve_vendor_lane(session, turn, body, created=created, one_shot=one_shot, wire=wire,
                                            findable=findable)
@@ -4272,8 +4335,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.registry.drop(session)      # never served: it must not stay registered (R2 finding 10)
                 return self._error(503, "overloaded_error", "cortados: vendor reroute unavailable", wire)
         if isinstance(session, ApiSession):             # the API credit lane: relayed to the API, never a CLI turn
-            if not created and self._api_continuation_refused(session, body, wire):
-                return
+            # A later turn passed the continuation gate above (an opening, or a re-open, is `created`).
             self._relay_api(session, turn, body, created=created, one_shot=one_shot, wire=wire, findable=findable)
             return
         if isinstance(session, LocalSession):           # a local lane: relayed to its node, never a CLI turn
