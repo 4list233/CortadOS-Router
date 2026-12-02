@@ -279,8 +279,17 @@ class SubscriptionProof(unittest.TestCase):
         self.assertEqual(iso.check_subscription(self.BANNER_1522, self.USAGE, form=iso.BANNER_PLAN_LINE), "AI Pro")
         self.assertEqual(iso.banner_tier(self.BANNER_1522), "Pro")
         self.assertEqual(iso.check_subscription("Logged in as a@b.co.\r\n Your Plan: Google AI Ultra\r\n"), "AI Ultra")
-        self.assertEqual(iso.check_subscription(" Your Plan: Google AI Pro\n Logged in as a@b.co\n"), "AI Pro")   # either order
+        self.assertEqual(iso.check_subscription(" Your Plan: Google AI Pro\n Logged in as a@b.co.\n"), "AI Pro")   # either order
         self.assertTrue(iso.PLAN_PATTERN_CONFIRMED)
+
+    def test_1522_truncated_login_without_period_is_not_proof(self):
+        for banner in ("Logged in as user@example.com\nYour Plan: Google AI Pro\n",
+                       "Your Plan: Google AI Pro\nLogged in as user@example.com\n"):
+            with self.subTest(banner=banner):
+                self.assertIsNone(iso.banner_tier(banner))
+                self.assertEqual(iso.proof_spans(iso.scrub_account(banner)), [])
+                with self.assertRaisesRegex(iso.SubscriptionUnproven, "no personal"):
+                    iso.check_subscription(banner, self.USAGE, form=iso.BANNER_PLAN_LINE)
 
     def test_banner_forms_are_bound_to_the_version(self):
         with self.assertRaisesRegex(iso.SubscriptionUnproven, "no personal"):
