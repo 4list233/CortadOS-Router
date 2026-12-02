@@ -16,6 +16,17 @@ spec = importlib.util.spec_from_file_location('overnight_test', Path(__file__).r
 night = importlib.util.module_from_spec(spec); spec.loader.exec_module(night)
 
 
+# Synthetic host calibration, scoped so other suites still test missing configuration.
+def setUpModule():
+    global _anchor_env
+    _anchor_env = patch.dict(os.environ, {"CORTADOS_S1_BASELINE_S": "1.0"})
+    _anchor_env.start()
+
+
+def tearDownModule():
+    _anchor_env.stop()
+
+
 class Overnight(unittest.TestCase):
     def test_launch_time_until_seven(self):
         self.assertEqual(night.seconds_left(datetime(2026,10,2,1,30,tzinfo=night.TORONTO)), 5.5*3600)
@@ -262,23 +273,24 @@ class ReviewFixes(unittest.TestCase):
                         alerter=lambda n, d: alerts.append((n, d)))
         return g, sig, logs, alerts, t
 
-    def test_unreachable_scorer_pause_released_by_unreadable_count(self):
+    def test_unreachable_scorer_pause_stays_paused_and_alerts_once(self):
+        # Review t20261201173114-f2e3b435 finding 2 (formerly a forced release): no reading is no evidence of a met budget.
         g, sig, logs, alerts, t = self.mkguard(lambda: None)
-        for _ in range(night.Guard.MAX_UNREADABLE + 1):
+        for _ in range(night.Guard.MAX_UNREADABLE * 3):
             t[0] += 30; g.tick(4242)
-        self.assertEqual(sig, [signal.SIGSTOP, signal.SIGCONT]); self.assertFalse(g.paused)
-        self.assertTrue(any('FORCED RESUME' in m for m in logs)); self.assertEqual(alerts[0][0], 'guard_forced_resume')
-        for _ in range(5):
-            t[0] += 30; g.tick(4242)
-        self.assertEqual(sig, [signal.SIGSTOP, signal.SIGCONT])   # blind after a forced release: no re-pause on no data
+        self.assertEqual(sig, [signal.SIGSTOP]); self.assertTrue(g.paused)
+        self.assertFalse(any('FORCED RESUME' in m for m in logs))
+        self.assertTrue(any('SCORER UNREADABLE' in m for m in logs))
+        self.assertEqual([a[0] for a in alerts], ['guard_scorer_unreadable'])
 
-    def test_pause_released_after_max_pause(self):
+    def test_over_budget_pause_stops_training_after_max_pause(self):
         lats = iter([1.0] + [9.0] * 100)
         g, sig, logs, alerts, t = self.mkguard(lambda: next(lats), max_pause_s=120)
         g.idle_probe()
         for _ in range(5):
             t[0] += 30; g.tick(4242)
-        self.assertEqual(sig[:2], [signal.SIGSTOP, signal.SIGCONT])
+        self.assertEqual(sig, [signal.SIGSTOP])
+        self.assertTrue(g.stop_requested)
         self.assertIn('CORTADOS_S1_MAX_PAUSE_S', alerts[0][1])
 
     def test_cycle_ending_while_paused_sends_sigcont(self):
@@ -401,7 +413,7 @@ class ReviewFixes(unittest.TestCase):
         finally:
             srv.shutdown(); srv.server_close()
 
-    def test_refused_is_violation_config_error_is_not(self):
+    def test_refused_and_unreadable_config_both_pause_running_work(self):
         def refused():
             raise night.ScorerRefused('scorer refused (HTTP 503)')
         lats = iter([1.0])
@@ -415,7 +427,9 @@ class ReviewFixes(unittest.TestCase):
         g2.idle_probe(); g2.latency = bad
         for _ in range(3):
             t2[0] += 30; g2.tick(4242)
-        self.assertEqual(sig2, []); self.assertEqual([a[0] for a in alerts2], ['scorer_probe_config'])   # once per cycle
+        # No reading cannot authorize work even when its cause is configuration, not scorer back-pressure.
+        self.assertEqual(sig2, [signal.SIGSTOP])
+        self.assertEqual([a[0] for a in alerts2], ['scorer_probe_config', 'guard_scorer_unreadable'])
 
 
 class ReviewFixesRound2(unittest.TestCase):
@@ -569,13 +583,17 @@ class ReviewFixesRound4(unittest.TestCase):
 
     def test_unexpected_probe_exception_does_not_kill_a_running_cycle(self):
         logs, alerts = [], []
+        calls = [0]
         def boom():
-            raise RuntimeError('secret-host')
+            calls[0] += 1
+            if calls[0] <= 2:
+                raise RuntimeError('secret-host')
+            return 1.1   # recovery: labels may no longer run blind on a permanent outage
         g = self._guard(boom, logs, alerts)
         with tempfile.TemporaryDirectory() as tmp, patch('builtins.print'):
             rc, _ = night.run_cycle([sys.executable, '-c', 'import time; time.sleep(0.2)'], g,
                                     result_file=Path(tmp) / 'r', poll_s=0.05)
-        # (no baseline: the existing pause-to-measure / unreadable-release path may also alert; only the config alert is ours)
+        # The supervisor survives the fault; recovery supplies readable, in-budget probes before labels resume.
         self.assertEqual(rc, 0); self.assertEqual([n for n, _ in alerts].count('scorer_probe_crashed'), 1, alerts)
         self.assertNotIn('secret-host', repr(alerts) + '\n'.join(logs))
 
@@ -696,6 +714,7 @@ class NightWindowBudget(unittest.TestCase):
                         max_pause_s=1800, signaller=lambda pid, s: sig.append(s), log=logs.append,
                         alerter=lambda n, d: None, wall=lambda: now[0],
                         night_window=night.parse_night_window(window), night_budget_s=6.0)
+        g.baseline_ceiling = g.baseline_low = g.baseline_p90_low = 2.0
         g.baseline_samples = [2.0]
         return g
 
@@ -765,6 +784,7 @@ class NightWindowBudget(unittest.TestCase):
 
     def test_env_defaults(self):
         env = {k: v for k, v in os.environ.items() if not k.startswith('CORTADOS_S1_')}
+        env['CORTADOS_S1_BASELINE_S'] = '1.0'  # required host calibration, not a default
         with patch.dict(os.environ, env, clear=True):
             g = night.Guard(latency=lambda: 1.0, memory=lambda: 100.0, log=lambda m: None, alerter=lambda n, d: None)
         self.assertEqual((g.budget, g.night_budget, g.night_window), (1.0, 6.0, (night.time(1), night.time(7))))
@@ -785,6 +805,7 @@ class NightWindowBudget(unittest.TestCase):
         now[0] = datetime(2026, 11, 7, 7, 0)
         g.tick(42)
         self.assertEqual(sig, [signal.SIGSTOP], 'at 07:00 the day budget applies again')
+        g.baseline_ceiling = g.baseline_low = g.baseline_p90_low = 2.0
         g.baseline_samples = [2.0]
         for _ in range(5):
             g.tick(42)

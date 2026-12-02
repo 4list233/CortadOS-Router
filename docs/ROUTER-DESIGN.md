@@ -348,7 +348,7 @@ evaluation/promotion was attempted) or `quota` (label.py stopped at the Claude h
 | `CORTADOS_S1_PROBE_S` | 30 | seconds between guard readings |
 | `CORTADOS_S1_GUARD_WINDOW_S` | 180 | the guard judges the scorer's own samples of the last this-many seconds (min 30) |
 | `CORTADOS_S1_TIMEOUT_S` | 15 | the router's S1 timeout; also the guard probe's timeout, and a sample past it is over every budget |
-| `CORTADOS_S1_MAX_PAUSE_S` | 1800 | longest pause (min 60); past it, scoring still over budget stops training for the day (`guard_stopped_for_day`, below), anything else (low memory, an unreadable scorer) resumes the tree and `guard_forced_resume` alerts |
+| `CORTADOS_S1_MAX_PAUSE_S` | 1800 | longest pause (min 60); past it, scoring still over budget stops training for the day (`guard_stopped_for_day`, below), low memory with the scorer in budget resumes the tree and `guard_forced_resume` alerts; an unreadable scorer keeps it paused (`guard_scorer_unreadable`) |
 | `CORTADOS_S1_RELEASE_HOLD_S` | = max pause | after a forced resume (not a day stop), no re-pause for this long (min 60): training runs at least as long as it was held, so a persistent 503 / low memory gives ~50% running instead of ~1% |
 | `CORTADOS_S1_CYCLE_IDLE_S` | 900 | sleep after an idle cycle (min 60) |
 | `CORTADOS_S1_QUOTA_COOLDOWN_S` | 18000 | sleep after a `quota` cycle (min 60) |
@@ -371,8 +371,23 @@ never the trainer; (3) a reading with no baseline was never judged. Now:
   hold it, and their p50 and p90. Fewer than 3 such samples (a quiet scorer): one probe (`X-CortadOS-Probe: 1`) tops the
   reading up; a probe past `CORTADOS_S1_TIMEOUT_S` or refused is an infinite sample. A scorer without `/latency` (older
   serve.py) is read by the probe alone.
-- *Baseline*: the median p50 and median p90 of the last 5 readings taken with the tree stopped or no cycle running. With
-  none yet, the first reading of a cycle pauses the tree once to measure it.
+- *Baseline*: low-water median p50 and median p90 of the last 5 readings taken with the tree stopped or no cycle running.
+  They may improve but never rise during a supervisor lifetime: stopping our tree does not stop unrelated evaluation or
+  agents. `CORTADOS_S1_BASELINE_S` is required and anchors both percentiles to a measured clean ceiling at startup (Studio: 1.1 s),
+  so a busy startup cannot redefine contention as normal. Re-measure this anchor when the scorer/model changes. With the
+  anchor the baseline is also floored at half of it (a clean /score cannot run in half the measured clean time; a lower
+  median is a cached or failed-fast probe), and only a full window of 5 readings moves the low-water mark, so one fast
+  outlier cannot lower the baseline for good and hold work paused at normal latency (review t20261201173114-f2e3b435).
+  Missing, empty, nonfinite, nonpositive or malformed anchors refuse Guard startup with a configuration error: there is
+  no portable default. Before deploying on another host, stop background labelling/training and unrelated compute;
+  warm the actual scorer/model with successful uncached /score requests, then collect several full windows of successful
+  /score timings on that idle host (use the scorer's /latency endpoint, excluding warmup and failed requests).
+  Use the stable clean median as the anchor in that host's supervisor environment; record the model, host, sample count
+  and p50/p90 alongside the measurement. Repeat if windows are unstable rather than selecting the fastest reading.
+  Do not copy the Studio's 1.1 s to another host. Re-measure after model/backend changes.
+  A scorer that becomes unreadable while work runs immediately pauses the tree, including during release hold-off,
+  logs the cause and alerts guard_scorer_unreadable once per pause; state reason is refused (existing wire category).
+  Missing readings never authorize a resume.
 - *Rule*: pause when p50 > baseline p50 + budget, or p90 > baseline p90 + budget, or any sample timed out; budget =
   `CORTADOS_S1_LATENCY_BUDGET_S` (1.0 s, Forest 2026-11-03) by day, `CORTADOS_S1_NIGHT_LATENCY_BUDGET_S` (6.0 s) inside
   the night window. Resume after 3 consecutive in-budget readings (hysteresis). Free memory below `CORTADOS_S1_MIN_FREE_GB`
@@ -420,11 +435,22 @@ never the trainer; (3) a reading with no baseline was never judged. Now:
   Only TRAINING is held (owner 2026-11-22): the next cycle starts at once and every cycle during the stop is labelling-only,
   through the same switch the night window uses (`CORTADOS_S1_TRAIN_ALLOWED=0`: nightly.sh labels and refreshes the dataset,
   skips every gated step, the calibration sweep included; label.py's 15% per-account quota floor unchanged). The guard
-  pauses such a cycle like any other; at the pause limit a labelling-only cycle gets the forced release (there is no training
-  in it to stop for the day). While a sweep request is pending, the sweep shortcut in the delay between cycles is off during
+  pauses such a cycle like any other. Labelling-only cycles remain paused past the pause limit until three consecutive
+  readings are within budget (owner 2026-12-01); there is no unguarded forced-release interval. While a sweep request is pending,
+  the sweep shortcut in the delay between cycles is off during
   a day stop (no cycle may sweep then). Between cycles the supervisor takes an idle reading every `CORTADOS_S1_PROBE_S`, so
   the state stays fresh; a supervisor restart reads the day stop back from the state file (`until`, whatever the state; a
-  value more than 2 days ahead is ignored). Low memory or an unreadable scorer at the limit is still the forced release.
+  value more than 2 days ahead is ignored). Training-capable cycles still force release for low memory at the limit when
+  the scorer reads in budget; an unreadable scorer never releases any cycle (fail closed, review t20261201173114-f2e3b435:
+  no reading is no evidence the budget is met): the tree stays paused, `guard_scorer_unreadable` alerts once per pause
+  after 10 consecutive unreadable probes, and three in-budget readings resume it. Labelling-only cycles require readable,
+  in-budget readings to resume after that limit.
+
+  `build_sft.py` is a synchronous child of nightly.sh, in its process group, so it is covered by the same tree pause (not
+  a missing trainer). Separate manual evaluations and agent tasks are outside that tree and must be scheduled at background
+  QoS/low priority; the guard must not signal unrelated tasks. The continuous LaunchAgent template is
+  `integrations/launchd/com.cortados.s1-continuous.plist`: ProcessType Background, LowPriorityIO, Nice 19, one label worker.
+  Substitute its placeholders locally and preserve the existing private scorer token; never commit a populated plist.
 - *Stopping a trainer whose gate crashed* (owner 2026-11-22: the guard must always be able to stop the trainer): every
   graceful stop (window end, stop for the day, and a supervisor stop) ends with `Guard.stop_trainer_group`, after the
   cycle's group has drained. A live gate has stopped its trainer and removed `trainer-group.json` by then, so nothing is
@@ -492,8 +518,9 @@ rows; tilts reuse the scores): the 6 tilts x 4 alphas request (24 settings) is 5
 the 6 h window, plus a 30 s gate wait (set `CORTADOS_STUDIO_ACK_WAIT=0` in `data/train-config.env` to skip it; the gate still
 unloads and confirms residency itself). Each extra scale adds ~66 min.
 
-Alerts: `guard_forced_resume` (a pause hit `CORTADOS_S1_MAX_PAUSE_S` or the scorer stayed unreadable; the detail counts forced
-releases in a row, reset by a normal resume), `scorer_probe_config` (the probe settings are unusable; alerts and logs name the setting
+Alerts: `guard_forced_resume` (a pause hit `CORTADOS_S1_MAX_PAUSE_S` with low memory and the scorer in budget; the detail
+counts forced releases in a row, reset by a normal resume), `guard_scorer_unreadable` (10 consecutive unreadable probes while
+paused; the tree stays paused, once per pause), `scorer_probe_config` (the probe settings are unusable; alerts and logs name the setting
 that chose the URL, `CORTADOS_S1_URL` / `CORTADOS_S1_ENDPOINT` / default, never the URL itself), `scorer_probe_crashed`
 (the probe raised an unexpected exception, by type name: a code fault, not a setting), `cycle_result_stuck` (the result marker
 cannot be removed; once per supervisor). A stale result marker that cannot be

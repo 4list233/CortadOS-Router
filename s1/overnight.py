@@ -12,14 +12,16 @@ gpu_alone under CORTADOS_S1_CONTINUOUS=1); a guard SIGSTOPs the work process gro
 and SIGCONTs it after RESUME_AFTER consecutive good readings. Latency (#116) = the scorer's own p50/p90 of its recent /score
 requests (serve.py GET /latency, i.e. what routed calls waited), topped up by a fixed short probe when it is quiet, read at most
 every CORTADOS_S1_PROBE_S (default 30) s; a request or probe past the router's S1 timeout is over every budget. The baseline is
-the median of readings taken while the tree is paused or no cycle is running. A pause stops every process group in the cycle's
+the low-water median of readings taken while the tree is paused or no cycle is running, clamped to [half, all] of a required
+host-measured CORTADOS_S1_BASELINE_S anchor (only a full window moves the low-water mark). An unreadable scorer immediately
+pauses running work and never releases a pause (guard_scorer_unreadable alerts). A pause stops every process group in the cycle's
 tree (the studio gate runs its trainer in its own group and records it in data/trainer-group.json), each recorded in
 data/latency-guard-stopped.json before its SIGSTOP so a restarted supervisor continues them all (recover_stopped_groups); a
 pause whose process discovery failed is incomplete, retried at every reading and never a baseline. Every group is continued
 before any stop. Still over budget when CORTADOS_S1_MAX_PAUSE_S ends in a cycle that may train: the cycle is stopped the
 ordinary graceful way and training is held (training_resume_at: 1 h when the stop came inside the training window, else the
 next window start, or midnight without a valid window; state "stopped_for_day"); labelling-only cycles keep running meanwhile
-(CORTADOS_S1_TRAIN_ALLOWED=0) and are paused/released by the normal rules. Every graceful stop also TERMs, then KILLs, the
+(CORTADOS_S1_TRAIN_ALLOWED=0) and stay paused while over budget, even after the pause limit. Every graceful stop also TERMs, then KILLs, the
 trainer group the gate recorded, should its gate have crashed (Guard.stop_trainer_group). The guard's state goes to
 data/latency-guard.json for the live view. Design: docs/ROUTER-DESIGN.md §4d.1 "The latency guard".
 
@@ -849,8 +851,12 @@ class Guard:
     # contended does not flap the trainer between STOP and CONT every 30 s.
     RESUME_AFTER = 3
     BASELINE_SAMPLES = 5
-    # While paused, this many consecutive unreadable probes (scorer down/unreachable/misconfigured) release the tree: a probe
-    # that cannot read anything is no evidence of contention, and holding the trainer on it would stall the cycle forever.
+    # With CORTADOS_S1_BASELINE_S set, the baseline never drops below this fraction of it (see Guard._anchored for why).
+    BASELINE_FLOOR_FRACTION = 0.5
+    # While paused, this many consecutive unreadable probes (scorer down/unreachable/misconfigured) raise one
+    # guard_scorer_unreadable alert per pause. The tree stays paused: no reading is no evidence the budget is met, and
+    # scoring speed wins over training (owner 2026-11-18); a stalled cycle is the visible, alerted failure (review
+    # t20261201173114-f2e3b435 finding 2; formerly a forced release).
     MAX_UNREADABLE = 10
 
     def __init__(self, *, latency=None, memory=free_memory_gb, clock=_time.monotonic, signaller=None,
@@ -941,6 +947,17 @@ class Guard:
         self.forced_releases = 0   # consecutive forced releases (supervisor lifetime); a normal resume resets it
         self.stuck_alerted = False   # 'cycle result marker cannot be removed' alerted once per supervisor lifetime
         self.stop_seen = False   # the stop flag existed at some poll of the last run_cycle (set there, not by new_cycle)
+        # A host-measured anchor is mandatory: without it one fast first probe can permanently shrink the budget.
+        # Do not use _env_float's fallback: another host's clean time is not a safe deployment default.
+        try:
+            self.baseline_ceiling = float(os.environ.get("CORTADOS_S1_BASELINE_S", ""))
+            if not math.isfinite(self.baseline_ceiling) or self.baseline_ceiling <= 0:
+                raise ValueError
+        except ValueError:
+            raise ValueError("CORTADOS_S1_BASELINE_S is required: set a finite positive clean latency measured on "
+                             "this host (see docs/ROUTER-DESIGN.md, Baseline)") from None
+        self.baseline_low = self.baseline_ceiling
+        self.baseline_p90_low = self.baseline_ceiling
         self.baseline_samples: list[float] = []       # baseline p50s
         self.baseline_p90_samples: list[float] = []   # baseline p90s (absent for a legacy float source: p90 = p50)
         self.last = None
@@ -967,6 +984,7 @@ class Guard:
         self.good = 0
         self.paused_at = None
         self.unreadable = 0
+        self.unreadable_alerted = False   # guard_scorer_unreadable sent for this pause (once per pause)
         self.config_logged = False
         self.blind = False   # set after a forced release: an unreadable scorer must not re-pause the tree at once
         self.hold_until = None   # clock time before which a forced release is not re-paused (release_hold)
@@ -978,14 +996,30 @@ class Guard:
             return self.night_budget, f"night budget {self.night_budget:g}s ({s:%H:%M}-{e:%H:%M} local, Forest 2026-11-07)"
         return self.budget, f"day budget {self.budget:g}s (Forest 2026-11-03)"
 
+    def _anchored(self, value: float | None) -> float | None:
+        """Clamp a baseline estimate to [anchor x BASELINE_FLOOR_FRACTION, anchor] when CORTADOS_S1_BASELINE_S is set."""
+        if value is None or self.baseline_ceiling is None:
+            return value
+        # Ceiling: a busy startup or unrelated contention cannot become "normal". Floor: a clean S1 /score cannot run in
+        # half the measured clean time, so a median below it is a cached or failed-fast probe, not a faster scorer; left
+        # in, it would put normal latency over budget and keep work paused after contention clears (review
+        # t20261201173114-f2e3b435 finding 1).
+        return min(max(value, self.baseline_ceiling * self.BASELINE_FLOOR_FRACTION), self.baseline_ceiling)
+
     @property
     def baseline(self) -> float | None:
-        return statistics.median(self.baseline_samples) if self.baseline_samples else None
+        # The low-water median (with an anchor it starts at the anchor); the plain median of the window only when no
+        # low-water mark exists (samples set directly, as tests do).
+        if self.baseline_low is not None:
+            return self._anchored(self.baseline_low)
+        return self._anchored(statistics.median(self.baseline_samples) if self.baseline_samples else None)
 
     @property
     def baseline_p90(self) -> float | None:
+        if self.baseline_p90_low is not None:
+            return self._anchored(self.baseline_p90_low)
         if self.baseline_p90_samples:
-            return statistics.median(self.baseline_p90_samples)
+            return self._anchored(statistics.median(self.baseline_p90_samples))
         return self.baseline
 
     def _record_baseline(self, r: Reading) -> None:
@@ -993,6 +1027,16 @@ class Guard:
             return   # a timed-out scorer with the tree stopped is not a baseline (it is down or overloaded by routing)
         self.baseline_samples = (self.baseline_samples + [r.p50])[-self.BASELINE_SAMPLES:]
         self.baseline_p90_samples = (self.baseline_p90_samples + [r.p90])[-self.BASELINE_SAMPLES:]
+        # Stopping our tree does not stop unrelated MLX evaluations or agents. Never
+        # redefine their contention as normal: retain the clean low-water medians.
+        # With an anchor, only a FULL window's median may move the low-water mark: a median of BASELINE_SAMPLES needs a
+        # majority of unusual readings to move, so one fast outlier cannot lower the baseline for the supervisor's
+        # lifetime (review t20261201173114-f2e3b435 finding 1); the anchor already supplies the value until then.
+        if len(self.baseline_samples) < self.BASELINE_SAMPLES:
+            return
+        p50, p90 = statistics.median(self.baseline_samples), statistics.median(self.baseline_p90_samples)
+        self.baseline_low = p50 if self.baseline_low is None else min(self.baseline_low, p50)
+        self.baseline_p90_low = p90 if self.baseline_p90_low is None else min(self.baseline_p90_low, p90)
 
     def _read_latency(self):
         """(Reading or None, refusal reason or None). Config errors are logged once per cycle, alerted, and read as None.
@@ -1030,7 +1074,7 @@ class Guard:
     def _config_error(self, detail: str, *, name: str = "scorer_probe_config", kind: str = "CONFIG ERROR") -> None:
         if not self.config_logged:
             self.config_logged = True
-            self.log(f"overnight: {kind}: {detail}; the latency guard has no reading (not treated as back-pressure)")
+            self.log(f"overnight: {kind}: {detail}; the latency guard has no reading; running work will be held")
             self.alerter(name, detail)
 
     def idle_probe(self) -> None:
@@ -1252,6 +1296,7 @@ class Guard:
         self.paused_at = self.clock()
         self.since = self.paused_at
         self.unreadable = 0
+        self.unreadable_alerted = False
         self.reason = reason
         now = self.epoch()
         self.pauses = [t for t in self.pauses if now - t < 86400] + [now]
@@ -1477,6 +1522,19 @@ class Guard:
             self.log(f"overnight: training stays stopped (from the guard's state file; labelling continues) for "
                      f"{until - now:.0f}s more")
 
+    def _alert_unreadable(self, *, running: bool = False) -> None:
+        """Alert once per pause: immediately when unreadability stops running work, otherwise after MAX_UNREADABLE
+        probes. Immediate notice explains a new stop; delayed notice avoids noise for a tree already safely paused."""
+        if (not running and self.unreadable < self.MAX_UNREADABLE) or self.unreadable_alerted:
+            return
+        self.unreadable_alerted = True
+        cause = ("scorer became unreadable while work was running" if running else
+                 f"{self.unreadable} consecutive unreadable scorer probes while paused")
+        detail = (f"{cause} (URL from {scorer_url_source()}); "
+                  "the work tree stays paused until readings are in budget: no forced release without a reading")
+        self.log(f"overnight: !!! SCORER UNREADABLE: {detail}")
+        self.alerter("guard_scorer_unreadable", detail)
+
     def _release(self, pgid: int, why: str) -> None:
         self._continue(pgid)
         self.reason = "forced_release"
@@ -1564,6 +1622,13 @@ class Guard:
         (lat, refused), mem = self._read_latency(), self.memory()
         if lat is not None:
             self.blind = False
+        elif not refused and not self.paused:
+            # Even during release hold-off, no reading is no evidence that running work meets the scoring budget.
+            # Reuse the wire's "refused" category; the log/alert distinguishes an unreadable scorer from a 503.
+            self._pause(pgid, "scorer unreadable; holding the work tree until readings are in budget", "refused")
+            self.unreadable = 1
+            self._alert_unreadable(running=True)
+            return
         if self.paused:
             self.unreadable = 0 if (lat is not None or refused) else self.unreadable + 1
             held = self.clock() - self.paused_at
@@ -1574,15 +1639,20 @@ class Guard:
                 over = self._over_budget(lat, refused)
                 if over is not None and self.cycle_trains:
                     return self._stop_for_day(pgid, f"{why} and scoring still over budget ({over})", over)
-                if over is not None:
-                    # A labelling-only cycle (outside the window, or during a day stop): the normal pause rules apply, and
-                    # their end at the limit is the forced release with its hold-off (owner 2026-11-22, item 2).
-                    why += f" and scoring still over budget ({over}); a labelling-only cycle is released, not stopped"
+                if not self.cycle_trains or lat is None:
+                    # Daytime labelling is allowed only within the scoring budget.
+                    # A pause limit is not permission to run blind for another 30 min.
+                    # Keep the ordinary three-good-readings hysteresis, including when
+                    # the scorer cannot be measured, without stopping labels for the day.
+                    # A cycle that may train is not released without a reading either (review t20261201173114-f2e3b435
+                    # finding 2): the forced release below is for a readable, in-budget scorer with low memory only.
+                    self._judge(pgid, lat, refused, mem)
+                    self._alert_unreadable()
+                    return
                 return self._release(pgid, why)
             if lat is not None and self.pause_complete:
                 self._record_baseline(lat)   # every group is stopped: this reading is the scorer alone
-            if self.unreadable >= self.MAX_UNREADABLE:
-                return self._release(pgid, f"{self.unreadable} consecutive unreadable scorer probes while paused")
+            self._alert_unreadable()
         elif self.hold_until is not None:
             if self.clock() < self.hold_until:
                 return   # release hold-off: the tree runs at least as long as it was held, whatever the probes say
