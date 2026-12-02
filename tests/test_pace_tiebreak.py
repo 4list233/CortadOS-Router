@@ -74,7 +74,7 @@ class PaceTiebreakPinTests(unittest.TestCase):
         try:
             return core.resolve({"answers": None, "degraded": True, "engine": "s1", "engine_ms": 0}, execution=True,
                                  accounts_aware=True,
-                                 allowed_routes=(("claude-cli", "claude-opus-5-5"), ("claude-cli#b", "claude-opus-5-5")))
+                                 allowed_routes=(("claude-cli", "claude-sonnet-5"), ("claude-cli#b", "claude-sonnet-5")))
         finally:
             core.scored_candidates = keep
 
