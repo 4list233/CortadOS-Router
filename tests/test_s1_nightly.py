@@ -775,7 +775,7 @@ PY
         # loose budget, so a slow probe under full-suite load can neither SIGSTOP the cycle nor hold a tick for its 30 s timeout.
         e.update({"CORTADOS_S1_URL": f"http://127.0.0.1:{scorer_port}", "CORTADOS_S1_MIN_FREE_GB": "0",
                   "CORTADOS_S1_PROBE_S": "3600", "CORTADOS_S1_LATENCY_BUDGET_S": "3600",
-                  "CORTADOS_S1_NIGHT_LATENCY_BUDGET_S": "3600",
+                  "CORTADOS_S1_NIGHT_LATENCY_BUDGET_S": "3600", "CORTADOS_S1_BASELINE_S": "1",
                   "CORTADOS_S1_CYCLE_IDLE_S": "60", **{k: str(v) for k, v in env.items()}})
         p = subprocess.Popen([sys.executable, "-B", str(self.s1 / "overnight.py"), "--continuous", "--", "/bin/bash",
                               str(self.s1 / "nightly.sh")], cwd=self.tmp, env=e, stdout=out, stderr=subprocess.STDOUT)
