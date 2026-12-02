@@ -111,6 +111,27 @@ class VendorRoutingTests(VendorRoutingBase):
         self.assertNotIn("error", result, result)
         self.assertEqual(result["provider"], "cursor-cli")
 
+    def test_unrenderable_turns_exclude_vendor_before_selection(self):
+        pairs = routing.served_routes(core)
+        bodies = [
+            dict(self.body, tools=[{"name": "Read", "input_schema": {"type": "object"}}]),
+            dict(self.body, messages=[{"role": "user", "content": [
+                {"type": "image", "source": {"type": "base64", "data": "AA=="}}]}]),
+            dict(self.body, system=[{"type": "text", "text": "bad\x00text"}]),
+        ]
+        real_resolve = core.resolve
+        for body in bodies:
+            seen = []
+            def resolve(decision, *args, **kw):
+                seen.extend(kw.get("allowed_routes") or ())
+                return real_resolve(decision, *args, **kw)
+            with self.subTest(body=body), patch.object(routing, "served_routes", return_value=pairs), \
+                    patch.object(core, "resolve", side_effect=resolve):
+                result = self.choose(body)
+                self.assertTrue(seen)
+                self.assertFalse(any(p[0] in ("cursor-cli", "agy-cli") for p in seen))
+                self.assertNotIn(result.get("provider"), ("cursor-cli", "agy-cli"))
+
     def test_outward_blast_and_degraded_remove_vendors(self):
         pairs = routing.served_routes(core)
         real_resolve = core.resolve
@@ -264,6 +285,20 @@ class VendorEndpointTests(VendorEndpointBase):
         self.assertEqual(len(self.calls), 2)
         self.assertEqual(self.calls[-1]["_vendor_lane_error"], "model-unavailable")
         self.assertEqual(self.complete.call_count, 1)
+
+    def test_auto_failure_records_source_and_serving_route(self):
+        from cortados_router.provider.vendor_sandbox import LaneError
+        self.complete.side_effect = LaneError("unsupported")
+        notes, tokens = [], []
+        self.reg.route_note = lambda rid, note: notes.append((rid, note)) or True
+        self.reg.log_tokens = lambda rid, usage, *a, **kw: tokens.append((rid, usage))
+        self.post(dict(self.body, model="cortados"))
+        self.assertIn(("vendor", "vendor_unsupported: cursor; rerouted to fallback"), notes)
+        self.assertIn(("fallback", "vendor_unsupported: cursor; rerouted from vendor"), notes)
+        self.assertTrue(tokens)
+        self.assertTrue(all(rid == "fallback" for rid, _ in tokens))
+        self.assertEqual(self.executed[-1]["provider"], "claude-cli")
+        self.assertEqual(self.executed[-1]["model"], "fake-model")
 
     def test_continuation_becomes_outward_moves_off(self):
         body = dict(self.body, model="cortados", tools=[{"name": "Read", "input_schema": {"type": "object"}}])
