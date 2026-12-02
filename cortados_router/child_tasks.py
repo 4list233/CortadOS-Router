@@ -73,7 +73,8 @@ if __name__ == "__main__" and not __package__:
     # environment (it would shadow `tests`, `s1`, `cortados_router` in unrelated repos); put the root on sys.path here.
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from cortados_router import exec_hosts, paths, redact, session, stack, steer as steer_notes, workspaces  # noqa: E402
+from cortados_router import cost_controls, exec_hosts, paths, redact, session, stack, steer as steer_notes  # noqa: E402
+from cortados_router import workspaces  # noqa: E402
 from cortados_router.safe_text import escape_controls, quoted  # noqa: E402
 from cortados_router.provider import routing as _routing  # noqa: E402  (model names only; session loads it anyway)
 
@@ -175,7 +176,10 @@ REDACT_FAILED_PLACEHOLDER = "(withheld: the runner could not redact this log)"
 LOGS_WITHHELD_NOTE = ("logs withheld: the runner died before redaction, and the current credentials do not match the ones "
                       "this task was launched with. The raw stdout/stderr logs in the task dir contain the launch "
                       "credential and must not be read or shared.")
-LOG_TAIL_CHARS = 2_000              # stderr tail shown on failure
+# The partial result kept of a child that did not succeed (#137): its own newest answers. As large as a result, because
+# it goes through the same MCP tool result and stands in for one.
+PARTIAL_CHARS = RESULT_CHARS
+LOG_TAIL_CHARS = 2_000             # stderr tail shown on failure
 # The Claude desktop app's Code session times every MCP request out at 60 s (observed 2026-11-03: "Request timed out"
 # at ~61 s on wait_task calls). The reply must land before that, end to end: the polling loop AND the status() work
 # after it (a crashed child's recovery: RECOVERY_GRACE_S + ps calls; the run-record fetch, which shrinks to what is
