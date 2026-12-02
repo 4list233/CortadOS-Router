@@ -225,6 +225,65 @@ class InstallExecHostTest(unittest.TestCase):
         host = eh.Host("pro", entry)                               # the printed entry is accepted as it is
         self.assertEqual(host.claude, entry["claude"])
 
+    def test_malformed_hosts_file_json_is_refused_before_any_write(self):
+        self.add_claude(); self.add_provider_files()
+        self.conf.mkdir(parents=True, exist_ok=True)
+        hosts = self.conf / "exec-hosts.json"
+        hosts.write_text('{"hosts": {"pro": {"root": "/x",}}}')  # trailing comma: invalid JSON
+        p = self.install("pro")
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertFalse((self.home / "CortadOS").exists())
+        self.assertFalse(self.plist.exists())
+        self.assertEqual(self.calls(), [])
+        self.assertIn(str(hosts), p.stderr)
+
+    def test_non_string_root_in_hosts_file_is_refused(self):
+        self.add_claude(); self.add_provider_files()
+        self.add_hosts_file(["Forests-MacBook-Pro"])
+        hosts = self.conf / "exec-hosts.json"
+        data = json.loads(hosts.read_text())
+        data["hosts"]["pro"]["root"] = 5
+        hosts.write_text(json.dumps(data))
+        p = self.install("pro")
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertFalse((self.home / "CortadOS").exists())
+        self.assertFalse(self.plist.exists())
+        self.assertEqual(self.calls(), [])
+        self.assertIn(str(hosts), p.stderr)
+
+    def test_tilde_root_in_hosts_file_is_refused(self):
+        self.add_claude(); self.add_provider_files()
+        self.add_hosts_file(["Forests-MacBook-Pro"])
+        hosts = self.conf / "exec-hosts.json"
+        data = json.loads(hosts.read_text())
+        data["hosts"]["pro"]["root"] = "~/x"
+        hosts.write_text(json.dumps(data))
+        p = self.install("pro")
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertFalse((self.home / "CortadOS").exists())
+        self.assertFalse(self.plist.exists())
+        self.assertEqual(self.calls(), [])
+        self.assertIn(str(hosts), p.stderr)
+
+    def test_whitespace_padded_absolute_root_in_hosts_file_is_accepted_stripped(self):
+        self.add_claude(); self.add_provider_files()
+        custom = self.home / "padded-tasks"
+        self.add_hosts_file(["Forests-MacBook-Pro"])
+        hosts = self.conf / "exec-hosts.json"
+        data = json.loads(hosts.read_text())
+        data["hosts"]["pro"]["root"] = f"  {custom}  "
+        hosts.write_text(json.dumps(data))
+        p = self.install("pro")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn(f"task root: {custom} (exec-hosts.json entry 'pro')", p.stdout)
+        for sub in ("active", "archive", "held"):
+            self.assertTrue((custom / sub).is_dir())
+
+    def test_default_root_line_is_printed(self):
+        self.add_claude(); self.add_provider_files()
+        p = self.install("pro", "--dry-run")
+        self.assertIn(f"task root: {self.home / 'CortadOS'} (default)", p.stdout)
+
     def test_bad_arguments_are_refused(self):
         for args in (["Pro"], ["here"], ["pro", "--ssh", "-oProxyCommand=x"], ["pro", "--nope"], ["pro", "--root", ""]):
             p = self.install(*args)
