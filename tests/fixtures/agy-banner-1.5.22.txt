@@ -1,0 +1,5 @@
+ Antigravity CLI 1.5.22
+ Logged in as user@example.com.
+ Your Plan: Google AI Pro
+ Gemini 4 Neon (High)
+ ~/.cortados/agy-probe/workspace

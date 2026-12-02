@@ -41,6 +41,8 @@ import logging
 import os
 import re
 import secrets
+import shutil
+import tempfile
 import sys
 import threading
 import time
@@ -2899,6 +2901,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._office_origin = self.server.registry.office.read_origin(self.headers)
             except Exception as exc:
                 logger.warning("office: tag read failed: %s", type(exc).__name__)
+            if w is ANTHROPIC and self._run_id()[0] and routing.side_query_model(body):
+                return self._child_side_query(body, w)
             return self._messages(body, w)
         if path == OFFICE_HEARTBEAT_PATH:
             hb, bad = office.validate_heartbeat(body)
@@ -3279,16 +3283,16 @@ class Handler(BaseHTTPRequestHandler):
             # spend genuinely unknown -> keep outcome "unknown" so we settle conservatively rather than crash/undercharge.
             logger.error("anthropic-api proxy failed after dispatch (settling conservatively): %s", type(exc).__name__)
         finally:
-            geo = bool(body.get("inference_geo"))
+            geo = str(body.get("inference_geo") or "").lower() == "us"
             if outcome == "rejected":
                 charge = 0.0                       # the API returned an error; nothing was billed
             elif outcome == "completed":
-                charge = api_credits.cost_from_usage(model, usage, geo=geo)   # a terminal response: the actual cost
+                charge = api_credits.cost_from_usage(model, usage, geo=geo, body=body)   # a terminal response: the actual cost
             else:
                 # unknown (timeout / transport error / mid-stream disconnect) or aborted at the time cap (a closed
                 # connection is no proof billing stopped): the full reservation, but never below the cost we already
                 # observed on the wire, so a partial-but-expensive turn cannot under-settle.
-                charge = max(max_cost, api_credits.cost_from_usage(model, usage, geo=geo))
+                charge = max(max_cost, api_credits.cost_from_usage(model, usage, geo=geo, body=body))
             # Settle, retrying on a transient ledger failure (settle is idempotent, so a retry cannot double-charge).
             settled = False
             for attempt in range(3):
@@ -3433,7 +3437,11 @@ class Handler(BaseHTTPRequestHandler):
             workload = routing.workload_hint(self.headers.get(routing.WORKLOAD_HEADER))   # unknown: logged, ignored
             try:
                 route_fn = reg.router if one_shot else reg.route_new
+                run_id, run_valid = self._run_id()
                 route = route_fn(wire.routing_body(body), self._client(),
+                                 **({"run_id": run_id} if run_id and run_valid and
+                                    routing.side_query_model(dict(wire.routing_body(body), tools=[])) else {}),
+                                 **({"side_query_fallback": True} if getattr(self, "_side_query_fallback", False) else {}),
                                  **({"exclude_model": exclude} if exclude else {}),
                                  **({"avoid_model": avoid} if avoid else {}),
                                  **({"local": local} if local else {}),
@@ -3445,6 +3453,7 @@ class Handler(BaseHTTPRequestHandler):
                 logger.exception("routing failed")
                 return self._error(503, "overloaded_error", f"cortados: routing failed: {type(exc).__name__}: {exc}", wire,
                                    reason="routing failed")
+            self._side_query_fallback_allowed = route.get("side_query_fallback_allowed", False)
             if route.get("error"):
                 if route.get("client_error"):       # a bad pin or exclusion (unserved model, emptied pool): the client's to fix
                     # It names the client's own pin or exclusion, request-derived: the record keeps the fixed reason.
@@ -3608,24 +3617,20 @@ class Handler(BaseHTTPRequestHandler):
             session.lock.release()
         return outcome
 
-    def _local_continuation_refused(self, session: "LocalSession", body: dict[str, Any], wire: Wire) -> bool:
+    def _local_continuation_why(self, session: "LocalSession", body: dict[str, Any], wire: Wire) -> str | None:
         """The continuation re-check (docs/LOCAL-RESOURCES.md "Continuations of a local-bound conversation"): a
         conversation an AUTOMATIC rule bound to a local lane (auto_route, the published-index route, the sensitive flag /
         prefer / keyword, the refusal fallback; route not `pinned`) is rescored by S1 on every later turn (Registry.local_recheck →
         routing.continuation_admission → routing.local_admission) before anything reaches the node. An explicit local
         pin (`sub/<local model or alias>`) is the client's own choice and is not rescored.
 
-        Not admitted (an outward effect, blast_radius 2 or more, a degraded scorer, missing or malformed answers, no
-        checker): the turn is refused with a terminal 400 (`x-should-retry: false`) telling the client the conversation
-        is local-bound and this turn needs a cloud model. Nothing was sent, so the conversation is untouched: its
-        history is what it was, and a later turn with that same history that passes the gate continues it. Logs the
-        route id and the gate's metadata reason only, never the request text. Returns True when it answered (refused).
-
-        SEAM(#43): moving the conversation to a cloud lane mid-way (re-route when the Pro is unplugged) would replace
-        this refusal with a rebind; not built here."""
+        Returns None when admitted, otherwise the gate's metadata reason (never request text).
+        SEAM(#43), implemented for COST continuations (#170): dispatch moves only a COST-profile bind
+        via _move_off_lane, with local lanes excluded. Sensitive, unknown and missing bind reasons
+        keep the terminal refusal and untouched history. Explicit pins remain the client's choice."""
         route = getattr(session, "route", None) or {}
         if route.get("pinned"):
-            return False
+            return None
         rid = route.get("route_id")
         reg = self.server.registry
         if reg.local_recheck is None:
@@ -3638,8 +3643,12 @@ class Handler(BaseHTTPRequestHandler):
                 ok, why = False, f"the re-check failed ({type(exc).__name__})"
         if ok is True:
             logger.info("local continuation admitted for %s: %s", rid, why)
-            return False
-        logger.warning("local continuation refused for %s: %s", rid, why)
+            return None
+        return str(why)
+
+    def _local_continuation_refused(self, session: "LocalSession", wire: Wire, why: str) -> None:
+        """Privacy over continuity: a non-COST bind never exports its history on gate failure."""
+        logger.warning("local continuation refused for %s: %s", (session.route or {}).get("route_id"), why)
         self._note_refusal(400, "invalid_request_error",
                            reason="a turn of a local-bound conversation failed the local admission gate")
         self._json(400, wire.error_json(
@@ -3648,7 +3657,6 @@ class Handler(BaseHTTPRequestHandler):
             "outside it (or could not be checked), so it needs a cloud model; it was not sent. Start a new "
             "conversation (it is routed again) or pin a cloud model with sub/<model>."),
             headers={"x-should-retry": "false"})
-        return True
 
     def _move_off_api(self, old: "ApiSession", turn, body: dict[str, Any], wire: Wire, *, floor: float | None,
                       scope: str | None, pick: "routing.Pick | None", cause: str | None = None,
@@ -3668,11 +3676,20 @@ class Handler(BaseHTTPRequestHandler):
         without (_move_in_flight, #169)) and the old conversation's turn lock. Returns the new session, or None when the
         answer is already sent: busy (retryable), a history that moved on (409), or the new route's own refusal (the
         old binding is then kept, so a retry may move it again)."""
+        return self._move_off_lane(
+            old, turn, body, wire, floor=floor, scope=scope, pick=pick, lane_label=routing.API_PROVIDER,
+            cause=cause or "the API rejected its credit key (HTTP 401) and the lane is held off",
+            exclude_key=routing.NO_API_LANE_KEY if exclude_api else None)
+
+    def _move_off_lane(self, old, turn, body: dict[str, Any], wire: Wire, *, floor: float | None,
+                       scope: str | None, pick: "routing.Pick | None", lane_label: str, cause: str,
+                       exclude_key: str | None = None):
+        """Shared history-preserving move. Keep #169's gate/lock/drop-before-note ordering.
+        The historical api-move gate name is also Registry._move_in_flight's lookup contract."""
         reg = self.server.registry
-        cause = cause or "the API rejected its credit key (HTTP 401) and the lane is held off"
-        open_body = dict(body, **{routing.NO_API_LANE_KEY: True}) if exclude_api else body
+        open_body = dict(body, **{exclude_key: True}) if exclude_key else body
         key = (scope, self.path.split("?")[0], ("api-move", old.id))
-        busy = "cortados: conversation busy: it is being moved off the API credit lane; retry"
+        busy = f"cortados: conversation busy: it is being moved off {lane_label}; retry"
         try:
             with reg._gate(key, busy):
                 if not old.lock.acquire(timeout=TURN_TIMEOUT_S):
@@ -3699,7 +3716,7 @@ class Handler(BaseHTTPRequestHandler):
                     # so a duplicate looked up now finds one match. The log and the routes-row write follow.
                     reg.drop(old, reason="moved")
                     new_rid = (getattr(new, "route", None) or {}).get("route_id")
-                    rule = _route_note_line(f"moved off {routing.API_PROVIDER}: {cause}",
+                    rule = _route_note_line(f"moved off {lane_label}: {cause}",
                                             f"; routed again with the conversation's history (was route {old_rid})")
                     logger.warning("conversation %s (route %s): %s; moved to %s/%s (route %s)", str(old.id)[:8],
                                    old_rid, cause, (new.route or {}).get("provider"), (new.route or {}).get("model"),
@@ -3707,9 +3724,9 @@ class Handler(BaseHTTPRequestHandler):
                     if new_rid and reg.route_note is not None:
                         try:
                             if not reg.route_note(str(new_rid), rule):
-                                logger.warning("route %s: the move off the API lane was not recorded", new_rid)
+                                logger.warning("route %s: the move off %s was not recorded", new_rid, lane_label)
                         except Exception:
-                            logger.exception("route %s: recording the move off the API lane failed", new_rid)
+                            logger.exception("route %s: recording the move off %s failed", new_rid, lane_label)
                     return new
                 finally:
                     old.lock.release()
@@ -4059,6 +4076,46 @@ class Handler(BaseHTTPRequestHandler):
         except OSError as gone:
             logger.info("client gone while a server-tool reply was written (%s)", gone)
 
+    def _child_side_query(self, body: dict[str, Any], wire: Wire) -> None:
+        """Buffer a child's tool-less classifier so a lane failure cannot deny its Bash.
+        One bounded-memory spool, no bytes delivered before success; one subscription
+        fallback only. Sensitive routing and restricting picks never grant this fallback.
+        Normal turn execution, accounting, timeouts and session cleanup are unchanged.
+        """
+        output, send_response = self.wfile, self.send_response
+        status = []
+        self._side_query_fallback_allowed = False
+        self._side_query_fallback = False
+
+        def capture_status(code, message=None):
+            status.append(code)
+            return send_response(code, message)
+
+        with tempfile.SpooledTemporaryFile(max_size=1024 * 1024) as captured:
+            self.wfile, self.send_response = captured, capture_status
+            try:
+                self._messages(body, wire)
+            finally:
+                self.wfile, self.send_response = output, send_response
+            failed = not status or status[-1] >= 400
+            captured.seek(0)
+            # SSE errors are protocol event lines, not a substring of model text
+            # (model text is JSON encoded on data: lines).
+            events = {line.rstrip(b"\r\n") for line in captured if line.startswith(b"event:")}
+            failed = failed or b"event: error" in events
+            if body.get("stream"):
+                failed = failed or b"event: message_stop" not in events
+            if failed and self._side_query_fallback_allowed:
+                logger.info("pin_demoted: scored side-query lane failed; trying Claude subscription")
+                self._side_query_fallback = True
+                try:
+                    return self._messages(body, wire)
+                finally:
+                    self._side_query_fallback = False
+            captured.seek(0)
+            shutil.copyfileobj(captured, output)
+            output.flush()
+
     def _messages(self, body: dict[str, Any], wire: Wire) -> None:
         """One client request on `wire`: find or start its session, run one turn, answer in the wire's shape.
         `fork_hold` holds a Fork's join gate (Registry.fork_gate) from the gated lookup until the conversation is
@@ -4280,6 +4337,19 @@ class Handler(BaseHTTPRequestHandler):
             fork_hold.close()                           # published (or refused): an identical request may look again
             if session is None:
                 return                                  # refused; the answer is sent
+        if isinstance(session, LocalSession) and not isinstance(session, (ApiSession, VendorSession)) and not created:
+            why = self._local_continuation_why(session, body, wire)
+            if why is not None:
+                route = session.route or {}
+                if effect_boundary.profile_for(route.get("bind_reason")) != effect_boundary.COST:
+                    return self._local_continuation_refused(session, wire, why)
+                session = self._move_off_lane(
+                    session, turn, body, wire, floor=floor, scope=scope, pick=pick,
+                    lane_label=route.get("provider") or "local-unknown", cause=why,
+                    exclude_key=routing.NO_LOCAL_KEY)
+                if session is None:
+                    return                              # busy/refused; old binding kept when no new route exists
+                created = findable = True
         if isinstance(session, ApiSession) and not created and _api_key_held():
             # The API rejected the lane's credit key (HTTP 401) and it is held off: this conversation cannot continue
             # there, and the continuation gate would refuse it terminally. It is moved instead: routed again from the
@@ -4339,8 +4409,6 @@ class Handler(BaseHTTPRequestHandler):
             self._relay_api(session, turn, body, created=created, one_shot=one_shot, wire=wire, findable=findable)
             return
         if isinstance(session, LocalSession):           # a local lane: relayed to its node, never a CLI turn
-            if not created and self._local_continuation_refused(session, body, wire):
-                return
             outcome = self._relay_local(session, turn, body, created=created, one_shot=one_shot, wire=wire,
                                         findable=findable)
             if outcome not in local_lane.REROUTE:
@@ -5191,11 +5259,12 @@ def serve(host: str, port: int, token: str, *, claude_bin: str, codex_bin: str, 
         from cortados_router.provider import routing
 
         def router(body, client, exclude_model=None, min_left_pct=None, local=None, workload=None, band_window=None,
-                   route_pick=None, avoid_model=None):
+                   route_pick=None, avoid_model=None, run_id=None, side_query_fallback=False):
             return routing.choose(core, body, client=client, conversation_id=uuid.uuid4().hex, claude_bin=claude_bin,
                                   codex_bin=codex_bin, exclude_model=exclude_model, min_left_pct=min_left_pct,
                                   codex_home=codex_home, local=local, workload=workload, band_window=band_window,
-                                  route_pick=route_pick, avoid_model=avoid_model)
+                                  route_pick=route_pick, avoid_model=avoid_model, run_id=run_id,
+                                  side_query_fallback=side_query_fallback)
 
         def executed(route):
             core.log_execution(route["route_id"], route["provider"], route["model"])

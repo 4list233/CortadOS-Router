@@ -171,6 +171,36 @@ class SpawnSiteTests(unittest.TestCase):
         self.assertEqual(seen["CLAUDE_CONFIG_DIR"], "/cfg/b")
         self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", seen)
 
+    def test_child_model_defaults_do_not_reach_account_backends(self):
+        # #170: child launchers route aliases through CortadOS; backend CLIs
+        # must instead retain their vendor defaults, never recursively route.
+        defaults = {
+            "ANTHROPIC_DEFAULT_" + name + "_MODEL": "cortados"
+            for name in ("OPUS", "SONNET", "HAIKU", "FABLE")
+        }
+        defaults.update({
+            "ANTHROPIC_SMALL_FAST_MODEL": "cortados",
+            "CLAUDE_CODE_SUBAGENT_MODEL": "cortados",
+            "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "1",
+            "CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL": "cortados",
+        })
+        for account in ("acctA", "acctB"):
+            with self.subTest(account=account), mock.patch.dict(os.environ, defaults):
+                if self.dump.exists():
+                    self.dump.unlink()
+                config_dir = str(Path(self.tmp, ".claude-" + account))
+                s = bridge.BridgeSession(
+                    system="", tools=[], gateway_url="http://127.0.0.1:9",
+                    claude_bin=self.bin, scratch_root=self.tmp, config_dir=config_dir)
+                try:
+                    seen = self.child_env_seen()
+                finally:
+                    s.close()
+                self.assertEqual(seen["CLAUDE_CONFIG_DIR"], config_dir)
+                for name in defaults:
+                    self.assertNotIn(name, seen)
+                self.assert_clean(seen, "claude", {"MCP_TOOL_TIMEOUT"})
+
     def test_search_lane(self):
         with self.assertRaises(search_lane.SearchFailed):      # no result event: bad_output
             search_lane.run(self.bin, "weather", None, timeout=30)

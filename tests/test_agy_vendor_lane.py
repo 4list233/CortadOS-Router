@@ -17,8 +17,11 @@ class AgyVendorLane(unittest.TestCase):
         p.write_text('{"trustedWorkspaces":[]}')
         self.binary = self.home / "bin/agy"
         self.binary.parent.mkdir()
-        self.binary.write_text("#!/bin/sh\nexit 0\n")
+        self.binary.write_text('#!/bin/sh\n[ "$1" = --version ] && echo 1.5.22\nexit 0\n')   # answers the version gate
         self.binary.chmod(0o755)
+        from cortados_router import agy_isolation as iso
+        iso._VERSION_CACHE.clear()
+        self.addCleanup(iso._VERSION_CACHE.clear)
         self.inventory = self.home / "inventory"
         self.inventory.write_text("gemini-pro\tGemini Pro\ngemini-pro-orchestrator-high\tOrchestrator\n")
         self.a = AgyAdapter(str(self.binary), home=self.home, inventory_path=self.inventory,
@@ -67,6 +70,12 @@ class AgyVendorLane(unittest.TestCase):
         self.assertTrue(s.loopback)
         self.assertEqual(s.exec_literals, ("/usr/bin/security", "/bin/sh"))
         self.assertEqual(self.a.env()["HOME"], str(self.home))
+
+    def test_unsupported_agy_version_is_refused(self):
+        self.binary.write_text('#!/bin/sh\n[ "$1" = --version ] && echo 9.9.9\nexit 0\n')
+        with self.assertRaisesRegex(LaneError, "agy version") as caught:
+            self.a.preflight(workdir=self.home)
+        self.assertEqual(caught.exception.kind, "settings-refused")
 
     def test_swarm_refused(self):
         p = self.home / ".gemini/config/config.json"

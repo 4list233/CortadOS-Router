@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import tempfile
+import threading
 import unittest
 import urllib.error
 import urllib.request
@@ -980,14 +981,108 @@ class KeywordBoundContinuationTests(ContinuationRecheckBase):
 
 
 class AutoRouteBoundContinuationTests(ContinuationRecheckBase):
-    """The R0 auto_route bind (main's own case) is covered by the same continuation re-check."""
+    """#170: cost-only local binds move to cloud when a continuation is not admitted."""
     BAND = "R0"
 
-    def test_outward_continuation_is_refused_json(self):
-        self.assertRefusedOutward(stream=False)
+    def assertMoved(self, stream=False):
+        first, got = self.open()
+        (old,) = self.reg.sessions.values()
+        notes = []
+        def note(rid, rule):
+            self.assertNotIn(old.id, self.reg.sessions)
+            notes.append((rid, rule))
+            return True
+        self.reg.route_note = note
+        reply = self.post(self.follow(first, got, OUTWARD_TEXT, stream=stream))
+        (new,) = self.reg.sessions.values()
+        self.assertNotIsInstance(new, server.LocalSession)
+        self.assertNotEqual(new.id, old.id)
+        self.assertEqual(len(self.node_posts()), 1)
+        self.assertEqual(notes[0][0], new.route["route_id"])
+        self.assertIn("moved off local-pro:", notes[0][1])
+        self.assertIn(old.route["route_id"], notes[0][1])
+        self.assertNotIn(OUTWARD_TEXT, notes[0][1])
+        self.assertIn("echo:", reply if stream else json.dumps(reply))
+        return new
 
-    def test_outward_continuation_is_refused_streaming(self):
-        self.assertRefusedOutward(stream=True)
+    def test_outward_continuation_moves_json(self):
+        self.assertMoved()
+
+    def test_outward_continuation_moves_streaming(self):
+        self.assertMoved(stream=True)
+
+    def test_unknown_or_missing_bind_still_refuses(self):
+        first, got = self.open()
+        (old,) = self.reg.sessions.values()
+        for reason in (None, "unknown", "s1", "route_pick_local_sensitive", "route_pick_local"):
+            old.route["bind_reason"] = reason
+            self.refused(self.follow(first, got, OUTWARD_TEXT))
+            self.assertIs(self.reg.sessions[old.id], old)
+        self.assertEqual(len(self.node_posts()), 1)
+
+    def test_no_checker_moves_without_rebinding_to_local(self):
+        self.reg.local_recheck = None
+        self.assertMoved()
+
+    def test_identityless_duplicate_during_move_is_busy(self):
+        self.HEADERS = {}
+        first, got = self.open()
+        (old,) = self.reg.sessions.values()
+        second = self.follow(first, got, OUTWARD_TEXT)
+        published, resume = threading.Event(), threading.Event()
+        real_drop = self.reg.drop
+        result = {}
+        def drop(session, reason="dropped"):
+            if session is old:
+                published.set()
+                resume.wait(10)
+            return real_drop(session, reason=reason)
+        def move():
+            try:
+                result["reply"] = self.post(second)
+            except Exception as exc:
+                result["error"] = repr(exc)
+        with patch.object(self.reg, "drop", drop):
+            thread = threading.Thread(target=move)
+            thread.start()
+            try:
+                self.assertTrue(published.wait(10))
+                self.assertEqual(len(self.reg.sessions), 2)
+                code, msg = self.error_of(second)
+                self.assertEqual(code, server.BUSY_STATUS, msg)
+                self.assertIn("busy", msg)
+            finally:
+                resume.set()
+                thread.join(15)
+        self.assertFalse(thread.is_alive())
+        self.assertIn("reply", result, result)
+
+    def test_history_advanced_while_recheck_ran_is_409(self):
+        first, got = self.open()
+        (old,) = self.reg.sessions.values()
+        def recheck(body, route):
+            old.history = ("history advanced",)
+            return False, "outward effect"
+        self.reg.local_recheck = recheck
+        code, msg = self.error_of(self.follow(first, got, OUTWARD_TEXT))
+        self.assertEqual(code, 409, msg)
+        self.assertIs(self.reg.sessions[old.id], old)
+
+    def test_reroute_refusal_keeps_old_binding(self):
+        first, got = self.open()
+        (old,) = self.reg.sessions.values()
+        with patch.object(server.Handler, "_open_conversation", return_value=None):
+            # Exercise the primitive directly: dispatch has already sent a refusal when open returns None.
+            handler = object.__new__(server.Handler)
+            handler.server = self.httpd
+            handler.path = "/v1/messages"
+            req = self.follow(first, got, OUTWARD_TEXT)
+            turn = server.ANTHROPIC.parse_request(req)
+            new = handler._move_off_lane(old, turn, req, server.ANTHROPIC, floor=None,
+                                        scope=None, pick=None, lane_label="local-pro", cause="outward",
+                                        exclude_key=routing.NO_LOCAL_KEY)
+        self.assertIsNone(new)
+        self.assertIs(self.reg.sessions[old.id], old)
 
     def test_safe_continuation_continues(self):
         first, got = self.open()

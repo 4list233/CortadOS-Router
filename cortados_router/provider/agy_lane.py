@@ -1,4 +1,5 @@
-"""Stateless Antigravity 1.5.20 adapter. No process is started here.
+"""Stateless Antigravity adapter (built against agy 1.5.20; the versions the isolation accepts are
+agy_isolation.SUPPORTED_VERSIONS). No model process is started here; preflight's prepare() runs `agy --version` only.
 
 The driver runs preflight() up front (no workdir: the dotenv guard covers the system temp dir and its parents) and
 again as preflight(workdir=<the turn's actual fresh directory>) through the sandbox runner's `before_start` hook,
@@ -70,8 +71,12 @@ class AgyAdapter:
                 swarm = plugins.get("swarm", {})
                 if swarm.get("enabled") is True:
                     raise LaneError("settings-refused", "agy swarm is on")
+        except iso.UnsupportedVersion:
+            # the version gate (agy_isolation.SUPPORTED_VERSIONS, 2026-12-02): fixed words, the version stays out of
+            # the lane error
+            raise LaneError("settings-refused", "agy version not supported") from None
         except iso.AgyLaneError as exc:
-            kind = exc.kind if exc.kind in ("binary-missing", "forbidden-env") else "settings-refused"
+            kind = exc.kind if exc.kind in ("binary-missing", "forbidden-env", "exec-failed") else "settings-refused"
             raise LaneError(kind) from None
         except (OSError, ValueError, iso.SettingsRefused):
             raise LaneError("settings-refused") from None

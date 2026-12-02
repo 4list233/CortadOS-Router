@@ -63,6 +63,56 @@ class Base(unittest.TestCase):
 
 
 class TestPricing(unittest.TestCase):
+    def test_170_completed_opus_cache_is_the_bill_not_the_reservation(self):
+        usage = {"input_tokens": 1000, "output_tokens": 1000,
+                 "cache_read_input_tokens": 210000, "cache_creation_input_tokens": 10000}
+        self.assertAlmostEqual(ac.cost_from_usage("claude-opus-5-5", usage), 0.116)
+
+    def test_170_cache_write_breakdown_and_request_fallback(self):
+        usage = {"cache_creation_input_tokens": 1000,
+                 "cache_creation": {"ephemeral_5m_input_tokens": 600, "ephemeral_1h_input_tokens": 400}}
+        self.assertAlmostEqual(ac.cost_from_usage("claude-opus-5-5", usage), 0.0062)
+        self.assertAlmostEqual(ac.cost_from_usage("claude-opus-5-5", {"cache_creation_input_tokens": 1000},
+                                                body={"cache_control": {"type": "ephemeral", "ttl": "1h"}}), 0.008)
+
+    def test_170_haiku_threshold_counts_cached_input(self):
+        self.assertAlmostEqual(ac.cost_from_usage("claude-haiku-5-5", {"input_tokens": 100000}), 0.01)
+        self.assertAlmostEqual(ac.cost_from_usage("claude-haiku-5-5", {
+            "input_tokens": 1, "cache_read_input_tokens": 100000}), 0.0050005)
+
+    def test_170_all_published_prices_and_context_tiers(self):
+        expected = {
+            "claude-fable-5-2": (8, 40, .20), "claude-mythos-5-2": (8, 40, .20),
+            "claude-fable-5-1": (10, 50, .25), "claude-mythos-5-1": (10, 50, .25),
+            "claude-fable-5": (10, 50, 1), "claude-opus-5-5": (4, 20, .20),
+            "claude-opus-5": (5, 25, .50), "claude-opus-4-8": (5, 25, .50),
+            "claude-opus-4-7": (5, 25, .50), "claude-opus-4-6": (5, 25, .50),
+            "claude-sonnet-5-5": (2, 10, .10), "claude-sonnet-5": (2, 10, .20),
+            "claude-sonnet-4-6": (3, 15, .30), "claude-haiku-5-5": (.50, 2.50, .05),
+            "claude-haiku-4-5": (1, 5, .10)}
+        self.assertEqual(set(expected), set(ac.PRICES))
+        for model, (inp, out, read) in expected.items():
+            with self.subTest(model=model):
+                self.assertEqual(ac.price_for(model), {
+                    "input": inp, "output": out, "cache_read": read, "cache_write": inp * 2})
+                # All listed 1M models are flat above 200k; Haiku 5.5 is already at its high tier.
+                if model != "claude-haiku-4-5":
+                    usage = {"input_tokens": 1, "cache_creation_input_tokens": 1000,
+                             "cache_read_input_tokens": 200000, "output_tokens": 10}
+                    want = (inp + inp * 1.25 * 1000 + read * 200000 + out * 10) / 1e6
+                    self.assertAlmostEqual(ac.cost_from_usage(model, usage), want)
+
+    def test_170_response_speed_and_geography_override_request_fallback(self):
+        body = {"speed": "fast", "inference_geo": "us",
+                "system": [{"type": "text", "cache_control": {"type": "ephemeral", "ttl": "1h"}}]}
+        usage = {"input_tokens": 1000, "cache_creation_input_tokens": 1000}
+        self.assertAlmostEqual(ac.cost_from_usage("claude-opus-5-5", usage, body=body), .012 * 2 * 1.1)
+        self.assertAlmostEqual(ac.cost_from_usage("claude-opus-5-5", {
+            **usage, "speed": "standard", "inference_geo": "global"}, body=body), .012)
+        self.assertAlmostEqual(ac.cost_from_usage("claude-opus-5-5", {
+            **usage, "cache_creation": {"ephemeral_5m_input_tokens": 1000, "ephemeral_1h_input_tokens": 0}
+        }, body=body), .009 * 2 * 1.1)
+
     def test_price_for(self):
         self.assertEqual(ac.price_for("claude-opus-5-5")["input"], 4.0)
         self.assertEqual(ac.price_for("claude-opus-5-5-20260401")["output"], 20.0)   # dated -> base
@@ -78,18 +128,18 @@ class TestPricing(unittest.TestCase):
         # under the long-context line: plain prices
         self.assertAlmostEqual(ac.cost_from_usage("claude-opus-5-5", {"input_tokens": 100_000, "output_tokens": 1000}),
                                (100_000 * 4 + 1000 * 20) / 1e6)
-        # over it: input x2, output x1.5
+        # #170: current Opus pricing is flat across the full context window.
         self.assertAlmostEqual(ac.cost_from_usage("claude-opus-5-5", {"input_tokens": 300_000, "output_tokens": 1000}),
-                               (300_000 * 8 + 1000 * 30) / 1e6)
+                               (300_000 * 4 + 1000 * 20) / 1e6)
         # fast mode x2 and data residency x1.1 on top
         fast = ac.cost_from_usage("claude-opus-5-5", {"input_tokens": 1000, "output_tokens": 1000, "speed": "fast"})
         self.assertAlmostEqual(fast, (1000 * 8 + 1000 * 40) / 1e6)
         geo = ac.cost_from_usage("claude-opus-5-5", {"input_tokens": 1000, "output_tokens": 0, "inference_geo": "us"})
         self.assertAlmostEqual(geo, 1000 * 4 * 1.1 / 1e6)
-        # cache writes at the 1-hour rate, cache reads at a tenth
+        # #170: default 5-minute writes, Opus 5.5 reads at 0.05x
         cw = ac.cost_from_usage("claude-opus-5-5", {"input_tokens": 0, "output_tokens": 0,
                                                     "cache_creation_input_tokens": 1000, "cache_read_input_tokens": 1000})
-        self.assertAlmostEqual(cw, (1000 * 8 + 1000 * 0.4) / 1e6)
+        self.assertAlmostEqual(cw, (1000 * 5 + 1000 * 0.2) / 1e6)
         self.assertEqual(ac.cost_usd("claude-haiku-5-5", input_tokens=-5), 0.0)
         self.assertEqual(ac.cost_usd("claude-haiku-5-5", input_tokens=float("inf")), 0.0)
 
@@ -204,6 +254,132 @@ class TestEstimateIsAnUpperBound(unittest.TestCase):
         b = self.body(tools=tools)
         n = len(json.dumps(b).encode()) + ac.TEMPLATE_TOKENS + 3 * ac.PER_TOOL_TOKENS
         self.assertAlmostEqual(ac.estimate_max_cost(b, "claude-opus-5-5"), (n * 8.0 + 1000 * 20.0) / 1e6)
+
+
+class TestReconcile(Base):
+    def call(self, **kw):
+        return ac.reconcile(NOW, path=self.ledger, config=self.cfg, **kw)
+
+    def test_default_dry_run_does_not_create_even_a_lock(self):
+        report = self.call()
+        self.assertTrue(report["dry_run"])
+        self.assertEqual(report["resulting_state"]["headroom_usd"], 190)
+        self.assertFalse(self.ledger.parent.exists())
+        self.assertEqual(report["config_baselines"][0]["remaining_usd"], 200)
+
+    def test_only_stale_reservations_release_once_and_are_audited(self):
+        stale = self.reserve(4, NOW - 2 * ac.MAX_TURN_S - 1)
+        boundary = self.reserve(2, NOW - 2 * ac.MAX_TURN_S)
+        fresh = self.reserve(3)
+        before = self.ledger.read_bytes()
+        report = self.call(release_stale=True)
+        self.assertEqual(self.ledger.read_bytes(), before)
+        self.assertEqual([r["id"] for r in report["stale_reservations"]], [stale])
+        self.assertEqual(report["resulting_state"]["grant"]["used_usd"], 5)
+        report = self.call(release_stale=True, dry_run=False)
+        data = json.loads(self.ledger.read_text())
+        self.assertEqual(data["reconciliations"], [
+            {"kind": "release_stale", "at": NOW, "id": stale, "amount_usd": 4}])
+        self.assertEqual(set(data["days"][ac._day(NOW)]["reserved"]), {boundary, fresh})
+        self.assertEqual(self.call(release_stale=True, dry_run=False)["changes"], [])
+        ac.settle(stale, 4, path=self.ledger)  # no double settlement of an explicitly released id
+        self.assertEqual(self.state()["grant"]["used_usd"], 5)
+
+    def test_legacy_reservations_have_conservative_age_lower_bound(self):
+        self.ledger.parent.mkdir()
+        old = "2026-11-21:old"
+        today = "2026-11-22:today"
+        self.ledger.write_text(json.dumps({"version": 2, "pruned_through": "", "days": {
+            "2026-11-21": {"reserved": {old: 2}, "spent_usd": 0},
+            "2026-11-22": {"reserved": {today: 3}, "spent_usd": 0}}}))
+        report = self.call(release_stale=True, dry_run=False)
+        self.assertEqual([r["id"] for r in report["stale_reservations"]], [old])
+        self.assertTrue(all(r["age_is_lower_bound"] for r in report["open_reservations"]))
+        self.assertEqual(report["open_reservations"][1]["age_s"], 0)
+
+    def test_baseline_counts_whole_utc_day_and_preserves_month(self):
+        old = self.reserve(30, NOW - 86400)  # before config remaining_as_of: still in monthly use
+        ac.settle(old, 30, path=self.ledger)
+        today = self.reserve(2)
+        ac.settle(today, 2, path=self.ledger)
+        before = self.ledger.read_bytes()
+        args = {"console_remaining": 180, "as_of": "2026-11-22T14:00:00-05:00"}
+        preview = self.call(**args)
+        self.assertEqual(self.ledger.read_bytes(), before)
+        self.assertEqual(preview["resulting_state"]["grant"]["used_usd"], 22)
+        self.call(dry_run=False, **args)
+        self.assertEqual(self.state()["grant"]["used_usd"], 22)
+        self.assertEqual(self.state()["month"]["used_usd"], 32)
+        self.assertEqual(self.state()["grant"]["stop_line_usd"], 190)
+        # A newer owner config takes precedence; a changed grant identity cannot reuse the snapshot.
+        self.write_config({**CONFIG, "grants": [{**GRANT, "remaining_usd": 190,
+                           "remaining_as_of": "2026-11-22T15:00:00-05:00"}]})
+        self.assertEqual(self.state()["grant"]["used_usd"], 12)
+        self.write_config({**CONFIG, "grants": [{**GRANT, "name": "replacement"}]})
+        self.assertEqual(self.state()["grant"]["used_usd"], 2)
+
+    def test_baseline_validation_and_refusal_leave_ledger_unchanged(self):
+        self.reserve(1)
+        before = self.ledger.read_bytes()
+        for remaining, stamp in [(382.75, "2026-11-22T14:00:00-05:00"),
+                                  (-1, "2026-11-22T14:00:00-05:00"),
+                                  (float("nan"), "2026-11-22T14:00:00-05:00"),
+                                  (100, "2026-11-22T16:00:00-05:00"),
+                                  (100, "2026-11-22T14:00:00"),
+                                  (100, "2026-11-21T14:00:00-05:00"),
+                                  (100, None)]:
+            with self.assertRaises(ac.ConfigError):
+                self.call(dry_run=False, console_remaining=remaining, as_of=stamp)
+            self.assertEqual(self.ledger.read_bytes(), before)
+        with self.assertRaisesRegex(ac.ConfigError, r"382.75.*200.00.*amount_usd"):
+            self.call(console_remaining=382.75, as_of="2026-11-22T14:00:00-05:00")
+
+    def test_baseline_monotonic_no_expired_grant_and_clock_rollback(self):
+        self.call(dry_run=False, console_remaining=180, as_of="2026-11-22T14:00:00-05:00")
+        with self.assertRaises(ac.ConfigError):
+            self.call(dry_run=False, console_remaining=190, as_of="2026-11-22T13:00:00-05:00")
+        self.assertFalse(self.state(NOW - 7200)["on"])
+        expired = ts("2026-12-02T18:00:00-05:00")
+        self.assertFalse(self.state(expired)["on"])
+        with self.assertRaisesRegex(ac.ConfigError, "no counting grants"):
+            ac.reconcile(expired, path=self.ledger, config=self.cfg, console_remaining=100,
+                         as_of="2026-12-02T17:00:00-05:00")
+
+    def test_corrupt_extensions_fail_closed_and_cannot_be_overwritten(self):
+        self.reserve(1)
+        good = json.loads(self.ledger.read_text())
+        for extension in [{"console_baseline": {}}, {"reconciliations": {}},
+                          {"reconciliations": [{"at": NOW, "kind": "unknown"}]}]:
+            self.ledger.write_text(json.dumps({**good, **extension}))
+            before = self.ledger.read_bytes()
+            self.assertFalse(self.state()["on"])
+            with self.assertRaises(ac.LedgerError):
+                self.call(dry_run=False, release_stale=True)
+            self.assertEqual(self.ledger.read_bytes(), before)
+
+    def test_cli_default_preview_explicit_write_and_path_overrides(self):
+        stale = self.reserve(1, NOW - 4000)
+        cmd = [sys.executable, "-B", "-m", "cortados_router.api_credits", "reconcile",
+               "--path", str(self.ledger), "--config", str(self.cfg)]
+        before = self.ledger.read_bytes()
+        result = subprocess.run(cmd, cwd=REPO, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(json.loads(result.stdout)["dry_run"])
+        self.assertEqual(self.ledger.read_bytes(), before)
+        result = subprocess.run(cmd + ["--release-stale", "--dry-run"], cwd=REPO, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.ledger.read_bytes(), before)
+        result = subprocess.run(cmd + ["--release-stale"], cwd=REPO, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["changes"][0]["id"], stale)
+
+    def test_reconcile_write_failure_preserves_original(self):
+        self.reserve(1, NOW - 4000)
+        before = self.ledger.read_bytes()
+        with mock.patch.object(ac.os, "replace", side_effect=OSError("disk")):
+            with self.assertRaises(ac.LedgerError):
+                self.call(dry_run=False, release_stale=True)
+        self.assertEqual(self.ledger.read_bytes(), before)
 
 
 class TestConfig(Base):

@@ -104,6 +104,23 @@ class RouteTaskTests(IsolatedChildEnvironment):
         self.assertNotIn("x-cortados-session", seen[2])
         self.assertNotIn(sid, json.dumps(seen))
 
+    def test_tool_descriptions_limit_pins_to_owner(self):
+        descriptions = json.dumps(m.TOOL) + json.dumps(m.CHILD_TOOLS)
+        self.assertIn("No model pins unless the owner names the model", descriptions)
+        self.assertIn("review_of/exclude_models", descriptions)
+
+    def test_child_model_pin_refused_without_trusting_environment_claim(self):
+        from cortados_router import child_tasks as ct
+        for depth in (1, 2):
+            with unittest.mock.patch.object(ct, "caller_identity", return_value={
+                    "depth": depth, "delegate": depth == 1, "task_id": "t20261202000000-aaaaaaaa"}), \
+                    unittest.mock.patch.object(ct, "log_event") as event:
+                r = m.route_task("http://h:8432", "secret-test-0001", "t", model="sonnet",
+                                 urlopen=lambda *a, **k: self.fail("pin reached provider"))
+            self.assertTrue(r.get("isError"))
+            self.assertIn("no model pins unless the owner", r["content"][0]["text"])
+            self.assertEqual(event.call_args.kwargs["reason"], "model_pin_depth")
+
     def test_model_pin(self):
         from cortados_router.provider import routing
         seen = []
