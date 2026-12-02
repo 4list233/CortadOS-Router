@@ -488,7 +488,7 @@ grep -E "local (index route|auto-route): .*pc.* not taken" <provider log on the 
 owner's deduction, rebuild, review the placement table, then set `index_route: true`:
 
 ```sh
-python3 -B tables/benchmarks/build_tiers.py --keep-sentiment
+CORTADOS_ROUTER_GENERATED="$PWD/tables" python3 -B tables/benchmarks/build_tiers.py --keep-sentiment   # rebuilds the committed seed (#80)
 python3 -c 'import json; d=json.load(open("tables/model-scores.generated.json")); print([(m["family"], m["index"]["general"]) for m in d["local_models"]])'
 python3 -B -m unittest discover -s tests -t .
 ```

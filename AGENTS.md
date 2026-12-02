@@ -117,6 +117,17 @@ is the long form.
   `provider/vendor_lane.py` — one stateless vendor turn, lazy adapter factory, text-tool corrective retry and cleanup.
 - `tables/` — routing table, budgets, generated model scores and tiers (`*.generated.json` are built
   nightly by `tables/benchmarks/build_tiers.py`; do not hand-edit them).
+  Generated tables live outside the checkout (#80). `bin/refresh-tiers.sh` (run by `s1/nightly.sh`) writes every file in
+  `paths.GENERATED_TABLES` to `paths.generated_dir()`: `$CORTADOS_ROUTER_GENERATED`, else a `$CORTADOS_ROUTER_TABLES` outside
+  this checkout, else `~/.cortados/tables`. The router reads a file there when it exists, else the committed copy under
+  `tables/` (the seed); a seed whose `generated` stamp is later wins. Reason: the refresh rewrote tracked files on the
+  Studio, which stopped `git pull`, and the fleet read tables on no branch; a nightly commit-and-push would need push
+  credentials on the S1 host. Update the seed only in a reviewed commit, built with `CORTADOS_ROUTER_GENERATED=$PWD/tables`.
+  Tests: `tests/test_generated_tables.py`.
+- Ops scripts (dry run unless `--apply`, never run unasked): `scripts/rotate_s1_token.py` (#82, every place the S1 token is
+  read; docs/runbooks/S1-TOKEN-ROTATION.md), `scripts/air_housekeeping.py` (#52, log rotation, router.db sync, leftovers
+  audit; docs/runbooks/AIR-HOUSEKEEPING.md). `cortados_router/codex_install_check.py` (#53) warns at provider start when the
+  Codex CLI or its `codex-code-mode-host` copy drifts (docs/PROVIDER-PLAN.md "Codex CLI reinstall").
 - `s1/` — S1 scorer: dataset, labelling, SFT, evaluation, serving, nightly job.
 - `integrations/hermes/` — Hermes plugin and patches.
 - `tests/` — stdlib unittest suite; `tests/fixtures/` pins the benchmark catalog;

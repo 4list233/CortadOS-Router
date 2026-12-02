@@ -305,7 +305,8 @@ model has no published scores of its own, so it borrows its **published base mod
   case-insensitively, `:latest` optional), `thinking` (`off` / `on`), `published` (the base model's name exactly as in
   `tables/benchmarks/scores.csv`) and `deduct` (a fraction). `not_mapped` records why the other models have none.
 - **Built** by `tables/benchmarks/build_tiers.py` (nightly, or by hand; never hand-edit the generated file) into
-  `tables/model-scores.generated.json` → `local_models`: per use case `index = base family index × (1 − deduct)`, with
+  `model-scores.generated.json` (in `paths.generated_dir()`; `CORTADOS_ROUTER_GENERATED=$PWD/tables` rebuilds the committed
+  seed, #80) → `local_models`: per use case `index = base family index × (1 − deduct)`, with
   `base_index`, `published`, `published_family`, `proxy: true` and `provenance` ("proxy: published base model, −10%").
   A base the data does not know (or with fewer than `tiering.min_benchmarks` benchmarks), or a malformed entry, is never
   given an index: it is listed in `local_unranked` with the reason and printed, and the cloud build goes on. Local

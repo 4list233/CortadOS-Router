@@ -33,7 +33,21 @@ from collections import defaultdict
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-ROUTER = HERE.parent
+ROUTER = HERE.parent                         # the tables directory: hand-written inputs (routing-table.json, use-cases.json)
+sys.path.insert(0, str(ROUTER.parent))       # the repo root, for cortados_router.paths (this file runs as a plain script)
+from cortados_router.paths import generated_dir, generated_table  # noqa: E402
+# Refreshed inputs (scores.csv, inventory/*) are read from the generated-tables dir when present, else the committed seed; the
+# outputs go only to the generated-tables dir, so a refresh never dirties the checkout (#80, AGENTS.md "tables/").
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    """The router hot-reads these files by mtime: it must never see a half-written one."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text)
+    tmp.replace(path)
+
+
 EFFORT = r"(?:low|medium|med|high|xhigh|max|promax|none|minimal|unknown|effort|thinking|reasoning|preview|fast|nothink|latest|\d+k)"
 WORK_KIND_SKILLS = {"code": {"code": 0.6, "agentic": 0.4}, "ops": {"agentic": 0.7, "code": 0.3}, "research": {"reasoning": 0.7, "chat": 0.3},
                     "planning": {"reasoning": 0.6, "agentic": 0.4}, "writing": {"chat": 0.8, "reasoning": 0.2}, "conversation": {"chat": 0.7, "reasoning": 0.3},
@@ -57,7 +71,7 @@ def family(name: str) -> str:
 def load_scores() -> dict[tuple[str, str], dict[str, float]]:
     """{(benchmark, skill): {family: best unit-interval score}}"""
     raw = defaultdict(lambda: defaultdict(list))
-    for r in csv.DictReader((HERE / "scores.csv").open()):
+    for r in csv.DictReader(generated_table("benchmarks/scores.csv", seed=ROUTER).open()):
         if r["skill"] in ("speed", "price"):
             continue
         try:
@@ -77,7 +91,7 @@ def price_and_speed() -> dict[str, dict[str, float]]:
     """Per family, from Artificial Analysis: blended $/1M tokens (3:1) and output tokens/s. Several published variants → the median."""
     import statistics
     acc = defaultdict(lambda: defaultdict(list))
-    for r in csv.DictReader((HERE / "scores.csv").open()):
+    for r in csv.DictReader(generated_table("benchmarks/scores.csv", seed=ROUTER).open()):
         if r["source_id"] == "artificial_analysis" and r["benchmark"] in ("price_1m_blended_3_to_1_usd", "output_tokens_per_second", "time_to_first_token_s"):
             try:
                 v = float(r["score"])
@@ -108,14 +122,14 @@ def fit(benchmarks: dict, ridge: float = 1.5, with_difficulty: bool = False):
 def reach() -> dict[str, list[dict]]:
     """family → the ways we can actually run it, native subscription first."""
     out = defaultdict(list)
-    inv = ROUTER / "inventory"
+    inv_file = lambda name: generated_table(f"inventory/{name}", seed=ROUTER)
     for m in ("claude-fable-5-1", "claude-opus-5-5", "claude-opus-5", "claude-sonnet-5", "claude-haiku-4-5-20251001"):   # Claude Code ≥ 2.1.280 for opus-5-5
         out[family(m)].append({"lane": "claude", "provider": "claude-cli", "model": m})
-    for m in (inv / "codex.txt").read_text().split():
+    for m in inv_file("codex.txt").read_text().split():
         if m not in ("codex-auto-review", "gpt-reserve"):
             out[family(m)].append({"lane": "codex", "provider": "openai-codex", "model": m})
     best: dict[str, tuple[int, str]] = {}
-    for line in (inv / "cursor.txt").read_text().splitlines():
+    for line in inv_file("cursor.txt").read_text().splitlines():
         mid = line.split(" - ")[0].strip()
         if " - " not in line or "fable" in mid or mid == "auto" or mid.endswith("-fast"):      # Cursor's Fable ids are NO-ZDR; -fast is a price tier, same model
             continue
@@ -128,11 +142,11 @@ def reach() -> dict[str, list[dict]]:
         out[re.sub(r"^cursor-", "", f) if f.startswith("cursor-grok") else f].append(
             {"lane": "cursor", "provider": "cursor-cli", "model": mid, "pool": pool, **({"proxy_for": f} if f.startswith("cursor-grok") else {})})
     seen = set()
-    for line in (inv / "agy.txt").read_text().splitlines():
+    for line in inv_file("agy.txt").read_text().splitlines():
         if "\t" in line:
             mid, name = line.split("\t")[:2]
             f = family(mid)
-            if f not in seen and (mid.endswith("-medium") or not re.search(r"-(low|high)$", mid) or f + "-medium" not in (inv / "agy.txt").read_text()):
+            if f not in seen and (mid.endswith("-medium") or not re.search(r"-(low|high)$", mid) or f + "-medium" not in inv_file("agy.txt").read_text()):
                 seen.add(f)
                 out[f].append({"lane": "antigravity", "provider": "agy-cli", "model": mid.strip(), "display": name.strip(), "pool": "gemini" if "gemini" in mid else "claude-gpt"})
     # Forest 2026-09-28: local models are OUT of routing (if a route cannot use the local models, leave them out); the 8B serves only
@@ -286,7 +300,7 @@ def main(argv: list[str] | None = None) -> int:
     scored.sort(key=lambda m: -m["index"]["general"])
     refs_index = {b: {u: min(index(u, family(m)) for m in ms) for u in ability} for b, ms in refs.items()}
     local_ranked, local_unranked = local_proxies(overall, n_obs, index, list(ability), cfg.get("min_benchmarks", 3))
-    (ROUTER / "model-scores.generated.json").write_text(json.dumps({
+    _write_atomic(generated_dir() / "model-scores.generated.json", json.dumps({
         "generated": time.strftime("%Y-%m-%d %H:%M"), "scale": "index 100 = best published model on that use case (any vendor, reachable or not); from public benchmarks only",
         "use_cases": {u: v["what"] for u, v in uc["use_cases"].items()}, "use_case_benchmarks_missing_from_data": unknown,
         "reference_index": refs_index, "models": scored, "unranked": [{"family": x["family"], "reach": x["reach"]} for x in fams if x.get("band") is None],
@@ -304,7 +318,7 @@ def main(argv: list[str] | None = None) -> int:
     out = {"generated": time.strftime("%Y-%m-%d %H:%M"), "method": "per-benchmark min-max → logit → additive ability/difficulty fit over all published models, ridge-shrunk; floors = midpoints between band reference abilities",
            "benchmarks_used": len(bm), "families_fitted": len(overall), "band_references": refs, "reference_abilities": {b: round(a, 3) for b, a in anchor.items()}, "floors": floors,
            "families": sorted(fams, key=lambda x: -(x.get("theta") or -9)), "bands": bands}
-    (ROUTER / "tiers.generated.json").write_text(json.dumps(out, indent=1))
+    _write_atomic(generated_dir() / "tiers.generated.json", json.dumps(out, indent=1))
     print(f"{len(bm)} benchmarks, {len(overall)} families fitted; floors {floors}")
     return 0
 

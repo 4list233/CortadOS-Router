@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Air to Studio router.db sync every 15 min (#52). Template: docs/runbooks/AIR-HOUSEKEEPING.md. Retire the existing
+     relay job first: two senders to one file race. Never commit a filled-in destination. -->
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.cortados.router-db-sync</string>
+  <key>ProgramArguments</key><array>
+    <string>/usr/bin/python3</string><string>-B</string>
+    <string>__REPO__/scripts/air_housekeeping.py</string>
+    <string>sync-db</string>
+    <string>--dest</string><string>__STUDIO_DEST__</string>
+    <string>--apply</string>
+  </array>
+  <key>StartInterval</key><integer>900</integer>
+  <key>RunAtLoad</key><false/>
+  <key>ProcessType</key><string>Background</string>
+  <key>StandardOutPath</key><string>__HOME__/.cortados/router-db-sync.out</string>
+  <key>StandardErrorPath</key><string>__HOME__/.cortados/router-db-sync.out</string>
+</dict></plist>

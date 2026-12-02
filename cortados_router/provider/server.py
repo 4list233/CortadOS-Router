@@ -5293,6 +5293,7 @@ def serve(host: str, port: int, token: str, *, claude_bin: str, codex_bin: str, 
             registry.reap(IDLE_S)
 
     threading.Thread(target=reaper, daemon=True, name="cortados-provider-reaper").start()
+    threading.Thread(target=warn_codex_drift, args=(codex_bin,), daemon=True, name="cortados-codex-drift").start()
     if not fixed_model:
         from cortados_router import scarcity_poll
         scarcity_poll.start_default()
@@ -5305,6 +5306,17 @@ def serve(host: str, port: int, token: str, *, claude_bin: str, codex_bin: str, 
         for s in list(registry.sessions.values()):
             registry.drop(s)                                # each drop enqueues that conversation's shadow decisions
         compaction_store.STORE.shutdown()                   # then drain them (bounded) and count what did not run
+
+
+def warn_codex_drift(codex_bin: str) -> None:
+    """One warning per Codex CLI / sidecar drift at start (#53); diagnostics only, never a reason not to serve."""
+    try:
+        from cortados_router import codex_install_check
+        found = codex_install_check.warnings(codex_bin)
+    except Exception as exc:
+        found = [f"Codex install check failed ({type(exc).__name__})"]
+    for line in found:
+        logging.getLogger(__name__).warning("%s", line)
 
 
 def raise_nofile_limit() -> None:

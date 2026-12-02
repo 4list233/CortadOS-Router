@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Daily provider log rotation on the Air (#52). Template: docs/runbooks/AIR-HOUSEKEEPING.md. Holds no secret. -->
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.cortados.provider-log-rotate</string>
+  <key>ProgramArguments</key><array>
+    <string>/usr/bin/python3</string><string>-B</string>
+    <string>__REPO__/scripts/air_housekeeping.py</string>
+    <string>rotate-log</string>
+    <string>--log</string><string>__HOME__/.cortados/provider.out</string>
+    <string>--apply</string>
+  </array>
+  <key>StartCalendarInterval</key><dict>
+    <key>Hour</key><integer>4</integer>
+    <key>Minute</key><integer>50</integer>
+  </dict>
+  <key>RunAtLoad</key><false/>
+  <key>StandardOutPath</key><string>__HOME__/.cortados/provider-log-rotate.out</string>
+  <key>StandardErrorPath</key><string>__HOME__/.cortados/provider-log-rotate.out</string>
+</dict></plist>

@@ -457,6 +457,13 @@ codex app-server -c notify=[] -c web_search="disabled" -c include_environment_co
   `CODEX_HOME` Forest logs into once (`CODEX_HOME=<dir> codex login`), the multi-account path of ROUTER-DESIGN §10.
 - `--codex-bin` / `CORTADOS_PROVIDER_CODEX_BIN` names the binary (default `codex` on PATH). Scarcity's
   `CORTADOS_CODEX_BIN` is a different setting: it points at the ChatGPT.app copy for the `/status` probe.
+- **Codex CLI reinstall** (#53). `codex-code-mode-host` beside `codex` is a hand-made copy and has no version string, so a
+  reinstall that replaces only `codex` leaves a stale sidecar. After every reinstall: copy `codex-code-mode-host` from the
+  SAME release package into the directory `codex` runs from (write a new file and rename it; keep mode 0755), check that
+  `codex --version` is inside the supported range, then run
+  `python3 -B -m cortados_router.codex_install_check record --codex-bin <path>`. The provider compares the pair with that
+  record (`~/.config/cortados/codex-install.json`: version and hashes) at start and logs one warning per drift;
+  `codex_install_check check` does the same by hand (exit 1 on drift). It warns only; the range refusal is unchanged.
 - Models the account offers (`model/list`) are the routing table's `openai-codex` rows (gpt-6.1-sol, gpt-6-astra,
   gpt-6-sol, gpt-6-luna, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna). `effort` goes on `turn/start` only when the
   route carries one.

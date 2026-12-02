@@ -408,10 +408,10 @@ def prices_from_scores(ms: dict[str, Any] | None) -> dict[str, float]:
 
 
 def load_prices() -> dict[str, float]:
-    """prices_from_scores of the tables' model-scores.generated.json; {} when it cannot be read."""
+    """prices_from_scores of the model-scores.generated.json the router reads (paths.generated_table, #80); {} when it cannot be read."""
     try:
-        from cortados_router.paths import tables_dir
-        return prices_from_scores(json.loads((tables_dir() / "model-scores.generated.json").read_text()))
+        from cortados_router.paths import generated_table
+        return prices_from_scores(json.loads(generated_table("model-scores.generated.json").read_text()))
     except Exception:
         return {}
 

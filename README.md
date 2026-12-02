@@ -326,6 +326,7 @@ The `sub/` and `api/` pins are for Claude Code clients (`/v1/messages`); Codex c
 |---|---|---|
 | `CORTADOS_HOME` | `~/.cortados` | state: `router.db`, `scarcity.json`, `unit-cost.json`, `reviews.db` |
 | `CORTADOS_ROUTER_TABLES` | `tables/` | tables directory |
+| `CORTADOS_ROUTER_GENERATED` | `~/.cortados/tables` | where the benchmark/tier refresh writes; read before the committed `tables/` seed (AGENTS.md, #80) |
 | `CORTADOS_S1_URL` | resolved | the scorer URL; wins over the endpoints file |
 | `CORTADOS_S1_ENDPOINT` | — | a device name in `tables/s1-endpoints.json` (`CORTADOS_S1_ENDPOINTS` relocates that file); else its `default`, else loopback `127.0.0.1:8431` |
 | `CORTADOS_S1_TOKEN` | unset | bearer sent by clients and required by a token-guarded scorer |

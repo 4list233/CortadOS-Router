@@ -202,11 +202,11 @@ class Refusals(RotationBase):
         before = {p: v[0] for p, v in self.snapshot().items()}
         real, calls = self.mod.write_private, []
 
-        def failing(path, data):
+        def failing(path, data, *mode):
             calls.append(path)
             if len(calls) == 3:
                 raise OSError("disk full")
-            return real(path, data)
+            return real(path, data, *mode)
         with mock.patch.object(self.mod, "write_private", failing):
             rc, out = self.apply("studio")
         self.assertEqual(rc, 1, out)
@@ -216,10 +216,10 @@ class Refusals(RotationBase):
         self.studio()
         real = self.mod.write_private
 
-        def racing(path, data):
+        def racing(path, data, *mode):
             if Path(path) == self.scorer and not self.train.read_text().endswith("X=1\n"):
                 self.put(self.train, self.train.read_text() + "X=1\n")
-            return real(path, data)
+            return real(path, data, *mode)
         with mock.patch.object(self.mod, "write_private", racing):
             rc, _ = self.apply("studio")
         self.assertEqual(rc, 1)

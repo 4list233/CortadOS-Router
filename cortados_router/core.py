@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from cortados_router import router_db
-from cortados_router.paths import s1_current, tables_dir
+from cortados_router.paths import generated_table, s1_current, tables_dir
 
 REPO = Path(_env_get("CORTADOS_REPO") or Path.home() / "cortados")   # the CortadOS checkout (fleet roster faces.json); not this repo
 STATE = Path(_env_get("CORTADOS_HOME") or _env_get("CORTADOS_HERMES_HOME") or Path.home() / ".cortados")
@@ -118,7 +118,7 @@ GROK_RE = re.compile(r"^(auto|latest-grok|grok[-a-z0-9.]*|cursor-grok-[-a-z0-9.]
 
 def _cursor_inventory() -> set[str]:
     try:
-        return {l.split(" - ")[0].strip() for l in (TABLES / "inventory/cursor.txt").read_text().splitlines() if " - " in l}
+        return {l.split(" - ")[0].strip() for l in generated_table("inventory/cursor.txt", seed=TABLES).read_text().splitlines() if " - " in l}
     except Exception:
         return set()
 
@@ -302,17 +302,23 @@ def _scarcity_module():
     return _sc_mod
 
 
-SCORES_PATH = TABLES / "model-scores.generated.json"
-_scores_cache: tuple[float, dict[str, Any]] | None = None
+_scores_cache: tuple[str, float, dict[str, Any]] | None = None
+
+
+def scores_path() -> Path:
+    """The refreshed model scores in paths.generated_dir() (#80), else the committed seed. Resolved per call: the first refresh
+    on a machine switches every running router to the fresh file without a restart."""
+    return generated_table("model-scores.generated.json", seed=TABLES)
 
 
 def model_scores() -> dict[str, Any] | None:
     global _scores_cache
     try:
-        m = SCORES_PATH.stat().st_mtime
-        if not _scores_cache or _scores_cache[0] != m:
-            _scores_cache = (m, json.loads(SCORES_PATH.read_text()))
-        return _scores_cache[1]
+        p = scores_path()
+        m = p.stat().st_mtime
+        if not _scores_cache or _scores_cache[:2] != (str(p), m):
+            _scores_cache = (str(p), m, json.loads(p.read_text()))
+        return _scores_cache[2]
     except Exception:
         return None
 
