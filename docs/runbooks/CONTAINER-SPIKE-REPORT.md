@@ -1,0 +1,165 @@
+# Container spike report — stage 1
+
+**NOT RUN — Docker Desktop not installed on the Air (owner action, see
+[CONTAINER-HOST-SETUP.md](CONTAINER-HOST-SETUP.md)).**
+
+No Docker commands, installs, real children or provider calls were executed by the worker.
+Offline definitions are not evidence of a successful image build or containment.
+
+## Commands after owner setup
+
+From this checkout on the Air, with Docker in PATH:
+
+```sh
+export PATH="$HOME/.docker/bin:/usr/local/bin:$PATH"
+scripts/container_image.sh build cortados-task
+# Review/commit the first-build table digest before distributing the image.
+scripts/container_image.sh verify cortados-task
+scripts/container_spike.sh /tmp/cortados-container-spike-20261201.txt
+```
+
+Use a new report filename on each attempt. Run on a dedicated/quiet Docker host:
+the spike requires `docker ps -a` empty after removal; it never removes unrelated containers.
+All spike containers/networks have `cortados.spike=1`; EXIT/INT/TERM cleanup targets
+only this invocation's names. Synthetic mount artifacts remain under
+`~/CortadOS/active/container-spike.*` for ownership inspection.
+No token is passed and no home/repository mount is used.
+No proxy/learn mode or five-minute real prompt here: those are deferred to stage 3.
+
+## Docker results — pending
+
+| Check | Measured result | Evidence |
+|---|---|---|
+| Docker client/server version | | |
+| Image ID and registry digest / pins label | | |
+| Fake-child stdout under identical-path task/workspace mounts | | |
+| File owner through VirtioFS matches host uid | | |
+| Only named bind mounts visible; sentinel, SSH home, socket absent | | |
+| Internal network; curl example.com fails within 5 seconds | | |
+| Detached setsid/env -i/nohup sleep alive before kill | | |
+| docker kill: host sleep absent; docker ps -a empty | | |
+| Boot time <5 seconds | | |
+| docker stats --no-stream memory sample | | |
+| cgroup memory.peak bytes | | |
+| Cleanup on success/failure | | |
+
+The stats sample is instantaneous, not a peak. The script separately reads cgroup v2
+`memory.peak`; both must be retained. Boot is measured through detached docker run's
+return; readiness includes the deliberate network timeout and is reported separately.
+
+## Real Air capacity sample — 2026-12-01
+
+Command: `python3 -B scripts/host_capacity_measure.py` (read-only sysctl/ps/lsof).
+This is not a Docker measurement. Measurement policy: macOS base 2 GiB plus rounded
+bridge/provider/Python RSS; children are excluded because they migrate into the VM.
+RSS counts shared pages more than once; inaccessible cwd readings reduce classification accuracy.
+
+```json
+{
+  "as_of": "2026-12-01T22:40:28.122423+00:00",
+  "total_memory_bytes": 17179869184,
+  "total_cpus": 8,
+  "rss_by_role": {
+    "bridges": {"count": 27, "rss_bytes": 4221173760},
+    "provider_codex": {"count": 38, "rss_bytes": 2046885888},
+    "children": {"count": 102, "rss_bytes": 3502587904},
+    "python": {"count": 53, "rss_bytes": 823083008},
+    "other": {"count": 673, "rss_bytes": 7348600832}
+  },
+  "cwd_unavailable_count": 274,
+  "swap_used_bytes": 1282670592,
+  "proposal": {
+    "reserve_bytes": 9663676416,
+    "vm_bytes": 7516192768,
+    "vm_cpus": 7,
+    "max_containers": {"claude": 9, "stack_claude": 4},
+    "note": "Memory-only upper bounds, not admission settings; leave VM overhead and measure pilot."
+  },
+  "caveats": "RSS is not unique physical memory; inaccessible/exited cwd processes may be misclassified. Wired memory is included only in the base allowance."
+}
+```
+
+The current proposal is **9 GiB reserve / 7 GiB VM**, versus D5's earlier owner-approved
+**8 GiB reserve / 8 GiB VM / 7 vCPU**. This is a newer point sample, **not authority to
+change D5**. Owner should remeasure after reducing the bridge pool before allocating
+more VM memory. Memory-only slot counts above are not safe admission recommendations;
+the Pro remains default 1 (range 1–2), Studio 2 after trial.
+
+## Offline worker evidence
+
+Red-first commit: `b48c96a` (new modules absent, import/file-not-found failure).
+Focused acceptance:
+`python3 -B -m unittest tests.test_container_images tests.test_host_capacity_measure`.
+### Worker handback — task t20261201173455-c398e914
+
+Role: Stack worker, built-to-last / feature, cstack 0.2.0.
+Base `dca2ee6`; tested code candidate `802adcf` on `stage1-container-image`.
+Commits: red exam `b48c96a`; implementation `98ea421`; verified Debian
+revision correction `5c25964`; orphan-byte parser correction `802adcf`.
+This evidence-only documentation update does not change tested code.
+
+**Local status: task acceptance PASS; full regression FAIL; independent verification
+and review PENDING. Not approved for integration.**
+
+- Task acceptance (shell syntax, both nonempty runbooks, JSON validity and both focused
+  test modules): exit 0, **6 tests, OK**, final rerun after full suite.
+- `git diff --check`: exit 0. Embedded Python in the Dockerfile and shell scripts
+  is compiled by the focused tests without executing host/container commands.
+- `core.py table` on throwaway state: exit 0, **table v 24 ok**.
+- Tracker: initial exit 1 (#125 merged branch drift); final recheck **exit 0, clean**,
+  72 open issues, Live status dated 2026-12-01. The worker made no issue edits.
+- Static type checking: **N/A**; no static type checker is configured for this stdlib-only
+  project. This is not type-check evidence.
+- Full suite: **5516 collected / 5516 accounted for / 5499 executed / 17 skipped**;
+  **5498 passed, 1 failed**, exit **1**, **3506.979 seconds**. No errors or expected failures.
+  Earlier exploratory suite attempts were cancelled after pin/script corrections;
+  only the complete frozen-candidate run is counted here.
+
+Full command (fresh temporary directories were allocated separately and passed literally
+because the Stack shell hook refused command-substitution plus output redirection):
+
+```sh
+env -u CORTADOS_CHILD_TASK -u CORTADOS_WHOLE_SESSION -u CORTADOS_DELEGATE_BUDGET \
+  CORTADOS_HOME=/var/folders/0w/77g8bc_926bgn26dfr79jt5m0000gn/T/tmp.4pUhksal4O \
+  CORTADOS_TASKS_DIR=/var/folders/0w/77g8bc_926bgn26dfr79jt5m0000gn/T/tmp.LJpzDyfAOh \
+  CORTADOS_SCARCITY_REFRESH=off \
+  python3 -B -m unittest discover -s tests -t .
+```
+
+Raw log: `/tmp/container-stage1-802adcf-suite.log`.
+SHA256: `c80bdfa7195b23f19a62411535154828657bb0fe4640e46e754c06d9ef160c9e`.
+
+```text
+FAIL: test_chrome_opt_in_and_queue (tests.test_child_tasks.ChildTaskTests)
+tests/test_child_tasks.py:883
+self.assertFalse(os.path.exists(os.path.join(ct.task_path(tid2), ct.QUEUED_MARKER)))
+AssertionError: True is not false
+Ran 5516 tests in 3506.979s
+FAILED (failures=1, skipped=17)
+```
+
+Isolated rerun on new throwaway state:
+`python3 -B -m unittest tests.test_child_tasks.ChildTaskTests.test_chrome_opt_in_and_queue`
+→ **1 test in 2.873s, OK**. This suggests an intermittent queue/readiness race but does
+**not** establish its cause or erase the full-suite failure. No child-task implementation
+or existing tests were modified: those paths belong to another worker.
+The top-level orchestrator must track/disposition the failure and arrange a clean independent
+full-suite run. The router verification skill requires an OK full suite first, so its
+`verify.py` evidence is **BLOCKED / NOT RUN**, not silently waived.
+
+### Choices, deviations and residual risks
+
+- [BOUNDED] Signed Anthropic apt rather than npm: official docs now supply a signed
+  repository; exact CLI version 2.1.333 corresponds to package **2.1.333-1**.
+- [BOUNDED] Base digest **pending-first-build**: allowed by the brief; the attempted
+  anonymous lookup was blocked by the shell policy. The first authorized build records it.
+- [BOUNDED] Memory evidence includes both the required instantaneous Docker stats sample
+  and cgroup peak bytes. Neither has been measured yet.
+- [BOUNDED] Synthetic mount directories are writable to uid 1000 even where the Mac owner
+  uid is 501; the test still requires created files to be owned by the host user.
+- Direct Debian packages and artifacts are pinned, but transitive apt packages are not
+  a historical snapshot. Rebuilds fail rather than relax missing direct pins.
+- Docker image build, ownership mapping, networking, cleanup and ORPHAN containment
+  remain **NOT RUN**. All live spike cells above intentionally remain empty.
+- No separate `decisions.tsv` was written because it is outside the explicitly owned paths;
+  consequential decisions are recorded here for the orchestrator to append to its ledger.
