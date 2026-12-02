@@ -271,7 +271,9 @@ class CodexSession:
         try:
             check_cli_version(version, "app-server bridge")
         except ValueError as exc:
-            raise BridgeError(str(exc)) from exc
+            # A literal template keeps the "cliVersion" category match in server._FAILURE_CATEGORIES (the drift
+            # guard in test_provider.py requires it) while still carrying codex_cli_version's own bounded message.
+            raise BridgeError(f"codex app-server reports cliVersion {log_safe(version)}: {exc}") from exc
         if not thread.get("id"):
             raise BridgeError("codex app-server answered thread/start without a thread id")
         if model and started.get("model") != model:
