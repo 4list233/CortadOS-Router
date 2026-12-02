@@ -46,5 +46,5 @@ not installed on the Studio yet (follow-up: give the script a `--root` option, t
   child has run on the Studio yet. From the main session:
   `start_task(host: "studio", cwd: "/Users/velox/Desktop/Portfolios", task: "Run hostname and ls /Users/velox/Desktop/Portfolios | head -5 and report the output")`,
   then run its `watch_command` in the background and check the result shows `Forests-Mac-Studio`.
-- Archive cleanup LaunchAgent on the Studio (above).
+- Archive cleanup LaunchAgent on the Studio (above). After this change is on `main`, from `/Users/velox/cortados-router` on the Studio, first use `scripts/install_exec_host.sh studio --ssh studio --no-gui --provider-url https://air.tailb38028.ts.net:8444 --dry-run`, then rerun the same command without `--dry-run`; the root comes from the `studio` entry (`/Users/velox/cortados-tasks`).
 - `gui` is false: no chrome or connector children on the Studio.

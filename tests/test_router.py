@@ -257,6 +257,11 @@ class UsageScreens(unittest.TestCase):
         w = self.sc.parse_codex_status(text, now=now)
         self.assertEqual([(x["window"], x["pool"], x["used_pct"]) for x in w], [("week", "all", 0.0)])   # 100% left = 0% used
         self.assertIn("-11-01 14:55", w[0]["resets_at"]); self.assertTrue(166 < w[0]["resets_in_h"] < 168)   # "2:55 PM on 1 Nov" within the week
+    def test_codex_0_165_inside_shared_range(self):
+        text = (ROOT / "tests/fixtures/codex-status-0.164.0.txt").read_text().replace("0.164.0", "0.165.0")
+        now = __import__("datetime").datetime(2026, 10, 25, 16, 30).timestamp()
+        self.sc.parse_codex_status(text, now=now)
+
     def test_codex_0_166(self):
         text = (ROOT / "tests/fixtures/codex-status-0.166.0.txt").read_text()                     # real 0.166.0 screen, redacted
         now = __import__("datetime").datetime(2026, 11, 6, 22, 4).timestamp()                    # the day of the 0.166.0 capture
@@ -268,14 +273,20 @@ class UsageScreens(unittest.TestCase):
         self.assertEqual(w[0]["resets_at"], "2026-11-11 10:34")
         self.assertAlmostEqual(w[0]["resets_in_h"], 108.5)                                      # dated reset remains inside the week
 
+    def test_unsupported_codex_status_versions_name_version_and_range(self):
+        for version in ("0.167.0", "0.162.9"):
+            with self.subTest(version=version), self.assertRaisesRegex(ValueError, version) as caught:
+                self.sc.parse_codex_status(f">_ OpenAI Codex (v{version})\\n", now=self.FROZEN)
+            self.assertIn("0.163.0-0.166.0", str(caught.exception))
+
     def test_codex_screen_is_never_guessed(self):
         head = ">_ OpenAI Codex (v0.163.0)\n"
         for screen, why in ((head + " 01a10000-0000-7000-8000-000000000000 Weekly limit: [█]\n100%\nleft", "unknown limit label"),
                             (head + " Weekly limit: [█]\n40%\nleft (resets 12:01 PM on 27 Nov)", "outside its"),
                             (head + " Weekly limit: [█]\n40%\nleft (resets 12:01 PM on 27 Oct, maybe)", "unreadable reset"),
                             (head + " Weekly limit: [█]\n40%\nleft", "no reset time"),
-                            (">_ OpenAI Codex (v0.170.0)\n Weekly limit: [█]\n100%\nleft", "not one this parser"),
-                            (" Weekly limit: [█]\n100%\nleft", "no 'OpenAI Codex"),
+                            (">_ OpenAI Codex (v0.170.0)\n Weekly limit: [█]\n100%\nleft", "outside the supported range"),
+                            (" Weekly limit: [█]\n100%\nleft", "is not reported"),
                             # adversarial review 2026-10-21: an incomplete entry must not borrow the next entry's figures …
                             (head + " Weekly limit: [█]\n GPT-5.3-Codex-Spark Weekly limit: [█]\n100%\nleft", "'Weekly limit' entry unreadable"),
                             # … a truncated or misplaced reset is not "no reset" …
