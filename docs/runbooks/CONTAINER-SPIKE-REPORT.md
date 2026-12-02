@@ -21,7 +21,7 @@ scripts/container_spike.sh /tmp/cortados-container-spike-20261201.txt
 Use a new report filename on each attempt. Run on a dedicated/quiet Docker host:
 the spike requires `docker ps -a` empty after removal; it never removes unrelated containers.
 All spike containers/networks have `cortados.spike=1`; EXIT/INT/TERM cleanup targets
-only this invocation's names. Synthetic mount artifacts remain under
+every spike-labelled container (including leftovers), plus this invocation's named network. Synthetic mount artifacts remain under
 `~/CortadOS/active/container-spike.*` for ownership inspection.
 No token is passed and no home/repository mount is used.
 No proxy/learn mode or five-minute real prompt here: those are deferred to stage 3.
@@ -51,35 +51,37 @@ return; readiness includes the deliberate network timeout and is reported separa
 
 Command: `python3 -B scripts/host_capacity_measure.py` (read-only sysctl/ps/lsof).
 This is not a Docker measurement. Measurement policy: macOS base 2 GiB plus rounded
-bridge/provider/Python RSS; children are excluded because they migrate into the VM.
+bridge/provider Codex RSS; Python is excluded by the brief's formula.
+Children are excluded because they migrate into the VM.
 RSS counts shared pages more than once; inaccessible cwd readings reduce classification accuracy.
 
 ```json
 {
-  "as_of": "2026-12-01T22:40:28.122423+00:00",
+  "as_of": "2026-12-02T02:22:48.282087+00:00",
   "total_memory_bytes": 17179869184,
   "total_cpus": 8,
   "rss_by_role": {
-    "bridges": {"count": 27, "rss_bytes": 4221173760},
-    "provider_codex": {"count": 38, "rss_bytes": 2046885888},
-    "children": {"count": 102, "rss_bytes": 3502587904},
-    "python": {"count": 53, "rss_bytes": 823083008},
-    "other": {"count": 673, "rss_bytes": 7348600832}
+    "bridges": {"count": 21, "rss_bytes": 3266183168},
+    "provider_codex": {"count": 32, "rss_bytes": 1631535104},
+    "children": {"count": 67, "rss_bytes": 4191715328},
+    "python": {"count": 58, "rss_bytes": 979599360},
+    "other": {"count": 700, "rss_bytes": 7522533376}
   },
-  "cwd_unavailable_count": 274,
-  "swap_used_bytes": 1282670592,
+  "cwd_unavailable_count": 304,
+  "swap_used_bytes": 1257504768,
   "proposal": {
-    "reserve_bytes": 9663676416,
-    "vm_bytes": 7516192768,
+    "reserve_bytes": 7516192768,
+    "vm_bytes": 9663676416,
     "vm_cpus": 7,
-    "max_containers": {"claude": 9, "stack_claude": 4},
+    "max_containers": {"claude": 12, "stack_claude": 6},
     "note": "Memory-only upper bounds, not admission settings; leave VM overhead and measure pilot."
   },
   "caveats": "RSS is not unique physical memory; inaccessible/exited cwd processes may be misclassified. Wired memory is included only in the base allowance."
 }
 ```
 
-The current proposal is **9 GiB reserve / 7 GiB VM**, versus D5's earlier owner-approved
+Sample taken local 2026-12-01 (2026-12-02 UTC above). The current proposal is
+**7 GiB reserve / 9 GiB VM**, versus D5's owner-approved
 **8 GiB reserve / 8 GiB VM / 7 vCPU**. This is a newer point sample, **not authority to
 change D5**. Owner should remeasure after reducing the bridge pool before allocating
 more VM memory. Memory-only slot counts above are not safe admission recommendations;

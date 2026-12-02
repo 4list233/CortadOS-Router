@@ -24,7 +24,10 @@ network="$name"
 cleanup() {
   status=$?
   trap - EXIT
-  docker rm -f "$name" >/dev/null 2>&1 || true
+  while IFS= read -r id; do
+    [[ -n "$id" ]] || continue
+    docker rm -f "$id" >/dev/null 2>&1 || true
+  done < <(docker ps -aq --filter label=cortados.spike=1)
   docker network rm "$network" >/dev/null 2>&1 || true
   printf '\ncleanup remaining spike containers:\n'
   docker ps -a --filter label=cortados.spike=1

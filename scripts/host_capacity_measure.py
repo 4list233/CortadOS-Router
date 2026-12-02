@@ -71,8 +71,8 @@ def classify(rows, cwd_by_pid, tasks_root):
 
 
 def propose(memory, cpus, roles):
-    # Owner D5: macOS base 2 GiB + rounded provider/bridge/Python RSS.
-    provider = sum(roles[key]["rss_bytes"] for key in ("bridges", "provider_codex", "python"))
+    # Brief formula: macOS base 2 GiB + rounded provider/bridge RSS only.
+    provider = sum(roles[key]["rss_bytes"] for key in ("bridges", "provider_codex"))
     reserve = 2 * GIB + math.ceil(provider / GIB) * GIB
     vm = max(0, memory - reserve)
     return {"reserve_bytes": reserve, "vm_bytes": vm, "vm_cpus": max(0, cpus - 1),
