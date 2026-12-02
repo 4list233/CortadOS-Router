@@ -257,6 +257,8 @@ def pools_from_reading(reading: dict[str, Any], now: float, *, unit_costs: dict[
         v = lanes[lane]
         if not isinstance(v, dict) or lane == "local":
             continue
+        from cortados_router.manual_resets import project
+        v = project(lane, v, now)
         wins = [w for w in (v.get("windows") or []) if isinstance(w, dict)]
         if base_lane(lane) in MAIN_INFO_LANES:
             wins = [{**w, "pool": "all"} if w.get("pool") == "info" else w for w in wins]
@@ -311,10 +313,16 @@ def pools_from_reading(reading: dict[str, Any], now: float, *, unit_costs: dict[
             if bw.get("stale") and rec["excluded"] is None:
                 rec["excluded"] = "window carried forward from an earlier read"
             size = pool_size(lane, sub, v, unit_costs, cfg)
-            used = min(100.0, max(0.0, float(bw["used_pct"])))
+            factor = bw.get("capacity_factor", 1)
+            used = min(100.0, max(0.0, float(bw.get("pacing_used_pct", bw["used_pct"]))))
+            if bw.get("manual_reset_blocked") and rec["excluded"] is None:
+                rec["excluded"] = bw.get("manual_reset_status") or "vendor limit reached"
+            if "manual_resets_remaining" in bw:
+                rec.update(manual_resets_remaining=bw["manual_resets_remaining"],
+                           manual_reset_status=bw.get("manual_reset_status"), capacity_factor=factor)
             hours_left = (float(bw["reset_epoch"]) - now) / 3600.0
             H = max(MIN_PLANNING_H, hours_left - STOP_HOURS_BEFORE_RESET)
-            K = size["K"]
+            K = size["K"] * factor if size["K"] is not None else None
             rec.update(window=bw.get("window"), kind=window_kind(bw), used_pct=round(used, 2),
                        elapsed_pct=bw.get("elapsed_pct"), reset_epoch=float(bw["reset_epoch"]),
                        hours_left=round(hours_left, 2), H=round(H, 3), K=K, K_source=size["source"],
@@ -335,7 +343,7 @@ def pools_from_reading(reading: dict[str, Any], now: float, *, unit_costs: dict[
         if r["spend_down"]:
             o = 0.0                                      # the grant is self-metered: no use outside the provider
         else:
-            o = max(0.0, float(owner_pct_h.get(r["pool"], 0.0))) * H
+            o = max(0.0, float(owner_pct_h.get(r["pool"], 0.0))) * H / r.get("capacity_factor", 1)
             if r["pool"] in band_ids:
                 o += band_pct_h * H
         g = max(0.0, float(forced_eq_h.get(r["pool"], 0.0))) * H / K

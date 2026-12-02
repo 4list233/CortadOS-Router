@@ -595,7 +595,10 @@ def _pool_tokens_per_pct(c: dict[str, Any]) -> float | None:
     OWN key (claude#b:all for account B, falling back to the vendor's claude:all while B's is unlearned), floored by
     the table's prior for a lower-bound value (_pool_size); None if unknown."""
     try:
-        return _pool_size(c)["tpp"]
+        ps = _pool_size(c)
+        from cortados_router.manual_resets import factor
+        scale = factor(c["lane"], ps["reading"], ps.get("bound_by", ps["pool"]), time.time())
+        return ps["tpp"] * scale if ps["tpp"] is not None else None
     except Exception:
         return None
 
@@ -633,7 +636,9 @@ def window_expected_loss_pct(w: dict[str, Any], fetched_at: float | None, now: f
     (scarcity.recent_burn_rates) when given, else the window's own pace so far (used % ÷ hours elapsed, the pace
     window_view projects with). None when the window has no reset time, the reading lacks what the pace needs, or the
     reset has already passed (the reading is from the previous window)."""
-    reset, used = w.get("reset_epoch"), w.get("used_pct")
+    reset, used = w.get("reset_epoch"), w.get("pacing_used_pct", w.get("used_pct"))
+    if burn_pct_per_h is not None:
+        burn_pct_per_h /= w.get("capacity_factor", 1)
     if reset is None or used is None:
         return None
     headroom = max(0.0, 100.0 - float(used))
@@ -656,7 +661,7 @@ def _window_pace_pct_per_h(w: dict[str, Any], fetched_at: float | None) -> float
     """A window's own pace so far, % per hour (used % ÷ hours elapsed, with window_view's 5 % floor on the elapsed
     share): the burn rate window_expected_loss_pct and api_pace fall back to when no learned recent rate exists.
     IMMINENT when the window was at least 99.9 % elapsed at the sample; None when the reading lacks what it needs."""
-    reset, used, e = w.get("reset_epoch"), w.get("used_pct"), w.get("elapsed_pct")
+    reset, used, e = w.get("reset_epoch"), w.get("pacing_used_pct", w.get("used_pct")), w.get("elapsed_pct")
     if reset is None or used is None or e is None or not fetched_at:
         return None
     e = float(e) / 100.0
@@ -681,6 +686,9 @@ def _expected_loss_pct(c: dict[str, Any], now: float | None = None) -> float | N
         if not lane or _reading_for_other_login(lane, c):
             return None
         pool = c.get("pool") or sc.pool_for(c["lane"], c.get("family") or c["model"], list(lane.get("pools") or {})) or "all"
+        now = time.time() if now is None else now
+        from cortados_router.manual_resets import project
+        lane = project(c["lane"], lane, now)
         wins = [w for w in (lane.get("windows") or []) if isinstance(w, dict) and w.get("pool", "all") in ("all", pool)
                 and not str(w.get("window", "")).startswith("5-hour")]
         if not wins or any(w.get("stale") for w in wins):
@@ -1083,6 +1091,8 @@ def _health_row(s, w, expiring, spent) -> dict[str, Any]:
     w = w or {}
     spent = bool(spent) or (s is not None and s >= 1.0)
     why = (f"{w.get('window', 'window')} {w.get('used_pct')}% used, resets {w.get('resets_at')}" if w else "refusing") if spent else None
+    if spent and w.get("manual_reset_status"):
+        why += "; " + w["manual_reset_status"]
     return {"ok": not spent, "why": why, "scarcity": s, "tightest": w, "expiring_pct": expiring or 0}
 
 
@@ -1177,7 +1187,7 @@ def static_scarcity_rank(h: dict[str, Any], demote: float, expiring: float) -> t
     infinite tightest/used_pct/elapsed_pct is neutral (0.0). Lower sorts first."""
     sc, exp = h.get("scarcity") or 0.0, h.get("expiring_pct") or 0
     tight = h.get("tightest") if isinstance(h.get("tightest"), dict) else {}
-    used, elapsed = tight.get("used_pct"), tight.get("elapsed_pct")
+    used, elapsed = tight.get("pacing_used_pct", tight.get("used_pct")), tight.get("elapsed_pct")
     numeric = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
     pace_excess = float(used) - float(elapsed) if numeric(used) and numeric(elapsed) else 0.0
     far_over = 1 if pace_excess >= FAR_OVER_PACE_PTS else 0

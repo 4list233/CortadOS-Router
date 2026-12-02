@@ -1719,7 +1719,7 @@ def agy_pool(model: str) -> str:
 def _roll(wins: list[dict[str, Any]]) -> dict[str, Any]:
     tight = select_binding(wins)      # the binding window (reading_state.select_binding: the one rule the hold binds with too, #170 round 3)
     return {"scarcity": tight["scarcity"] if tight else None, "tightest": tight, "expiring_pct": min([w.get("expiring_pct", 0) for w in wins if not w["window"].startswith("5-hour")], default=0),   # only if EVERY long window it draws on has spare
-            "spent": any(w["used_pct"] >= 99 for w in wins)}
+            "spent": any(w["used_pct"] >= 99 or w.get("manual_reset_blocked") for w in wins)}
 
 
 def _pool_windows(wins: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
@@ -1858,6 +1858,9 @@ def _write_cache(update: dict[str, Any], stamp: float | None, extra: dict[str, A
             disk = json.loads(CACHE.read_text())
         except Exception:
             disk = {"fetched_at": 0, "lanes": {}}
+        from cortados_router.manual_resets import observe
+        update = {lane: observe(lane, rec, (disk.get("lanes") or {}).get(lane, {}), time.time())
+                  for lane, rec in update.items()}
         out = {**disk, **(extra or {}), "lanes": {**(disk.get("lanes") or {}), **update}}
         if stamp is not None:
             out["fetched_at"] = stamp
@@ -2084,6 +2087,10 @@ def lane_scarcity(max_reading_age_s: int = 6 * 3600, *, refresh: bool = True, ho
     now = time.time()
     managed_local = bool(_env_get("CORTADOS_LOCAL_RESOURCES_CONFIG"))
     for lane, v in (current(refresh=refresh).get("lanes") or {}).items():
+        from cortados_router.manual_resets import project
+        projected = project(lane, v, now)
+        if projected is not v:
+            v = finish(lane, projected)
         state = reading_state(lane, v, max_reading_age_s, now)
         fresh, failed = state["fresh"], state["failed"]
         held = bool(hold and state["held"])
