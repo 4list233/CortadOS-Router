@@ -589,13 +589,28 @@ grant stops counting the lane is off until a new grant is added. Nothing assumes
   2026-12-02 18:00 EST; the expiry preference starts 2026-11-29 19:00 EST. On 2026-12-01 the month resets (U_M from
   2026-11-30 on) but U_G keeps everything spent since 2026-11-22, so the grant's $190 stays the binding line.
 
+**Reconcile (#170).** `python3 -B -m cortados_router.api_credits reconcile` is read-only by default:
+per-day spend, reservations with age (legacy day-only records use a conservative lower bound), stale reservations
+older than twice the turn cap, config baselines and budget arithmetic. `--release-stale` explicitly releases those
+reservations at zero; it is an owner accounting correction, not proof the upstream charged nothing. Every release is
+recorded in the ledger's append-only `reconciliations` list. `--console-remaining USD --as-of ISO8601-with-offset`
+records an audited Console baseline, only newer than the config baselines, bound to the exact counting grants.
+Future timestamps and remaining above those grants' total are refused: correct the grants' `amount_usd` in config
+first, from actual Console grant details; an organization balance is not one grant's remaining balance.
+A newer config baseline wins. The whole baseline UTC day still counts and monthly use is unchanged.
+Add `--dry-run` to preview either mutation without writing anything; `--path` and `--config` support copies
+(and `status`). Writes use the same exclusive lock and atomic replacement as reservation/settlement.
+Historical spend is never silently repriced: missing usage cannot be reconstructed from dollar totals.
+
 **Money path.** Each turn reserves an UPPER-bound cost before it is sent, under an exclusive `flock` on the ledger
 (`$CORTADOS_HOME/api-credit-ledger.json`, one entry per UTC day), checked against everything already spent and reserved,
 so concurrent requests (server threads or other processes) can never together pass the stop line; then it settles the
-real cost from the response's `usage` (an overrun recorded, never clamped; the full reservation when the cost is
-unknown or the turn was cut off at its cap; zero when the API returned an error; `usage.iterations`, when present, each
+real cost from the response's `usage`: 5m/1h cache writes from `cache_creation` (otherwise request TTL, default 5m),
+published model-specific cache-read rates, actual prompt tier (only Haiku 5.5 changes above 100k among supported models;
+no blanket >200k premium), fast mode and US inference geography. Reservations remain conservative. Overruns are
+recorded, never clamped; unknown costs or turns cut off at their cap settle at the full reservation; API errors at zero; `usage.iterations`, when present, each
 priced at its own model, never below the requested one, an unnamed model at the dearest tier, and the larger of their
-sum and the top-level usage settled). The bound: every byte of the serialized request is one input token, plus
+sum and the top-level usage settled. The bound: every byte of the serialized request is one input token, plus
 4,000 template tokens and 1,500 per tool, priced at the 1-hour cache-write rate (2x input); `max_tokens` (128k when
 absent) at the output rate; the long-context tier (input x2, output x1.5 above 200k), fast mode (x2), `inference_geo`
 (x1.1) priced in; images bounded by their pixel size (width x height / 750 x 1.5 + 200)

@@ -3279,16 +3279,16 @@ class Handler(BaseHTTPRequestHandler):
             # spend genuinely unknown -> keep outcome "unknown" so we settle conservatively rather than crash/undercharge.
             logger.error("anthropic-api proxy failed after dispatch (settling conservatively): %s", type(exc).__name__)
         finally:
-            geo = bool(body.get("inference_geo"))
+            geo = str(body.get("inference_geo") or "").lower() == "us"
             if outcome == "rejected":
                 charge = 0.0                       # the API returned an error; nothing was billed
             elif outcome == "completed":
-                charge = api_credits.cost_from_usage(model, usage, geo=geo)   # a terminal response: the actual cost
+                charge = api_credits.cost_from_usage(model, usage, geo=geo, body=body)   # a terminal response: the actual cost
             else:
                 # unknown (timeout / transport error / mid-stream disconnect) or aborted at the time cap (a closed
                 # connection is no proof billing stopped): the full reservation, but never below the cost we already
                 # observed on the wire, so a partial-but-expensive turn cannot under-settle.
-                charge = max(max_cost, api_credits.cost_from_usage(model, usage, geo=geo))
+                charge = max(max_cost, api_credits.cost_from_usage(model, usage, geo=geo, body=body))
             # Settle, retrying on a transient ledger failure (settle is idempotent, so a retry cannot double-charge).
             settled = False
             for attempt in range(3):

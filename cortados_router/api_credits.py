@@ -16,8 +16,9 @@ plus the organisation's monthly spend limit (UTC month). They are configured by 
   * Grant budget G = the sum of the counting grants' amounts. Grant use U_G = what the owner saw used outside this
     ledger (amount - remaining_usd, when a grant states its remaining as of a date) + every dollar this ledger committed
     (spent + reserved) since the earliest counting grant's start (its remaining_as_of, else its granted time; the whole
-    UTC day, so earlier spend that day is counted too). Spend on a grant that has since expired stays counted: that
-    can only make the remaining smaller, never larger.
+    UTC day, so earlier spend that day is counted too). A newer audited Console baseline in the ledger replaces the
+    config baseline only for the exact same set of counting grants; the whole baseline UTC day still counts.
+    Spend on a grant that has since expired stays counted: that can only make the remaining smaller, never larger.
   * Month budget M = the org monthly limit. Month use U_M = this ledger's committed dollars from the last UTC day of the
     previous month on (a turn reserved just before midnight on the 1st may be billed in the new month).
   * STOP LINE (hard stop, owner rule): a request is admitted only when, after reserving it, U_G <= 95% of G AND
@@ -38,7 +39,8 @@ cache-write rate (the dearest input treatment); max_tokens (or the model's 128k 
 residency and the long-context tier priced in; no cache-read or batch discount assumed. A request carrying server-side
 `fallbacks` is refused (REFUSED_FIELDS), so one reservation covers one model's one attempt. Content whose cost the request
 bytes cannot bound (a server-executed tool, a URL or Files API source, a PDF, an image whose size cannot be read) is
-refused (Unbounded). Settlement prices the real usage the same way (cost_from_usage), so the ledger never under-counts.
+refused (Unbounded). Settlement uses billed token rates and cache durations (cost_from_usage), not the reservation's
+upper-bound premiums. Unknown/incomplete turns retain their full reservation.
 
 Stdlib only.
 """
@@ -76,24 +78,26 @@ LEDGER_VERSION = 2
 
 
 # ------------------------------------------------------------------------------------------------------ pricing
-def _entry(inp: float, out: float) -> dict[str, float]:
-    # cache_write at the 1-hour rate (input x2, the higher write rate); cache_read bounded above by input x0.1.
-    return {"input": inp, "output": out, "cache_read": round(inp * 0.1, 4), "cache_write": inp * 2}
+def _entry(inp: float, out: float, read_factor: float = 0.1) -> dict[str, float]:
+    # Reservations use cache_write (1h); settlement selects the billed duration.
+    return {"input": inp, "output": out, "cache_read": round(inp * read_factor, 4), "cache_write": inp * 2}
 
 
-# USD per 1,000,000 tokens (claude-api skill, model table cached 2026-11-03), priced conservatively.
+# USD per 1,000,000 tokens, verified 2026-12-02 against claude-api shared/models.md and its Pricing table:
+# https://platform.claude.com/docs/en/about-claude/pricing#model-pricing
+# Haiku's entry remains its upper tier for reservations; settlement selects the actual prompt tier.
 PRICES: dict[str, dict[str, float]] = {
-    "claude-fable-5-2": _entry(8.0, 40.0),
-    "claude-mythos-5-2": _entry(8.0, 40.0),
-    "claude-fable-5-1": _entry(10.0, 50.0),
+    "claude-fable-5-2": _entry(8.0, 40.0, 0.025),
+    "claude-mythos-5-2": _entry(8.0, 40.0, 0.025),
+    "claude-fable-5-1": _entry(10.0, 50.0, 0.025),
     "claude-fable-5": _entry(10.0, 50.0),
-    "claude-mythos-5-1": _entry(10.0, 50.0),
-    "claude-opus-5-5": _entry(4.0, 20.0),
+    "claude-mythos-5-1": _entry(10.0, 50.0, 0.025),
+    "claude-opus-5-5": _entry(4.0, 20.0, 0.05),
     "claude-opus-5": _entry(5.0, 25.0),
     "claude-opus-4-8": _entry(5.0, 25.0),
     "claude-opus-4-7": _entry(5.0, 25.0),
     "claude-opus-4-6": _entry(5.0, 25.0),
-    "claude-sonnet-5-5": _entry(2.0, 10.0),
+    "claude-sonnet-5-5": _entry(2.0, 10.0, 0.05),
     "claude-sonnet-5": _entry(2.0, 10.0),
     "claude-sonnet-4-6": _entry(3.0, 15.0),
     "claude-haiku-5-5": _entry(0.50, 2.50),  # the >100k-token tier, so the guard never under-counts Haiku 5.5
@@ -249,10 +253,42 @@ def _usage_geo(u: dict[str, Any], geo: bool) -> bool:
     return geo
 
 
-def _block_cost(model: str, u: dict[str, Any], *, geo: bool, fast: bool = False) -> float:
-    fast = fast or str(u.get("speed") or "").lower() == "fast"
-    return cost_usd(model, u.get("input_tokens", 0), u.get("output_tokens", 0), u.get("cache_read_input_tokens", 0),
-                    u.get("cache_creation_input_tokens", 0), fast=fast, geo=_usage_geo(u, geo))
+def _one_hour_cache(x: Any) -> bool:
+    """Request fallback only; an explicit usage breakdown always wins."""
+    if isinstance(x, list):
+        return any(_one_hour_cache(v) for v in x)
+    if not isinstance(x, dict):
+        return False
+    cc = x.get("cache_control")
+    return (isinstance(cc, dict) and cc.get("ttl") == "1h") or any(_one_hour_cache(v) for v in x.values())
+
+
+def _block_cost(model: str, u: dict[str, Any], *, geo: bool, fast: bool = False,
+                one_hour: bool = False) -> float:
+    # Completed bills, unlike reservations, have no blanket >200k premium.
+    # Pricing / Long context pricing (2026-12-02): all listed 4.6+ models are flat
+    # across 1M except Haiku 5.5's >100k tier. Haiku 4.5 only supports 200k.
+    p = price_for(model)
+    i, o = _n(u.get("input_tokens")), _n(u.get("output_tokens"))
+    cr, cw = _n(u.get("cache_read_input_tokens")), _n(u.get("cache_creation_input_tokens"))
+    split = u.get("cache_creation")
+    if isinstance(split, dict):
+        c5 = _n(split.get("ephemeral_5m_input_tokens"))
+        c1 = _n(split.get("ephemeral_1h_input_tokens"))
+        # A malformed/incomplete breakdown must not silently discard billed writes.
+        remainder = max(0.0, cw - c5 - c1)
+        c5 += remainder if not one_hour else 0.0
+        c1 += remainder if one_hour else 0.0
+    else:
+        c5, c1 = (0.0, cw) if one_hour else (cw, 0.0)
+    total_input = i + cr + c5 + c1
+    if _flat(model) and total_input <= 100_000:
+        p = _entry(0.10, 0.50)
+    fast = str(u.get("speed")).lower() == "fast" if "speed" in u else fast
+    if "inference_geo" in u:
+        geo = str(u["inference_geo"]).lower() == "us"
+    factor = (FAST_FACTOR if fast else 1.0) * (GEO_FACTOR if geo else 1.0)
+    return ((i + c5 * 1.25 + c1 * 2) * p["input"] + cr * p["cache_read"] + o * p["output"]) * factor / 1e6
 
 
 def _iteration_model(it: dict[str, Any], model: str) -> str:
@@ -266,24 +302,29 @@ def _iteration_model(it: dict[str, Any], model: str) -> str:
     return named if (pn["input"], pn["output"]) >= (pm["input"], pm["output"]) else model
 
 
-def cost_from_usage(model: str, usage: dict[str, Any] | None, *, geo: bool = False) -> float:
-    """The cost of a finished turn from its usage block, priced like the estimate (long-context tier, fast mode, data
-    residency, cache writes at the 1-hour rate), so a settled charge is never below the bill.
+def cost_from_usage(model: str, usage: dict[str, Any] | None, *, geo: bool = False,
+                    body: dict[str, Any] | None = None) -> float:
+    """The bill for a finished turn: actual cache durations, model rates, prompt tier, speed and geography.
+    The request supplies TTL/speed/geography only when the response does not report them.
 
     usage.iterations (#114 review round 1): when the API reports billed iterations (server-side fallbacks, compaction or
     any other multi-attempt turn), each is priced at its own model's rates (_iteration_model: never below the requested
     model, an unnamed model at the dearest tier) and its own speed, and the charge is the LARGER of their sum and the
     top-level usage priced at the requested model, so whichever of the two the API meant as the bill is covered."""
     u = usage if isinstance(usage, dict) else {}
-    base = _block_cost(model, u, geo=geo)
+    body = body or {}
+    geo = geo or str(body.get("inference_geo") or "").lower() == "us"
+    fast = str(body.get("speed") or "").lower() == "fast"
+    one_hour = _one_hour_cache(body)
+    base = _block_cost(model, u, geo=geo, fast=fast, one_hour=one_hour)
     its = u.get("iterations")
     if isinstance(its, list) and its:
-        top_fast = str(u.get("speed") or "").lower() == "fast"
+        top_fast = str(u.get("speed")).lower() == "fast" if "speed" in u else fast
         total = 0.0
         for it in its:
             if not isinstance(it, dict):
                 continue
-            total += _block_cost(_iteration_model(it, model), it, geo=geo or _usage_geo(u, False), fast=top_fast) \
+            total += _block_cost(_iteration_model(it, model), it, geo=geo or _usage_geo(u, False), fast=top_fast, one_hour=one_hour) \
                 + server_tool_cost(it)
         base = max(base, total)
     return base + server_tool_cost(u)
@@ -569,6 +610,13 @@ def _valid_day(s: Any) -> bool:
         return False
 
 
+def _timestamp_on_day(value: Any, day: str) -> bool:
+    try:
+        return _finite_nonneg(value) and _day(value) == day
+    except (ValueError, OverflowError, OSError):
+        return False
+
+
 def _finite_nonneg(x: Any) -> bool:
     return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) and x >= 0
 
@@ -584,10 +632,36 @@ def _validate(data: Any) -> dict[str, Any]:
     cursor = data.get("pruned_through")
     if not isinstance(cursor, str) or (cursor and not _valid_day(cursor)):
         raise LedgerError("api-credit ledger has an invalid prune cursor")
+    baseline = data.get("console_baseline")
+    if baseline is not None:
+        if not isinstance(baseline, dict) or not _finite_nonneg(baseline.get("remaining_usd")) \
+                or not _finite_nonneg(baseline.get("as_of")) or not isinstance(baseline.get("grants"), list) \
+                or not baseline["grants"] or any(not isinstance(g, str) for g in baseline["grants"]):
+            raise LedgerError("api-credit ledger has an invalid Console baseline")
+    audits = data.get("reconciliations", [])
+    if not isinstance(audits, list):
+        raise LedgerError("api-credit ledger has an invalid reconciliation history")
+    for row in audits:
+        if not isinstance(row, dict) or not _finite_nonneg(row.get("at")):
+            raise LedgerError("api-credit ledger has an invalid reconciliation entry")
+        if row.get("kind") == "release_stale":
+            if not isinstance(row.get("id"), str) or not _finite_nonneg(row.get("amount_usd")):
+                raise LedgerError("api-credit ledger has an invalid stale release")
+        elif row.get("kind") == "console_baseline":
+            if not _finite_nonneg(row.get("remaining_usd")) or not _finite_nonneg(row.get("as_of")) \
+                    or not isinstance(row.get("grants"), list) or not row["grants"] \
+                    or any(not isinstance(g, str) for g in row["grants"]):
+                raise LedgerError("api-credit ledger has an invalid baseline audit")
+        else:
+            raise LedgerError("api-credit ledger has an unknown reconciliation kind")
     for day, led in data["days"].items():
         if not _valid_day(day) or not isinstance(led, dict) or not _finite_nonneg(led.get("spent_usd")) \
                 or not isinstance(led.get("reserved"), dict):
             raise LedgerError("api-credit ledger has an invalid day entry")
+        times = led.get("reservation_times", {})
+        if not isinstance(times, dict) or any(rid not in led["reserved"] or not _timestamp_on_day(t, day)
+                                             for rid, t in times.items()):
+            raise LedgerError("api-credit ledger has invalid reservation times")
         for rid, amt in led["reserved"].items():
             if not isinstance(rid, str) or not rid.startswith(day + ":") or not _finite_nonneg(amt):
                 raise LedgerError("api-credit ledger has an invalid reservation")
@@ -618,6 +692,7 @@ def _locked(path: Path, fn: Callable[[dict[str, Any]], Any], *, write: bool = Tr
         data = _read(path)
         out = fn(data)
         if write:
+            _validate(data)
             tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
             try:
                 with open(tmp, "w") as f:
@@ -691,10 +766,18 @@ def _numbers(cfg: dict[str, Any], data: dict[str, Any], now: float) -> dict[str,
         out.update(grant=None, headroom_usd=0.0, pct_used=None)
         return out
     first = min(_day(g["counted_from"]) for g in grants)
+    amount = sum(g["amount_usd"] for g in grants)
+    outside = sum(g["used_outside_usd"] for g in grants)
+    baseline = data.get("console_baseline")
+    if baseline and baseline["grants"] == _grant_ids(grants):
+        if baseline["as_of"] > now or baseline["remaining_usd"] > amount:
+            raise LedgerError("Console baseline is in the future or exceeds the counting grants")
+        if baseline["as_of"] > max(g["counted_from"] for g in grants):
+            first = _day(baseline["as_of"])
+            outside = amount - baseline["remaining_usd"]
     if cursor and first <= cursor:
         raise LedgerError("the ledger no longer holds a counting grant's window (pruned); refusing")
-    amount = sum(g["amount_usd"] for g in grants)
-    grant_used = sum(g["used_outside_usd"] for g in grants) + _sum_since(data, first)
+    grant_used = outside + _sum_since(data, first)
     headroom = min(stop * amount - grant_used, stop * month_limit - month_used)
     pct = 100.0 * max(grant_used / amount, month_used / month_limit)
     out.update(grant={"amount_usd": amount, "used_usd": round(grant_used, 6), "stop_line_usd": round(stop * amount, 6),
@@ -808,6 +891,7 @@ def reserve(max_cost: float, now: float, path: Path | None = None, *, config: Pa
         led = data["days"].setdefault(today, {"spent_usd": 0.0, "reserved": {}})
         rid = f"{today}:{uuid.uuid4().hex}"
         led["reserved"][rid] = _up(cost)
+        led.setdefault("reservation_times", {})[rid] = now
         return rid
 
     return _locked(p, fn)
@@ -838,6 +922,7 @@ def settle(res_id: str, actual_cost: float, now: float | None = None, path: Path
         if not isinstance(led, dict) or res_id not in led["reserved"]:
             return                               # already settled (or never reserved): a no-op, never a second charge
         led["reserved"].pop(res_id)
+        led.get("reservation_times", {}).pop(res_id, None)
         led["spent_usd"] = _up(float(led["spent_usd"]) + actual)
 
     _locked(p, fn)
@@ -876,15 +961,111 @@ def budget_usd(now: float | None = None) -> float:
 total_budget_usd = budget_usd
 
 
+def _grant_ids(grants: list[dict[str, Any]]) -> list[str]:
+    """Bind an organization snapshot to exactly these credits, never a later grant."""
+    return sorted(json.dumps([g[k] for k in ("name", "amount_usd", "granted", "expires")])
+                  for g in grants)
+
+
+def reconcile(now: float, *, path: Path | None = None, config: Path | None = None,
+              dry_run: bool = True, release_stale: bool = False,
+              console_remaining: float | None = None, as_of: str | None = None) -> dict[str, Any]:
+    """Inspect/preview by default. Explicit mutations are locked, validated and audited.
+    A legacy day-only reservation gets a conservative LOWER bound on its age.
+    Releasing an unknown cost at zero is an explicit owner reconciliation, never automatic."""
+    p = path or ledger_path()
+    cfg = load_config(config)
+    if not _finite_nonneg(now):
+        raise LedgerError("reconciliation time must be finite and non-negative")
+    if (console_remaining is None) != (as_of is None):
+        raise ConfigError("--console-remaining and --as-of must be supplied together")
+    baseline = None
+    if console_remaining is not None:
+        remaining = _money(console_remaining, "Console remaining", positive=False)
+        stamp = _when(as_of, "--as-of")
+        grants = counting(cfg, now)
+        amount = sum(g["amount_usd"] for g in grants)
+        if not grants:
+            raise ConfigError("no counting grants to reconcile")
+        if remaining > amount:
+            raise ConfigError(f"Console remaining ${remaining:.2f} exceeds the configured counting grants' "
+                              f"total ${amount:.2f}; correct the grants' amount_usd in the config first "
+                              "(organization credits are not necessarily this grant's remaining credit)")
+        if stamp > now:
+            raise ConfigError("--as-of must not be in the future")
+        if stamp < max(g["granted"] for g in grants):
+            raise ConfigError("--as-of must not precede a counting grant's granted time")
+        if stamp <= max(g["counted_from"] for g in grants):
+            raise ConfigError("--as-of must be newer than every counting grant's remaining_as_of")
+        baseline = {"remaining_usd": remaining, "as_of": stamp, "grants": _grant_ids(grants)}
+
+    def apply(data: dict[str, Any]) -> dict[str, Any]:
+        before = _numbers(cfg, data, now)
+        old = data.get("console_baseline")
+        if baseline and old and baseline["as_of"] <= old["as_of"]:
+            raise ConfigError("--as-of must be newer than the existing ledger Console baseline")
+        reservations = []
+        changes = []
+        for day, led in sorted(data["days"].items()):
+            for rid, amount in list(led["reserved"].items()):
+                exact = led.get("reservation_times", {}).get(rid)
+                latest = exact if exact is not None else _when(day + "T00:00:00+00:00", "day") + 86400
+                age = max(0.0, now - latest)
+                stale = age > 2 * MAX_TURN_S
+                reservations.append({"id": rid, "amount_usd": amount, "age_s": age,
+                                     "age_is_lower_bound": exact is None, "stale": stale})
+                if release_stale and stale:
+                    del led["reserved"][rid]
+                    led.get("reservation_times", {}).pop(rid, None)
+                    changes.append({"kind": "release_stale", "at": now, "id": rid, "amount_usd": amount})
+        if baseline:
+            data["console_baseline"] = baseline
+            changes.append({"kind": "console_baseline", "at": now, **baseline})
+        if changes:
+            data.setdefault("reconciliations", []).extend(changes)
+        _validate(data)
+        return {"dry_run": dry_run, "per_day_spent_usd": {day: led["spent_usd"]
+                                                        for day, led in sorted(data["days"].items())},
+                "open_reservations": reservations,
+                "stale_reservations": [r for r in reservations if r["stale"]],
+                "config_baselines": [{"name": g["name"], "amount_usd": g["amount_usd"],
+                                      "remaining_usd": g["amount_usd"] - g["used_outside_usd"],
+                                      "as_of": g["counted_from"]} for g in cfg["grants"]],
+                "console_baseline": data.get("console_baseline"), "changes": changes,
+                "before": before, "resulting_state": _numbers(cfg, data, now),
+                "warning": "Whole UTC baseline day is counted again; monthly spend is unchanged. "
+                           "An organization balance cannot establish an individual grant's balance."}
+
+    # A dry-run creates neither a ledger nor a lock file. Atomic replacement makes this a consistent snapshot.
+    return apply(_read(p)) if dry_run else _locked(p, apply)
+
+
 def main(argv: list[str] | None = None) -> int:
-    """`python3 -m cortados_router.api_credits status`: the lane's state as JSON (metadata only, no key, no request)."""
-    import sys
-    import time as _t
-    args = sys.argv[1:] if argv is None else argv
-    if args[:1] != ["status"]:
-        print("usage: python3 -m cortados_router.api_credits status", file=sys.stderr)
+    """Status and explicit owner reconciliation; no network or subscription probes."""
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("command", choices=("status", "reconcile"))
+    parser.add_argument("--path", type=Path)
+    parser.add_argument("--config", type=Path)
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--release-stale", action="store_true")
+    parser.add_argument("--console-remaining", type=float)
+    parser.add_argument("--as-of")
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "status":
+            if args.release_stale or args.console_remaining is not None or args.as_of or args.dry_run:
+                parser.error("mutation/dry-run options require reconcile")
+            out = state(time.time(), path=args.path, config=args.config)
+        else:
+            dry = args.dry_run or not (args.release_stale or args.console_remaining is not None)
+            out = reconcile(time.time(), path=args.path, config=args.config, dry_run=dry,
+                            release_stale=args.release_stale, console_remaining=args.console_remaining,
+                            as_of=args.as_of)
+    except LedgerError as exc:
+        print(json.dumps({"error": str(exc)}, sort_keys=True))
         return 2
-    print(json.dumps(state(_t.time()), indent=1, sort_keys=True))
+    print(json.dumps(out, indent=1, sort_keys=True))
     return 0
 
 
