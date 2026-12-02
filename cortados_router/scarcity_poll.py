@@ -62,8 +62,12 @@ class Scheduler:
         if os.environ.get("CORTADOS_SCARCITY_REFRESH") == "off":
             return cache
         due = self._due(cache, now)
-        if due:
-            cache = self.sample(only=due, serial=True)
+        for lane in due:
+            # One sample() call per lane, not one call for the whole backlog: each call fully acquires and releases
+            # both scarcity.lock (cross-process) and _lock (in-process) on its own, so a backlog of several due
+            # lanes after a sleep never holds either for the whole run, only while that one lane probes (#170
+            # round 2, risk 5). A caller that wants the old single-call batch still has sample(only=[...], serial=True).
+            cache = self.sample(only=[lane], serial=True)
         # A partial sample must not leave the global lazy-trigger stamp old.
         # Stamp only after checking all scheduled lanes, including failed tries.
         if not self._due(cache, now):
