@@ -63,6 +63,23 @@ class Base(unittest.TestCase):
 
 
 class TestPricing(unittest.TestCase):
+    def test_170_completed_opus_cache_is_the_bill_not_the_reservation(self):
+        usage = {"input_tokens": 1000, "output_tokens": 1000,
+                 "cache_read_input_tokens": 210000, "cache_creation_input_tokens": 10000}
+        self.assertAlmostEqual(ac.cost_from_usage("claude-opus-5-5", usage), 0.116)
+
+    def test_170_cache_write_breakdown_and_request_fallback(self):
+        usage = {"cache_creation_input_tokens": 1000,
+                 "cache_creation": {"ephemeral_5m_input_tokens": 600, "ephemeral_1h_input_tokens": 400}}
+        self.assertAlmostEqual(ac.cost_from_usage("claude-opus-5-5", usage), 0.0062)
+        self.assertAlmostEqual(ac.cost_from_usage("claude-opus-5-5", {"cache_creation_input_tokens": 1000},
+                                                body={"cache_control": {"type": "ephemeral", "ttl": "1h"}}), 0.008)
+
+    def test_170_haiku_threshold_counts_cached_input(self):
+        self.assertAlmostEqual(ac.cost_from_usage("claude-haiku-5-5", {"input_tokens": 100000}), 0.01)
+        self.assertAlmostEqual(ac.cost_from_usage("claude-haiku-5-5", {
+            "input_tokens": 1, "cache_read_input_tokens": 100000}), 0.0050005)
+
     def test_price_for(self):
         self.assertEqual(ac.price_for("claude-opus-5-5")["input"], 4.0)
         self.assertEqual(ac.price_for("claude-opus-5-5-20260401")["output"], 20.0)   # dated -> base
