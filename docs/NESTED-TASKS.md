@@ -6,6 +6,12 @@ a sub-orchestrator). Tests: `tests/test_nested_tasks.py`.
 
 ## Spec
 
+**Owner rule 2026-12-02 (#170): no model pins unless the owner names the model.** Everything else routes by S1
+band with scarcity across all vendors. A caller at depth ≥ 1 may not set `start_task.orchestrator` or
+`route_task.model` to anything but unset/`cortados`; use `review_of`/`exclude_models` for reviewer independence.
+`check_model_pin` logs `refused` with reason `model_pin_depth`. Both requester and remote execution host enforce it,
+using the deeper depth. Depth-0 owner pins remain explicit `sub/<model>`. Login-mode children get no routing defaults.
+
 **Outcome.** The main orchestrating session can hand a big task to a child task that is itself an orchestrator (a
 *sub-orchestrator*): it breaks the task down, starts its own worker tasks, verifies them and reports. Exactly one more
 layer:

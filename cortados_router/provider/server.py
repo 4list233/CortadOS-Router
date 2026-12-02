@@ -41,6 +41,8 @@ import logging
 import os
 import re
 import secrets
+import shutil
+import tempfile
 import sys
 import threading
 import time
@@ -2899,6 +2901,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._office_origin = self.server.registry.office.read_origin(self.headers)
             except Exception as exc:
                 logger.warning("office: tag read failed: %s", type(exc).__name__)
+            if w is ANTHROPIC and self._run_id()[0] and routing.side_query_model(body):
+                return self._child_side_query(body, w)
             return self._messages(body, w)
         if path == OFFICE_HEARTBEAT_PATH:
             hb, bad = office.validate_heartbeat(body)
@@ -3433,7 +3437,11 @@ class Handler(BaseHTTPRequestHandler):
             workload = routing.workload_hint(self.headers.get(routing.WORKLOAD_HEADER))   # unknown: logged, ignored
             try:
                 route_fn = reg.router if one_shot else reg.route_new
+                run_id, run_valid = self._run_id()
                 route = route_fn(wire.routing_body(body), self._client(),
+                                 **({"run_id": run_id} if run_id and run_valid and
+                                    routing.side_query_model(dict(wire.routing_body(body), tools=[])) else {}),
+                                 **({"side_query_fallback": True} if getattr(self, "_side_query_fallback", False) else {}),
                                  **({"exclude_model": exclude} if exclude else {}),
                                  **({"avoid_model": avoid} if avoid else {}),
                                  **({"local": local} if local else {}),
@@ -3445,6 +3453,7 @@ class Handler(BaseHTTPRequestHandler):
                 logger.exception("routing failed")
                 return self._error(503, "overloaded_error", f"cortados: routing failed: {type(exc).__name__}: {exc}", wire,
                                    reason="routing failed")
+            self._side_query_fallback_allowed = route.get("side_query_fallback_allowed", False)
             if route.get("error"):
                 if route.get("client_error"):       # a bad pin or exclusion (unserved model, emptied pool): the client's to fix
                     # It names the client's own pin or exclusion, request-derived: the record keeps the fixed reason.
@@ -4058,6 +4067,46 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.flush()
         except OSError as gone:
             logger.info("client gone while a server-tool reply was written (%s)", gone)
+
+    def _child_side_query(self, body: dict[str, Any], wire: Wire) -> None:
+        """Buffer a child's tool-less classifier so a lane failure cannot deny its Bash.
+        One bounded-memory spool, no bytes delivered before success; one subscription
+        fallback only. Sensitive routing and restricting picks never grant this fallback.
+        Normal turn execution, accounting, timeouts and session cleanup are unchanged.
+        """
+        output, send_response = self.wfile, self.send_response
+        status = []
+        self._side_query_fallback_allowed = False
+        self._side_query_fallback = False
+
+        def capture_status(code, message=None):
+            status.append(code)
+            return send_response(code, message)
+
+        with tempfile.SpooledTemporaryFile(max_size=1024 * 1024) as captured:
+            self.wfile, self.send_response = captured, capture_status
+            try:
+                self._messages(body, wire)
+            finally:
+                self.wfile, self.send_response = output, send_response
+            failed = not status or status[-1] >= 400
+            captured.seek(0)
+            # SSE errors are protocol event lines, not a substring of model text
+            # (model text is JSON encoded on data: lines).
+            events = {line.rstrip(b"\r\n") for line in captured if line.startswith(b"event:")}
+            failed = failed or b"event: error" in events
+            if body.get("stream"):
+                failed = failed or b"event: message_stop" not in events
+            if failed and self._side_query_fallback_allowed:
+                logger.info("pin_demoted: scored side-query lane failed; trying Claude subscription")
+                self._side_query_fallback = True
+                try:
+                    return self._messages(body, wire)
+                finally:
+                    self._side_query_fallback = False
+            captured.seek(0)
+            shutil.copyfileobj(captured, output)
+            output.flush()
 
     def _messages(self, body: dict[str, Any], wire: Wire) -> None:
         """One client request on `wire`: find or start its session, run one turn, answer in the wire's shape.
@@ -5191,11 +5240,12 @@ def serve(host: str, port: int, token: str, *, claude_bin: str, codex_bin: str, 
         from cortados_router.provider import routing
 
         def router(body, client, exclude_model=None, min_left_pct=None, local=None, workload=None, band_window=None,
-                   route_pick=None, avoid_model=None):
+                   route_pick=None, avoid_model=None, run_id=None, side_query_fallback=False):
             return routing.choose(core, body, client=client, conversation_id=uuid.uuid4().hex, claude_bin=claude_bin,
                                   codex_bin=codex_bin, exclude_model=exclude_model, min_left_pct=min_left_pct,
                                   codex_home=codex_home, local=local, workload=workload, band_window=band_window,
-                                  route_pick=route_pick, avoid_model=avoid_model)
+                                  route_pick=route_pick, avoid_model=avoid_model, run_id=run_id,
+                                  side_query_fallback=side_query_fallback)
 
         def executed(route):
             core.log_execution(route["route_id"], route["provider"], route["model"])

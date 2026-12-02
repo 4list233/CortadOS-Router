@@ -1,5 +1,12 @@
 # Orchestrator route picker (design; steps 0–6 and 8 built)
 
+**Owner amendment 2026-12-02 (#170): no model pins unless the owner names the model.** Model picks below are
+owner controls, not permission for a sub-orchestrator to pin workers. Depth ≥ 1 cannot set `start_task.orchestrator`
+or `route_task.model` except unset/`cortados`; use `review_of`/`exclude_models`. Everything else uses S1 band and
+scarcity across all vendors. Child bare Claude ids become family band hints (side queries at least Sonnet); explicit
+owner pins remain `sub/<model>`. All six launcher model defaults now use `cortados`; historical spike settings below
+record the older version, not today's launch configuration.
+
 Status (2026-11-25): step 0 (the spike, §3.1 and §1.3) is done; steps 1–3 (parser, selection, identity; branch
 `orchestrator-route-picker`, review fix rounds 1–2 applied) are built to the owner's §8 answers (§8.1):
 `routing.route_pick` / `resolve_pick` / `Pick`, `routing.choose(route_pick=…)` with `pick_shortfall` (E3),
@@ -48,7 +55,7 @@ collected at the end with a recommended default each.
   that history (a Fork; `server.py:1327-1346`, join gate `server.py:1494-1506`). A `sub/` pin is in every window
   (`server.py:468`).
 - Claude Code sends the main loop's `--model` only on main-loop requests; subagents are forced to `cortados` and side
-  calls are pinned to haiku (`session.py:283-291`; capture check of 2026-11-23 recorded at `README.md:354-357`).
+  calls now use `cortados` too (#170; the 2026-11-23 capture used a Haiku pin, superseded).
   Changing the window mid-session with `/model cortados@R3` re-routes from the next turn at the cost of the backend's
   prompt cache (`README.md:378-380`).
 - Child tasks launch with `--orchestrator-band any` and keep free routing (`child_tasks.py:1526-1528`).

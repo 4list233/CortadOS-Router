@@ -3080,6 +3080,46 @@ class TokenLogTests(RoutedHarness):
         self.assertEqual(self.post_tagged({"messages": [{"role": "user", "content": "hello"}]})["stop_reason"], "end_turn")
 
 
+class ChildPinEndpointTests(EndpointHarness):
+    def test_bare_child_model_carries_run_identity_to_router(self):
+        calls = []
+
+        def router(body, client, **kwargs):
+            calls.append(kwargs)
+            return {"provider": "claude-cli", "model": "claude-test-model",
+                    "band": "R2", "route_id": "test-pin-demotion"}
+        self.reg.router = router
+        for tools in ([], [READ_TOOL]):
+            result = self.post({"model": "claude-sonnet-5", "tools": tools,
+                                "messages": [{"role": "user", "content": "hello"}]},
+                               headers={server.RUN_ID_HEADER: "child-run-170"})
+            self.assertEqual(result["stop_reason"], "end_turn")
+            self.assertEqual(calls[-1]["run_id"], "child-run-170")
+
+    def test_execution_failure_gets_subscription_fallback_before_reply(self):
+        calls = []
+
+        def router(body, client, **kwargs):
+            calls.append(kwargs)
+            return {"provider": "claude-cli", "model": "claude-test-model",
+                    "band": "pin" if kwargs.get("side_query_fallback") else "R2",
+                    "route_id": "test-pin-fallback",
+                    "side_query_fallback_allowed": not kwargs.get("side_query_fallback")}
+        self.reg.router = router
+        original_new = self.reg.new
+        def fail_once(*args, **kwargs):
+            if len(calls) == 1:
+                raise server.UnservedProvider("lane unavailable")
+            return original_new(*args, **kwargs)
+        with mock.patch.object(self.reg, "new", side_effect=fail_once):
+            result = self.post({"model": "claude-sonnet-5",
+                                "messages": [{"role": "user", "content": "hello"}]},
+                               headers={server.RUN_ID_HEADER: "child-run-170"})
+        self.assertEqual(result["stop_reason"], "end_turn")
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(calls[-1]["side_query_fallback"])
+
+
 class RunRecordTests(RoutedHarness):
     """x-cortados-run-id: each routed request of a client run is recorded; GET /v1/cortados/runs/<id> names the model."""
 

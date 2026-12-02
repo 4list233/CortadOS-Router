@@ -213,6 +213,12 @@ It needs `CORTADOS_PROVIDER_URL` and `CORTADOS_PROVIDER_TOKEN` in the environmen
 is unconfigured or the provider is unreachable it returns a clear error; fall back to an ordinary subagent then.
 
 ## Delegating whole tasks from the Claude app
+**Owner rule 2026-12-02 (#170): no model pins unless the owner names the model.** Everything else routes by S1
+band with scarcity across all vendors. Depth ≥ 1 callers may not set `start_task.orchestrator` or `route_task.model`
+except unset/`cortados`; use `review_of`/`exclude_models` for reviewer independence. Requester and host enforce the
+deeper depth, with `refused` reason `model_pin_depth`. Child bare Claude ids are band hints, never vendor filters;
+side queries retain at least Sonnet's band and a subscription fallback on lane failure. Launcher defaults all use
+`cortados`; login-mode children strip them. Explicit depth-0 owner pins use `sub/<model>` and stay pins.
 The same server serves `start_task` / `task_status` / `wait_task` / `list_tasks` / `cancel_task`
 (`cortados_router/child_tasks.py`): each task runs as a separate headless Claude Code session on the configured
 EXECUTION HOST (`cortados_router/exec_hosts.py`; `~/.config/cortados/exec-hosts.json`, the same file on every machine,

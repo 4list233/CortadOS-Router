@@ -416,7 +416,9 @@ SUB_ORCHESTRATOR_DIRECTIVE = (
     "to plan, a one-line fix, merging your workers' branches). Your children are WORKERS: they cannot start tasks, "
     "chrome: true is refused for them, delegate: true is refused, and parent_task_id is set to your task id for you. "
     "They run on your host unless you name another (host 'here' is your host). Put everything a worker needs in its "
-    "task text: it does not see your conversation. "
+    "task text: it does not see your conversation. No model pins unless the owner names the model: your workers "
+    "route by S1 band with scarcity across all vendors. Do not set orchestrator/model pins; use "
+    "review_of/exclude_models for reviewer independence. "
     "WORKSPACES: give each worker `repo` and either no `branch` (it gets task/<its id>) or a new branch name of its "
     "own; never the branch you hold (refused while you have it checked out). When they are done, fetch and merge "
     "their branches into yours yourself, then run the tests. "
@@ -470,7 +472,10 @@ LOGIN_FORBIDDEN_PREFIXES = ("ANTHROPIC_", "CLAUDE_CODE_", "CORTADOS_PROVIDER_")
 # Settings files a login child reads; any of these keys in them would disable Chrome or send the session elsewhere.
 # The child always uses ~/.claude: CLAUDE_CONFIG_DIR is not in LOGIN_ENV_ALLOW, so it never reaches the child.
 USER_CLAUDE_SETTINGS = "~/.claude/settings.json"   # tests point this elsewhere
-LOGIN_BAD_SETTINGS_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL")
+LOGIN_BAD_SETTINGS_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+                          "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                          "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_FABLE_MODEL",
+                          "ANTHROPIC_SMALL_FAST_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL")
 # Browser control other than Claude in Chrome: a routed child without Chrome tools once drove the real Chrome through
 # osascript (17 Bash calls) and kept stealing screen focus; Playwright/Puppeteer are unwanted (security). These Bash
 # patterns only raise the cost of the osascript path (a shell can always spell it another way); CHROME_DIRECTIVE is the
@@ -1836,7 +1841,20 @@ def _refuse_depth(msg: str, **fields):
     raise TaskError(msg)
 
 
-def check_depth(caller, delegate, chrome, requested_depth=None) -> int:
+MODEL_PIN_REFUSAL = ("no model pins unless the owner names the model; a sub-orchestrator's workers are routed "
+                     "by S1 — use review_of/exclude_models for reviewer independence")
+
+
+def check_model_pin(caller, model, *, requested_depth=None):
+    """One pin authority check for both tools and both sides of a remote start."""
+    depth = max(caller["depth"] if caller else 0, (requested_depth or 1) - 1)
+    if depth >= 1 and model not in (None, "", "cortados"):
+        log_event("refused", reason="model_pin_depth", caller_depth=depth,
+                  caller_task_id=caller["task_id"] if caller else None)
+        raise TaskError(MODEL_PIN_REFUSAL)
+
+
+def check_depth(caller, delegate, chrome, requested_depth=None, *, orchestrator=None) -> int:
     """The new task's depth, or a TaskError naming the rule. `caller`: caller_identity(). `requested_depth`: what a
     requesting execution host computed for a --remote start (it can see the caller's process tree; this host cannot);
     the deeper of the two wins."""
@@ -1847,6 +1865,7 @@ def check_depth(caller, delegate, chrome, requested_depth=None) -> int:
         if not (isinstance(requested_depth, int) and 1 <= requested_depth <= MAX_DEPTH + 1):
             raise TaskError(f"depth must be 1..{MAX_DEPTH} (sent by the requesting execution host)")
         depth = max(depth, requested_depth)
+    check_model_pin(caller, orchestrator, requested_depth=depth)
     who = caller["task_id"] if caller else None
     if caller is not None and caller["depth"] >= MAX_DEPTH:
         _refuse_depth(f"start_task refused: this is a worker task (depth {caller['depth']}, started by a "
@@ -1996,7 +2015,7 @@ def _start(progress, task, cwd=None, orchestrator="cortados", permission_mode=No
             raise TaskError("review_of must be a task id (t<14 digits>-<8 hex>)")
         review["review_of"] = review_of
     caller = caller_identity()
-    new_depth = check_depth(caller, delegate, chrome is True, depth)
+    new_depth = check_depth(caller, delegate, chrome is True, depth, orchestrator=orchestrator)
     if caller is not None:
         if parent_task_id not in (None, "", caller["task_id"]):
             raise TaskError(f"parent_task_id is set for you inside a sub-orchestrator (your own task id, "

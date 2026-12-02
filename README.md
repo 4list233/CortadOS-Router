@@ -34,7 +34,9 @@ admission, and agy's zero context ceiling still blocks auto routing. See
 
 At startup the provider raises its soft `RLIMIT_NOFILE` toward 65536 without exceeding the hard limit or lowering an already higher soft limit (#146). This prevents the Air's 2026-11-24 exhaustion at 256 open files from recurring under concurrent CLI bridges. It logs before/after limits once; failures warn and leave the provider running. Platforms without `resource` (Windows) skip the adjustment.
 
-Claude Code's auto-mode safety classifier (a tool-less request naming a bare Claude model, `claude-sonnet-5` by default) is a side query, not routed work: a tool-less request naming a bare `claude-…` id is served as a subscription pin on that model on claude-cli, else on `claude-sonnet-5`, then `claude-opus-5-5` (accounts, capacity, fit, exclusions and the routes row as any `sub/` pin), never S1, the API credit lane, Codex, a local model or Haiku (a request naming a Haiku model starts at `claude-sonnet-5`: the verdict decides whether a command runs unattended); a sensitive request or a restricting route pick keeps its own routing. Before this, S1 sent these checks to the cheapest lane, and when that lane failed every Bash call of the child was refused as "claude-sonnet-5 is temporarily unavailable" (#162; `routing.side_query_model`, `routing.choose_side_query`). The detection is deliberately broad: it covers every tool-less request naming a bare Claude id, not only the classifier's, because the wire carries nothing that tells the classifier apart and such a request asked for that Claude model; a client that wants S1 routing names `cortados`.
+**Child runs (#170, owner 2026-12-02):** no model pins unless the owner names the model. Bare `claude-…` requests carrying `x-cortados-run-id` (including auto-mode safety classifier side queries) go through S1 with their family's reference band as a floor, with scarcity across all served vendors. Side queries have at least Sonnet's band; if selection or execution fails, the provider buffers the reply and tries the existing Claude-subscription fallback once. Sensitive routing and explicit restricting picks keep their protections. `pin_demoted: <model>` is recorded in the route's hard rules and logs. Explicit `sub/`, `api/` and vendor pins are unchanged.
+
+**Without a run id, the original #162 rule remains:** Claude Code's auto-mode safety classifier (a tool-less request naming a bare Claude model, `claude-sonnet-5` by default) is a side query, not routed work: a tool-less request naming a bare `claude-…` id is served as a subscription pin on that model on claude-cli, else on `claude-sonnet-5`, then `claude-opus-5-5` (accounts, capacity, fit, exclusions and the routes row as any `sub/` pin), never S1, the API credit lane, Codex, a local model or Haiku (a request naming a Haiku model starts at `claude-sonnet-5`: the verdict decides whether a command runs unattended); a sensitive request or a restricting route pick keeps its own routing. Before this, S1 sent these checks to the cheapest lane, and when that lane failed every Bash call of the child was refused as "claude-sonnet-5 is temporarily unavailable" (#162; `routing.side_query_model`, `routing.choose_side_query`). The detection is deliberately broad: it covers every tool-less request naming a bare Claude id, not only the classifier's, because the wire carries nothing that tells the classifier apart and such a request asked for that Claude model; a client that wants S1 routing names `cortados`.
 
 Claude Code's WebSearch (a request whose only tool is the `web_search_*` server tool) is answered by a separate one-shot `claude -p` whose only tool is WebSearch, on a small Claude model; if that lane fails the model is told the search did not run. This is the one exception to "the headless CLI never runs a tool itself" (`cortados_router/provider/search_lane.py`, `docs/PROVIDER-PLAN.md` "Web search lane").
 
@@ -438,7 +440,7 @@ What runs where:
   that are available and pass the host's admission check. An underused frontier pool may take any turn at D ≥ 8
   (`selection.ceiling_underuse`). An R3 window does not lower S1's difficulty, so these rules fire as without a
   window. The window is carried in the main loop's model name, `--model cortados@R3`. Claude Code sends that name only on main-loop requests. Subagents are
-  forced to `cortados` and side calls are pinned to haiku, so neither is windowed. (Checked with Claude Code 2.1.330
+  forced to `cortados` and side calls also use `cortados`, so neither is windowed. (Checked with Claude Code 2.1.330
   against a capture server, 2026-11-23: the main loop sent `cortados@R1-R2` and its subagent sent `cortados`.) A header
   in `ANTHROPIC_CUSTOM_HEADERS` would have reached subagents too, so the launcher does not send one.
   Precedence, strongest first:
@@ -473,8 +475,11 @@ What runs where:
   The provider tests submit `model=cortados` directly, so they cover routing once that model arrives, not that Claude
   Code sends it for every subagent. Until the live check passes, treat "every subagent is routed" as expected, not
   guaranteed.
-- **Side calls** (titles, summaries): `ANTHROPIC_SMALL_FAST_MODEL=sub/claude-haiku-4-5-20251001`, so they stay cheap and skip
-  S1 latency.
+- **Internal defaults and side calls**: `ANTHROPIC_DEFAULT_OPUS_MODEL`, `ANTHROPIC_DEFAULT_SONNET_MODEL`,
+  `ANTHROPIC_DEFAULT_HAIKU_MODEL`, `ANTHROPIC_DEFAULT_FABLE_MODEL`, `ANTHROPIC_SMALL_FAST_MODEL` and
+  `CLAUDE_CODE_SUBAGENT_MODEL` are all `cortados`: S1 band, then scarcity across all vendors. Verified names in
+  Claude Code 2.1.334. `CLAUDE_CODE_AUTO_MODE_MODEL` is deliberately not set; the provider handles bare classifier
+  model ids. Login-mode children strip these overrides and reject settings containing them.
 - The provider token is set as both `ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_API_KEY`; Bedrock/Vertex/Foundry selectors
   are blanked; `x-cortados-reveal: 1` is sent; `CORTADOS_WHOLE_SESSION=1` is set.
 - Claude Code applies a settings file's `env` over the process environment, so a saved `ANTHROPIC_API_KEY` or
@@ -774,6 +779,11 @@ Claude Code sessions (or reconnect the `cortados-route` server) for `local_switc
 the provider answers the switch with the 502 above; the CLI on the Pro keeps working throughout.
 
 ## Delegating whole tasks from the Claude app
+
+**No model pins unless the owner names the model (#170).** Otherwise S1 chooses the difficulty band and scarcity
+chooses across all vendors. `orchestrator` pins are permitted only at depth 0; a sub-orchestrator's workers use
+unset/`cortados`. The same restriction applies to `route_task.model`. Use `review_of`/`exclude_models` for reviewer
+independence. Both requester and remote host check the deeper depth; a refusal records `model_pin_depth`.
 
 The same `cortados-route` server also hands off WHOLE tasks: each one runs as a separate headless Claude Code session
 on the configured EXECUTION HOST (below; by default the always-on Air, whichever machine runs the server), `claude -p`
