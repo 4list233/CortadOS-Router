@@ -18,18 +18,18 @@ class HostCapacityTests(unittest.TestCase):
 
     def test_roles_and_proposal(self):
         rows = [(1, capacity.GIB, "claude"), (2, capacity.GIB, "codex"),
-                (3, 123, "claude"), (4, 512, "python3"), (5, 42, "other")]
+                (3, 123, "claude"), (4, 6 * capacity.GIB, "python3"), (5, 42, "other")]
         cwd = {1: "/private/tmp/cortados-bridge-x", 2: "/tmp/cortados-codex-x",
                3: "/tasks/active/x"}
         roles = capacity.classify(rows, cwd, "/tasks")
         self.assertEqual(roles["bridges"]["rss_bytes"], capacity.GIB)
         self.assertEqual(roles["children"]["count"], 1)
-        self.assertEqual(roles["python"]["rss_bytes"], 512)
+        self.assertEqual(roles["python"]["rss_bytes"], 6 * capacity.GIB)
         p = capacity.propose(16 * capacity.GIB, 8, roles)
-        self.assertEqual(p["reserve_bytes"], 5 * capacity.GIB)
-        self.assertEqual(p["vm_bytes"], 11 * capacity.GIB)
+        self.assertEqual(p["reserve_bytes"], 4 * capacity.GIB)
+        self.assertEqual(p["vm_bytes"], 12 * capacity.GIB)
         self.assertEqual(p["vm_cpus"], 7)
-        self.assertEqual(p["max_containers"]["stack_claude"], 7)
+        self.assertEqual(p["max_containers"]["stack_claude"], 8)
         self.assertEqual(capacity.propose(capacity.GIB, 1, roles)["vm_bytes"], 0)
 
     def test_invalid_readings_fail(self):

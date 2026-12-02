@@ -70,6 +70,16 @@ class ContainerImagesTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "^image_missing: unknown$"):
             images.expected_label("unknown")
 
+    def test_cleanup_sweeps_all_spike_labels(self):
+        text = (ROOT / "scripts/container_spike.sh").read_text()
+        cleanup = text.split("cleanup() {", 1)[1].split("\n}", 1)[0]
+        self.assertIn('docker ps -aq --filter label=cortados.spike=1', cleanup)
+        self.assertIn('while IFS= read -r id; do', cleanup)
+        self.assertIn('docker rm -f "$id"', cleanup)
+        self.assertIn('docker network rm "$network"', cleanup)
+        self.assertIn('docker ps -a --filter label=cortados.spike=1', cleanup)
+        self.assertIn('trap cleanup EXIT', text)
+
     def test_scripts_and_dockerfile(self):
         for name in ("container_image.sh", "container_spike.sh"):
             script = ROOT / "scripts" / name
