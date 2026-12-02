@@ -107,6 +107,36 @@ class HostAdmissionTests(ChildTaskBase):
         with task_admission.guard(target, ct._private_root(), tid, ct.TASK_ID_RE, ct._state, ct.TaskError):
             self.assertEqual(ct._duplicate_start(ct.task_path(tid), tid, target, 1, False)["task_id"], tid)
 
+    def test_host_switch_off_refuses_and_on_resumes_without_killing_running_tasks(self):
+        self.cap()
+        os.environ["FAKE_CLAUDE_MODE"] = "sleep"
+        tid = self.start()
+        off = ct.host_switch("off", "here")
+        self.assertEqual(off["switch"], "off")
+        self.assertEqual(ct.status(tid)["state"], "running")
+        ct.cancel(tid)
+        r, _ = self.call("start_task", task="off", cwd=self.work)
+        self.assertTrue(r.get("isError"), r)
+        self.assertIn("hosting is off", r["content"][0]["text"])
+        self.assertIn("Available hosts", r["content"][0]["text"])
+        self.assertEqual(ct.host_switch("status", "here")["switch"], "off")
+        ct.host_switch("on", "here")
+        self.start()
+
+    def test_child_cannot_flip_owner_host_switch(self):
+        caller = {"task_id": "t20261202000000-aaaaaaaa", "depth": 1, "delegate": True}
+        with mock.patch.object(ct, "caller_identity", return_value=caller):
+            with self.assertRaisesRegex(ct.TaskError, "owner"):
+                ct.host_switch("off", "here")
+
+    def test_hosting_disabled_config_is_default_until_owner_overrides(self):
+        self.write_hosts({"default": "here", "hosts": {
+            "here": {"root": self.ws_root, "hosting_enabled": False}}})
+        self.assertEqual(ct.host_switch("status", "here")["switch"], "off")
+        ct.host_switch("on", "here")
+        self.assertEqual(ct.host_switch("status", "here")["switch"], "on")
+        self.start()
+
     def test_launch_failure_does_not_leak_capacity(self):
         self.cap()
         with mock.patch.object(ct, "_prepare", side_effect=OSError("fake launch failure")):
