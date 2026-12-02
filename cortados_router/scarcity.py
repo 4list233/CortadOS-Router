@@ -41,6 +41,7 @@ import termios
 import threading
 import time
 from datetime import datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
@@ -763,12 +764,20 @@ def _claude(prev: dict[str, Any] | None = None, config_dir: str | None = None) -
 # act (end of boot, before any keystroke) and no account line has appeared after it. Deny-all holds: nothing is typed
 # past an unresolved "not signed in".
 #
-# "Account line" is the banner's `<email> (Google AI Pro|Ultra)` on one line, proven by agy_isolation.banner_tier, the
-# same function the tier check uses: a bare email elsewhere (a "Choose account: x@y" picker, a sign-in prompt) neither
-# ends the boot read nor clears the notice (#144 fix round 1: a picker's email let the probe type "/usage" into it).
+# agy 1.5.22 (2026-12-02): the notice reads "Welcome back! You are currently not signed in." and, with a valid keyring
+# token, the banner follows it with NO spinner in between (the Nov 30 2-second refusals). So the bare notice is never
+# refused mid-read any more (it left _AGY_MID_READ_RULES): on its own it is judged only when the probe is about to act,
+# by AGY_UNSETTLED, still with nothing typed. The banner's proof is the agy VERSION's form (agy_isolation.SUPPORTED_VERSIONS:
+# 1.5.16's `<email> (Google AI Pro)` line, 1.5.22's `Logged in as <email>.` + `Your Plan: Google AI Pro`), bound by
+# _antigravity into every check below through their `form` argument.
+#
+# "Account line" is the banner's account proof, by agy_isolation.banner_tier, the same function the tier check uses: a
+# bare email elsewhere (a "Choose account: x@y" picker, a sign-in prompt) neither ends the boot read nor clears the notice
+# (#144 fix round 1: a picker's email let the probe type "/usage" into it).
 _AGY_NOT_SIGNED_IN = r"not (?:signed|logged) in"
-# The sign-in alternatives by a fixed name: AGY_REFUSE's not-logged-in pattern is exactly their join (same order), and the
-# name of the one that matched goes into a refusal's diagnostics (agy_refusal_facts), never the screen text (#144).
+# The sign-in alternatives by a fixed name: AGY_REFUSE's not-logged-in pattern is the join of all but the bare notice
+# (_AGY_MID_READ_RULES, same order), and the name of each one that matched goes into a refusal's diagnostics
+# (agy_refusal_facts), never the screen text (#144).
 _AGY_SIGN_IN_RULES = (
     ("google-accounts-url", r"accounts\.google\.com"),
     ("sign-in-with-google", r"sign in with google"),
@@ -784,39 +793,46 @@ _AGY_SIGN_IN_RULES = (
     # Cloud project" / "↑/↓ Navigate · enter Select". Refused mid-read: no answer to it is ever typed (#144 fix round 3)
     ("login-method-picker", r"select (?:a |your )?log\s?in method|google oauth|use a google cloud project"),
 )
+# Mid-read: every sign-in rule but the bare notice, which a signed-in agy paints before its banner (above, 2026-12-02).
+_AGY_MID_READ_RULES = tuple(r for r in _AGY_SIGN_IN_RULES if r[0] != "not-signed-in-notice")
 AGY_REFUSE = (
-    ("not-logged-in", "|".join(rule for _, rule in _AGY_SIGN_IN_RULES)),
+    ("not-logged-in", "|".join(rule for _, rule in _AGY_MID_READ_RULES)),
     ("first-run-pending", r"color scheme|colou?r theme|rendering mode|alt-screen"),
     # the fixed probe folder is not trusted in agy yet: refused mid-read, never answered (#144 fix round 5)
     ("workspace_not_trusted", _TRUST_PROMPT),
 )
 
 
-def _agy_unsettled(shown: str) -> bool:
-    """True while the last "not signed in" notice on screen has no banner account line after it."""
+def _agy_unsettled(shown: str, form: str | None = None) -> bool:
+    """True while the last "not signed in" notice on screen has no banner account proof (of `form`) after it."""
     hits = list(re.finditer(_AGY_NOT_SIGNED_IN, shown, re.I))
-    return bool(hits) and _agy_iso.banner_tier(shown[hits[-1].end():]) is None
+    return bool(hits) and _agy_iso.banner_tier(shown[hits[-1].end():], form) is None
 
 
 AGY_UNSETTLED = (("not-logged-in", _agy_unsettled),)
 
 
-def agy_refusal_facts(shown: str) -> dict[str, Any]:
+def agy_refusal_facts(shown: str, form: str | None = None) -> dict[str, Any]:
     """What a refused agy boot screen held, as fixed names and counts only (never screen text or an email): which sign-in
-    rule matched, how many "not signed in" notices, "Signing in" spinners and banner account lines were painted, and
-    whether an account line came before the last notice. Kept on the failed record so a refusal of a signed-in agy can
-    be told apart from a real sign-in screen without a hand run (#144, the 06:41 sample on the Air)."""
+    rule matched, how many "not signed in" notices, "Signing in" spinners and banner account proofs (of `form`) were
+    painted, whether a proof came before the last notice, and (2026-12-02) the form the probe accepted plus how many
+    `Logged in as` and `Your Plan:` lines were on screen whatever followed them, so a 1.5.22 banner that differs from
+    the reconstruction is told apart from a signed-out screen. Kept on the failed record so a refusal of a signed-in agy
+    can be told apart from a real sign-in screen without a hand run (#144, the 06:41 sample on the Air)."""
     scrubbed = _agy_iso.scrub_account(shown)        # one text for every offset below
     notices = list(re.finditer(_AGY_NOT_SIGNED_IN, scrubbed, re.I))
-    accounts = list(_agy_iso.TIER_PATTERN.finditer(scrubbed))
+    accounts = _agy_iso.proof_spans(scrubbed, form)
     last_notice = notices[-1] if notices else None
     return {
         "rules": [name for name, rule in _AGY_SIGN_IN_RULES if re.search(rule, shown, re.I)],
         "notices": len(notices),
         "signing_in": len(re.findall(r"signing in", shown, re.I)),
         "account_lines": len(accounts),
-        "account_line_before_last_notice": bool(last_notice and accounts and accounts[0].start() < last_notice.end()),
-        "account_line_after_last_notice": bool(last_notice and accounts and accounts[-1].start() >= last_notice.end()),
+        "account_line_before_last_notice": bool(last_notice and accounts and accounts[0][0] < last_notice.end()),
+        "account_line_after_last_notice": bool(last_notice and accounts and accounts[-1][0] >= last_notice.end()),
+        "banner_form": form or "any",
+        "logged_in_lines": len(_agy_iso.LOGGED_IN_LINE.findall(scrubbed)),
+        "plan_lines": len(_agy_iso.PLAN_LINE.findall(scrubbed)),
         "chars_after_last_notice": len(scrubbed) - last_notice.end() if last_notice else None,
         "chars": len(scrubbed),
     }
@@ -858,18 +874,18 @@ def _agy_fragments(raw: str) -> str:
                                           raw.encode("utf-8", "replace")))
 
 
-def agy_signing_in(shown: str) -> bool:
-    """True while agy shows only its sign-in PROGRESS notice: the last "not signed in" notice has no account line after
-    it, a "Signing in" spinner follows it, and nothing after it asks for anything (no sign-in rule, no prompt marker).
-    `shown` is the raw screen (escapes kept). The prompt markers are tested against every FRAGMENT after the last notice
-    (split at newlines, carriage returns and every escape sequence but SGR), so a question or menu repainted under
-    or over the spinner still counts as a prompt; the other checks read the plain text."""
+def agy_signing_in(shown: str, form: str | None = None) -> bool:
+    """True while agy shows only its sign-in PROGRESS notice: the last "not signed in" notice has no account proof (of
+    `form`) after it, a "Signing in" spinner follows it, and nothing after it asks for anything (no sign-in rule, no
+    prompt marker). `shown` is the raw screen (escapes kept). The prompt markers are tested against every FRAGMENT
+    after the last notice (split at newlines, carriage returns and every escape sequence but SGR), so a question or
+    menu repainted under or over the spinner still counts as a prompt; the other checks read the plain text."""
     plain = _plain(shown.encode("utf-8", "replace"))
     hits = list(re.finditer(_AGY_NOT_SIGNED_IN, plain, re.I))
     if not hits:
         return False
     after = plain[hits[-1].end():]
-    if _agy_iso.banner_tier(after) is not None or not re.search(_AGY_SIGNING_IN, after, re.I):
+    if _agy_iso.banner_tier(after, form) is not None or not re.search(_AGY_SIGNING_IN, after, re.I):
         return False
     frags = _agy_fragments(shown)
     frag_hits = list(re.finditer(_AGY_NOT_SIGNED_IN, frags, re.I))
@@ -883,10 +899,10 @@ def agy_signing_in(shown: str) -> bool:
 AGY_SETTLING = ("signin_timeout", agy_signing_in, AGY_SIGNIN_ALLOWANCE_S)
 
 
-def AGY_BOOT_READY(shown: str) -> bool:
-    """The boot read stops once the banner's account line (signed in) is painted, else after boot_s. A trust prompt
-    does not end it early: it is refused (`workspace_not_trusted`) at the end of the read, with nothing typed."""
-    return _agy_iso.banner_tier(shown) is not None
+def AGY_BOOT_READY(shown: str, form: str | None = None) -> bool:
+    """The boot read stops once the banner's account proof (signed in; of `form`) is painted, else after boot_s. A trust
+    prompt does not end it early: it is refused (`workspace_not_trusted`) at the end of the read, with nothing typed."""
+    return _agy_iso.banner_tier(shown, form) is not None
 
 
 AGY_DONE = r"Limit Remaining[\s\S]*Limit Remaining"     # the answer is on screen; complete only by agy_usage_gaps
@@ -905,6 +921,7 @@ LANE_STATE_TEXT = {
     "forbidden-env": "refused: API key or ADC variable configured",
     "settings-refused": "refused: unsafe agy settings",
     "subscription-unproven": "refused: subscription login not proven",
+    "unsupported-version": "refused: agy version not reviewed for this router (pin it: docs/AGY-LANE.md)",
     "partial-reading": "quota screen read only in part",
     "workspace_not_trusted": "refused: probe folder not trusted in agy (one-time owner step, docs/AGY-LANE.md)",
     "probe_folder_not_clean": "refused: probe folder not empty",
@@ -1282,26 +1299,33 @@ def _antigravity() -> dict[str, Any]:
     _, workspace, _ = agy_probe_paths()
     # the probe runs in ONE fixed folder (#144 fix round 5): the dotenv guard checks its walk now and the folder itself
     # (cwd_check) just before the fork (#144 round 3)
-    binary, env = iso.prepare(_env_get("CORTADOS_AGY_BIN") or env_file.get("CORTADOS_AGY_BIN"), os.environ, env_file,
-                              workdir=workspace)
+    binary, env, agy = iso.prepare(_env_get("CORTADOS_AGY_BIN") or env_file.get("CORTADOS_AGY_BIN"), os.environ,
+                                   env_file, workdir=workspace)
+    # The banner proof of THIS agy version only (iso.SUPPORTED_VERSIONS → banner form, 2026-12-02): bound into the boot
+    # readiness, the unsettled check, the settling check, the refusal facts and both subscription checks.
+    form = agy.banner_form
     diag: dict = {}
     boot: list[str] = []          # the start-up banner, in memory only: the tier is read from it below, never stored
 
     def proven_boot(shown: str) -> None:
         # the subscription is proven from the banner BEFORE "/usage" is typed (#144 fix round 1): a screen without the
-        # banner's account line (a "Choose account" picker, a sign-in prompt, a trust prompt) gets no keystroke at all
+        # banner's account proof (a "Choose account" picker, a sign-in prompt, a trust prompt) gets no keystroke at all
         boot.append(shown)
-        iso.check_subscription(shown)
+        iso.check_subscription(shown, form=form)
+    settle_kind, still_settling, allowance_s = AGY_SETTLING          # read at call time (tests shorten the allowance)
     # A refused screen at any point (boot, after /usage, while paging) raises ProbeRefused from inside the capture,
-    # before the probe's next keystroke. Before the banner's account line is proven nothing at all is typed: a trust
+    # before the probe's next keystroke. Before the banner's account proof is seen nothing at all is typed: a trust
     # prompt refuses `workspace_not_trusted` (answer_trust=False), never answered.
     ws = agy_probe_workspace()
     with ws as folder:
-        text = tui_capture([binary], "/usage", AGY_DONE, env, refuse=AGY_REFUSE, refuse_unsettled=AGY_UNSETTLED,
-                           ready=AGY_BOOT_READY, inherit_path=False, diagnostics=diag, page=_agy_next_page,
-                           cwd_check=lambda d: iso.check_dotenv(env["HOME"], d), on_boot=proven_boot,
-                           refusal_facts=agy_refusal_facts, settling=AGY_SETTLING, answer_trust=False, workdir=folder,
-                           workdir_fd=ws.workspace_fd, on_spawn=ws.record_child, on_reaped=ws.clear_child)
+        text = tui_capture([binary], "/usage", AGY_DONE, env, refuse=AGY_REFUSE,
+                           refuse_unsettled=(("not-logged-in", partial(_agy_unsettled, form=form)),),
+                           ready=partial(AGY_BOOT_READY, form=form), inherit_path=False, diagnostics=diag,
+                           page=_agy_next_page, cwd_check=lambda d: iso.check_dotenv(env["HOME"], d), on_boot=proven_boot,
+                           refusal_facts=partial(agy_refusal_facts, form=form),
+                           settling=(settle_kind, partial(still_settling, form=form), allowance_s),
+                           answer_trust=False, workdir=folder, workdir_fd=ws.workspace_fd, on_spawn=ws.record_child,
+                           on_reaped=ws.clear_child)
     if not text.strip():
         if diag.get("eof") and diag.get("stage") in {"boot", "trust"}:
             raise ProbeExecFailed(f"agy exited at {diag.get('stage')} with no usable output")
@@ -1318,13 +1342,13 @@ def _antigravity() -> dict[str, Any]:
     # agy stores no auth mode in its settings (#144 round 2): the personal subscription is proven from its own screen:
     # from the banner before any keystroke (proven_boot) and again here, last, with the /usage answer, so a screen problem above is reported as itself. The tier is on the start-up banner (`<email> (Google AI
     # Pro)`), not in the /usage box; both are checked for a non-subscription login.
-    tier = iso.check_subscription("\n".join(boot), text)
+    tier = iso.check_subscription("\n".join(boot), text, form=form)
     wins = []
     labels = agy_group_labels(groups)     # unknown groups kept under fixed labels only (#144 round 4)
     for g, ws in groups.items():
         pool = labels[g]
         wins += [{**w, "window": f"{w['window']} ({pool})", "pool": pool} for w in ws]
-    return {"source": "agy /usage (pty)", "windows": wins, "binary": binary, "tier": tier}
+    return {"source": "agy /usage (pty)", "windows": wins, "binary": binary, "tier": tier, "agy_version": agy.version}
 
 
 def _load_codex_screen():

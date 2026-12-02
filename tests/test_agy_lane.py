@@ -45,9 +45,11 @@ def pager_view(lines: list[str], top: int) -> str:
 # A fake agy: dumps the NAMES of its environment, records every byte typed into it, prints its boot screen, and answers
 # "/usage<Enter>" with the usage screen (MODE "usage") or a trust prompt's Enter with the screen after it.
 FAKE = r'''#!{py}
-import os, time, tty
+import os, sys, time, tty
 LOG = {log!r}
 SCREENS = {screens!a}    # ASCII escapes: Python 3.9's tokenizer can misread a long line of multibyte text
+if sys.argv[1:] == ["--version"]:        # the version gate (agy_isolation.check_version) asks before the PTY run
+    sys.stdout.write(SCREENS.get("version", "1.5.16") + "\n"); raise SystemExit(0)
 with open(LOG + ".env", "w") as f:
     f.write("\n".join(sorted(os.environ)))
 with open(LOG + ".cwd", "w") as f:
@@ -110,6 +112,13 @@ while True:
 BANNER_FIXTURE = ROOT / "tests" / "fixtures" / "agy-banner.txt"
 BANNER = (BANNER_FIXTURE.read_text()
           + "Resume with -c (or command below): agy --conversation=00000000-0000-0000-0000-000000000000\n> ")
+# agy 1.5.22 (2026-12-02): the account line is gone; the banner says `Logged in as <email>.` and `Your Plan: Google AI
+# Pro` on two lines (RECONSTRUCTED from the binary's own format strings and the live probe's refusal facts, not a
+# capture: docs/AGY-LANE.md "1.5.22"). Its start-up notice reads "Welcome back!".
+BANNER_1522_FIXTURE = ROOT / "tests" / "fixtures" / "agy-banner-1.5.22.txt"
+BANNER_1522 = (BANNER_1522_FIXTURE.read_text()
+               + "Resume with -c (or command below): agy --conversation=00000000-0000-0000-0000-000000000000\n> ")
+WELCOME_BACK = "Welcome back! You are currently not signed in.\n\n ⣷  Signing in...\n"
 LOGGED_OUT = "Antigravity CLI 1.5.16\nSign in with Google to continue.\nOpen https://accounts.google.com/o/oauth2/auth?x=1 in your browser\n"
 # agy 1.5.16's transient start-up notice while it signs in from the keyring (captured on the Air 2026-11-25 under the
 # probe's env; the spinner glyph is agy's): shown BEFORE the banner even when signed in (#144).
@@ -207,7 +216,7 @@ class ProbeHonesty(AgyBase):
         bad.write_text("#!/nonexistent/interpreter\n")
         bad.chmod(0o755)
         with self.env(str(bad)):
-            with self.assertRaises(sc.ProbeExecFailed) as cm:
+            with self.assertRaises((sc.ProbeExecFailed, iso.AgyExecFailed)) as cm:    # the version gate meets it first
                 sc._antigravity()
         self.assertEqual(sc._failed_record("antigravity", None, cm.exception)["error_kind"], "exec-failed")
 
@@ -217,7 +226,7 @@ class ProbeHonesty(AgyBase):
 
     def test_cli_that_exits_at_once_without_output_is_exec_failed(self):
         quiet = self.tmp / "agy-quiet"
-        quiet.write_text("#!/bin/sh\nexit 0\n")
+        quiet.write_text('#!/bin/sh\n[ "$1" = --version ] && echo 1.5.16\nexit 0\n')     # a known version, then nothing
         quiet.chmod(0o755)
         with self.env(str(quiet)):
             with self.assertRaises(sc.ProbeExecFailed):
@@ -255,6 +264,61 @@ class ProbeHonesty(AgyBase):
                 sc._antigravity()
         self.assertEqual(cm.exception.kind, "signin_timeout")      # slow, not "not logged in" (2026-11-27)
         self.assertEqual(self.keys(log), b"")
+
+    # ---- agy 1.5.22 on the Air (2026-12-02, #144): the probe's own agy log showed the keyring token loaded and
+    # "authenticated via keyring" 0.5 s in, yet every sample since 1.5.20 refused `signin_timeout` (account_lines 0) or
+    # `not-logged-in` within 2 s: the banner has no account line any more. The proof is bound to the version now
+    # (agy_isolation.SUPPORTED_VERSIONS → banner form), and the start-up notice is never refused mid-read on its own.
+    def test_1522_banner_with_the_plan_line_is_read(self):
+        binary, log = self.fake({"version": "1.5.22", "boot": WELCOME_BACK, "boot_later": [BANNER_1522],
+                                 "usage": FIXTURE.read_text()})
+        with self.env(binary), mock.patch.object(sc, "tui_capture", self.short_boot(sc.tui_capture)), \
+                self.short_allowance(4):
+            rec = sc._antigravity()
+        self.assertEqual((rec["tier"], rec["agy_version"]), ("AI Pro", "1.5.22"))
+        self.assertEqual(self.keys(log), b"/usage\r")
+
+    def test_1522_notice_followed_at_once_by_the_banner_is_read(self):
+        # a valid keyring token: no "Signing in" spinner between the notice and the banner (the Nov 30 2-second refusals)
+        binary, log = self.fake({"version": "1.5.22", "boot": WELCOME_BACK.split("\n\n", 1)[0] + "\n",
+                                 "boot_later": [BANNER_1522], "usage": FIXTURE.read_text()})
+        with self.env(binary), mock.patch.object(sc, "tui_capture", self.short_boot(sc.tui_capture)):
+            rec = sc._antigravity()
+        self.assertEqual(rec["tier"], "AI Pro")
+        self.assertEqual(self.keys(log), b"/usage\r")
+
+    def test_1516_account_line_under_agy_1522_is_not_a_proof(self):
+        binary, log = self.fake({"version": "1.5.22", "boot": BANNER, "usage": FIXTURE.read_text()})
+        with self.env(binary), mock.patch.object(sc, "tui_capture", self.short_boot(sc.tui_capture)):
+            with self.assertRaises(iso.SubscriptionUnproven):
+                sc._antigravity()
+        self.assertEqual(self.keys(log), b"")
+
+    def test_1522_plan_line_with_another_tier_is_refused_with_facts(self):
+        plus = BANNER_1522.replace("Google AI Pro", "Google AI Plus")
+        binary, log = self.fake({"version": "1.5.22", "boot": WELCOME_BACK, "boot_later": [plus]})
+        with self.env(binary), mock.patch.object(sc, "tui_capture", self.short_boot(sc.tui_capture)), \
+                self.short_allowance(4):
+            with self.assertRaises(sc.ProbeRefused) as cm:
+                sc._antigravity()
+        self.assertEqual((cm.exception.kind, self.keys(log)), ("signin_timeout", b""))
+        f = cm.exception.facts
+        self.assertEqual((f["banner_form"], f["logged_in_lines"], f["plan_lines"], f["account_lines"]),
+                         ("plan-line", 1, 1, 0))
+        self.assertNotIn("@", json.dumps(f)); self.assertNotIn("Plus", json.dumps(f))
+
+    def test_unknown_agy_version_is_refused_before_any_pty(self):
+        binary, log = self.fake({"version": "9.9.9", "boot": WELCOME_BACK, "boot_later": [BANNER_1522]})
+        with self.env(binary), mock.patch.object(sc.pty, "fork", side_effect=AssertionError("must not fork")):
+            with self.assertRaises(iso.UnsupportedVersion) as cm:
+                sc._antigravity()
+        rec = sc._failed_record("antigravity", None, cm.exception)
+        self.assertEqual((rec["error_kind"], sc.lane_state(rec)),
+                         ("unsupported-version", sc.LANE_STATE_TEXT["unsupported-version"]))
+        self.assertIn("9.9.9", rec["error"])
+        entry = usage._one_lane("antigravity", rec, time.time(), sc.reading_freshness)
+        self.assertEqual((entry["error"], entry["state"]), ("unsupported-version", sc.LANE_STATE_TEXT["unsupported-version"]))
+        self.assertFalse(Path(str(log) + ".env").exists())                      # no PTY run; `--version` writes no env file
 
     # ---- 2026-11-27 on the Air: a signed-in agy's "Signing in..." outlasted the 12 s boot window (check unsettled,
     # after_s 12.78, signing_in 1, account_lines 0). A progress notice alone is waited on, typing nothing, up to
@@ -424,8 +488,11 @@ class ProbeHonesty(AgyBase):
                        "Antigravity CLI wants to access your Google Account\n", "Grant access to continue\n"):
             with self.subTest(screen=screen):
                 self.assertTrue(any(re.search(p, screen, re.I) for _, p in sc.AGY_REFUSE))
-        for benign in (BANNER, FIXTURE.read_text()):
-            self.assertFalse(any(re.search(p, benign, re.I) for _, p in sc.AGY_REFUSE))
+        # the bare start-up notice is judged when the probe is about to act (AGY_UNSETTLED), never mid-read: agy 1.5.22
+        # paints it before its banner with or without a spinner (2026-12-02)
+        for benign in (BANNER, FIXTURE.read_text(), BANNER_1522, WELCOME_BACK + BANNER_1522,
+                       WELCOME_BACK.split("\n\n", 1)[0] + "\n" + BANNER_1522):
+            self.assertFalse(any(re.search(p, benign, re.I) for _, p in sc.AGY_REFUSE), benign[:40])
         # the trust prompt matches the workspace_not_trusted rule and no other (#144 fix round 5)
         self.assertEqual([k for k, p in sc.AGY_REFUSE if re.search(p, TRUST, re.I)], ["workspace_not_trusted"])
 
@@ -436,14 +503,23 @@ class ProbeHonesty(AgyBase):
         self.assertFalse(sc._agy_unsettled(SIGNING_IN + BANNER))
         self.assertFalse(sc._agy_unsettled(BANNER))
         self.assertTrue(sc._agy_unsettled(BANNER + "You are not signed in.\n"))    # a notice AFTER the banner is unsettled
+        # agy 1.5.22's two-line proof, and the proof bound to the version's form (2026-12-02)
+        self.assertTrue(sc.AGY_BOOT_READY(BANNER_1522))
+        self.assertTrue(sc.AGY_BOOT_READY(BANNER_1522, form=iso.BANNER_PLAN_LINE))
+        self.assertFalse(sc.AGY_BOOT_READY(BANNER_1522, form=iso.BANNER_ACCOUNT_LINE))
+        self.assertFalse(sc.AGY_BOOT_READY(BANNER, form=iso.BANNER_PLAN_LINE))
+        self.assertFalse(sc._agy_unsettled(WELCOME_BACK + BANNER_1522))
+        self.assertTrue(sc._agy_unsettled(WELCOME_BACK + BANNER_1522, form=iso.BANNER_ACCOUNT_LINE))
+        self.assertFalse(sc.agy_signing_in(WELCOME_BACK + BANNER_1522))
+        self.assertTrue(sc.agy_signing_in(WELCOME_BACK + BANNER_1522, form=iso.BANNER_ACCOUNT_LINE))
 
     # ---- #144, the 06:41 sample on the Air: agy's log shows the keyring token loaded and refreshed and "authenticated
     # successfully" 0.5 s in, yet the probe refused "not-logged-in" at boot 3.6 s in. A refusal now carries fixed-name
     # facts (which rule, which check, counts and order of notices / account lines) so the next sample says which.
     def test_sign_in_rules_join_to_the_same_refuse_pattern(self):
+        # every sign-in rule but the bare notice (judged when acting, AGY_UNSETTLED; 2026-12-02): the join, in order
         self.assertEqual(sc.AGY_REFUSE[0][1],
                          r"accounts\.google\.com|sign in with google|authori[sz]ation (?:url|code)|paste (?:the|your) (?:authori[sz]ation )?code"
-                         r"|" + sc._AGY_NOT_SIGNED_IN + r"(?![.\s]*\S?\s*signing in)(?![.\s]*$)"
                          r"|please (?:sign|log) in|login required"
                          r"|choose (?:an? |your )?account|select (?:an? |your )?account|use another account"
                          r"|wants to access your google account|(?:grant|allow) (?:access|permission)|\bconsent\b"
@@ -457,7 +533,9 @@ class ProbeHonesty(AgyBase):
                 sc._antigravity()
         self.assertEqual((cm.exception.kind, self.keys(log), cm.exception.typed), ("not-logged-in", b"", []))
         f = cm.exception.facts
-        self.assertEqual((f["check"], f["acting"], f["rules"]), ("refuse", False, ["not-signed-in-notice"]))
+        # judged at the end of the boot read (acting), not mid-read: the notice alone never closes agy on sight (1.5.22
+        # paints it before its banner); the rule still names it in the facts
+        self.assertEqual((f["check"], f["acting"], f["rules"]), ("unsettled", True, ["not-signed-in-notice"]))
         self.assertEqual((f["notices"], f["signing_in"], f["account_lines"]), (2, 1, 1))
         self.assertTrue(f["account_line_before_last_notice"])
         self.assertFalse(f["account_line_after_last_notice"])

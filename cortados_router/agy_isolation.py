@@ -28,10 +28,18 @@ The rules, each with its reason:
      refused (`forbidden-env`). The launch folder is a fixed parent we own plus an empty per-run folder, so the walk is
      the same on every run.
   4b. SUBSCRIPTION PROOF (`check_subscription`): agy stores no auth mode, so the probe proves the personal Google AI
-     subscription from agy's own start-up banner (`<email> (Google AI Pro)`; the email is scrubbed, never kept).
-  5. ONE LAUNCH PATH (`prepare`): rules 1-4a run, in that order, before every agy process: the quota probe
-     (scarcity._antigravity) and `agy models` (`run_models`, the CLI `python3 -B -m cortados_router.agy_isolation models`
-     that bin/refresh-inventory.sh calls).
+     subscription from agy's own start-up banner; the email is scrubbed, never kept. The banner's FORM is bound to the
+     agy version (4c): 1.5.16 printed `<email> (Google AI Pro)` on one account line; 1.5.22 prints `Logged in as
+     <email>.` and `Your Plan: Google AI Pro` on two lines (`BANNER_FORMS`, `proof_spans`).
+  4c. VERSION ALLOWLIST (`check_version`, 2026-12-02): `agy --version` is run (through rules 1-4a's env, in the checked
+     folder, cached per binary) and must name a version in `SUPPORTED_VERSIONS`, whose files and banner were reviewed;
+     any other version refuses `unsupported-version` by name. Reason: agy auto-updates itself (1.5.16 → 1.5.20 → 1.5.21
+     → 1.5.22 between 2026-11-24 and 2026-12-02) and 1.5.20 changed the banner, so every sample since then failed with
+     a misleading `signin_timeout` / `not-logged-in` while agy was signed in (its own log: "authenticated via keyring").
+  5. ONE LAUNCH PATH (`prepare`): rules 1-4c run, in that order, before every agy process: the quota probe
+     (scarcity._antigravity), `agy models` (`run_models`, the CLI `python3 -B -m cortados_router.agy_isolation models`
+     that bin/refresh-inventory.sh calls) and the served adapter's preflight (provider/agy_lane.py). It returns
+     (binary, env, AgyVersion(version, banner_form)).
 
 What isolation does NOT cover (recorded for PR B): agy saves every interactive session as a conversation ("Resume with
 -c ... agy --conversation=<uuid>" on start). The CLI reference (antigravity.google/docs/cli/reference, 2026-11-24) has
@@ -43,8 +51,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, NamedTuple
 
 # Inherited when set, one reason each. TERM is not listed: the PTY capture sets its own.
 ENV_ALLOW = frozenset({
@@ -450,10 +459,12 @@ def check_dotenv(home: str | os.PathLike, workdir: str | os.PathLike) -> None:
 
 # --------------------------------------------------------------------------------------------- subscription login proof
 # agy's settings hold no auth mode, so the Google AI subscription login is proven from what agy itself SHOWS. The tier is
-# on the start-up banner, the account line under "Antigravity CLI 1.5.16": `<email> (Google AI Pro)`. The /usage
+# on the start-up banner. In 1.5.16 it was the account line under "Antigravity CLI 1.5.16": `<email> (Google AI Pro)`;
+# in 1.5.22 the banner says `Logged in as <email>.` and `Your Plan: Google AI Pro` on two lines (below). The /usage
 # "Models & Quota" box shows only `Account: <email>`, no tier (owner's agy 1.5.16 screens, 2026-11-24; fixture
 # tests/fixtures/agy-banner.txt). Read-only evidence; the account email is matched and dropped (`scrub_account`) before
-# anything is checked, never stored, logged or echoed.
+# anything is checked, never stored, logged or echoed. Which form counts is the agy VERSION's (SUPPORTED_VERSIONS →
+# BANNER_FORMS, 2026-12-02): a 1.5.16 account line shown by a 1.5.22 binary is not a proof, and the reverse neither.
 #
 # Confirmed against the owner's agy 1.5.16 banner on 2026-11-24 (#144). The flag stays so a future agy whose banner
 # changes can be put back to refusing in one line.
@@ -463,6 +474,23 @@ TIER_PATTERN_CONFIRMED = True
 # tier at all) does not match and refuses. Horizontal whitespace only (`[ \t]`, never `\s`, which matches newlines): the tier
 # must sit on the account line itself; a tier on a later line, LF or CRLF, is not this account's tier and refuses.
 TIER_PATTERN = re.compile(r"<account>[ \t]*\([ \t]*Google[ \t]+AI[ \t]+(Pro|Ultra)[ \t]*\)", re.I)
+# agy 1.5.22 (2026-12-02): the account line is gone. The banner says `Logged in as <email>.` on one line and `Your Plan:
+# Google AI Pro` on another (the binary's own format strings `Logged in as %s.` and `Your Plan: %s`; the live probe's
+# refusal facts showed the signed-in banner with 0 account lines, 1306 chars after the notice). Both lines are required,
+# in either order, in the text after the last "not signed in" notice: a bare "Your Plan" line proves no login and a bare
+# email proves no tier. The tier must END the plan line (horizontal whitespace, then the line's end): trailing text is
+# not pinned and refuses until seen live. PROVISIONAL: reconstructed, not captured; the live verification pins it
+# (docs/AGY-LANE.md "1.5.22"). False refuses this form in one line, as TIER_PATTERN_CONFIRMED does the other.
+PLAN_PATTERN_CONFIRMED = True
+LOGGED_IN_PATTERN = re.compile(r"\bLogged in as[ \t]+<account>[ \t]*\.", re.I)
+PLAN_PATTERN = re.compile(r"\bYour Plan:[ \t]*Google[ \t]+AI[ \t]+(Pro|Ultra)\b[ \t.]*(?=[\r\n]|$)", re.I)
+# The two lines by name only, whatever follows them: counted in a refusal's facts (scarcity.agy_refusal_facts) so a
+# live banner that differs from the reconstruction is told apart from a signed-out screen without a hand run.
+LOGGED_IN_LINE = re.compile(r"\bLogged in as\b", re.I)
+PLAN_LINE = re.compile(r"\bYour Plan:", re.I)
+BANNER_ACCOUNT_LINE = "account-line"      # 1.5.16: `<account> (Google AI Pro)` on the banner's account line
+BANNER_PLAN_LINE = "plan-line"            # 1.5.22: `Logged in as <account>.` and `Your Plan: Google AI Pro`
+BANNER_FORMS = (BANNER_ACCOUNT_LINE, BANNER_PLAN_LINE)
 # Any of these on agy's screen means the session bills outside a personal subscription: refused even with a tier shown.
 NON_SUBSCRIPTION = re.compile(
     r"\bapi[\s_-]?key\b|\bvertex\b|\benterprise\b|pay[\s-]*as[\s-]*you[\s-]*go|application default credentials"
@@ -475,49 +503,163 @@ def scrub_account(text: str) -> str:
     return EMAIL.sub("<account>", text)
 
 
-def banner_tier(text: str) -> str | None:
-    """The tier word ("Pro" / "Ultra") of the start-up banner's account line in `text` (raw or scrubbed), else None.
-
-    The ONE account-line proof (#144 fix round): the tier check below, the probe's boot readiness and the clearing of
-    agy's transient "not signed in" notice all call this. A bare email anywhere else on screen (a "Choose account"
-    picker, a sign-in prompt) is not an account line and never counts."""
-    m = TIER_PATTERN.search(scrub_account(text))
-    return m.group(1) if m else None
+def _forms(form: str | None) -> tuple[str, ...]:
+    if form is None:
+        return BANNER_FORMS
+    if form not in BANNER_FORMS:
+        raise ValueError(f"unknown agy banner form {form!r}")
+    return (form,)
 
 
-def check_subscription(banner: str, usage: str = "") -> str:
+def proof_spans(scrubbed: str, form: str | None = None) -> list[tuple[int, int, str, str]]:
+    """Every account proof in `scrubbed` (a screen after scrub_account) of the banner form(s) accepted, sorted by position:
+    (start, end, tier word, form). `form` None accepts every known form; the probe passes its agy version's form.
+    account-line: each `<account> (Google AI Pro|Ultra)` line. plan-line: ONE proof when a `Logged in as <account>` line
+    and a `Your Plan: Google AI Pro|Ultra` line are both present (either order), spanning from the first to the last."""
+    out: list[tuple[int, int, str, str]] = []
+    for f in _forms(form):
+        if f == BANNER_ACCOUNT_LINE:
+            out += [(m.start(), m.end(), m.group(1), f) for m in TIER_PATTERN.finditer(scrubbed)]
+        else:
+            logged = list(LOGGED_IN_PATTERN.finditer(scrubbed))
+            plans = list(PLAN_PATTERN.finditer(scrubbed))
+            if logged and plans:
+                out.append((min(logged[0].start(), plans[0].start()), max(logged[-1].end(), plans[-1].end()),
+                            plans[0].group(1), f))
+    return sorted(out)
+
+
+def banner_tier(text: str, form: str | None = None) -> str | None:
+    """The tier word ("Pro" / "Ultra") of the start-up banner's account proof in `text` (raw or scrubbed), else None.
+
+    The ONE account proof (#144 fix round): the tier check below, the probe's boot readiness and the clearing of agy's
+    transient "not signed in" notice all call this. A bare email anywhere else on screen (a "Choose account" picker, a
+    sign-in prompt) is not a proof and never counts. `form`: the agy version's banner form (proof_spans); None, any."""
+    spans = proof_spans(scrub_account(text), form)
+    return spans[0][2] if spans else None
+
+
+def check_subscription(banner: str, usage: str = "", form: str | None = None) -> str:
     """The personal tier agy's start-up banner shows ("AI Pro" / "AI Ultra"), or SubscriptionUnproven. The tier is read
-    from `banner` only (the account line `<email> (Google AI Pro)`); both `banner` and `usage` (the /usage answer) are
+    from `banner` only (the account proof of `form`: 1.5.16's `<email> (Google AI Pro)` line, or 1.5.22's `Logged in
+    as <email>.` + `Your Plan: Google AI Pro`; None accepts either); both `banner` and `usage` (the /usage answer) are
     checked for a non-subscription login: an API key / Vertex / enterprise / pay-as-you-go / Cloud billing anywhere
-    refuses. Also refused: no tier, an unknown tier, or TIER_PATTERN_CONFIRMED False. Messages hold fixed words and the
-    tier only, never screen text."""
+    refuses. Also refused: no tier, an unknown tier, or the matched form's *_PATTERN_CONFIRMED False. Messages hold
+    fixed words and the tier only, never screen text."""
     banner_text = scrub_account(banner)
     bad = NON_SUBSCRIPTION.search(banner_text + "\n" + scrub_account(usage))
     if bad:
         raise SubscriptionUnproven("agy's screen names a non-subscription login or billing "
                                    f"({re.sub(r'[^a-z ]', ' ', bad.group(0).lower()).strip()!r}); refused")
-    word = banner_tier(banner)
-    if not word:
+    spans = proof_spans(banner_text, form)
+    if not spans:
         raise SubscriptionUnproven("agy's start-up banner shows no personal Google AI subscription tier; refused")
+    _, _, word, used = spans[0]
     tier = f"AI {word.title()}"
-    if not TIER_PATTERN_CONFIRMED:
+    if not (TIER_PATTERN_CONFIRMED if used == BANNER_ACCOUNT_LINE else PLAN_PATTERN_CONFIRMED):
         raise SubscriptionUnproven(f"tier {tier!r} matched a pattern not confirmed for this agy version; refused")
     return tier
 
 
+# --------------------------------------------------------------------------------------------- version allowlist (2026-12-02)
+# agy auto-updates itself (1.5.16 on 2026-11-24, 1.5.20 by 11-30, 1.5.21 on 12-01, 1.5.22 on 12-02), and this module's
+# allowlists are read against a version's REAL files and screens. So the version is read first (`agy --version`: one
+# line; on 1.5.22 no log file, no updater run, no network seen, ~0.5 s) and must be one that was reviewed; anything else
+# refuses `unsupported-version` by name instead of failing later on a screen that no longer matches (every sample from
+# 1.5.20 to 1.5.22 refused `signin_timeout` / `not-logged-in` while agy was signed in). Adding a version: read its config
+# files (check_settings' schemas), its start-up banner (the form) and its /usage screen on the owner's machine, then pin
+# it here with the date (docs/AGY-LANE.md "Adding an agy version").
+SUPPORTED_VERSIONS: dict[str, str] = {
+    "1.5.16": BANNER_ACCOUNT_LINE,    # files and banner read on the Air 2026-11-24 (#144 round 2)
+    "1.5.22": BANNER_PLAN_LINE,       # files read on the Air 2026-12-02; banner form reconstructed (PLAN_PATTERN, provisional)
+}
+VERSION_TIMEOUT_S = 20                # a cold 233 MB binary answered in 0.5 s on the Air; a hang is an exec failure
+_VERSION_LINE = re.compile(r"^(\d{1,4}\.\d{1,4}\.\d{1,4})$")
+# (realpath, mtime_ns, size, inode) -> version: one `--version` per binary per process; a replaced binary is a new key.
+_VERSION_CACHE: dict[tuple, str] = {}
+
+
+class AgyVersion(NamedTuple):
+    version: str
+    banner_form: str
+
+
+class UnsupportedVersion(AgyLaneError):
+    """agy's version is not in SUPPORTED_VERSIONS, or could not be read: its files and screens are unreviewed."""
+    kind = "unsupported-version"
+
+
+class AgyExecFailed(AgyLaneError):
+    """agy could not be started for `--version` (the binary does not run here, or hung)."""
+    kind = "exec-failed"
+
+
+def _existing_dir(path: str | os.PathLike) -> str:
+    """`path` or its nearest existing ancestor: all inside the dotenv walk check_dotenv made for `path`."""
+    p = os.path.abspath(path)
+    while not os.path.isdir(p):
+        parent = os.path.dirname(p)
+        if parent == p:
+            break
+        p = parent
+    return p
+
+
+def agy_version(binary: str, env: Mapping[str, str], workdir: str | os.PathLike) -> str:
+    """`agy --version` as one `N.N.N` line (run by absolute path with execve semantics, the allowlisted env, stdin
+    closed, in `workdir` or its nearest existing ancestor; cached per binary). AgyExecFailed when agy cannot start or
+    hangs; UnsupportedVersion when it exits non-zero or prints anything but one version line (never echoed)."""
+    try:
+        st = os.stat(binary)
+    except OSError as exc:
+        raise AgyExecFailed(f"agy could not be read ({type(exc).__name__}); refused")
+    key = (os.path.realpath(binary), st.st_mtime_ns, st.st_size, st.st_ino)
+    hit = _VERSION_CACHE.get(key)
+    if hit:
+        return hit
+    try:
+        r = subprocess.run([binary, "--version"], cwd=_existing_dir(workdir), env=dict(env), stdin=subprocess.DEVNULL,
+                           capture_output=True, timeout=VERSION_TIMEOUT_S, executable=binary)
+    except subprocess.TimeoutExpired:
+        raise AgyExecFailed(f"agy --version did not exit within {VERSION_TIMEOUT_S} s; refused")
+    except OSError as exc:
+        raise AgyExecFailed(f"agy --version could not be started ({type(exc).__name__}); refused")
+    if r.returncode != 0:
+        raise UnsupportedVersion(f"agy --version exited {r.returncode}: version unknown; refused")
+    lines = r.stdout.decode("utf-8", "replace").strip().splitlines()
+    m = _VERSION_LINE.match(lines[0].strip()) if len(lines) == 1 else None
+    if not m:
+        raise UnsupportedVersion("agy --version did not print one version line: version unknown; refused")
+    _VERSION_CACHE[key] = m.group(1)
+    return m.group(1)
+
+
+def check_version(binary: str, env: Mapping[str, str], workdir: str | os.PathLike) -> AgyVersion:
+    """The agy version and its banner form, or UnsupportedVersion (by version, with the supported ones; never a path)."""
+    version = agy_version(binary, env, workdir)
+    form = SUPPORTED_VERSIONS.get(version)
+    if form is None:
+        raise UnsupportedVersion(f"agy {version} is not a version this router's isolation was checked against "
+                                 f"(supported: {', '.join(sorted(SUPPORTED_VERSIONS))}); refused until its files and "
+                                 "banner are reviewed (docs/AGY-LANE.md)")
+    return AgyVersion(version, form)
+
+
 # --------------------------------------------------------------------------------------------- the one launch path
 def prepare(configured: str | None, environ: Mapping[str, str], env_file: Mapping[str, str] | None = None, *,
-            workdir: str | os.PathLike) -> tuple[str, dict[str, str]]:
-    """Every agy process the router starts goes through here first (the /usage probe and `agy models`): the configured
-    absolute binary, the allowlisted env (Google-family names in the env file: ForbiddenEnv), the settings guard, the
-    dotenv guard for `workdir` (the /usage probe's fixed folder, or the fixed parent `agy models`' per-run folder is made
-    in). The caller checks the folder it starts agy in again with check_dotenv just before the start. Returns (binary, env); raises an AgyLaneError before
-    anything is started."""
+            workdir: str | os.PathLike) -> tuple[str, dict[str, str], AgyVersion]:
+    """Every agy process the router starts goes through here first (the /usage probe, `agy models`, the served
+    adapter's preflight): the configured absolute binary, the allowlisted env (Google-family names in the env file:
+    ForbiddenEnv), the settings guard, the dotenv guard for `workdir` (the /usage probe's fixed folder, or the fixed
+    parent `agy models`' per-run folder is made in), then the version allowlist (`agy --version` in that checked folder:
+    the only agy process started here). The caller checks the folder it starts agy in again with check_dotenv just
+    before the start. Returns (binary, env, AgyVersion); raises an AgyLaneError before anything else is started."""
     binary = resolve_binary(configured)
     env = child_env(environ, env_file)
     check_settings(env["HOME"])
     check_dotenv(env["HOME"], workdir)
-    return binary, env
+    agy = check_version(binary, env, workdir)
+    return binary, env, agy
 
 
 def run_models(configured: str | None, environ: Mapping[str, str], env_file: Mapping[str, str] | None = None,
@@ -532,7 +674,7 @@ def run_models(configured: str | None, environ: Mapping[str, str], env_file: Map
     if workdir is None:
         from cortados_router import scarcity
         workdir = Path(scarcity.STATE) / "usage-probe"
-    binary, env = prepare(configured, environ, env_file, workdir=workdir)
+    binary, env, _ = prepare(configured, environ, env_file, workdir=workdir)
     Path(workdir).mkdir(parents=True, exist_ok=True)
     # "agy-models-*", not "p*": the probe reaper's stale sweep only touches p* folders
     work = tempfile.mkdtemp(prefix="agy-models-", dir=str(workdir))
