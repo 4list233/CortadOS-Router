@@ -138,7 +138,9 @@ class TaskExportTests(ChildTaskBase):
         self.assertEqual(ev[1]["name"], "Bash")
         self.assertEqual(ev[1]["input"], {"command": "echo ***"})
         self.assertEqual(ev[2], {"type": "tool_result", "tool_use_id": "toolu_1", "is_error": False,
-                                 "content": "out ***"})
+                                 "content": "out ***", "attempt": 1})
+        self.assertEqual({e["attempt"] for e in ev}, {1})               # #166 stage C: every event names its attempt
+        self.assertIsNone(rec["requeue"])                                 # one attempt, never re-queued
         self.assertEqual(ev[5]["text"], "done ***")
         # the unparseable line was withheld by the runner and carried over as its count
         self.assertEqual(res["redact_unparsed_lines"], 1)
@@ -895,6 +897,46 @@ class TaskExportTests(ChildTaskBase):
         self.assertEqual(ct.export_path(), (self.export_file(), "default"))
         os.environ[ct.EXPORT_ENV] = os.path.join(self.tmp, "x.jsonl")
         self.assertEqual(ct.export_path(), (os.path.join(self.tmp, "x.jsonl"), "env"))
+
+    def test_export_carries_attempt_per_event_and_the_requeue_block(self):
+        """#166 stage C (docs/proposals/166-BLOCKED-STATE.md §4.3): one stdout.log, the attempts delimited by the
+        runner's own cortados_attempt line; the export tags every event with its attempt, shows the marker as an
+        `attempt` event, and carries the `requeue` block (attempts with timings)."""
+        for name, val in (("REQUEUE_DELAYS_S", (0.3, 0.3, 0.3)), ("REQUEUE_MIN_REMAINING_S", 0)):
+            p = mock.patch.object(ct, name, val)
+            p.start()
+            self.addCleanup(p.stop)
+        os.environ["FAKE_CLAUDE_MODE"] = "stream-requeue"
+        tid = self.start()
+        end = time.time() + 60
+        while time.time() < end:
+            _, w = self.call("wait_task", task_id=tid, timeout_s=20)
+            if w["state"] in ct.TERMINAL_STATES:
+                break
+        self.assertEqual(w["state"], "succeeded", w)
+        res = _wait_export(ct.task_path(tid))
+        self.assertTrue(res["export"]["ok"], res["export"])
+        [rec] = [r for r in self.records() if r["task_id"] == tid]
+        self.assertEqual(rec["state"], "succeeded")
+        attempts = [e["attempt"] for e in rec["events"]]
+        self.assertEqual(sorted(set(attempts)), [1, 2])
+        self.assertLess(max(i for i, a in enumerate(attempts) if a == 1), min(i for i, a in enumerate(attempts) if a == 2))
+        marks = [e for e in rec["events"] if e["type"] == "attempt"]
+        self.assertEqual([(e["n"], e["mode"], e["reason"], e["attempt"]) for e in marks],
+                         [(2, "resume", "classifier_unavailable", 2)])
+        self.assertEqual(rec["event_counts"]["attempt"], 1)
+        self.assertEqual(rec["event_counts"]["result"], 2)                # both attempts' result records
+        rq = rec["requeue"]
+        self.assertEqual(rq["attempts"], 2)
+        self.assertNotIn("stopped_reason", rq)
+        self.assertEqual([(r["n"], r["mode"]) for r in rq["runs"]], [(1, "start"), (2, "resume")])
+        for r in rq["runs"]:
+            self.assertIsInstance(r["started_at"], float)
+            self.assertIsInstance(r["ended_at"], float)
+            self.assertGreaterEqual(r["ended_at"], r["started_at"])
+        self.assertEqual(rq["runs"][0]["exit_code"], 0)
+        self.assertEqual(rec["denials"]["items"][0]["attempt"], 1)
+        self.assertEqual(rec["tool_uses"], {"Write": 1, "Bash": 2})
 
     def test_a_record_that_still_matches_a_credential_is_never_written(self):
         tid, d = self._manual_task("ok")

@@ -292,6 +292,17 @@ class CollectTest(unittest.TestCase):
         self.assertIsNone(bad)
         self.assertEqual(hb["tasks"]["items"][0]["state"], "blocked")
 
+    def test_a_requeued_task_shows_its_wait_as_a_phase(self):
+        """#166 stage C: a running child whose runner waits to retry it (the auto-mode classifier gave no verdict) stays
+        `running` in the live view with a fixed-vocabulary phase; the heartbeat may carry that phase too."""
+        def peek2(tid):
+            return {"phase": "requeued", "ended": False, "workspace": "active"} if tid == RUNNING else peek(tid)
+        t = fixture_view(peek=peek2)["tasks"]
+        [row] = [r for r in t["running"] if r["task_id"] == RUNNING]
+        self.assertEqual((row["state"], row["phase"]), ("running", live.REQUEUE_PHASE))
+        self.assertIn(live.REQUEUE_PHASE, live.HB_TASK_PHASES)
+        self.assertEqual(t["counts"]["running"], fixture_view()["tasks"]["counts"]["running"])
+
     def test_task_ended_on_its_host_without_an_end_event_is_unknown(self):
         t = fixture_view(peek=lambda tid: {"phase": None, "ended": True, "workspace": None})["tasks"]
         self.assertEqual(t["counts"]["running"], 0)
@@ -1028,6 +1039,15 @@ class PeekTest(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(d)), before)            # nothing written, reaped or recovered
         Path(d, child_tasks.WORKSPACE_FILE).write_text("{not json")
         self.assertEqual(child_tasks.peek_local(RUNNING)["workspace"], None)
+        # #166 stage C: the runner's requeue.json is the re-queue wait (the Chrome queue marker, earlier, wins)
+        Path(d, child_tasks.REQUEUE_FILE).write_text(json.dumps({"attempt": 2, "next_at": 1.0}))
+        self.assertEqual(child_tasks.peek_local(RUNNING)["phase"], "queued")
+        os.unlink(os.path.join(d, child_tasks.QUEUED_MARKER))
+        listing = sorted(os.listdir(d))
+        self.assertEqual(child_tasks.peek_local(RUNNING)["phase"], "requeued")
+        self.assertEqual(sorted(os.listdir(d)), listing)                   # still read-only
+        os.unlink(os.path.join(d, child_tasks.REQUEUE_FILE))
+        Path(d, child_tasks.QUEUED_MARKER).write_text("")
         Path(d, child_tasks.REMOTE_STUB).write_text(json.dumps({"host": "air"}))
         self.assertIsNone(child_tasks.peek_local(RUNNING))         # a remote task is never peeked (nor asked over ssh)
 
