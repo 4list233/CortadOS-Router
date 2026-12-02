@@ -942,6 +942,10 @@ class CodexEndpointTests(unittest.TestCase):
         self.assertIn("0.167.0", message)
         self.assertIn("0.163.0-0.166.0", message)
         self.assertEqual(self.reg.sessions, {})
+        # The refusal must still land in a named failure category, never the generic backend_error (fix round 2):
+        # a BridgeError built straight from codex_cli_version's message loses the "cliVersion" category pattern.
+        diag = provider_server.failure_diagnostic(BridgeError(message))
+        self.assertTrue(diag.startswith("backend_protocol_error: "), diag)
 
     def test_a_new_user_message_while_a_call_is_pending_fails_the_call_and_starts_a_new_turn(self):
         history = [{"role": "user", "content": "please use tool"}]
