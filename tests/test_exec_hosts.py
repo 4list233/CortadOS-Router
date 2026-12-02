@@ -303,6 +303,47 @@ class ContainerBlockTests(unittest.TestCase):
             self.assertTrue(h.container_error, block)
             self.assertEqual(h.default_isolation(), "host", block)
 
+    def test_malformed_values_never_break_host_loading_enabled_or_not(self):
+        # B2 (review of b5fc7a4): an explicit null where a value is required, a wrong type, a non-finite or an
+        # out-of-range number is a HostError inside the block's parsing, so the host loads and containers are off
+        # with container_config_invalid, whether the block is enabled or not.
+        bad_values = [
+            ("cpu_overcommit", None),                      # the review's reproduction: float(None)
+            ("queue_max_s", None),                         # None > limit
+            ("vm_overhead_mib", None),                     # arithmetic on None with VM memory supplied
+            ("egress_reserve_mib", None),
+            ("enabled", None),
+            ("runtime", None), ("docker", None), ("vm_memory_mib", None), ("vm_cpus", None),
+            ("subnet", None), ("host_alias", None), ("requests", None),
+            ("vm_cpus", float("nan")), ("vm_cpus", float("inf")), ("cpu_overcommit", float("nan")),
+            ("queue_max_s", float("inf")), ("queue_max_s", float("nan")),
+            ("vm_memory_mib", 10 ** 400), ("vm_cpus", 10 ** 400), ("vm_cpus", 1e308),
+            ("vm_memory_mib", 1 << 40), ("vm_overhead_mib", 1 << 40), ("egress_reserve_mib", 1 << 40),
+            ("max_containers", 10 ** 6), ("max_containers", True), ("max_containers", 1.5),
+            ("cpu_overcommit", "1.0"), ("queue_max_s", [1]),
+        ]
+        for enabled in (True, False):
+            for key, value in bad_values:
+                block = {**GOOD_BLOCK, "enabled": enabled, key: value}
+                if key == "enabled":
+                    block["enabled"] = value
+                h = self.host(container=block)                     # never raises: host tasks are unaffected
+                self.assertIsNone(h.container, (enabled, key, value))
+                self.assertEqual(h.container_refusal(), eh.CONTAINER_CONFIG_INVALID, (enabled, key, value))
+                self.assertTrue(h.container_error, (enabled, key, value))
+        # the review's exact reproduction, disabled block, VM memory absent
+        h = eh.Host("air", {"root": "/w", "container": {"enabled": False, "cpu_overcommit": None}})
+        self.assertEqual(h.container_refusal(), eh.CONTAINER_CONFIG_INVALID)
+
+    def test_absent_optional_fields_and_explicit_null_max_containers_are_fine(self):
+        h = self.host(container={**GOOD_BLOCK, "max_containers": None})   # null = no count cap (documented)
+        self.assertIsNone(h.container_refusal())
+        self.assertIsNone(h.container.max_containers)
+        h = self.host(container={"enabled": False})                       # a disabled block needs nothing else
+        self.assertEqual(h.container_refusal(), eh.CONTAINER_DISABLED)
+        h = self.host(container={**GOOD_BLOCK, "max_containers": 241})
+        self.assertEqual(h.container.max_containers, 241)               # the address pool .10-.250
+
     def test_isolation_default_container_only_applies_while_enabled(self):
         self.assertEqual(self.host(container=GOOD_BLOCK, isolation_default="container").default_isolation(),
                          "container")

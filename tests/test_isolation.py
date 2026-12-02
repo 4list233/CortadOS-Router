@@ -65,6 +65,21 @@ class DockerBinTests(FakeDockerBase):
                 with self.assertRaises(AssertionError, msg=p):
                     iso.docker_bin(self.cfg)
 
+    def test_only_the_repo_fake_is_accepted_not_any_temp_executable(self):
+        # Non-blocking review note: the guard is an identity check on tests/fixtures/fake-docker, not "anything
+        # under a temp dir" (a symlink to the fake resolves to it and is accepted).
+        other = os.path.join(self.tmp, "docker")
+        with open(other, "w") as f:
+            f.write("#!/bin/sh\nexit 0\n")
+        os.chmod(other, 0o755)
+        link = os.path.join(self.tmp, "fake-link")
+        os.symlink(FAKE, link)
+        with mock.patch.dict(os.environ, {"CORTADOS_DOCKER_BIN": other}):
+            with self.assertRaises(AssertionError):
+                iso.docker_bin(self.cfg)
+        with mock.patch.dict(os.environ, {"CORTADOS_DOCKER_BIN": link}):
+            self.assertEqual(iso.docker_bin(self.cfg), link)
+
     def test_outside_unittest_the_host_block_names_the_binary(self):
         with mock.patch.object(iso, "_under_unittest", return_value=False), mock.patch.dict(os.environ):
             os.environ.pop("CORTADOS_DOCKER_BIN", None)
@@ -123,7 +138,8 @@ class VersionTests(FakeDockerBase):
             self.assertEqual(cm.exception.reason, iso.CONTAINER_RUNTIME_UNAVAILABLE, st)
 
     def test_missing_binary_is_unavailable(self):
-        with mock.patch.dict(os.environ, {"CORTADOS_DOCKER_BIN": os.path.join(self.tmp, "no-such-docker")}):
+        with mock.patch.dict(os.environ, {"CORTADOS_DOCKER_BIN": os.path.join(self.tmp, "no-such-docker")}), \
+                mock.patch.object(iso, "_test_fake", return_value=True):     # a binary that does not exist
             with self.assertRaises(iso.IsolationError) as cm:
                 iso.version(self.cfg)
             self.assertEqual(cm.exception.reason, iso.CONTAINER_RUNTIME_UNAVAILABLE)
@@ -352,6 +368,41 @@ class LifecycleTests(FakeDockerBase):
         self.set_state(fail={"container inspect": {"rc": 0, "stdout": "not json"}})
         with self.assertRaises(iso.IsolationError):
             iso.inspect(name, self.cfg)
+
+    def test_container_gone_check_maps_exists(self):
+        # B1 part b's wiring: gone = True only when docker says there is no such container.
+        name = iso.container_name(TID)
+        gone = iso.container_gone_check(self.cfg)
+        self.set_state(containers=self.running(name))
+        self.assertIs(gone(TID), False)
+        self.set_state()
+        self.assertIs(gone(TID), True)
+        self.set_state(down=True)
+        self.assertIsNone(gone(TID))                                   # daemon down: unknown, never gone
+        self.set_state(fail={"container inspect": {"rc": 1, "stderr": "permission denied"}})
+        self.assertIsNone(gone(TID))                                   # any other failure: unknown
+        self.assertEqual(self.calls()[0], ["container", "inspect", "--format", "{{.Id}}", name])
+
+    def test_removal_failure_keeps_the_reservation_and_success_reclaims_it(self):
+        from cortados_router import container_capacity as cc
+        root = tempfile.mkdtemp(prefix="iso-cc-")
+        budget = cc.Budget(memory_mib=1024, cpus=1.0)
+        name = iso.container_name(TID)
+        other = "t20261201000000-0000beef"
+        self.assertIsInstance(cc.try_admit(root, TID, cc.Request(1024, 1.0), budget, runner=(11, "a"),
+                                           alive=lambda p, s: True), cc.Admitted)
+        dead = (lambda p, s: p != 11)                                  # TID's runner died
+        self.set_state(containers=self.running(name), stubborn=[name],
+                       fail={"kill": {"rc": 1, "stderr": "cannot kill"}})
+        self.assertEqual(iso.terminate(name, 1, self.cfg), "error")    # the dead runner's recovery could not remove it
+        gone = iso.container_gone_check(self.cfg)
+        r = cc.try_admit(root, other, cc.Request(512, 0.5), budget, runner=(12, "b"), alive=dead, container_gone=gone)
+        self.assertIsInstance(r, cc.Queued)
+        self.set_state(containers=self.running(name))
+        self.assertEqual(iso.terminate(name, 1, self.cfg), "stopped")  # a later cleanup removes it
+        r = cc.try_admit(root, other, cc.Request(512, 0.5), budget, runner=(12, "b"), alive=dead, container_gone=gone)
+        self.assertIsInstance(r, cc.Admitted)
+        self.assertEqual(r.ip_index, 10)
 
     def test_list_by_label_and_prune(self):
         old, new = "cortados-t20261101000000-00000001", "cortados-t20261201000000-00000002"
