@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 H = 3600.0
@@ -339,7 +340,8 @@ class EqualPace(Replay):
         share = {p: {"eq": 1.0, "share": 25.0} for p in pools}
         return {"policy": "equal-pace", "notes": [], "actual_7d": {"pools": share}, "replay_share": share,
                 "projected_end": {p: {"used_pct": e, "at": "reset"} for p, e in ends.items()}, "pace": pools,
-                "level": {"L": L}, "idle_room": list(idle), **kw}
+                "level": {"L": L}, "idle_room": list(idle),
+                "idle_evidence": {"ticks": 9, "qualified": sorted(pools), "measured": sorted(pools), "hours": 3}, **kw}
 
     def test_within_five_points_check_passes_on_a_balanced_synthetic_week_and_fails_on_an_unbalanced_one(self):
         ok = self.compare(self.result({"claude": 58.0, "claude#b": 60.0, "codex": 62.5}))
@@ -392,6 +394,53 @@ class EqualPace(Replay):
         data = self.copy_dir()
         self.assertEqual(self.run_policy(data, "equal-pace")["idle_room"], [])
 
+    def test_checks_without_evidence_are_na_never_pass(self):
+        rp = script("scarcity_v2_replay")
+        ends = {"claude": 60.0, "codex": 60.0}
+        two = {"claude": {"cap": 95.0, "F": 40.0}, "codex": {"cap": 95.0, "F": 50.0}}
+        h = int(START // 3600)
+        ok = rp.idle_evidence([(h, two)], {h: {"codex"}})
+        self.assertEqual(ok, {"ticks": 1, "qualified": ["codex"], "measured": ["claude", "codex"], "hours": 1})
+        cases = (("no readings", [], {h: {"codex"}}),
+                 ("no qualifying demand", [(h, two)], {}),
+                 ("no measurable pool", [(h, {"local:pro": {"kind": "capacity"}})], {h: {"codex"}}),
+                 ("only one measurable pool", [(h, {"codex": two["codex"]})], {h: {"codex"}}),
+                 ("no hour", [(h, two)], {h: {"cursor"}}),            # demand only on a pool nobody measures
+                 ("no hour", [(h, two)], {h + 5: {"codex"}}))          # readings and demand never in one hour
+        for why, ticks, qual in cases:
+            self.assertEqual(rp.idle_room(ticks, qual, {}), [])
+            out = self.compare(self.result(ends, idle_evidence=rp.idle_evidence(ticks, qual)))
+            self.assertRegex(out, rf"check 2 \(equal-pace\).*n/a \(insufficient evidence: {why}")
+            self.assertNotRegex(out, r"check 2 \(equal-pace\).*PASS")
+            self.assertRegex(out, r"overall \(equal-pace\): n/a")
+        old = self.result(ends)
+        del old["idle_evidence"]                                       # a result that does not carry its evidence
+        self.assertRegex(self.compare(old), r"check 2 \(equal-pace\).*n/a")
+        # check 1: no pool, or one pool, with qualifying demand
+        for q, why in ((set(), "no pool"), ({"codex"}, "only Codex")):
+            r = self.result(ends)
+            for p in r["pace"]:
+                r["pace"][p]["qualified"] = p in q
+            out = self.compare(r)
+            self.assertRegex(out, rf"check 1 \(equal-pace\).*n/a \(insufficient evidence: {why}")
+            self.assertRegex(out, r"overall \(equal-pace\): n/a")
+        self.assertRegex(self.compare(self.result(ends)), r"overall \(equal-pace\): PASS")
+        self.assertRegex(self.compare(self.result({"claude": 60.0, "codex": 70.0})), r"overall \(equal-pace\): FAIL")
+        # a finding is a finding even when the other check has no evidence
+        self.assertRegex(self.compare(self.result({"claude": 60.0, "codex": 70.0}, idle_evidence={})),
+                         r"overall \(equal-pace\): FAIL")
+
+    def test_a_replay_without_demand_passes_nothing(self):
+        data = self.copy_dir()
+        con = sqlite3.connect(data / "router-copy.db")
+        con.execute("DELETE FROM routes")
+        con.commit()
+        con.close()
+        out = self.compare(self.run_policy(data, "equal-pace"))
+        self.assertRegex(out, r"check 1 \(equal-pace\).*n/a")
+        self.assertRegex(out, r"check 2 \(equal-pace\).*n/a")
+        self.assertNotIn("PASS", out)
+
     def test_refuses_live_paths_for_the_new_inputs(self):
         data = self.copy_dir()
         live = data.parent / "home" / ".cortados"
@@ -410,6 +459,60 @@ class EqualPace(Replay):
             p = self.replay(data, "--repo", str(ROOT), "--data", str(data), "--db", str(data / "router-copy.db"),
                             "--policy", "equal-pace", "--out", str(data.parent / "o.json"), f"{flag}={v}")
             self.assertEqual(p.returncode, 2, (flag, v, p.stderr))
+            self.assertFalse((data.parent / "o.json").exists())
+
+
+class LiveGuard(unittest.TestCase):
+    """The one live-home guard of the scarcity v2 scripts, on FAKE homes only."""
+
+    def test_the_live_directory_itself_is_refused_and_every_way_to_name_it(self):
+        sr = script("scarcity_v2_shadow_report")
+        self.assertIs(script("scarcity_v2_replay").refuse_live, sr.refuse_live)
+        root = Path(tempfile.mkdtemp(prefix="sv2-guard-"))
+        home, other = root / "home", root / "other"
+        for d in (home / ".cortados" / "sub", other, root / "copy"):
+            d.mkdir(parents=True)
+        (home / ".cortados" / "scarcity.json").write_text("{}")
+        (root / "link-live").symlink_to(home / ".cortados")
+        (root / "link-home").symlink_to(home)
+        (root / "copy" / "linked.json").symlink_to(home / ".cortados" / "scarcity.json")
+        (root / "copy-2").mkdir()
+        live = [home / ".cortados", home / ".cortados" / "scarcity.json", home / ".cortados" / "sub" / "new.json",
+                home / "x" / ".." / ".cortados", root / "link-live", root / "link-live" / "router.db",
+                root / "link-home" / ".cortados", root / "copy" / "linked.json", other, other / "router.db"]
+        for named_home in (home, root / "link-home"):                  # symlinks on the guard's own side too
+            for state in (other, root / "link-other"):
+                if not state.exists():
+                    state.symlink_to(other)
+                with mock.patch.dict(os.environ, {"HOME": str(named_home), "CORTADOS_HOME": str(state)}):
+                    for p in live:
+                        self.assertIn("live state directory", sr.refuse_live(p) or "", str(p))
+                    for p in (root / "copy", root / "copy" / "router.db", home, root / "copy-2" / "none.json"):
+                        self.assertIsNone(sr.refuse_live(p), str(p))
+        if (home / ".CORTADOS").exists():                              # a case-insensitive volume (macOS)
+            with mock.patch.dict(os.environ, {"HOME": str(home), "CORTADOS_HOME": ""}):
+                self.assertIn("live state directory", sr.refuse_live(home / ".CORTADOS" / "router.db") or "")
+
+    def test_the_replay_refuses_the_live_directory_as_data_and_linked_inputs(self):
+        r = Replay("test_db_is_opened_read_only")
+        data = r.copy_dir()
+        home = data.parent / "home"
+        live = home / ".cortados"
+        live.mkdir()
+        for f in list(data.iterdir()):
+            (live / f.name).write_bytes(f.read_bytes())
+        (data.parent / "link").symlink_to(live)
+        linked = data.parent / "linked"                                # a "copy" whose scarcity.json is the live file
+        linked.mkdir()
+        for f in data.iterdir():
+            (linked / f.name).write_bytes(f.read_bytes())
+        (linked / "scarcity.json").unlink()
+        (linked / "scarcity.json").symlink_to(live / "scarcity.json")
+        for d in (live, data.parent / "link", linked):
+            p = r.replay(data, "--repo", str(ROOT), "--data", str(d), "--db", str(data / "router-copy.db"),
+                         "--policy", "before", "--out", str(data.parent / "o.json"), home=home)
+            self.assertEqual(p.returncode, 2, str(d))
+            self.assertIn("live state directory", p.stderr)
             self.assertFalse((data.parent / "o.json").exists())
 
 
