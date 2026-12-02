@@ -1161,6 +1161,20 @@ test('a background subagent is routed by default: async_launched now, the result
   expect(seen.writes[seen.writes.length - 1][1]).toContain('built it')
 })
 
+test('isolated routed Agent calls fail clearly instead of silently running on the native model (#50)', async () => {
+  const h = agentHandlerFor({})
+  for (const isolation of ['worktree', 'remote']) {
+    for (const run_in_background of [false, true]) {
+      const { $, seen } = bgHost()
+      const out = await h($, { prompt: 'build it', isolation, run_in_background }, nativeNeverRuns)
+      expect(out.deny).toContain('isolation')
+      expect(out.deny).toContain('mcp__cortados-route__start_task')
+      expect(out.deny).toContain('repo')
+      expect(seen.argv).toBe(null)
+    }
+  }
+})
+
 test('routeBackground off still hands a background subagent to native', async () => {
   const h = agentHandlerFor({ routeBackground: false })
   const { $, seen } = bgHost()
@@ -1171,7 +1185,7 @@ test('routeBackground off still hands a background subagent to native', async ()
 
 test('the other pass-through rules still apply to background calls', async () => {
   const h = agentHandlerFor({})
-  for (const extra of [{ subagent_type: 'fork' }, { isolation: 'worktree' }, { isolation: 'remote' }, { name: 'builder' }]) {
+  for (const extra of [{ subagent_type: 'fork' }, { name: 'builder' }]) {
     const { $, seen } = bgHost()
     const out = await h($, { subagent_type: 'general-purpose', prompt: 'p', description: 'd', run_in_background: true, ...extra }, async () => 'native')
     expect(out).toBe('native')
