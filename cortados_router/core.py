@@ -332,7 +332,7 @@ def required_index(t: dict[str, Any], ms: dict[str, Any], use_case: str, D: int 
             break
     if band == "R0":
         return 0.0                                        # reflex: anything qualifies, the cheapest route wins (normally local)
-    floor = val(band) if band in refs and band != "R4" else 0.0
+    floor = val(band) if band in refs else 0.0    # #148: a forced R4 cannot weaken R3
     cw = (t.get("selection") or {}).get("ceiling_work") or {}
     if by_score and ceiling_work_applies(cw, use_case, D):
         floor = max(floor, val(cw.get("require", "R4")))  # insight work goes to the frontier (Forest 2026-09-25)
