@@ -980,14 +980,48 @@ class KeywordBoundContinuationTests(ContinuationRecheckBase):
 
 
 class AutoRouteBoundContinuationTests(ContinuationRecheckBase):
-    """The R0 auto_route bind (main's own case) is covered by the same continuation re-check."""
+    """#170: cost-only local binds move to cloud when a continuation is not admitted."""
     BAND = "R0"
 
-    def test_outward_continuation_is_refused_json(self):
-        self.assertRefusedOutward(stream=False)
+    def assertMoved(self, stream=False):
+        first, got = self.open()
+        (old,) = self.reg.sessions.values()
+        notes = []
+        def note(rid, rule):
+            self.assertNotIn(old.id, self.reg.sessions)
+            notes.append((rid, rule))
+            return True
+        self.reg.route_note = note
+        reply = self.post(self.follow(first, got, OUTWARD_TEXT, stream=stream))
+        (new,) = self.reg.sessions.values()
+        self.assertNotIsInstance(new, server.LocalSession)
+        self.assertNotEqual(new.id, old.id)
+        self.assertEqual(len(self.node_posts()), 1)
+        self.assertEqual(notes[0][0], new.route["route_id"])
+        self.assertIn("moved off local-pro:", notes[0][1])
+        self.assertIn(old.route["route_id"], notes[0][1])
+        self.assertNotIn(OUTWARD_TEXT, notes[0][1])
+        self.assertIn("echo:", reply if stream else json.dumps(reply))
+        return new
 
-    def test_outward_continuation_is_refused_streaming(self):
-        self.assertRefusedOutward(stream=True)
+    def test_outward_continuation_moves_json(self):
+        self.assertMoved()
+
+    def test_outward_continuation_moves_streaming(self):
+        self.assertMoved(stream=True)
+
+    def test_unknown_or_missing_bind_still_refuses(self):
+        first, got = self.open()
+        (old,) = self.reg.sessions.values()
+        for reason in (None, "unknown", "s1", "orchestrator-sensitive"):
+            old.route["bind_reason"] = reason
+            self.refused(self.follow(first, got, OUTWARD_TEXT))
+            self.assertIs(self.reg.sessions[old.id], old)
+        self.assertEqual(len(self.node_posts()), 1)
+
+    def test_no_checker_moves_without_rebinding_to_local(self):
+        self.reg.local_recheck = None
+        self.assertMoved()
 
     def test_safe_continuation_continues(self):
         first, got = self.open()
