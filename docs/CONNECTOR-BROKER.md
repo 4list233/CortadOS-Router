@@ -4,16 +4,22 @@ Status: **design only; nothing built, nothing deployed, no host wiring, no user 
 First written 2026-12-01 by worker task `t20261201172454-8667fb29` (candidate `a9884a1`); **repaired** the same day by
 worker task `t20261201181615-9222f836` after reviewer task `t20261201181245-625ab045` answered REQUEST_CHANGES on three
 points. The repair is recorded in §0. The owner authorized the recommended choice on every open point; each one is in §14
-with its alternative and rationale, so any of them can be reversed before stage 2 starts. Issues: #76 (this), #117
+with its alternative and rationale, so any of them can be reversed before stage 2 starts. **Round 6** (2026-12-02, worker
+task `t20261202174340-d9eb0ab4` after reviewer `t20261202173704-e0fbefe5` answered REQUEST_CHANGES on `b41ee25`) moved the
+install and a fresh-host acceptance into stage 3, added the tailnet HTTP data plane, separated the socket directories,
+gave offline `audit verify` a root entry point, and carried the owner's decisions of 2026-12-01 (confirm-always servers,
+narrow one-off rules, the env store's limits, the container consumer contract): §0, D-B34–D-B43 and the open owner
+decisions of §14.1. Issues: #76 (this), #117
 (connector children, closed), #161 (Stack push), #138 / the container PRD (`docs/PRD-HYBRID-HARNESS-CONTAINERS.md`,
 branch `prd-hybrid-harness-containers`, being amended in parallel), #55 (owner connector sign-ins), #121 (tool-set
 growth), #164 (token rotation).
 
 Reader's map: §0 review repair · §1 what exists today · §2 goals and non-goals · §3 architecture and principals ·
-§4 identity: tiers, task tokens, the sockets · §5 policy · §6 the HTTP MCP interface (§6.3: audit lifecycle state table) · §7 adapters (GitHub through
-the existing `gh` login) · §8 the secrets controller · §9 threat model · §10 containers and the isolation prerequisite ·
-§11 host wiring, the switch and install · §12 failure modes · §13 stages 2–4 · §14 decisions · §15 downstream interfaces ·
-§16 honest limits · §17 sources.
+§4 identity: tiers, task tokens, the sockets · §5 policy (§5.5 confirm-always servers, §5.6 narrow one-off rules) · §6 the
+HTTP MCP interface (§6.3: audit lifecycle state table; §6.4: the tailnet data plane) · §7 adapters (GitHub through
+the existing `gh` login) · §8 the secrets controller (§8.5: named env values, no release) · §9 threat model · §10 containers
+and the isolation prerequisite (§10.5: consumer contract) · §11 host wiring, the switch and install · §12 failure modes ·
+§13 stages 2–4 · §14 decisions (§14.1: open owner decisions) · §15 downstream interfaces · §16 honest limits · §17 sources.
 
 What the brief asked for, in one paragraph: ONE HTTP MCP broker on the Air, running as its own macOS user, serving remote
 MCP servers (OAuth with centralized refresh) and local MCP servers (secrets delivered by profile). A task never holds a
@@ -71,6 +77,19 @@ to the invariant; the special cases it makes redundant (round 4's half-written-g
 `test_reinstall_after_serving_no_change`, `test_reinstall_log_deleted_refuses` and `test_init_refuses_prior_state`.
 Rounds 1–4 above are unchanged in substance; round 4's D-B27 is superseded in its install wording by D-B28.
 
+**Round 6 repair** (reviewer `t20261202173704-e0fbefe5` on `b41ee25`; worker `t20261202174340-d9eb0ab4`, 2026-12-02):
+
+| # | Finding | Repair | Where |
+|---|---|---|---|
+| 6.1 | Stage 3 had no fresh-host acceptance: the install script and its tests sat in stage 4, so nothing before stage 4 proved that an empty host ends up serving one brokered call with every direct path refused | `scripts/install_connector_broker.sh`, `tests/test_install_connector_broker.py` and every install test move into **stage 3's** owned paths and acceptance command (written and tested with fakes only, **not run**); stage 4 only appends the runner step (step 10). New `tests/test_broker_fresh_host.py::test_fresh_host_broker_only`: empty fake host → install → genesis and checkpoint readable as the broker principal → store chosen and a **fake** credential onboarded through the admin interface → daemon serving → scoped mint by a fake runner peer uid (no stage-4 runner code imported) → one successful fake connector call through the HTTP broker → direct credential paths, mint and admin refused to a task/container | §3, §11.3, §13, §13.1, §14 D-B34 |
+| 6.2 | One data plane only (`127.0.0.1:8435` through the relay); the owner requires HTTP on the tailnet, one token per task, container friendly | A second data-plane listener, **off by default**, bound to one explicit configured tailnet address (validated inside `100.64.0.0/10` or `fd7a:115c:a1e0::/48`; never `0.0.0.0`, `::`, a wildcard or a name); WireGuard is the transport confidentiality, with what it does and does not protect stated; `tailscale serve` recorded as the alternative not chosen. Routes `/mcp/<server>` and `/health` (`{ok}` only) and nothing else; mint and admin never on HTTP. Task identity comes only from the token's mint record; the caller's `x-cortados-task` is stripped on the tailnet listener; every token is bound at mint to one listener kind (`relay` \| `tailnet`) and, for `tailnet`, to the exact peer source address. `test_tailnet_task_boundary` (stage 2) | §4.2, §4.3, §6, §6.4, §9.2, §10.5, §11.1, §12, §13, §14 D-B35, D-B36, §16 |
+| 6.3 | `mint.sock` and `owner.sock` shared `/var/run/cortados-broker/` with two different groups, so a directory traversable by one group's member exposed the other socket's path | Two directories, two groups: `/var/run/cortados-broker-mint/` (`cortadosbroker:cortadosmint` 0750) and `/var/run/cortados-broker-owner/` (`cortadosbroker:cortadosadmin` 0750); one socket per directory, any other entry refuses the daemon. `test_socket_directory_access` (stage 2 path rules on a permission-aware fake filesystem; stage 3 the installer) | §3, §4.3, §11.3, §12, §13.1, §14 D-B37 |
+| 6.4 | Offline `audit verify` ran as `cortadosadmin`, which cannot read `/var/db/cortados-broker/` (0750 root:`cortadosbroker`) or the broker's 0700 segments | A fixed, closed-argument, owner-authenticated, **read-only root** entry point `cortados-broker-verify` (root-owned code from the install copy; sudoers rule allows it with **no arguments**, `timestamp_timeout=0`, no NOPASSWD); it opens only audit paths read-only and prints only the verifier's fixed result. `cortadosadmin` gains no store or audit access. `test_offline_verify_principal_access` (stage 2 core with fakes; stage 3 the install part) | §6.1, §6.3 L26, §8.3, §11.3, §12, §13.1, §14 D-B38 |
+| 6.5 | Owner decisions of 2026-12-01 not yet carried | §5.5 `confirm: always` for email / Slack / Google Drive servers (every write-or-above call stops for the exact-call approval of §5.2; reads follow normal policy; a manifest entry of such a kind without it is refused at load); §5.6 narrow one-off rules suggested after 3 identical approvals, existing only after the owner's `rule_accept`, bounded (exact server + tool + target values, owner-unattended, ≤ 10 uses, ≤ 24 h, never destructive/spend/unknown, not tainted, dropped on restart); §8.5 the store also holds named env values for broker-run servers, and no op releases a raw value into a task or container; §10.5 the container consumer contract, with the existing `gh` login as the only GitHub path and no PAT in containers. Tests `test_confirmation_rule`, `test_narrow_rule_boundaries`, `test_no_secret_release` (stage 2) | §5.5, §5.6, §8.5, §10.5, §12, §13, §13.1, §14 D-B39–D-B43, §14.1 |
+
+Also in round 6: `test_audit_dir_invalid` is now a path × fault × actor matrix (§13.1); the offline verifier in every
+§6.3 row means the root entry point of §6.1. Rounds 1–5 above are unchanged in substance.
+
 ## 1. What exists today
 
 | Piece | Where | What it does now | The gap |
@@ -116,8 +135,10 @@ summary, and the orchestrator should check §14 against the full list before sta
 - An approvals UI in the dashboard or pulse pane (stage 4 gives the owner a CLI and the task a structured `pending`).
 - Connectors of kind `claude_ai` without their own MCP URL (§16).
 - GitHub **write** tools, and pushes from broker-enabled tasks (§7.3, §10.4).
-- Running the install script, creating users, or enrolling other hosts: stage 4 delivers the script; running it is an
-  owner action after review.
+- Running the install script, creating users, or enrolling other hosts: stage 3 delivers the script (stage 4 its runner
+  step), tested with fakes only; running it is an owner action after review.
+- Releasing a stored value into a task or container (§8.5, OD-2); minting for consumers on other tailnet hosts (§6.4,
+  OD-3); enabling the tailnet listener (ships off; the owner enables it).
 - Changing `core.resolve`, S1, the routing table, the bot gateway's tool list or the #161 push path.
 - A second policy implementation (§5.1).
 
@@ -128,10 +149,11 @@ a secret, because every host child task also runs as the owner uid.
 
 | Principal | macOS user | Runs | Can | Cannot |
 |---|---|---|---|---|
-| Owner (and every owner-uid host process, including today's host children) | `4list` | the provider, the owner-side runner, the start_task MCP server, `cortados-gh-read` | submit a connector task to `start.sock` (closed schema), read its status and result | mint, revoke, approve, deny, set/read secrets, sign in, read a task token, inspect runner-principal or broker processes, reach the sandbox runtime |
-| Broker | `cortadosbroker` (no GUI login, shell `/usr/bin/false`) | broker daemon (LaunchDaemon), stdio MCP servers it spawns | hold the store; serve `/mcp/<server>`; call `cortados-gh-read` | be reached by HTTP except `/mcp/*` and `/health`; accept a mint from anyone but `cortadosrunner`, an approval from anyone but `cortadosadmin` |
-| Runner principal | `cortadosrunner` (no GUI login) | `broker_runner` daemon (LaunchDaemon) and its own container runtime | mint/revoke on `mint.sock`; start, supervise and settle broker-enabled tasks in its sandbox | approve, deny, read secrets (no op exists on its socket), push to GitHub |
-| Owner admin | `cortadosadmin` (no GUI login, no shell) | only the admin CLI, via `sudo -u cortadosadmin` with the owner's password or Touch ID on **every** use | approve/deny pending asks, set/list/remove secrets, start a sign-in | be reached without the owner's authentication; mint |
+| Owner (and every owner-uid host process, including today's host children) | `4list` | the provider, the owner-side runner, the start_task MCP server, `cortados-gh-read` | submit a connector task to `start.sock` (closed schema), read its status and result; run the fixed root read-only `cortados-broker-verify` with the owner's password or Touch ID (§6.1) | mint, revoke, approve, deny, set/read secrets, sign in, read a task token, inspect runner-principal or broker processes, reach the sandbox runtime |
+| Broker | `cortadosbroker` (no GUI login, shell `/usr/bin/false`) | broker daemon (LaunchDaemon), stdio MCP servers it spawns | hold the store; serve `/mcp/<server>` on the relay listener and, when enabled, the tailnet listener (§6.4); call `cortados-gh-read` | be reached by HTTP except `/mcp/*` and `/health`; accept a mint from anyone but `cortadosrunner`, an approval or a rule from anyone but `cortadosadmin` |
+| Runner principal | `cortadosrunner` (no GUI login) | `broker_runner` daemon (LaunchDaemon) and its own container runtime | mint/revoke on `mint.sock`; start, supervise and settle broker-enabled tasks in its sandbox | approve, deny, accept a rule, read secrets (no op exists on its socket), push to GitHub |
+| Owner admin | `cortadosadmin` (no GUI login, no shell) | only the admin CLI, via `sudo -u cortadosadmin` with the owner's password or Touch ID on **every** use | approve/deny pending asks, accept/list/remove narrow rules (§5.6), set/list/remove secrets, start a sign-in, ask the running daemon to verify its audit | be reached without the owner's authentication; mint; read the store, the audit files or the checkpoint directly (no group membership gives it that; offline verify is root's `cortados-broker-verify`, §6.1) |
+| Root (offline verify only) | `root`, through `sudo /usr/local/libexec/cortados-broker/current/cortados-broker-verify` with **no arguments** | the fixed read-only offline audit verifier, root-owned code | read the checkpoint directory and the segments, take the audit lock, print the verifier's fixed result | write anything, read the store, accept an argument or an environment value (§6.1) |
 
 ```
  Pro (owner)                         Air
@@ -142,29 +164,34 @@ a secret, because every host child task also runs as the owner uid.
                          owner.sock (peer uid == cortadosadmin) ─────────┐
                                                                          ▼
  owner-uid runner / start_task ──► start.sock (peer uid == owner)   broker daemon (cortadosbroker)
-   closed {start,status,cancel,       │                               ├─ /mcp/<server>  127.0.0.1:8435 (task tokens)
-   result} requests                   ▼                               ├─ mint.sock      (peer uid == cortadosrunner)
-                         broker_runner (cortadosrunner) ──mint/revoke─┤  owner.sock      (peer uid == cortadosadmin)
-                           ├─ own container runtime (sandbox)         ├─ policy (connectors.decide + 5 classes)
+   closed {start,status,cancel,       │                               ├─ /mcp/<server>  relay listener 127.0.0.1:8435 (relay tokens)
+   result} requests                   ▼                               ├─ /mcp/<server>  tailnet listener <100.x.y.z>:8435, OFF by default (tailnet tokens, §6.4)
+                         broker_runner (cortadosrunner) ──mint/revoke─┤  mint.sock      /var/run/cortados-broker-mint/  (peer uid == cortadosrunner)
+                           ├─ own container runtime (sandbox)         ├─ owner.sock     /var/run/cortados-broker-owner/ (peer uid == cortadosadmin)
                            │    task container ──► runner's egress relay ──/mcp/ only──► broker
-                           └─ outbox (results, read-only to owner)    ├─ adapters: mcp_http · mcp_stdio · github ──┐
-                                                                      └─ store (Keychain or file)                 │
+                           └─ outbox (results, read-only to owner)    ├─ policy (connectors.decide + 5 classes + confirm-always + narrow rules)
+                                                                      ├─ adapters: mcp_http · mcp_stdio · github ──┐
+ tailnet container (another host, #138) ──WireGuard──► tailnet listener └─ store (Keychain or file; credentials + named env values)
                          cortados-gh-read (owner uid, gui/<uid> LaunchAgent) ◄── gh-read.sock (peer uid == cortadosbroker)
                            fixed GET argv → existing `gh` login
+ sudo cortados-broker-verify (root, no args, read-only) ──► checkpoint + segments (offline audit verify, §6.1)
 ```
 
 | Component | Module (stage) | Runs as | Responsibility |
 |---|---|---|---|
-| Broker daemon | `cortados_router/broker/server.py` (2) | `cortadosbroker`, LaunchDaemon `com.cortados.connector-broker` | `/mcp/<server>` (Streamable HTTP MCP) on `127.0.0.1:8435`; `mint.sock` and `owner.sock`; sessions, tokens, pending asks, upstreams. Stdlib `http.server` + threads. |
-| Policy | `broker/policy.py` (2) | in-daemon | Trusted `RunState` per task, tier from the mint record, approvals map; calls `connectors.decide`; five-class and band-floor rules (§5). |
-| Tokens | `broker/tokens.py` (2) | in-daemon | Mint (32 random bytes → `cbt_` + 43 base64url), store sha256 + record, verify with `hmac.compare_digest`, revoke, expire. |
+| Broker daemon | `cortados_router/broker/server.py` (2) | `cortadosbroker`, LaunchDaemon `com.cortados.connector-broker` | `/mcp/<server>` (Streamable HTTP MCP) on the relay listener `127.0.0.1:8435` and, when enabled, the tailnet listener (§6.4; bind validation with stdlib `ipaddress`); `mint.sock` and `owner.sock`; sessions, tokens, pending asks, upstreams. Stdlib `http.server` + threads. |
+| Policy | `broker/policy.py` (2) | in-daemon | Trusted `RunState` per task, tier from the mint record, approvals map; calls `connectors.decide`; five-class, band-floor and confirm-always rules (§5). |
+| Narrow rules | `broker/rules.py` (2) | in-daemon | Counts identical owner approvals, suggests a rule, holds accepted rules in memory only, matches and counts uses (§5.6). |
+| Tokens | `broker/tokens.py` (2) | in-daemon | Mint (32 random bytes → `cbt_` + 43 base64url), store sha256 + record (listener kind, peer address), verify with `hmac.compare_digest`, revoke, expire. |
 | Sockets | `broker/sockets.py` (2) | in-daemon | Unix-socket servers with the peer-uid check (`LOCAL_PEERCRED`) and a per-socket op allowlist (§4.3). |
 | Manifest | `broker/manifest.py` (2) | in-daemon | Manifest v2 (§5.1), closed schema, projected to v1 for `decide`. |
 | Adapters | `broker/adapters/mcp_http.py`, `mcp_stdio.py`, `github.py` (2) | in-daemon / stdio children as `cortadosbroker` | One upstream per (server, task) (§7). `github.py` is a **client** of `cortados-gh-read` only. |
 | GitHub read executor | `broker/gh_read_executor.py` (2) | owner uid, LaunchAgent `com.cortados.gh-read` in `gui/<owner uid>` | Serves `gh-read.sock` to `cortadosbroker` only; fixed op → fixed `gh api --method GET` argv; no credential handled (§7.3). |
-| Secrets controller | `broker/secrets.py`, `broker/login.py`, `broker/cli.py` (3) | daemon + admin CLI as `cortadosadmin` | Store backends, profile/name registry, set/list/remove, owner-only PKCE sign-in. |
+| Audit | `broker/audit.py` (2) | in-daemon; `audit init` and the offline verifier as root | §6.3 classification, write order, tail rule, rotation and pruning; the `cortados-broker audit init` / `init --after-loss` entry points; the online verify served to `owner.sock`; the closed-argument offline verifier behind `cortados-broker-verify` (§6.1). |
+| Secrets controller | `broker/secrets.py`, `broker/login.py`, `broker/cli.py` (3) | daemon + admin CLI as `cortadosadmin` | Store backends, profile/name registry (credentials and named env values, §8.5), set/list/remove, owner-only PKCE sign-in. |
+| Install | `scripts/install_connector_broker.sh` (3; stage 4 appends the runner step) | root, run by the owner after review; **not run by any stage** | Users, groups, the root-owned install copy, the four socket directories, LaunchDaemons, sudoers (admin and `cortados-broker-verify`), configs, the audit gate (§11.3). |
 | Runner principal | `broker/runner.py` (4) | `cortadosrunner`, LaunchDaemon `com.cortados.broker-runner` | `start.sock`; validates a start, mints, prepares the sandbox, runs the child, revokes, settles to the outbox (§10). |
-| Owner-side wiring | `child_tasks.py` (switch loader, submit to `start.sock`, status/cancel/watch through it), `scripts/install_connector_broker.sh` (4) | owner uid | The switch (§11.1), the submit path; never sees a token. |
+| Owner-side wiring | `child_tasks.py` (switch loader, submit to `start.sock`, status/cancel/watch through it) (4) | owner uid | The switch (§11.1), the submit path; never sees a token. |
 | Band source | `provider/clients.py` scope `routes:band`, `GET /v1/cortados/run-band` (4) | provider | Metadata only: latest band and S1 degraded flag for a run id (§5.4). |
 
 Why one daemon: one process holds credentials, one place to audit, upstream OAuth refresh single-flight per server.
@@ -203,29 +230,42 @@ whose switch is on, §15).
 - **Where it exists**: in the broker's memory (as a digest), in the runner principal's 0700 task directory, and in the
   task container's `session-connectors.json`. **Never** in an owner-uid process, file, env, argv, event or export.
 - **Record** (broker side, 0600 JSON per token under the broker's state dir): `{sha256, task_id, tier, servers: [...],
-  issued_at, expires_at, relay_task_binding: true, revoked_at?}`. Never the token.
+  issued_at, expires_at, listener: "relay" | "tailnet", peer_ip: <exact source address> | null, revoked_at?}`. Never
+  the token. `listener` is the one data-plane listener (§6.4) the token may be presented on; `peer_ip` is required and
+  non-null for `tailnet` (the exact tailnet address the runner principal names at mint; a `tailnet` mint without it, or
+  with an address outside the tailnet ranges of §6.4, is refused `peer_ip_invalid`) and null for `relay`.
 - **Scope**: exactly the servers the start named, validated against the broker's manifest. `/mcp/<other>` → 404.
 - **Life**: `expires_at = started_at + max_s + 900 s` (cap 3 h or 6 h, plus 15 min for the runner's settle; ENG-10: shorter
   and a task at its cap loses its last calls while settling; longer leaves a usable token around for nothing). Revoked by
   the runner principal at task end, on cancel, and by its daily sweep for any final task; a dead runner's token expires.
 - **Verification**: digest compare; expired, revoked or unknown → 401 without `WWW-Authenticate` (no OAuth flow against
   the broker); other server → 404.
-- **Binding** (defence in depth): requests must arrive through the runner principal's egress relay, which strips any
-  incoming `x-cortados-task` and stamps its own from its per-container registry; the broker requires it to equal the
-  token's task. A loopback request without the stamp → 403. The real protections are that the token exists nowhere an
-  owner-uid process can read, plus scope, life and revocation.
+- **Binding** (defence in depth; the task identity is **always** the mint record's `task_id`, never a header):
+  a token is accepted only on the listener kind of its record; a `relay` token on the tailnet listener or a `tailnet`
+  token on the relay listener → 403 `listener_kind_mismatch`. On the **relay** listener requests must arrive through
+  the runner principal's egress relay, which strips any incoming `x-cortados-task` and stamps its own from its
+  per-container registry; the broker requires the stamp to equal the token's task (missing or different → 403
+  `relay_stamp_mismatch`). On the **tailnet** listener the caller's `x-cortados-task`, `X-Forwarded-For`, `Forwarded`
+  and `X-Real-IP` are stripped before anything reads them and never trusted; the accepted socket's `getpeername()`
+  address must equal the record's `peer_ip` exactly (else 403 `peer_ip_mismatch`), with the Host and Origin rules of
+  §6.4. The real protections are that the token exists nowhere an owner-uid process can read, plus scope, life and
+  revocation; the bindings bound where a stolen token can be presented from.
 
 ### 4.3 The sockets
 
-All three live under root-created directories made by the install script; the daemon that owns each socket checks the
-peer's uid with `LOCAL_PEERCRED` (`getsockopt(SOL_LOCAL, LOCAL_PEERCRED)` → `struct xucred`, stdlib `socket` + `struct`)
-on every connection, **in addition to** the file modes. One JSON request per connection, closed schemas, unknown op or
-field → refused.
+Each socket lives alone in its **own** root-created directory made by the install script, one directory per socket and
+per group (round 6: `mint.sock` and `owner.sock` no longer share a directory, because a directory traversable by one
+group's members exposed the other socket's path to them). A daemon refuses to bind (`socket_dir_invalid:<path>`) when its
+directory is a symlink, has the wrong owner, group or mode, or contains any entry other than its own socket; the check
+runs at every start and before every accept. The daemon that owns each socket checks the peer's uid with
+`LOCAL_PEERCRED` (`getsockopt(SOL_LOCAL, LOCAL_PEERCRED)` → `struct xucred`, stdlib `socket` + `struct`) on every
+connection, **in addition to** the file modes. One JSON request per connection, closed schemas, unknown op or field →
+refused (`unknown_op` / `unknown_field`).
 
 | Socket | Path, modes | Owner daemon | Accepted peer uid | Ops (closed list) |
 |---|---|---|---|---|
-| `mint.sock` | `/var/run/cortados-broker/mint.sock`; dir `cortadosbroker:cortadosmint` 0750, socket 0660; group members: `cortadosrunner` only | broker | `cortadosrunner` | `mint {task_id, tier, servers, expires_at, origin}`, `revoke {task_id}`, `summary {task_id}` (counts per decision), `health` |
-| `owner.sock` | `/var/run/cortados-broker/owner.sock`; dir `cortadosbroker:cortadosadmin` 0750, socket 0660; group members: `cortadosadmin` only | broker | `cortadosadmin` | `pending`, `approve {ask_id, class?}`, `deny {ask_id, reason?}`, `secret_set {name}` (value on the connection, never in the request line), `secret_list`, `secret_remove {name, force?}`, `login_start {server}`, `login_finish`, `start_approve {task_id}`, `start_deny {task_id}`, `status` |
+| `mint.sock` | `/var/run/cortados-broker-mint/mint.sock`; dir `cortadosbroker:cortadosmint` 0750, socket 0660; group members: `cortadosrunner` only | broker | `cortadosrunner` | `mint {task_id, tier, servers, expires_at, origin, listener, peer_ip?}`, `revoke {task_id}`, `summary {task_id}` (counts per decision), `health` |
+| `owner.sock` | `/var/run/cortados-broker-owner/owner.sock`; dir `cortadosbroker:cortadosadmin` 0750, socket 0660; group members: `cortadosadmin` only | broker | `cortadosadmin` | `pending`, `approve {ask_id, class?}`, `deny {ask_id, reason?}`, `rule_accept {rule_id}`, `rule_list`, `rule_remove {rule_id}` (§5.6), `secret_set {name}` (value on the connection, never in the request line), `secret_list`, `secret_remove {name, force?}`, `login_start {server}`, `login_finish`, `start_approve {task_id}`, `start_deny {task_id}`, `audit_verify` (online, §6.1), `status`. **No op returns a stored value** (§8.5) |
 | `start.sock` | `/var/run/cortados-runner/start.sock`; dir `cortadosrunner:cortadossubmit` 0750, socket 0660; group members: the owner user | runner principal | the owner uid | `start {task_id, task, servers, repo?, branch?, origin, client, max_s, parent_task_id?}`, `status {task_id}`, `cancel {task_id}`, `result {task_id}`, `list` |
 | `gh-read.sock` | `/var/run/cortados-gh-read/gh-read.sock`; dir `<owner>:cortadosghread` 0750 (made by root at install), socket 0660; group members: `cortadosbroker` only | `cortados-gh-read` (owner uid) | `cortadosbroker` | the fixed read ops of §7.3 |
 
@@ -246,6 +286,10 @@ Properties this gives, and what it does not:
   `start_task` authority, not a new one, and it is bounded: per-server `unattended_start` (default `false`: the start
   waits for `start_approve` on `owner.sock`), read/write only without approval, outward never without the owner (§9.4
   R-START).
+- Group membership gives **traversal of one directory only**: `cortadosrunner` (group `cortadosmint`) can reach
+  `/var/run/cortados-broker-mint/` and nothing under `/var/run/cortados-broker-owner/`; `cortadosadmin` the reverse;
+  the owner only `/var/run/cortados-runner/`. `test_socket_directory_access` (§13.1) checks each of these on a
+  permission-aware fake filesystem, and the installer's part of it that the four directories are created separate.
 
 Remote requesters (Studio, Pro "here" tasks) do not get sockets: they reach the Air's `start.sock` only through the
 existing `--remote` ssh path, as the owner uid, with the same authority as a local owner-uid process.
@@ -302,19 +346,70 @@ absent**); never cleared; shown on every pending ask and recorded in the export 
   `<broker state>/band-shadow.jsonl`; `scripts/broker_band_shadow_report.py` (stage 4) summarizes it; the owner's floor
   setting is #76's "shadow evaluation recorded".
 
+### 5.5 Confirm-always servers: ask before any email, Slack or Google Drive action (owner, 2026-12-01)
+
+Owner rule: **ask before ANY email / Slack / Drive (Google Drive) action.** Encoding, in manifest v2 (`broker/manifest.py`):
+
+- Every server entry carries `kind`, a closed list: `email | slack | google-drive | calendar | notes | issue-tracker |
+  other`. A server whose `kind` is `email`, `slack` or `google-drive` **must** carry `"confirm": "always"`; a manifest
+  entry of one of those kinds without it is refused at load (`confirm_required:<server>`), so the daemon does not start
+  and no task can name that server. Any other server may carry `confirm: always` too. `kind` is the owner's declaration,
+  like the classes; a mis-declared kind is the owner's residual (§9.1), not a broker check.
+- Effect in `broker/policy.py`, after `connectors.decide`: on a `confirm: always` server, every `tools/call` of class
+  **`write` or above** (`write`, `outward`, `destructive`, `spend`, and an unknown tool) stops for the exact-call owner
+  approval of §5.2 **regardless of the class's normal decision** (`decide`'s `allow` for `write` becomes `ask`; a `deny`
+  stays `deny`; the pending ask carries `confirm_always: true`). **Reads follow normal policy.** The approval is consumed
+  once, destructive/spend still need the class typed back, and the outward band floor (§5.4) still applies to outward,
+  destructive and spend. Nothing lifts the rule except an accepted narrow rule of §5.6.
+- `test_confirmation_rule` (stage 2, `tests/test_broker_policy.py`, §13.1).
+
+### 5.6 Repeated overrides become a narrow one-off rule, only when the owner accepts it
+
+After the owner approves the same call shape **three** times, the broker **suggests** a rule; it never creates one.
+`broker/rules.py` (stage 2):
+
+- **Same call shape** = same `server`, same `tool`, and identical canonical values of the tool's **manifest-declared target
+  fields** (`"targets": ["recipient"]`, `["channel"]`, `["folder_id"]`, … per tool in manifest v2: the argument names
+  that say *where* an action lands). A tool with no `targets` declared, or a call missing one of them, never counts and
+  can never be covered by a rule.
+- **Suggestion**: on the third `approval_granted` of the same shape within the current broker boot, the broker appends a
+  `rule_suggested` audit event and shows `{rule_id, server, tool, target: {field: value}, approvals_seen: 3}` under
+  `pending` (`cortados-broker-admin pending` prints it beside the asks). The suggestion grants nothing: the fourth
+  identical call still asks.
+- **Acceptance**: the rule exists only after `rule_accept {rule_id}` on `owner.sock` (`sudo -u cortadosadmin
+  cortados-broker-admin rule-accept <rule_id>`, password or Touch ID); `rule_accepted` is audited with the approving
+  principal and time. Never automatic, never from `mint.sock`, `start.sock` or HTTP.
+- **What a rule is**: `{rule_id, server, tool, target: {field: value…}, tier: owner-unattended, uses_left: 10, expires_at:
+  accepted_at + 24 h}`. It matches a call only when **all** hold: exact `server` and `tool`; every declared target field
+  present with the identical canonical value; class `write` or `outward` (**never** `destructive`, `spend` or
+  `unknown_tool`); the run's tier is `owner-unattended`; the run is **not tainted** (§5.3); `uses_left > 0`; not past
+  `expires_at`. A match turns the §5.5/§5.2 `ask` into `allow` with `reason: rule` and `rule_id` on the `call_decision`
+  record, decrements `uses_left` and audits `rule_used`; an outward match still needs the band floor and a known band
+  (§5.4: `band_floor_unset` denies it as any approved outward call). Exhaustion or age → `rule_expired`, removed.
+- **Revocable and visible**: `rule_list` and `rule_remove {rule_id}` on `owner.sock` (`rule_removed` audited). Every
+  use is an audit record. A **broker restart drops every rule** (held in memory only, never persisted as authority:
+  consistent with D-B23; the suggestion counter restarts too). The export of a task whose calls a rule allowed carries
+  `connector_rules_used: [rule_id…]`.
+- **Numbers are defaults the owner may change** in the broker config (`rules: {suggest_after: 3, max_uses: 10,
+  max_age_s: 86400}`; absent → these values; `suggest_after` ≥ 2, `max_uses` ≤ 100, `max_age_s` ≤ 7 days, else
+  `config_invalid:rules`). The **interpretation** (whether approvals count across tasks or within one task; whether
+  "identical values" means every argument or only the declared target fields; whether `calendar` and `notes` join the
+  confirm-always kinds) is an **open owner decision** (§14.1 OD-1); this text implements the reading above until decided.
+- `test_narrow_rule_boundaries` (stage 2, `tests/test_broker_rules.py`, §13.1).
+
 ## 6. The HTTP MCP interface
 
 | | |
 |---|---|
-| Transport | MCP Streamable HTTP (`2025-06-18`; `2025-03-26` accepted). `POST /mcp/<server>` with one JSON-RPC message; plain JSON responses (no SSE). `GET` → 405. `DELETE` ends the session. Listens on `127.0.0.1:8435` only. |
-| Auth | `Authorization: Bearer cbt_…` + the relay's `x-cortados-task` stamp. 401 (no `WWW-Authenticate`) missing/unknown/expired/revoked; 404 out-of-scope server; 403 missing or mismatched stamp. |
+| Transport | MCP Streamable HTTP (`2025-06-18`; `2025-03-26` accepted). `POST /mcp/<server>` with one JSON-RPC message; plain JSON responses (no SSE). `GET` → 405. `DELETE` ends the session. Two data-plane listeners, both serving **only** `/mcp/<server>` and `/health`: the **relay** listener on `127.0.0.1:8435` (always), and the **tailnet** listener on one explicit configured tailnet address (OFF by default, §6.4). Any other path on either → 404 `http_route_refused`; mint, approve, rules, secrets and sign-in exist only on the unix sockets. |
+| Auth | `Authorization: Bearer cbt_…`; the token's record decides the task, the listener kind and (tailnet) the peer address (§4.2). 401 (no `WWW-Authenticate`) `token_unknown`/`token_expired`/`token_revoked`/`broker_restarted`; 404 `server_out_of_scope`; 403 `relay_stamp_mismatch` (relay), `peer_ip_mismatch`, `listener_kind_mismatch`, `origin_refused`; 421 `host_header_refused`. |
 | Session | `Mcp-Session-Id` on `initialize`, bound to token and server; foreign id → 404; sessions end with the token. |
 | Methods | `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`; everything else `-32601` (§14 D-B9). |
 | `tools/list` | Pass-through of the upstream list (names `mcp__<server>__<tool>` as today); an unreachable upstream lists nothing and says why in the task's events. |
 | `tools/call` | `decide(...)` → `deny`: tool error with the core's fixed reason; `ask`: §5.2; `allow`: adapter. Results over `result_max_bytes = 256 KiB` truncated and marked (ENG-10: the provider's request budgets are the same order). `upstream_timeout_s = 120` (under the CLI's MCP tool timeout). |
 | Limits | Body ≤ 1 MiB (413); JSON depth ≤ 64; ≤ 8 concurrent calls per task (9th waits ≤ 10 s, then `-32000 busy`). |
 | Logging | `audit.jsonl` (§6.1) is authoritative, including approval identity/time and mint/revoke events. `calls.jsonl` is a rebuildable redacted projection: `task_id, server, tool, class, risk, decision, reason, call_hash, call_id, approval_id, elapsed_ms, upstream_status`; never arguments or results. The runner principal reads `summary` at revoke and puts `connector_calls` counts in the export. |
-| Health | `GET /health` → `{ok, servers: [{name, kind, signed_in}]}`; names and booleans only. |
+| Health | `GET /health` on the relay listener → `{ok, servers: [{name, kind, signed_in}]}`; names and booleans only, never a secret, a path or a version. On the tailnet listener `GET /health` → exactly `{"ok": true}` or `{"ok": false}` and nothing else. |
 
 ### 6.1 AUDIT LOG: durable, redacted, write-ahead
 
@@ -370,7 +465,9 @@ Closed record schema (non-applicable fields are null, never arbitrary caller str
 Event vocabulary: `audit_genesis`, `token_minted`, `token_revoked`, `token_expired`, `approval_requested`,
 `approval_granted`, `approval_denied`, `approval_consumed`, `approval_expired`, `call_decision`, `call_outcome`,
 `secret_set`, `secret_removed`, `secret_outcome`, `broker_start`, `broker_stop`, `broker_recovered`, `audit_rotated`,
-`audit_retained`, `audit_repaired`. `audit_genesis` is `seq: 0` of a history and is written only by
+`audit_retained`, `audit_repaired`, and (round 6, §5.6) `rule_suggested`, `rule_accepted`, `rule_used`, `rule_removed`,
+`rule_expired` (fields: `rule_id` as a generated id, `server`, `tool`, the SHA-256 of the canonical target values as
+`call_hash`, approving principal and time on `rule_accepted`; never the values). `audit_genesis` is `seq: 0` of a history and is written only by
 `cortados-broker audit init` (plain, called by install §11.3 step 8, or `--after-loss` by the owner), never by the
 daemon; besides the common fields (`v`, `history_id`, `seq`, `wall_time`, `event`, `epoch: 0`, `prev_hash: null`,
 `record_hash`) it carries exactly `genesis_mode` and `prev_terminal_checkpoint`, every other field null. Token mint events include validated scope/tier/expiry metadata, never a token. Revocations
@@ -401,16 +498,31 @@ lives in the root-owned `/var/db/cortados-broker/` (0750 root:`cortadosbroker`, 
 verification, writable only by the helper and `audit init`, unreadable/unwritable to owner-uid children. This is
 install plumbing, not a mint or approve endpoint.
 
-Owner command `sudo -u cortadosadmin cortados-broker-admin audit verify` checks the record versions and schema,
-redaction fields, complete newline records, contiguous seq, every record hash and `prev_hash` across segments, the
-manifest (every listed segment present with its recorded length and last hash; no unlisted file), the retention anchor
-and the final checkpoint. It never writes. While the daemon runs, it asks the daemon, which verifies under its writer
-mutex; otherwise it runs the offline verifier, which takes the audit lock (§6.3) and reads. Exit 0: the chain verifies
+**Verify** checks the record versions and schema, redaction fields, complete newline records, contiguous seq, every
+record hash and `prev_hash` across segments, the manifest (every listed segment present with its recorded length and
+last hash; no unlisted file), the retention anchor and the final checkpoint. It never writes. Exit 0: the chain verifies
 exactly. Exit 3: it verifies apart from one recoverable condition of §6.3 (torn tail, one unchecked record, a recorded
 rotation or prune) that the next daemon start repairs; the condition is named. Exit 1: a fixed refusal reason of §12,
-printed. A hash chain alone cannot detect deleting its tail: the independently protected checkpoint detects that;
-neither protects against trusted root rewriting both, and a broker-uid compromise can forge future events (R-STDIO
-remains).
+printed. The output is the fixed result only (reason, history id, seq range, segment count), never a record. Two entry
+points, by who can read the inputs (round 6; the checkpoint directory is 0750 root:`cortadosbroker` and the segments
+0700 broker-owned, so `cortadosadmin` can read neither):
+
+- **Online** (daemon running): `sudo -u cortadosadmin cortados-broker-admin audit verify` sends `audit_verify` over
+  `owner.sock`; the daemon verifies its own files under its writer mutex and answers with the fixed result.
+- **Offline** (daemon stopped): `sudo /usr/local/libexec/cortados-broker/current/cortados-broker-verify` — a fixed,
+  **closed-argument, read-only root entry point**: root-owned code in the install copy, run with `/usr/bin/python3 -I -B`
+  and `broker/audit.py`'s `verify-offline` mode; the sudoers drop-in (§11.3 step 6) allows the owner to run exactly this
+  path with **no arguments** (the sudoers `""` empty-argument form), `timestamp_timeout=0`, no NOPASSWD, `env_reset`;
+  the program itself refuses `verify_args_refused` if `len(sys.argv) > 1` and reads no environment variable. It takes
+  the audit lock (`audit_locked` while the daemon runs: use the online path), opens only `/var/db/cortados-broker/` and
+  `<broker state>/audit/` with `O_RDONLY | O_NOFOLLOW` after the §6.3 S1 path checks, never opens the store, a config
+  holding a secret or a socket, and has no code path that opens a file for writing. `cortadosadmin` gains **no** store,
+  checkpoint or segment access from this: its only verify is the online request to the daemon. The admin CLI, asked for
+  `audit verify` while the daemon is stopped, prints the offline command and exits 1 (`daemon_not_running`) without
+  trying to read. `test_offline_verify_principal_access` (§13.1: stage 2 core with fakes, stage 3 the install part).
+
+A hash chain alone cannot detect deleting its tail: the independently protected checkpoint detects that; neither
+protects against trusted root rewriting both, and a broker-uid compromise can forge future events (R-STDIO remains).
 
 ### 6.2 CRASH AND RESTART
 
@@ -615,7 +727,7 @@ means audit state; the lock file is never counted.
 | L23 | `ENOSPC` / I/O error during plain `init` | N | `init` removes what it created in that run and refuses; N stays N; install stops; failed cleanup → L14 | nothing | `audit_disk_full:init` / `audit_write_failed:init` | `test_init_failure_leaves_no_state` |
 | L24 | Owner runs `audit init --after-loss` | N → refuse `audit_not_initialized`; G, V, C, R verifying (clean or recoverable) → refuse `audit_intact`; out-of-read-set → refuse `audit_version_unsupported`; after L13/L14/L16/L17 → proceed | proceeding: archive by move, then a new genesis with `genesis_mode: after_loss` and `prev_terminal_checkpoint` | archive + new genesis + checkpoint (proceeding only) | `audit_not_initialized` / `audit_intact` / `audit_version_unsupported` | `test_after_loss_genesis` |
 | L25 | An event that cannot happen in the state: deleting a file the state does not have (any file in N; a closed segment in N, G, V, C); a rotation/prune crash or `ENOSPC` while no daemon is serving (N, G, C: a daemon started from G or C is in V before it can rotate) | as listed | the state is unchanged, so its own rows apply (start L8/L9, install L1/L2) | nothing | that row's | `test_lifecycle_table_complete` |
-| L26 | A symlinked path, or one with the wrong owner or mode, anywhere the §6.3 "Paths" paragraph names: `/var/db/cortados-broker/` itself, `audit.lock`, `checkpoint.json`, `checkpoint.json.tmp`, `archive/` or an entry in it, `<broker state>/audit/` itself, or any segment in it | N, G, V, C, R | Checked first, before any classification read (the "before anything else is read" rule): the daemon's S1, install's step 1, plain `init`, `--after-loss` and the offline verifier each refuse immediately, before touching the lock or reading further, and write nothing | nothing | `audit_dir_invalid:<path>` | `test_audit_dir_invalid` |
+| L26 | A symlinked path, or one with the wrong owner or mode, anywhere the §6.3 "Paths" paragraph names: `/var/db/cortados-broker/` itself, `audit.lock`, `checkpoint.json`, `checkpoint.json.tmp`, `archive/` or an entry in it, `<broker state>/audit/` itself, or any segment in it | N, G, V, C, R | Checked first, before any classification read (the "before anything else is read" rule): the daemon's S1, install's step 1, plain `init`, `--after-loss` and the offline verifier (the root entry point `cortados-broker-verify`, §6.1) each refuse immediately, before touching the lock or reading further, and write nothing | nothing | `audit_dir_invalid:<path>` | `test_audit_dir_invalid` (path × fault × actor matrix) |
 
 **Coverage matrix.** Every event × state cell names its row; there is no blank cell and no "otherwise".
 `test_lifecycle_table_complete` encodes this matrix as data and fails if any cell is missing or names a row whose
@@ -648,7 +760,82 @@ test does not exist. "+L4" means: if the daemon is running (V or R running), the
 | Invalid symlink/owner/mode path (dir, lock, checkpoint, temp, archive or segment) | L26 | L26 | L26 | L26 | L26 |
 
 The table is the specification: §6.1, §6.2, §11.3 and §12 add no case it lacks, and a build that finds an event or
-state it cannot place in a row stops and reports it (`[ESCALATE]`) rather than choosing a behaviour.
+state it cannot place in a row stops and reports it (`[ESCALATE]`) rather than choosing a behaviour. The acceptance
+tests the rows name live in the stage §13.1 lists for each (the install rows L1–L3, L5 in stage 3 since round 6);
+`test_lifecycle_table_complete` records each test's stage in its data and requires the existence of every test whose
+stage is at or below the stage running it, so stage 2 passes without the install tests and stage 3's run of the same
+check requires them. The socket directories are not audit state: their checks are `socket_dir_invalid:<path>` (§4.3),
+run by the daemon that owns each socket, and are outside this table.
+
+### 6.4 The tailnet data plane (round 6; owner requirement: HTTP on the tailnet, one token per task, container friendly)
+
+**One choice, recorded alternatives.** The broker binds a second plain-HTTP data-plane listener **directly on one
+tailnet address**; transport confidentiality and peer authentication are the tailnet's **WireGuard** tunnel. The
+alternative, `tailscale serve` (Tailscale terminates HTTPS with a tailnet certificate and proxies to loopback), was not
+chosen: the broker would then see every request arriving from `127.0.0.1` and would have to take the peer identity from
+`Tailscale-User-Login`-style headers written by the proxy, i.e. trust a header for the binding this section exists to
+make header-free; it also adds a second process in front of the credential holder and depends on the tailscaled MagicDNS
+and certificate machinery. A third alternative, the broker's own TLS with a self-signed certificate pinned in the
+container, adds key material to distribute for no gain over WireGuard inside the tailnet. Reversible in §14 D-B35.
+
+**Configuration and validation** (`broker/server.py`, stdlib `ipaddress`; broker config `listeners`):
+
+```json
+{"listeners": {"relay": {"port": 8435},
+               "tailnet": {"enabled": false, "bind": "100.101.102.103", "port": 8435}}}
+```
+
+- `tailnet.enabled` defaults to **false**; absent → off. With `enabled: true`, `bind` is required and must parse with
+  `ipaddress.ip_address` **and** lie inside `100.64.0.0/10` (Tailscale's IPv4 range) or `fd7a:115c:a1e0::/48` (its
+  IPv6 range). `0.0.0.0`, `::`, an empty string, any wildcard, any name (nothing is resolved), a loopback, link-local,
+  LAN or public address → `tailnet_bind_invalid`, and the daemon refuses to start (never falls back to off, never widens
+  to all interfaces). The owner writes the address (`tailscale ip -4` on the Air); the broker never asks tailscaled.
+- At bind, `EADDRNOTAVAIL` (the address is not on a local interface: tailscaled down, address changed) →
+  `tailnet_bind_unavailable`, refuse to start; a tailnet address that disappears while serving ends the listener and
+  the daemon exits with the same reason (launchd restarts it; it refuses until the address is back).
+- The relay listener is unchanged: `127.0.0.1:8435`, always on. Both listeners share one `Registry`, policy and audit.
+- Never Tailscale Funnel, never a `tailscale serve` rule for port 8435: the install prints this as an owner precondition
+  (it cannot check tailscaled from a fake-only install), and the stage 4 live evidence includes `tailscale serve status`
+  showing nothing for 8435.
+
+**What WireGuard does and does not protect.** It does: confidentiality and integrity of every byte between the two
+tailnet nodes; the source address, because packets for `100.x.y.z` decrypt only with that node's key, so a peer cannot
+present another node's tailnet address (this is what `peer_ip` binding relies on); reachability limited to nodes the
+owner's tailnet ACL admits. It does **not**: protect against anything on the peer node itself — every process on the
+Pro that can send from the Pro's tailnet address, a container on it with host networking, or a compromised Pro, can use
+a token bound to the Pro's address (`peer_ip` is **host-granular**, not container-granular, when the host NATs its
+containers); protect the bearer token on the consumer's disk; make the owner's tailnet ACL part of this design (the
+broker trusts the ACL for nothing: the token, listener kind and `peer_ip` are the checks); protect against the
+coordination server or a compromised tailnet node key (out of this model, like root); or protect anything if the owner
+configures a non-tailnet address — which validation refuses. Traffic reaches the broker in the clear after the tunnel;
+the broker is its terminus, so nothing on the Air other than the broker process reads it.
+
+**Routes and requests.** Only `POST /mcp/<server>` (and `DELETE` for the session) and `GET /health` → `{"ok": bool}`;
+anything else → 404 `http_route_refused` (no mint, approve, rules, secrets, sign-in, status or band route exists on
+HTTP, on either listener). Request handling on the tailnet listener, in order:
+
+1. `Host` must be exactly the configured bind literal with port (`100.101.102.103:8435`, `[fd7a:…]:8435`); a name
+   (MagicDNS or otherwise), another address or a missing header → 421 `host_header_refused`. This is the DNS-rebinding
+   defence: a page in a browser can only reach the listener by a name that resolves to it, and names are refused.
+2. Any `Origin` header present → 403 `origin_refused` (browsers send it on cross-site requests; MCP clients do not).
+3. Strip `x-cortados-task`, `X-Forwarded-For`, `Forwarded`, `X-Real-IP` before anything reads them (a forged stamp is
+   ignored, not an error: the task is the token's).
+4. Token: record present, not expired/revoked → else 401 (§6 Auth); `listener == "tailnet"` → else 403
+   `listener_kind_mismatch`; `getpeername()` address equals `peer_ip` exactly → else 403 `peer_ip_mismatch`;
+   `<server>` in scope → else 404 `server_out_of_scope`. Then the same session, policy, audit and adapter path as the
+   relay listener. Every refusal is audited as `call_decision: denied` with the fixed reason and the peer address.
+
+The same `Host` rule applies on the relay listener (`127.0.0.1:8435`, which the relay sets), and `/health` there keeps
+its richer body because only the relay reaches it.
+
+**Who uses which listener.** Containers in the Air's own sandbox (§10) keep the relay: loopback, stamped, no WireGuard
+hop. The tailnet listener is for consumers on other tailnet hosts (#138's harness containers on the Pro or Studio,
+through their host's tailnet address); their tokens are minted `listener: tailnet` with that host's address as
+`peer_ip`. In stages 2–4 the only minter is the Air's `cortadosrunner` (§10.5): the listener and its bindings are built
+and tested in stage 2, the remote runner that would place such a token on another host is an open owner decision
+(§14.1 OD-3), so no stage depends on it.
+
+`test_tailnet_task_boundary` (stage 2, `tests/test_broker_server.py`, §13.1) is the acceptance of this section.
 
 ## 7. Adapters
 
@@ -761,11 +948,14 @@ Installed root-owned as `/usr/local/libexec/cortados-broker/current/cortados-bro
 | `secrets set <profile>/<name>` | Value from a hidden prompt or `--stdin`, sent over `owner.sock` | value from argv/env; prints a value |
 | `secrets list [profile]` / `secrets remove …` | names, set-at, users / removal (refused while referenced unless `--force`) | values |
 | `login <server>` | §8.4 | runs without a tty |
-| `pending` / `approve` / `deny` | §5.2 | approves destructive/spend without `--class` |
+| `pending` / `approve` / `deny` | §5.2; `pending` also lists suggested rules (§5.6) | approves destructive/spend without `--class` |
+| `rules` / `rule-accept <rule_id>` / `rule-remove <rule_id>` | §5.6 over `owner.sock` | creates a rule without the owner's `rule-accept`; widens a rule's shape, uses or age |
 | `starts` / `start-approve` / `start-deny` | §4.3, §10.2 | |
-| `status` | health, store backend, sign-in state, token and pending counts | |
+| `audit verify` | online only: `audit_verify` to the running daemon (§6.1); daemon stopped → prints the root offline command `sudo …/cortados-broker-verify` and exits 1 `daemon_not_running` | reads a checkpoint or segment itself (`cortadosadmin` cannot, by design) |
+| `status` | health, store backend, sign-in state, token, pending and rule counts, listeners enabled | |
 
-The socket's uid check is the enforcement; the CLI's own refusal of a non-tty is a usability check, not a boundary.
+The socket's uid check is the enforcement; the CLI's own refusal of a non-tty is a usability check, not a boundary. There
+is **no** `secrets show`, `secrets get`, `secrets export` or `env release` command, and no socket op behind one (§8.5).
 
 ### 8.4 Sign-in is owner-only; passkeys stay in the owner's browser
 
@@ -775,6 +965,24 @@ prints the authorization URL (PKCE, state); the owner opens it in **his** browse
 including a passkey or Touch ID, happens in the owner's browser; the broker never sees a passkey; no agent can start or
 automate a sign-in (it needs `owner.sock`). The callback must match the pending `state`; the listener closes after one
 callback or 300 s. API-key servers: `secrets set` only.
+
+### 8.5 Named env values for broker-run servers; nothing is released into a task or container (round 6)
+
+Besides connector credentials (`<server>/oauth`, API keys), the store holds **named environment values for the stdio MCP
+servers the broker itself runs**, by profile: a manifest `env` entry `"NOTION_TOKEN": "@secret:notion/token"` (§7.2) is
+resolved by the daemon and placed **only** into the env or the 0600 `files` of that server's process, which runs as
+`cortadosbroker` in its fresh 0700 cwd. The same registry, the same `secrets set/list/remove` commands and the same
+name pattern apply, so the owner manages one list of names.
+
+**Not built in stages 2–4:** releasing a raw stored value **into a task or a container** — as an env variable, a file, a
+tool result or an HTTP response. No such operation exists on `owner.sock`, `mint.sock`, `start.sock`, the admin CLI or
+either HTTP listener: the value leaves the store only toward a broker-run server's process, never toward a consumer of
+`/mcp/`. Everything a task may do with a credential it does through a brokered tool call under policy. This is a
+deliberate gap, not an omission: a task that needs a key "directly" would hold a vendor credential, against G1.
+`test_no_secret_release` (stage 2, `tests/test_broker_sockets.py`; re-asserted for the CLI in stage 3's
+`tests/test_broker_cli.py`, §13.1) tries `secret_get`, `env_release`, `secret_export` and `secrets show` on every socket,
+every CLI command path and both HTTP listeners and expects `unknown_op` / `http_route_refused` / "no such command", with
+no value in any output. Whether and how to release a value into a task later is an **open owner decision** (§14.1 OD-2).
 
 ## 9. Threat model
 
@@ -802,8 +1010,11 @@ Trusted: root, the owner's password/Touch ID, the root-owned install copy, the v
 |---|---|---|
 | Token in a log or result | `cbt_` redaction in the runner principal's logs and the export; the token never reaches owner-side files | an encoding the redactor misses |
 | Replay after the task | Revoked at end; expires at cap + 15 min | ≤ 15 min after a dead runner's cap |
-| Use from another container or from the host loopback | Relay stamps `x-cortados-task`; mismatch or missing → 403 | best effort (relay is router code); scope and expiry still hold |
-| Reach another server or an admin op | Scope → 404; admin ops are unix sockets not mounted in the sandbox; the relay forwards `/mcp/` and `/health` only | none |
+| Use from another container or from the host loopback (relay token) | Relay stamps `x-cortados-task`; mismatch or missing → 403; a relay token on the tailnet listener → 403 `listener_kind_mismatch` | best effort (relay is router code); scope and expiry still hold |
+| Use of a tailnet token from another tailnet node, or over a non-tailnet path | `peer_ip` bound at mint, compared with the accepted socket's address, never a header (§6.4); the listener binds one validated tailnet address only, so no non-tailnet path reaches it; a tailnet token on the relay listener → 403 | **host-granular**: another process or container on the bound peer host can present the token for the task's life (R-TAILNET-NODE) |
+| Forged `x-cortados-task` / `X-Forwarded-For` on the tailnet listener | Stripped before use; the task is the token's | none |
+| Browser or DNS-rebinding request to the tailnet listener | `Host` must be the bind literal; any `Origin` → 403 | none for a plain browser; a native program on an admitted node is the row above |
+| Reach another server or an admin op | Scope → 404; admin ops are unix sockets not mounted in the sandbox and absent from HTTP (`http_route_refused` on both listeners); the relay forwards `/mcp/` and `/health` only | none |
 | Use within the task's own scope | Its purpose; bounded by tier and policy | a stolen token reads what the task could, for the task's life |
 
 ### 9.3 Owner-uid processes and principal separation (A3, A4, A5)
@@ -829,6 +1040,10 @@ Trusted: root, the owner's password/Touch ID, the root-owned install copy, the v
 - **R-GH-INTEGRITY**: GitHub read integrity rests on the owner uid (above); no credential exposure.
 - **R-STDIO**: a stdio server shares the broker's uid (above).
 - **R-OWNER**: root and the owner's password are trusted.
+- **R-TAILNET-NODE**: a tailnet token is bound to a peer **host** address; what runs on that host and can send from
+  that address is bounded by the token's scope, life and the task's policy, not by the broker (§6.4).
+- **R-KIND**: `kind` and `targets` in the manifest are the owner's declarations; a server declared `other` escapes the
+  confirm-always rule by the owner's own hand (§5.5).
 
 ### 9.5 Invariants kept
 
@@ -893,6 +1108,50 @@ outbox. **No push** from broker-enabled tasks in stages 2–4: the owner or an i
 through the existing #161 path (§14 D-B20). Outbox entries are deleted by the runner principal's daily sweep 3 days
 after the task ends, matching `archive/`.
 
+### 10.5 Consumer contract for containers (#138; round 6)
+
+What a container — in the Air's sandbox or on another tailnet host — gets, does and never gets. The container PRD's
+runner implements the consumer side against this subsection; nothing here depends on PRD code.
+
+| | Relay consumer (Air sandbox, §10.2) | Tailnet consumer (another host, §6.4) |
+|---|---|---|
+| URL | `http://cortados-egress:8435/mcp/<server>` (the runner principal's relay) | `http://<Air tailnet address>:8435/mcp/<server>` (the IP literal, never a MagicDNS name: §6.4 Host rule) |
+| Header | `Authorization: Bearer cbt_…`; the relay adds `x-cortados-task` itself | `Authorization: Bearer cbt_…` only; any `x-cortados-task` or forwarding header the container sends is stripped |
+| Token kind | `listener: relay` | `listener: tailnet`, `peer_ip` = the container host's tailnet address |
+
+- **Where the token comes from.** Only the **runner principal** asks for a token, through its mint path (`cortadosrunner`
+  → `mint.sock`, §4.3), before the container starts, and places it in the container's own `session-connectors.json`
+  (0600, `{"<server>": {"type": "http", "url": …, "headers": {"Authorization": "Bearer cbt_…"}}}`, §10.2). A container
+  **never** asks for a token from inside: no mint route exists on HTTP (`http_route_refused`), and no socket is mounted.
+  One token per task; it is never renewed in place — a new token means a new task. In stages 2–4 the only minter is the
+  Air's `cortadosrunner` for the sandboxes it starts (relay); how a runner on another host obtains a tailnet token
+  without an owner-uid process on the Air ever holding it is **OD-3** (§14.1), so tailnet consumers are not live before
+  that decision; the listener, bindings and tests exist from stage 2 regardless.
+- **Lifecycle.** Valid from mint until `started_at + max_s + 900 s`; revoked at task end, cancel, cap, by the daily
+  sweep and by every broker restart (`broker_restarted`). After a 401 the token is gone for good: the task reports and
+  ends; it must not loop.
+- **Fixed reasons the container sees** (HTTP status, JSON body `{"error": "<reason>"}`; tool-level refusals arrive as
+  MCP tool errors with the §12 reason): 401 `token_unknown` / `token_expired` / `token_revoked` / `broker_restarted`;
+  403 `relay_stamp_mismatch` / `peer_ip_mismatch` / `listener_kind_mismatch` / `origin_refused`; 404
+  `server_out_of_scope` / `http_route_refused`; 405 on `GET /mcp/…`; 413 body > 1 MiB; 421 `host_header_refused`;
+  JSON-RPC `-32000 busy`; the structured non-error `{"status": "pending", "ask_id", "how"}` (§5.2); tool errors
+  `band_floor_unset`, `band_below_floor:<band>`, `band_unknown`, `too_many_pending`, `upstream_timeout`,
+  `upstream_error`, `not-signed-in:<server>`, the policy core's deny reasons; connection refused = `broker_unreachable`.
+- **Retry rules.** 401, 403, 404, 405, 413, 421: **never retry**; report the reason (a boundary or configuration fault,
+  not a transient). `busy`: retry after ≥ 1 s, at most 3 times. `upstream_timeout` / `upstream_error` /
+  `broker_unreachable`: at most one retry for a `read` tool after ≥ 2 s, **none** for `write` or above (the upstream may
+  have acted: D-B24). `pending`: call again with **identical** arguments once the owner approves, polling at most once
+  per 30 s within the 15-min approval window, then stop and report `approval_expired`. `band_*` and `too_many_pending`:
+  no retry; report.
+- **What a container must never receive** (the runner's and the PRD's checks, `test_relay_boundary` and the PRD's own
+  container exam): any vendor credential or OAuth material; `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN` or any
+  PAT; the owner's `gh` config, `hosts.yml` or Keychain; a stored env value of §8.5; the router's owner token; another
+  task's `cbt_` token; the socket paths of §4.3 or a mount of them; the broker's audit, `calls.jsonl` or state
+  directory; a mint/admin route.
+- **GitHub.** The existing `gh` login on the Air, used in place by `cortados-gh-read` behind `/mcp/github` (§7.3), is
+  the **only** GitHub path for any container. **No PAT may be in a container**, and the PRD's `GH_TOKEN` in containers
+  (its §5.4) must be removed before any broker-enabled container runs (§15; D-B8, D-B42).
+
 ## 11. Host wiring: the switch, shipped OFF, and install
 
 ### 11.1 The switch (`~/.config/cortados/connector-broker.json`, owner-side; example `tables/connector-broker.example.json`)
@@ -915,9 +1174,10 @@ Starts without `connectors` are unaffected in every state. `chrome: true` still 
 nothing new; `capabilities` gains `connector-broker` so a requester can tell why a host refused.
 
 The broker's own config (`~cortadosbroker/.config/cortados-broker/config.json`: `store`, `outward_band_floor`,
-manifest path, limits) and the runner principal's (`~cortadosrunner/.config/cortados-runner/config.json`: runtime,
-slots, roots) follow the same rule: anything not valid refuses to start the daemon with a fixed reason; there is no
-default that widens access.
+manifest path, limits, `listeners` with the tailnet listener off by default (§6.4), `rules` (§5.6)) and the runner
+principal's (`~cortadosrunner/.config/cortados-runner/config.json`: runtime, slots, roots) follow the same rule:
+anything not valid refuses to start the daemon with a fixed reason (`config_invalid:<field>`, `tailnet_bind_invalid`,
+`confirm_required:<server>`, …); there is no default that widens access.
 
 ### 11.2 What the owner-side `child_tasks.py` keeps and loses
 
@@ -925,9 +1185,15 @@ Keeps: the legacy path (disabled states), every non-connector start. Loses nothi
 client for broker tasks (stub task dir with `runner: "broker"`, state mirrored from `start.sock`). It never holds a
 `cbt_` token, so its redaction gains the `cbt_` pattern only as defence in depth.
 
-### 11.3 Install (`scripts/install_connector_broker.sh`, stage 4: written and tested with fakes, **not run**)
+### 11.3 Install (`scripts/install_connector_broker.sh`, **stage 3** since round 6: written and tested with fakes, **not run**)
 
-Prints every step, then with `--apply` under sudo performs, idempotently, never printing or reading a secret:
+Stage 3 delivers steps 1–9: everything the broker, the admin principal, the gh-read executor and the offline verifier
+need on a fresh host, so that `test_fresh_host_broker_only` (§13.1) can run the whole chain against fakes with **no
+stage-4 code**. The runner user and the mint group are created in stage 3 (the broker's `mint.sock` peer check names
+the user, and the fresh-host test mints as a fake peer with that uid); the runner **daemon**, its config and the owner
+switch file are stage 4's step 10, appended under stage 4's ownership of the script; a stage 3 script has no reference
+to `broker/runner.py`. Prints every step, then with `--apply` under sudo performs, idempotently, never printing or
+reading a secret:
 
 1. Preconditions: `sudo -n -l` as the owner requires a password (else abort `nopasswd_rule_present`); FileVault on
    (warn if off); macOS version recorded. Create the `cortadosbroker` group now, before any audit path exists
@@ -944,20 +1210,30 @@ Prints every step, then with `--apply` under sudo performs, idempotently, never 
    `cortadosadmin` (`sysadminctl -addUser … -shell /usr/bin/false`, hidden, no GUI login); groups `cortadosmint`
    {cortadosrunner}, `cortadosadmin` {cortadosadmin}, `cortadossubmit` {owner}, `cortadosghread` {cortadosbroker}
    (`dseditgroup`).
-3. Install copy: the reviewed commit to `/usr/local/libexec/cortados-broker/<commit>/`, `current` symlink (root-owned).
-4. Socket directories under `/var/run/cortados-broker`, `/var/run/cortados-runner`, `/var/run/cortados-gh-read` with
-   the modes of §4.3. `/var/run` is cleared at boot, so a root LaunchDaemon `com.cortados.broker-dirs` (`RunAtLoad`,
-   program in the install copy) recreates them at each boot; each daemon refuses to start while its directory's owner or
-   mode is wrong (`socket_dir_invalid`).
-5. LaunchDaemons `com.cortados.connector-broker` (`UserName cortadosbroker`) and `com.cortados.broker-runner`
-   (`UserName cortadosrunner`), `KeepAlive`, programs from the install copy; the owner-side LaunchAgent
-   `com.cortados.gh-read` in `gui/<owner uid>`. Their plists are written here and **loaded at step 9**, after the
-   audit lock is released.
-6. Sudoers drop-in `/etc/sudoers.d/cortados-broker-admin`: `<owner> ALL=(cortadosadmin) /usr/local/libexec/cortados-broker/current/cortados-broker-admin`
-   and `Defaults!/usr/local/libexec/cortados-broker/current/cortados-broker-admin timestamp_timeout=0`, validated with
-   `visudo -cf` before install; no NOPASSWD. Recommends (prints, does not edit) `pam_tid` for Touch ID.
-7. Configs: broker config with `store` **unset** (the owner sets it after the keychain spike), runner principal config,
-   `gh-read.json` with an empty `allowed_repos` (the owner fills it), and the switch file at `enabled: false`.
+3. Install copy: the reviewed commit to `/usr/local/libexec/cortados-broker/<commit>/`, `current` symlink (root-owned);
+   it contains `cortados-broker-admin` and the offline verifier `cortados-broker-verify` (root-owned 0755, §6.1).
+4. Socket directories, **one per socket, one group each** (§4.3): `/var/run/cortados-broker-mint/`
+   (`cortadosbroker:cortadosmint` 0750), `/var/run/cortados-broker-owner/` (`cortadosbroker:cortadosadmin` 0750),
+   `/var/run/cortados-runner/` (`cortadosrunner:cortadossubmit` 0750), `/var/run/cortados-gh-read/`
+   (`<owner>:cortadosghread` 0750). `/var/run` is cleared at boot, so a root LaunchDaemon `com.cortados.broker-dirs`
+   (`RunAtLoad`, program in the install copy) recreates them at each boot; each daemon refuses to start while its
+   directory is a symlink, has the wrong owner, group or mode, or holds any entry but its own socket
+   (`socket_dir_invalid:<path>`). The installer part of `test_socket_directory_access` checks this step.
+5. LaunchDaemon `com.cortados.connector-broker` (`UserName cortadosbroker`, `KeepAlive`, program from the install copy)
+   and the owner-side LaunchAgent `com.cortados.gh-read` in `gui/<owner uid>`. Their plists are written here and
+   **loaded at step 9**, after the audit lock is released. (The runner daemon is step 10, stage 4.)
+6. Sudoers drop-in `/etc/sudoers.d/cortados-broker-admin`, exactly two command rules and their defaults, validated with
+   `visudo -cf` before install; no NOPASSWD anywhere:
+   `<owner> ALL=(cortadosadmin) /usr/local/libexec/cortados-broker/current/cortados-broker-admin`,
+   `Defaults!/usr/local/libexec/cortados-broker/current/cortados-broker-admin timestamp_timeout=0`;
+   `<owner> ALL=(root) /usr/local/libexec/cortados-broker/current/cortados-broker-verify ""` (the trailing `""` allows
+   the command **only with no arguments**), `Defaults!/usr/local/libexec/cortados-broker/current/cortados-broker-verify
+   timestamp_timeout=0, env_reset`. Recommends (prints, does not edit) `pam_tid` for Touch ID. The install part of
+   `test_offline_verify_principal_access` checks this step, and that `cortadosadmin` is a member of no group that can
+   read `/var/db/cortados-broker/` or `<broker state>/`.
+7. Configs: broker config with `store` **unset** (the owner sets it after the keychain spike), `listeners.tailnet.enabled:
+   false` and no `bind` (the owner adds the address when enabling, §6.4), `gh-read.json` with an empty `allowed_repos`
+   (the owner fills it). No switch file: absent is the shipped OFF state, and the switch loader is stage 4's.
 8. Audit state (§6.1 invariant, §6.3): exactly two outcomes, decided by step 1's classification under the lock still
    held. Step 1 found `none` → run plain `cortados-broker audit init` in-process (it classifies again and refuses
    `audit_prior_state` if anything appeared; it writes the genesis segment, then the first checkpoint). Step 1 found
@@ -966,11 +1242,16 @@ Prints every step, then with `--apply` under sudo performs, idempotently, never 
    segments have rotated. There is no third outcome: every other classification already stopped install at step 1.
    Install never repairs, never completes a half-written state and never starts a new history; those belong to the
    daemon's bounded S4 repairs and the owner's `audit init --after-loss` respectively. Release the lock.
-9. Load the LaunchDaemons and LaunchAgent of step 5 (`launchctl bootstrap`); the broker's own start sequence (§6.3)
+9. Load the LaunchDaemon and LaunchAgent of step 5 (`launchctl bootstrap`); the broker's own start sequence (§6.3)
    then verifies the audit state again.
+10. *(Stage 4, appended under its ownership of the script; `--runner`)* The runner principal's config, the LaunchDaemon
+    `com.cortados.broker-runner` (`UserName cortadosrunner`, `KeepAlive`, program from the install copy), and the
+    owner-side switch file at `enabled: false`. Re-runs steps 1–9 as verify-only first (L2/L3), so the audit invariant
+    is unchanged. `test_install_runner_step` (stage 4, §13.1).
 
 Never: `gh auth …`, creating any PAT or token, reading `hosts.yml` or the Keychain, `secrets set`, signing in, starting a
-task, flipping the switch. The owner flips the switch after the live evidence of §13 stage 4.
+task, flipping the switch, enabling the tailnet listener, configuring `tailscale serve`. The owner flips the switch after
+the live evidence of §13 stage 4.
 
 ## 12. Failure modes (fixed reasons; each an event, an export field, and where it is shown)
 
@@ -984,6 +1265,17 @@ task, flipping the switch. The owner flips the switch after the live evidence of
 | `not-signed-in:<server>` | no usable credential at mint, a 401 after one refresh, or `gh_read_auth_unavailable` for `github` | start refused / tool error; `/health` flags it |
 | `start_not_approved` / `start_approval_expired` | a server with `unattended_start: false`, awaiting or past 24 h | start held / refused |
 | `peer_uid_refused` | a connection to any of the four sockets from the wrong uid | connection closed; logged with the uid, never with payload |
+| `socket_dir_invalid:<path>` | a socket directory is a symlink, has the wrong owner, group or mode, or holds an entry other than its socket (§4.3) | the owning daemon refuses to start / stops accepting |
+| `unknown_op` / `unknown_field` | a socket request outside the closed op list or with an unknown field (incl. every would-be value-releasing op, §8.5) | refused; nothing read |
+| `http_route_refused` | any HTTP path but `/mcp/<server>` and `/health` on either listener (§6, §6.4) | 404; audited with the path prefix only |
+| `token_unknown` / `server_out_of_scope` | bearer with no record; `/mcp/<server>` outside the token's servers | 401 / 404 |
+| `listener_kind_mismatch` / `peer_ip_mismatch` / `peer_ip_invalid` | token presented on the other listener kind; tailnet source address ≠ the record's `peer_ip`; a `tailnet` mint without a valid tailnet `peer_ip` (§4.2, §6.4) | 403 / 403 / mint refused |
+| `host_header_refused` / `origin_refused` | `Host` not the listener's bind literal; an `Origin` header present (§6.4) | 421 / 403 |
+| `tailnet_bind_invalid` / `tailnet_bind_unavailable` / `tailnet_disabled` | configured `bind` outside `100.64.0.0/10` / `fd7a:115c:a1e0::/48`, a wildcard or a name; `EADDRNOTAVAIL` at bind or the address gone while serving; a `tailnet` mint while the listener is off | broker refuses to start / exits / mint refused |
+| `confirm_required:<server>` | a manifest entry of kind `email`, `slack` or `google-drive` without `confirm: always` (§5.5) | manifest refused at load |
+| `rule_not_found` / `rule_refused:<why>` | `rule_accept`/`rule_remove` of an unknown or expired suggestion; a suggestion whose shape fails §5.6 (undeclared targets, destructive/spend, tainted) | refused; nothing created |
+| `config_invalid:<field>` | any other invalid broker or runner config field (`rules` bounds, `listeners`, limits) | daemon refuses to start |
+| `verify_args_refused` / `audit_unreadable` / `daemon_not_running` | `cortados-broker-verify` given any argument; the verifier run by a principal that cannot open the audit paths; the admin CLI's `audit verify` with no daemon (§6.1) | exit 1, nothing read / exit 1 / exit 1 with the offline command printed |
 | `store_unset` / `store_unavailable` | no `store`; keychain locked or file dir wrong mode | broker refuses to start / to serve |
 | `secret_missing:<profile>/<name>` | manifest references an absent secret | manifest refused at load |
 | `gh_read_config_invalid` / `gh_read_repo_not_allowed` / `gh_read_not_found` / `gh_read_rate_limited` / `gh_read_too_large` / `credential_pattern_in_output` / `gh_read_error` | executor (§7.3) | tool error |
@@ -1023,27 +1315,31 @@ sudo, a runtime or the network.
 
 | # | Stage | Scope | Owned paths | Acceptance (verifier-run) | Exam (red first) and live evidence |
 |---|---|---|---|---|---|
-| 2 | **Core proxy, sockets, adapters, gh-read executor** (R3) | `broker/server.py`, `sockets.py` (peer-uid + op allowlist per socket), `tokens.py`, `policy.py`, `manifest.py`, `adapters/mcp_http.py`, `adapters/mcp_stdio.py`, `adapters/github.py`, `gh_read_executor.py`, pending-ask files, `calls.jsonl`, `band-shadow.jsonl`, `tables/connector-broker.example.json`, `tables/gh-read.example.json` | `cortados_router/broker/**` (explicitly including `broker/audit.py`: the §6.3 classification, write order, tail rule, two-phase rotation and pruning, and the `cortados-broker audit init` / `init --after-loss` / `verify` entry points), `tests/test_broker_policy.py`, `tests/test_broker_server.py`, `tests/test_broker_sockets.py`, `tests/test_broker_adapters.py`, `tests/test_broker_tokens.py`, `tests/test_gh_read_executor.py`, `tests/test_connector_broker_audit.py`, `tests/test_connector_broker_recovery.py`, `tests/fixtures/fake-mcp-stdio`, `tests/fixtures/fake-gh`, `tables/connector-broker.example.json`, `tables/gh-read.example.json`, `docs/CONNECTOR-BROKER.md` (status lines only) | `python3 -B -m unittest tests.test_broker_policy tests.test_broker_server tests.test_broker_sockets tests.test_broker_adapters tests.test_broker_tokens tests.test_gh_read_executor tests.test_connectors` then the full suite | **Policy**: `decide` is the only decision path; bot `write` denied with the core's reason; unknown → ask `unknown_tool`; approval consumed once; destructive/spend need the class; v2 → v1 accepted by `validate_manifest`; `tests/test_connectors.py` unchanged. **Tokens/HTTP**: out-of-scope → 404, expired → 401 without `WWW-Authenticate`, missing stamp → 403; hold returns `pending` at `ask_hold_s`; floor unset → `band_floor_unset` + shadow line; single-flight refresh; stdio gets exactly the named env/files in a 0700 cwd, gone after revoke; > 256 KiB truncated. **Sockets**: `mint.sock` refuses the owner uid and `cortadosadmin`; `owner.sock` refuses the owner uid and `cortadosrunner`; `mint.sock` has no approve/secret op and `owner.sock` no mint op (each tried and refused); unknown ops/fields refused. **gh-read**: for every op the fake `gh` receives exactly the fixed argv (`api`, `--method GET`, `--hostname github.com`, the two headers, the templated path) and an env with none of `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GH_HOST`, `GH_CONFIG_DIR`; path traversal, foreign repo, extra keys, `method`, `hostname`, `argv`, `fields` in a request are refused before any spawn; the fake `gh` is never invoked with `auth`, `config`, `extension`, `alias`; output with a `ghp_…` pattern refused; non-broker peer uid refused; `gh` path that is a symlink to a group-writable file refused. No live evidence |
-| 3 | **Secrets controller, admin CLI, three spikes** (R2 code; spikes owner-run) | `secrets.py` (interface, file backend, keychain backend over a fake `security`, password on stdin), `login.py` (PKCE, DCR, loopback callback, state check, 300 s), `cli.py` (admin CLI over `owner.sock`), the dry-run import; runbooks: keychain spike, **runner isolation spike** (written in stage 3; run by the owner only after he approves creating a throwaway non-GUI test user for it: can a container runtime run headless as that user from a LaunchDaemon, with its control socket in that user's 0700 home, unreachable to the owner uid, and reach the host loopback from inside), **gh-read spike** (one `get_issue` on an allowlisted repo through the executor in its `gui/<uid>` LaunchAgent; `gh` exit status and the fixed reason only, no output kept) | `cortados_router/broker/secrets.py`, `cortados_router/broker/login.py`, `cortados_router/broker/cli.py`, `tests/test_broker_secrets.py`, `tests/test_broker_cli.py`, `tests/fixtures/fake-security`, `docs/runbooks/BROKER-KEYCHAIN-SPIKE.md`, `docs/runbooks/BROKER-RUNNER-ISOLATION-SPIKE.md`, `docs/runbooks/BROKER-GH-READ-SPIKE.md` | `python3 -B -m unittest tests.test_broker_secrets tests.test_broker_cli && test -s docs/runbooks/BROKER-KEYCHAIN-SPIKE.md && test -s docs/runbooks/BROKER-RUNNER-ISOLATION-SPIKE.md && test -s docs/runbooks/BROKER-GH-READ-SPIKE.md` then the full suite | `set` from argv refused, stdin stored, never echoed; name pattern; symlink/mode/owner checks; `store` unset refuses start; keychain backend issues exactly the runbook's `security` argv and never puts the keychain password in argv; `login` refuses a foreign `state`, closes after one callback; the import prints commands and writes nothing; the CLI talks only to `owner.sock`. Live (owner): the keychain spike decides `keychain` vs `file` (written into §8.1); the isolation spike names the runtime or records "none" (then stage 4 ships with broker tasks refused); the gh-read spike proves or refutes the existing login's availability (refuted → `github` unavailable, never a new token) |
-| 4 | **Runner principal, owner-side wiring, install** (R3) | `broker/runner.py` (start.sock, P-ISO checks, start approval wait, mint/revoke, sandbox via an injectable runtime adapter for the spike's runtime, relay registry, outbox, daily sweep), owner-side switch loader + submit/status/cancel/watch client in `child_tasks.py`, `connectors_via` in meta/events/export, `cbt_` redaction, `capabilities` `connector-broker`, provider scope `routes:band` + `GET /v1/cortados/run-band`, relay entry (`egress_proxy.py`, allow-list `broker: true`; **depends on the PRD's stage 3**, CORE-13: split out if not merged, and then broker tasks stay refused `broker_isolation_unavailable:relay`), `scripts/broker_band_shadow_report.py`, `scripts/install_connector_broker.sh` (written, tested in print mode with fakes, not run), README + AGENTS.md map lines | `cortados_router/broker/runner.py`, `cortados_router/child_tasks.py`, `cortados_router/session.py` (redaction only), `cortados_router/provider/clients.py`, `cortados_router/provider/server.py` (the one route), `cortados_router/egress_proxy.py` + `tables/egress-allowlist.json` (if present), `scripts/install_connector_broker.sh`, `scripts/broker_band_shadow_report.py`, `tables/connector-broker.example.json`, `tests/test_broker_runner.py`, `tests/test_broker_wiring.py`, `tests/test_install_connector_broker.py`, `tests/test_child_tasks.py`, `tests/test_egress_proxy.py` (if present), `README.md`, `AGENTS.md`, `docs/CONNECTOR-BROKER.md` | `python3 -B -m unittest tests.test_broker_runner tests.test_broker_wiring tests.test_install_connector_broker tests.test_child_tasks tests.test_live tests.test_office` then the full suite | **Switch**: absent and valid `enabled: false` → byte-identical to today (existing connector tests unchanged); each malformed variant of §11.1 (not JSON, unknown key, non-bool `enabled`, relative path, symlink, group-writable) → start refused `connector_broker_config_invalid:<field>` and **no** launchd call, spawn or `connectors.mcp.json` read; valid enabled → submit only, no launchd, no host spawn, no token in any owner-side file (grep of the task dir for `cbt_` finds none). **Runner**: each P-ISO check failing refuses with its name and never falls back to a host child; bot refused; `unattended_start: false` waits for `start-approve` and expires at 24 h; mint/revoke on end, cancel, cap; outbox modes 0750/0640. **Provider**: `run-band` answers only with `routes:band`. **Relay**: forwards `/mcp/`, refuses `/admin`, strips and restamps `x-cortados-task`. **Install**: print mode lists every step; aborts on a NOPASSWD rule; the sudoers drop-in passes the fake `visudo -cf` and contains no `NOPASSWD`; no step runs `gh auth`, `security add-generic-password` or reads a secret. Live (owner, after the install script is reviewed and run, and the three spikes passed): one `connectors: ["<a read-only server>"]` task on the Air with the switch on ends `succeeded`, its export shows `connectors_via: broker` and `connector_calls`; `launchctl print gui/501` shows no `com.cortados.task.*` job for it; as the owner, `mint`/`approve` on the sockets are refused `peer_uid_refused`; an outward ask appears in `pending` and is denied `band_floor_unset` after `approve` |
+| 2 | **Core proxy, two listeners, sockets, adapters, gh-read executor, confirm-always and rules** (R3) | `broker/server.py` (relay listener; tailnet listener with `ipaddress` bind validation, Host/Origin rules, header stripping, §6.4), `sockets.py` (peer-uid + op allowlist per socket; one-socket-per-directory check), `tokens.py` (listener kind, `peer_ip`), `policy.py` (five classes, band floor, confirm-always), `rules.py` (§5.6), `manifest.py` (v2 incl. `kind`, `confirm`, `targets`), `audit.py` (incl. the offline verifier's closed-argument mode), `adapters/mcp_http.py`, `adapters/mcp_stdio.py`, `adapters/github.py`, `gh_read_executor.py`, pending-ask files, `calls.jsonl`, `band-shadow.jsonl`, `tables/connector-broker.example.json`, `tables/gh-read.example.json` | `cortados_router/broker/**` (explicitly including `broker/audit.py`: the §6.3 classification, write order, tail rule, two-phase rotation and pruning, the `cortados-broker audit init` / `init --after-loss` / `verify` / `verify-offline` entry points, and `broker/rules.py`), `tests/test_broker_policy.py`, `tests/test_broker_rules.py`, `tests/test_broker_server.py`, `tests/test_broker_sockets.py`, `tests/test_broker_adapters.py`, `tests/test_broker_tokens.py`, `tests/test_gh_read_executor.py`, `tests/test_connector_broker_audit.py`, `tests/test_connector_broker_recovery.py`, `tests/fixtures/fake-mcp-stdio`, `tests/fixtures/fake-gh`, `tables/connector-broker.example.json`, `tables/gh-read.example.json`, `docs/CONNECTOR-BROKER.md` (status lines only) | `python3 -B -m unittest tests.test_broker_policy tests.test_broker_rules tests.test_broker_server tests.test_broker_sockets tests.test_broker_adapters tests.test_broker_tokens tests.test_gh_read_executor tests.test_connectors tests.test_connector_broker_audit tests.test_connector_broker_recovery` then the full suite | **Policy**: `decide` is the only decision path; bot `write` denied with the core's reason; unknown → ask `unknown_tool`; approval consumed once; destructive/spend need the class; v2 → v1 accepted by `validate_manifest`; `tests/test_connectors.py` unchanged; `kind: email|slack|google-drive` without `confirm: always` refused at load; on a confirm-always server write-or-above asks, reads follow policy (`test_confirmation_rule`); narrow rules suggested at 3, exist only after `rule_accept`, bounded and dropped on restart (`test_narrow_rule_boundaries`). **Tokens/HTTP**: out-of-scope → 404, expired → 401 without `WWW-Authenticate`, missing stamp → 403; hold returns `pending` at `ask_hold_s`; floor unset → `band_floor_unset` + shadow line; single-flight refresh; stdio gets exactly the named env/files in a 0700 cwd, gone after revoke; > 256 KiB truncated; the tailnet listener's bind validation, listener-kind and `peer_ip` binding, Host/Origin refusals and `{ok}`-only health (`test_tailnet_task_boundary`); every non-`/mcp/`, non-`/health` path 404 on both listeners. **Sockets**: `mint.sock` refuses the owner uid and `cortadosadmin`; `owner.sock` refuses the owner uid and `cortadosrunner`; `mint.sock` has no approve/secret/rule op and `owner.sock` no mint op (each tried and refused); unknown ops/fields refused; no value-releasing op anywhere (`test_no_secret_release`); each socket alone in its own directory, the other group's member cannot traverse it (`test_socket_directory_access`, path rules). **Audit**: the offline verifier opens only audit paths read-only as root, refuses any argument, and as any other principal reads nothing (`test_offline_verify_principal_access`, core); `test_audit_dir_invalid` as a path × fault × actor matrix. **gh-read**: for every op the fake `gh` receives exactly the fixed argv (`api`, `--method GET`, `--hostname github.com`, the two headers, the templated path) and an env with none of `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GH_HOST`, `GH_CONFIG_DIR`; path traversal, foreign repo, extra keys, `method`, `hostname`, `argv`, `fields` in a request are refused before any spawn; the fake `gh` is never invoked with `auth`, `config`, `extension`, `alias`; output with a `ghp_…` pattern refused; non-broker peer uid refused; `gh` path that is a symlink to a group-writable file refused. No live evidence |
+| 3 | **Secrets controller, admin CLI, install (fakes only, not run), fresh-host acceptance, three spikes** (R3 since round 6; spikes owner-run) | `secrets.py` (interface, file backend, keychain backend over a fake `security`, password on stdin; credentials and named env values, §8.5), `login.py` (PKCE, DCR, loopback callback, state check, 300 s), `cli.py` (admin CLI over `owner.sock`, incl. `rules`, online `audit verify`), the dry-run import; `scripts/install_connector_broker.sh` steps 1–9 (§11.3: users, groups, install copy with `cortados-broker-verify`, the four socket directories, broker LaunchDaemon + gh-read LaunchAgent, the two sudoers rules, configs, audit gate), **written and tested with fakes only, NOT run**; `tests/test_broker_fresh_host.py`; runbooks: keychain spike, **runner isolation spike** (written in stage 3; run by the owner only after he approves creating a throwaway non-GUI test user for it: can a container runtime run headless as that user from a LaunchDaemon, with its control socket in that user's 0700 home, unreachable to the owner uid, and reach the host loopback from inside), **gh-read spike** (one `get_issue` on an allowlisted repo through the executor in its `gui/<uid>` LaunchAgent; `gh` exit status and the fixed reason only, no output kept) | `cortados_router/broker/secrets.py`, `cortados_router/broker/login.py`, `cortados_router/broker/cli.py`, `scripts/install_connector_broker.sh`, `tests/test_broker_secrets.py`, `tests/test_broker_cli.py`, `tests/test_install_connector_broker.py`, `tests/test_broker_fresh_host.py`, `tests/fixtures/fake-security`, `tests/fixtures/fake-host` (the permission-aware fake filesystem and the fake `dscl`/`sysadminctl`/`dseditgroup`/`launchctl`/`sudo`/`visudo` command set), `docs/runbooks/BROKER-KEYCHAIN-SPIKE.md`, `docs/runbooks/BROKER-RUNNER-ISOLATION-SPIKE.md`, `docs/runbooks/BROKER-GH-READ-SPIKE.md` | `python3 -B -m unittest tests.test_broker_secrets tests.test_broker_cli tests.test_install_connector_broker tests.test_broker_fresh_host && test -s docs/runbooks/BROKER-KEYCHAIN-SPIKE.md && test -s docs/runbooks/BROKER-RUNNER-ISOLATION-SPIKE.md && test -s docs/runbooks/BROKER-GH-READ-SPIKE.md` then the full suite | `set` from argv refused, stdin stored, never echoed; name pattern; symlink/mode/owner checks; `store` unset refuses start; keychain backend issues exactly the runbook's `security` argv and never puts the keychain password in argv; `login` refuses a foreign `state`, closes after one callback; the import prints commands and writes nothing; the CLI talks only to `owner.sock` and has no value-showing command. **Install** (fakes): print mode lists every step; aborts on a NOPASSWD rule; the sudoers drop-in passes the fake `visudo -cf`, contains no `NOPASSWD`, and allows `cortados-broker-verify` with no arguments only; no step runs `gh auth`, `security add-generic-password` or reads a secret; the four socket directories are separate with one group each; the install tests of §13.1 (L1–L3, L5). **Fresh host**: `test_fresh_host_broker_only` (§13.1) runs the whole chain on an empty fake host without importing stage-4 code. Live (owner): the keychain spike decides `keychain` vs `file` (written into §8.1); the isolation spike names the runtime or records "none" (then stage 4 ships with broker tasks refused); the gh-read spike proves or refutes the existing login's availability (refuted → `github` unavailable, never a new token) |
+| 4 | **Runner principal, owner-side wiring, the install's runner step** (R3) | `broker/runner.py` (start.sock, P-ISO checks, start approval wait, mint/revoke with `listener: relay`, sandbox via an injectable runtime adapter for the spike's runtime, relay registry, outbox, daily sweep), owner-side switch loader + submit/status/cancel/watch client in `child_tasks.py`, `connectors_via` and `connector_rules_used` in meta/events/export, `cbt_` redaction, `capabilities` `connector-broker`, provider scope `routes:band` + `GET /v1/cortados/run-band`, relay entry (`egress_proxy.py`, allow-list `broker: true`; **depends on the PRD's stage 3**, CORE-13: split out if not merged, and then broker tasks stay refused `broker_isolation_unavailable:relay`), `scripts/broker_band_shadow_report.py`, the install script's **step 10** only (`--runner`: runner config, runner LaunchDaemon, OFF switch file; §11.3; fakes only, not run), README + AGENTS.md map lines | `cortados_router/broker/runner.py`, `cortados_router/child_tasks.py`, `cortados_router/session.py` (redaction only), `cortados_router/provider/clients.py`, `cortados_router/provider/server.py` (the one route), `cortados_router/egress_proxy.py` + `tables/egress-allowlist.json` (if present), `scripts/install_connector_broker.sh` (step 10 only), `scripts/broker_band_shadow_report.py`, `tables/connector-broker.example.json`, `tests/test_broker_runner.py`, `tests/test_broker_wiring.py`, `tests/test_install_connector_broker.py` (`test_install_runner_step` only), `tests/test_child_tasks.py`, `tests/test_egress_proxy.py` (if present), `README.md`, `AGENTS.md`, `docs/CONNECTOR-BROKER.md` | `python3 -B -m unittest tests.test_broker_runner tests.test_broker_wiring tests.test_install_connector_broker tests.test_child_tasks tests.test_live tests.test_office` then the full suite | **Switch**: absent and valid `enabled: false` → byte-identical to today (existing connector tests unchanged); each malformed variant of §11.1 (not JSON, unknown key, non-bool `enabled`, relative path, symlink, group-writable) → start refused `connector_broker_config_invalid:<field>` and **no** launchd call, spawn or `connectors.mcp.json` read; valid enabled → submit only, no launchd, no host spawn, no token in any owner-side file (grep of the task dir for `cbt_` finds none). **Runner**: each P-ISO check failing refuses with its name and never falls back to a host child; bot refused; `unattended_start: false` waits for `start-approve` and expires at 24 h; mint/revoke on end, cancel, cap; outbox modes 0750/0640; a container's `session-connectors.json` matches §10.5 and holds nothing from its "never receive" list. **Provider**: `run-band` answers only with `routes:band`. **Relay**: forwards `/mcp/`, refuses `/admin`, strips and restamps `x-cortados-task`. **Install step 10**: adds the runner daemon and the OFF switch file, re-runs steps 1–9 verify-only with no audit byte changed (`test_install_runner_step`). Live (owner, after the install script is reviewed and run, and the three spikes passed): one `connectors: ["<a read-only server>"]` task on the Air with the switch on ends `succeeded`, its export shows `connectors_via: broker` and `connector_calls`; `launchctl print gui/501` shows no `com.cortados.task.*` job for it; as the owner, `mint`/`approve` on the sockets are refused `peer_uid_refused`; an outward ask appears in `pending` and is denied `band_floor_unset` after `approve`; `tailscale serve status` shows nothing for 8435 and the tailnet listener is off |
 
-Dependencies: 2 → 3 → 4; 4's relay and sandbox depend on the PRD's stage 3 and on stage 3's isolation spike. Stages 2–3
-touch no `child_tasks.py`, so they run in parallel with the PRD on disjoint paths (LIFECYCLE §6). Each brief names goal,
-start SHA, owned paths, acceptance, exam, gates, role, and that no live connector, `gh`, `security`, sudo, runtime or
+Dependencies: 2 → 3 → 4; 4's relay and sandbox depend on the PRD's stage 3 and on stage 3's isolation spike. **No stage
+depends forward**: stage 2's modules import nothing from stages 3–4; stage 3's install script and fresh-host test import
+no `broker/runner.py` (the test asserts it is absent from `sys.modules` at its end); stage 4 appends. Stages 2–3 touch no
+`child_tasks.py`, so they run in parallel with the PRD on disjoint paths (LIFECYCLE §6). Each brief names goal, start SHA,
+owned paths, acceptance, exam, gates, role, and that no live connector, `gh`, `security`, sudo, runtime, tailscaled or
 network call happens in tests.
 
 ### 13.1 Concrete acceptance tests (future build stages; not implemented by this design task)
 
 These named modules/cases extend the stage table, not replace its exams. Add them to each stage's owned paths;
 stage 2 additionally owns `broker/audit.py` (the §6.3 classification, write order, tail rule, two-phase rotation and
-pruning, the `cortados-broker audit init` / `init --after-loss` / `verify` entry points) and its verifier/checkpoint
-protocol; stage 4 owns the root checkpoint
-helper install plumbing. Stage 2 tests use an injectable fake helper. No live install is needed to test the core.
-Commands below are runnable **after their stage is built**, not evidence that these nonexistent modules pass today.
-Every test uses throwaway state and fakes; clocks, crash points, audit writer and peer checks are injectable.
+pruning, the `cortados-broker audit init` / `init --after-loss` / `verify` / `verify-offline` entry points) and its
+verifier/checkpoint protocol; **stage 3** owns the root checkpoint helper's install plumbing and the install script
+(round 6). Stage 2 tests use an injectable fake helper. No live install is needed to test the core. Commands below are
+runnable **after their stage is built**, not evidence that these nonexistent modules pass today. Every test uses
+throwaway state and fakes; clocks, crash points, audit writer, peer checks and the fake filesystem's acting principal
+are injectable. Each test names its module and stage, and appears in that stage's acceptance command.
 
-**Stage 2 — core, audit and recovery.** Modules: `tests/test_connector_broker_audit.py`,
-`tests/test_connector_broker_recovery.py`, plus the existing planned policy/socket/adapter modules in the table.
+**Stage 2 — core, listeners, audit, recovery, rules.** Modules: `tests/test_connector_broker_audit.py`,
+`tests/test_connector_broker_recovery.py`, `tests/test_broker_server.py`, `tests/test_broker_sockets.py`,
+`tests/test_broker_policy.py`, `tests/test_broker_rules.py`, plus the adapter/token/gh-read modules in the table.
 
 - `test_write_ahead_order`: mint/grant/consume/revoke/call with fake writer + adapter -> append, flush, fsync and checkpoint precede activation, acknowledgement or dispatch.
 - `test_redaction`: planted bearer, OAuth, secret, argument and prompt canaries in calls/errors -> none appear in `audit.jsonl`, rotations, projections or ordinary logs.
@@ -1055,7 +1351,7 @@ Every test uses throwaway state and fakes; clocks, crash points, audit writer an
 - `test_mid_call_crash`: crash after allowed record, before/after fake dispatch, before outcome -> `call_outcome: unknown`, zero recovery dispatches; second recovery adds no duplicate outcome.
 - `test_fresh_install_starts` (L1, L9): plain `audit init` on no prior state, then daemon start -> genesis (`genesis_mode: install`, `prev_terminal_checkpoint: null`) + first checkpoint; startup classifies `clean`, writes `broker_start`, binds, serves.
 - `test_no_genesis_refuses` (L8): no prior audit state, with and without the lock file -> `audit_not_initialized`, no socket bound, no genesis, checkpoint or segment written by the daemon.
-- `test_audit_dir_invalid` (L26): a symlinked `/var/db/cortados-broker/`, and separately a wrong-owner or wrong-mode `audit.lock`, `checkpoint.json`, `checkpoint.json.tmp`, `archive/` (and an entry in it), `<broker state>/audit/` itself and a segment in it, presented to the daemon, to install, to plain `init`, to `--after-loss` and to the offline verifier -> each refuses `audit_dir_invalid:<path>` before taking the lock or reading further, no socket bound, no write, state tree byte-identical.
+- `test_audit_dir_invalid` (L26; `tests/test_connector_broker_audit.py`): a **matrix encoded as data**, path × fault × actor, with no blank cell: paths `/var/db/cortados-broker/` itself, `audit.lock`, `checkpoint.json`, `checkpoint.json.tmp`, `archive/`, an entry in `archive/`, `<broker state>/audit/` itself, a closed segment, the live segment; faults **symlink** (to a readable file or directory of the right shape), **wrong owner** (the owner uid, `cortadosadmin`, `cortadosrunner` in turn), **wrong mode** (one bit too wide, e.g. 0660 for the checkpoint, 0755 for the audit directory); actors the daemon (S1), install (step 1), plain `init`, `--after-loss`, the offline verifier (`cortados-broker-verify` as fake root) -> every cell refuses `audit_dir_invalid:<path>` naming that path, before taking the lock or reading any byte past the `lstat`/`fstat` of the path itself, no socket bound, no write, state tree byte-identical; the test fails if any cell is missing. Install's step 1 is run from both `none` and a serving state.
 - `test_corrupt_start` (L13, L16): with a checkpoint past genesis and after a rotation: bad JSON, changed byte, broken hash/seq/history id, two torn fragments, a fragment followed by bytes, a newline-terminated non-record, live segment deleted or replaced (at start and, via the W3 inode check, while running), a closed segment deleted, a segment truncated below its recorded length, an unlisted file, files matching no recorded phase -> `audit_corrupt` (never `audit_not_initialized`), no socket bound, a byte-identical state tree after the refusal.
 - `test_init_refuses_prior_state` (L15): for each kind of prior audit state alone — `checkpoint.json`, `checkpoint.json.tmp`, a complete genesis segment, a partial genesis segment, any other file in the audit directory, an archive entry — plain `audit init` -> `audit_prior_state`, state tree byte-identical.
 - `test_init_crash_needs_after_loss` (L14): crash injected after I1 and before I2 is durable, and at each step of `--after-loss` -> daemon and install `audit_checkpoint_missing` (or `audit_corrupt`), plain `init` `audit_prior_state`; `--after-loss` then succeeds and its archive holds every moved file.
@@ -1071,19 +1367,26 @@ Every test uses throwaway state and fakes; clocks, crash points, audit writer an
 - `test_clock_skew_seq_order` (L18, L19): wall clock backwards and forwards across records, restarts and rotations -> verification uses seq only, segment names never collide, rollback and a > 24 h forward jump give `clock_untrusted` (no mint/grant, no pruning), appends continue; a forward jump never prunes a segment with fewer than 30 newer closed segments.
 - `test_enospc_fail_closed` (L20–L22): `ENOSPC` and EIO injected at append, checkpoint, each rotation and prune phase and each start repair -> fixed reason, no acknowledgement or dispatch, listeners closed, no record dropped; the next start with space restored reaches L10/L11/L12 and verifies; with space still short it refuses again with nothing else changed.
 - `test_helper_never_resets`: the checkpoint helper asked to lower the seq, change the history id, drop a listed segment outside a recorded prune, or create a checkpoint where none exists -> refused.
-- `test_lifecycle_table_complete`: the §6.3 coverage matrix encoded as data -> every event × state cell names a row, every row names a test that exists in the stage's modules, and every L25 cell leaves the state tree byte-identical.
+- `test_lifecycle_table_complete`: the §6.3 coverage matrix encoded as data, each named test tagged with its stage -> every event × state cell names a row; every row's test whose stage is ≤ the running stage exists in that stage's modules (the install tests are tagged stage 3 and so are required only when stage 3 re-runs this check); every L25 cell leaves the state tree byte-identical.
 - `test_exact_single_use`: approved call with changed task/server/tool/args/class or two concurrent consumers -> mismatch refused; only one identical authorized dispatch with linked approver/time.
 - `test_unknown_outward`: unknown tool and read-tier task -> outward ask, never silent allow.
 - `test_child_socket_boundary`: fake owner-uid child and sandbox route table -> mint/approve sockets unreachable/refused; runner cannot approve, admin cannot mint.
 - `test_clock_expiry`: wall rollback/forward and restart -> monotonic TTL never extended, rollback blocks mint/grant, restart restores no authority.
+- `test_tailnet_task_boundary` (§6.4; `tests/test_broker_server.py`): a fake tailnet listener bound to a configured in-range address with an injectable peer address -> right token + in-scope server + recorded peer: served, audited with the peer address; wrong server -> 404 `server_out_of_scope`; wrong peer address -> 403 `peer_ip_mismatch`; a `relay` token on the tailnet listener and a `tailnet` token on the relay listener -> 403 `listener_kind_mismatch`; a forged `x-cortados-task` / `X-Forwarded-For` naming another task -> stripped, the call is bound to the token's task and the other task's upstream is never touched; expired and revoked -> 401; `/mint`, `/admin`, `/owner`, `/rules`, `/secrets`, `/login`, `/status`, `/v1/…`, `/health/x` -> 404 `http_route_refused` on both listeners; `bind` of `0.0.0.0`, `::`, `[::]`, `""`, `localhost`, `air.tail1234.ts.net`, `192.168.1.5`, `127.0.0.1`, `fe80::1`, a public address -> `tailnet_bind_invalid`, daemon not started; an in-range address the fake socket layer reports `EADDRNOTAVAIL` for -> `tailnet_bind_unavailable`; `Host` as a MagicDNS name, another address, or missing -> 421 `host_header_refused`; any `Origin` -> 403 `origin_refused`; `GET /health` on the tailnet listener returns exactly `{"ok": true}` (or `false`) and never the relay body; the relay listener's behaviour is byte-identical to before the listener existed; a `tailnet` mint with no `peer_ip`, an out-of-range `peer_ip`, or while the listener is disabled -> `peer_ip_invalid` / `tailnet_disabled`.
+- `test_socket_directory_access` (§4.3; `tests/test_broker_sockets.py`): on a permission-aware fake filesystem acting as each principal in turn -> `cortadosrunner` can connect to `/var/run/cortados-broker-mint/mint.sock` and cannot stat, list or traverse `/var/run/cortados-broker-owner/`; `cortadosadmin` the reverse; the owner uid reaches only `/var/run/cortados-runner/`; `cortadosbroker` reaches `gh-read.sock` only; a directory that is a symlink, has another owner, group or mode, or holds a second entry (another socket, a file, a subdirectory) -> the owning daemon refuses `socket_dir_invalid:<path>` at start and stops accepting if it appears later; the pre-round-6 shared layout (`mint.sock` and `owner.sock` in one directory) is refused by both.
+- `test_offline_verify_principal_access` (§6.1; `tests/test_connector_broker_audit.py`): the verifier's `verify-offline` mode on the fake filesystem -> as fake root: verifies (0 / 3 / 1 with the fixed reason), the set of paths opened is exactly `/var/db/cortados-broker/` and `<broker state>/audit/` and their entries, every open is `O_RDONLY | O_NOFOLLOW`, no path is opened for writing and the state tree is byte-identical; the store path, the broker config and every socket are never opened; as fake `cortadosadmin` or the owner uid: every audit open is refused by the fake filesystem and the result is `audit_unreadable` with nothing read further; `argv` of length > 1 (any argument, including `--help`) -> `verify_args_refused` before any open; an environment with `PYTHONPATH`, `AUDIT_DIR` or any variable set changes nothing; while a fake daemon holds the lock -> `audit_locked`.
+- `test_confirmation_rule` (§5.5; `tests/test_broker_policy.py`): a manifest with `kind: email` (and `slack`, `google-drive`) lacking `confirm: always` -> `confirm_required:<server>` at load, daemon not started; with it -> `read` tools follow `decide` (allowed at `owner-unattended`, denied at `bot`), `write` becomes `ask` with `confirm_always: true` although `decide` said allow, `outward`/`destructive`/`spend`/unknown ask as before; a `deny` stays `deny`; the approval is consumed once and the second identical call asks again; a `kind: other` server with `confirm: always` behaves the same; one without it keeps the plain five-class behaviour; `calendar`/`notes` without it load (OD-1 pending).
+- `test_narrow_rule_boundaries` (§5.6; `tests/test_broker_rules.py`): a confirm-always `slack` server whose `post_message` declares `targets: ["channel"]` -> two approvals of the same channel: no suggestion; the third: `rule_suggested` audited and shown in `pending`, no rule exists, the fourth identical call still asks; `rule_accept` from the owner uid or `cortadosrunner` -> `peer_uid_refused`, from `cortadosadmin` -> `rule_accepted`, the rule exists; an identical call -> allowed with `reason: rule`, `rule_id` on `call_decision`, `rule_used` audited, `uses_left` 9; a call to another channel, another tool, another server, with the target field missing, on a tool without `targets`, of class `destructive`/`spend`, an unknown tool, on a tainted run, by a `bot` or `outcome-loop` tier -> no match, asks (or denies) as without the rule, and no suggestion counts for those shapes; the 11th use -> asks, `rule_expired`; fake clock + 24 h -> expired; `rule_remove` -> `rule_removed`, the next call asks; a restart -> `rule_list` empty, the counter at zero; an `outward` rule-allowed call with the floor unset -> `band_floor_unset`; `rules: {suggest_after: 1}` or `{max_uses: 1000}` in the config -> `config_invalid:rules`; the values of the target fields never appear in any audit record (canary).
+- `test_no_secret_release` (§8.5; `tests/test_broker_sockets.py`): `secret_get`, `env_release`, `secret_export`, `secret_show` on `owner.sock` (as `cortadosadmin`), `mint.sock` (as `cortadosrunner`) and `start.sock` (as the owner) -> `unknown_op`; `GET`/`POST` `/secrets/<name>`, `/env`, `/mcp/<server>/env` on both listeners -> `http_route_refused` / 404; a planted canary value in the store appears in no response, log or audit record.
 
 Stage 2 acceptance command (table command plus new cases):
 
 ```sh
-python3 -B -m unittest tests.test_broker_policy tests.test_broker_server tests.test_broker_sockets tests.test_broker_adapters tests.test_broker_tokens tests.test_gh_read_executor tests.test_connectors tests.test_connector_broker_audit tests.test_connector_broker_recovery
+python3 -B -m unittest tests.test_broker_policy tests.test_broker_rules tests.test_broker_server tests.test_broker_sockets tests.test_broker_adapters tests.test_broker_tokens tests.test_gh_read_executor tests.test_connectors tests.test_connector_broker_audit tests.test_connector_broker_recovery
 ```
 
-**Stage 3 — secrets controller + CLI.** Modules: `tests/test_broker_secrets.py`, `tests/test_broker_cli.py`.
+**Stage 3 — secrets controller, CLI, install (fakes only, not run), fresh host.** Modules: `tests/test_broker_secrets.py`,
+`tests/test_broker_cli.py`, `tests/test_install_connector_broker.py`, `tests/test_broker_fresh_host.py`.
 
 - `test_secret_audit_order`: set/remove through fake security/file store -> name-only intent durable before mutation, outcome durable before CLI success; audit failure prevents mutation.
 - `test_secret_redaction`: planted values/password/OAuth material via stdin and failing backend -> no value in audit, argv, CLI output or logs; list-names returns names only.
@@ -1091,32 +1394,38 @@ python3 -B -m unittest tests.test_broker_policy tests.test_broker_server tests.t
 - `test_secret_allowlist`: task profile names one of two secrets -> only named secret injected into private env/files, neither in images/prompts/logs.
 - `test_cli_boundary`: wrong peer uid, value in argv, foreign OAuth state, no tty sign-in -> refusal; passkey step remains owner-only.
 - `test_store_invalid`: unset backend, symlink, wrong owner/mode or invalid name -> fail closed, no store fallback.
+- `test_no_secret_release` (CLI part, `tests/test_broker_cli.py`): `cortados-broker-admin secrets show|get|export`, `env release` -> "no such command", exit 2, no socket opened; `secrets list` prints names, set-at and users only, never a value (canary).
+- `test_install_dry_run` (`tests/test_install_connector_broker.py`): install print mode with fake dscl/sysadminctl/dseditgroup/launchctl/sudo/visudo/security and temporary filesystem root -> plan only, no mutating fake calls, zero real host paths/users/jobs touched.
+- `test_install_fake_apply` (L1): apply against fake filesystem and command allowlist -> correct principals/modes, root-owned checkpoint helper and `cortados-broker-verify`, lock file and checkpoint directory, no switch file (absent = OFF), no auth/token/secret read; step 8 runs plain `audit init` exactly once (genesis + first checkpoint); the broker daemon and gh-read agent are loaded only at step 9, after the lock is released; no plist or config names the runner daemon; `cortados_router.broker.runner` is not imported.
+- `test_install_group_before_audit_dir` (L1, L9): a fresh-root fake filesystem with no `cortadosbroker` group and no prior audit state -> step 1 creates the `cortadosbroker` group before `/var/db/cortados-broker/` and `audit.lock`, so both are `root:cortadosbroker` (0750 / 0640) on first creation, never a placeholder group install would have to fix up; classification at step 1 reads `none`, never `audit_dir_invalid`; step 8's `checkpoint.json` is `root:cortadosbroker` 0640; a fake daemon started as `cortadosbroker` after install (continuing L1 into L9) opens and reads the checkpoint without a permission error.
+- `test_reinstall_after_serving_no_change` (L2): install, then the fake daemon serves N events (N ≥ 3, mints, asks, calls), rotates once and stops; re-run install (same code, and again with a new build in the read set) -> exit 0 and the audit state tree (checkpoint, every segment, archive, temp files) is byte-identical by SHA-256 manifest; the same for G and C; `audit init` is never called.
+- `test_reinstall_recoverable_tail_no_change` (L3): a torn tail, an unchecked record, and each recorded rotation/prune phase present at re-install -> install exits 0, prints the condition, state byte-identical; the next fake daemon start repairs it.
+- `test_reinstall_log_deleted_refuses` (L5, L16): after serving and one rotation, delete the live segment; separately delete the rotated segment; separately truncate the live segment below `live_bytes`; separately delete the checkpoint; re-run install -> refuses at step 1 with `audit_corrupt` (or `audit_checkpoint_missing` for the checkpoint) before step 2: no user, group, file, plist, sudoers or audit write, state tree byte-identical, `audit init` never called.
+- `test_install_no_privilege_bypass`: fake NOPASSWD rule or invalid sudoers -> abort before changes; checkpoint helper cannot mint/approve and refuses wrong peer.
+- `test_socket_directory_access` (installer part, `tests/test_install_connector_broker.py`): after a fake apply -> four directories `/var/run/cortados-broker-mint/`, `/var/run/cortados-broker-owner/`, `/var/run/cortados-runner/`, `/var/run/cortados-gh-read/` exist with exactly the §4.3 owner, group and 0750 mode, each empty; `com.cortados.broker-dirs`'s program recreates them identically from an empty `/var/run`; on the fake filesystem `cortadosrunner` cannot traverse the owner directory and `cortadosadmin` cannot traverse the mint directory; no shared directory is created.
+- `test_offline_verify_principal_access` (install part, `tests/test_install_connector_broker.py`): after a fake apply -> the sudoers drop-in contains exactly the two command rules of §11.3 step 6, the verify rule ends in `""` and names `(root)`, both carry `timestamp_timeout=0`, none `NOPASSWD`, the fake `visudo -cf` accepts it; `cortados-broker-verify` in the install copy is `root:wheel` 0755 and imports only from the install copy; `cortadosadmin`'s groups are exactly `{cortadosadmin}` and the fake filesystem refuses it every open under `/var/db/cortados-broker/`, `<broker state>/` and the store; the fake `sudo` run as the owner with the exact path and no arguments executes the verifier as root, and with any argument refuses.
+- `test_fresh_host_broker_only` (`tests/test_broker_fresh_host.py`, §13 stage 3's fresh-host acceptance): one test over the fake host, in order, failing at the first step that does not hold: (1) an **empty fake host**: fresh filesystem root, no users or groups of this design, no prior audit state, no logins of any kind, no store, fake command set; (2) install `--apply` steps 1–9 with fakes -> exit 0; (3) acting as `cortadosbroker`, `checkpoint.json` and the genesis segment are readable and classify `clean`; acting as the owner or `cortadosadmin` they are not; (4) **choose the store**: the test writes `store: file` (and, in a second parametrization, `store: keychain` over the fake `security`) as the owner would after the spike, then **onboards a FAKE credential** through the admin interface only: `secrets set fake/api-key` over `owner.sock` as fake peer uid `cortadosadmin` with the value on stdin (a canary string); (5) the daemon starts in-process on the fake listeners and sockets and serves (`health` ok; `/health` on the relay listener lists the fake server `signed_in: true`); (6) a **scoped mint by the runner principal**: `mint {task_id, tier: owner-unattended, servers: ["fakesvc"], listener: relay, …}` over `mint.sock` as fake peer uid `cortadosrunner` — a fake peer only, and `cortados_router.broker.runner` is asserted absent from `sys.modules` before and after; (7) **one successful fake connector call** through the HTTP broker: `initialize`, `tools/list`, one `read` `tools/call` on the relay listener with the minted token and the fake relay stamp, served by the fake stdio MCP server that received exactly `FAKE_API_KEY=<canary>` in its env and nothing else of the store; the result returns, the canary is in no response, log or audit record, and the audit chain verifies with the expected events in order (`audit_genesis`, `broker_start`, `broker_recovered`, `secret_set`, `secret_outcome`, `token_minted`, `call_decision`, `call_outcome`); (8) **direct paths refused to a task/container**: acting as a fake task uid (the sandbox's), every open of the store path, the keychain password file, the audit directory, the checkpoint and `session-connectors.json` of another task is refused by the fake filesystem; connecting to `mint.sock` and `owner.sock` as that uid -> `peer_uid_refused`; `start.sock` as that uid -> refused; HTTP `/mint`, `/admin`, `/owner`, `/secrets/fake/api-key` -> `http_route_refused`; a `tailnet` mint -> `tailnet_disabled` (the listener is off on a fresh host); `rule_accept` and `approve` over HTTP do not exist; (9) `revoke` as `cortadosrunner`, the token answers 401 `token_revoked`, the stdio child is gone and its 0700 cwd removed; (10) the whole run touched no real host path, user, job, network, `gh`, `security`, `sudo` or tailscaled (the fake command set records every call and the test asserts the allowlist).
 
-Stage 3 acceptance command (also retains the table's three runbook existence checks):
+Stage 3 acceptance command (also retains the table's three runbook existence checks; the install script is **written
+and tested with fakes only, NOT run on any host**):
 
 ```sh
-python3 -B -m unittest tests.test_broker_secrets tests.test_broker_cli
+python3 -B -m unittest tests.test_broker_secrets tests.test_broker_cli tests.test_install_connector_broker tests.test_broker_fresh_host
 test -s docs/runbooks/BROKER-KEYCHAIN-SPIKE.md && test -s docs/runbooks/BROKER-RUNNER-ISOLATION-SPIKE.md && test -s docs/runbooks/BROKER-GH-READ-SPIKE.md
 ```
 
 **Stage 4 — runner wiring behind the switch, shipped OFF.** Modules: `tests/test_broker_runner.py`,
-`tests/test_broker_wiring.py`, `tests/test_install_connector_broker.py`.
+`tests/test_broker_wiring.py`, `tests/test_install_connector_broker.py` (`test_install_runner_step` only).
 
 - `test_switch_off_identical`: absent/valid OFF config + same child_tasks input -> byte-identical legacy launch argv/env/config/result (existing metadata contract retained), no broker socket calls.
 - `test_malformed_config`: each §11.1 malformed config and enabled invalid broker config -> fixed refusal, no legacy credential read, launchd or host spawn.
 - `test_task_end_revoke`: success/cancel/cap/dead runner sweep -> durable token_revoked with correct fixed reason; relay binding removed; no token in owner-side output.
 - `test_restart_runner`: running task receives `broker_restarted` -> sandbox ends failed, zero automatic mint/retry; fresh owner start requires new token/approval.
 - `test_broker_down`: sessions/relay/runner lose broker or revoke connection -> fail closed with fixed reason, pending revoke retried only, no vendor credential/legacy fallback.
-- `test_relay_boundary`: sandbox requests mint/admin path or forges task stamp -> refused or stamp replaced; only allowed MCP route reaches broker.
-- `test_install_dry_run`: install print mode with fake dscl/sysadminctl/dseditgroup/launchctl/sudo/visudo/security and temporary filesystem root -> plan only, no mutating fake calls, zero real host paths/users/jobs touched.
-- `test_install_fake_apply` (L1): apply against fake filesystem and command allowlist -> correct principals/modes, root-owned checkpoint helper, lock file and checkpoint directory, OFF config, no auth/token/secret read; step 8 runs plain `audit init` exactly once (genesis + first checkpoint); the daemons are loaded only at step 9, after the lock is released.
-- `test_install_group_before_audit_dir` (L1, L9): a fresh-root fake filesystem with no `cortadosbroker` group and no prior audit state -> step 1 creates the `cortadosbroker` group before `/var/db/cortados-broker/` and `audit.lock`, so both are `root:cortadosbroker` (0750 / 0640) on first creation, never a placeholder group install would have to fix up; classification at step 1 reads `none`, never `audit_dir_invalid`; step 8's `checkpoint.json` is `root:cortadosbroker` 0640; a fake daemon started as `cortadosbroker` after install (continuing L1 into L9) opens and reads the checkpoint without a permission error.
-- `test_reinstall_after_serving_no_change` (L2): install, then the fake daemon serves N events (N ≥ 3, mints, asks, calls), rotates once and stops; re-run install (same code, and again with a new build in the read set) -> exit 0 and the audit state tree (checkpoint, every segment, archive, temp files) is byte-identical by SHA-256 manifest; the same for G and C; `audit init` is never called.
-- `test_reinstall_recoverable_tail_no_change` (L3): a torn tail, an unchecked record, and each recorded rotation/prune phase present at re-install -> install exits 0, prints the condition, state byte-identical; the next fake daemon start repairs it.
-- `test_reinstall_log_deleted_refuses` (L5, L16): after serving and one rotation, delete the live segment; separately delete the rotated segment; separately truncate the live segment below `live_bytes`; separately delete the checkpoint; re-run install -> refuses at step 1 with `audit_corrupt` (or `audit_checkpoint_missing` for the checkpoint) before step 2: no user, group, file, plist, sudoers or audit write, state tree byte-identical, `audit init` never called.
-- `test_install_no_privilege_bypass`: fake NOPASSWD rule or invalid sudoers -> abort before changes; checkpoint helper cannot mint/approve and refuses wrong peer.
+- `test_relay_boundary`: sandbox requests mint/admin path or forges task stamp -> refused or stamp replaced; only allowed MCP route reaches broker; the container's `session-connectors.json` matches §10.5 and contains none of the "never receive" items (incl. `GH_TOKEN`, `GITHUB_TOKEN`, any `ghp_`/`github_pat_` pattern, a socket path, a stored env value canary).
+- `test_install_runner_step` (`tests/test_install_connector_broker.py`): `--runner` on a fake host already installed by stage 3's steps -> steps 1–9 re-run verify-only (audit state tree byte-identical by SHA-256 manifest), then the runner config, `com.cortados.broker-runner` (`UserName cortadosrunner`) and the switch file at `enabled: false` appear with the §11.1 modes; `--runner` on a fresh host -> refuses `install_broker_first` before any change.
 
-Stage 4 acceptance command (install script written/tested with fakes, **NOT run on the host**):
+Stage 4 acceptance command (the install script's runner step written/tested with fakes, **NOT run on the host**):
 
 ```sh
 python3 -B -m unittest tests.test_broker_runner tests.test_broker_wiring tests.test_install_connector_broker tests.test_child_tasks tests.test_live tests.test_office
@@ -1169,19 +1478,43 @@ the full suite and future test modules are not claimed as executed here.
 | D-B31 | Crash recovery bounds | Write order record → `fsync` → checkpoint (temp, `fsync`, rename, directory `fsync`) → act; at start only: truncate one torn trailing line, adopt one record past the checkpoint, finish a recorded rotation/prune; all else `audit_corrupt` | Any best-effort salvage of a damaged tail; install-side repair | The write order allows at most one record or fragment past the checkpoint, so anything beyond it is evidence of tampering or loss, not of a crash; one repairing actor (the daemon) avoids two code paths drifting |
 | D-B32 | Disk full | Fail closed: refuse the action, exit, re-classify at the next start; records are never dropped or deferred; `audit_disk_full:<phase>` distinct from other write errors | Keep serving read-only calls without audit; buffer records in memory | Every call and mint needs its record (§6.1); a separate reason tells the owner the fix is space, not tampering |
 | D-B33 | Versions | Integer `v` per record and a checkpoint format version; never rewrite records; non-decreasing `v`; outside the read set → `audit_version_unsupported`; a read version leaves the code only after its last segment is pruned | Migrate old segments on upgrade | Rewriting would break the hash chain and the checkpoint's protection; refusing on an unknown version keeps a downgraded binary from extending a chain it cannot verify |
+| D-B34 | Install and fresh-host acceptance in stage 3 (round 6) | `scripts/install_connector_broker.sh` steps 1–9, `tests/test_install_connector_broker.py` and every install test move to stage 3 (fakes only, not run); `tests/test_broker_fresh_host.py::test_fresh_host_broker_only` proves the empty-host → one brokered call → direct paths refused chain with no stage-4 import; stage 4 appends step 10 | Keep install in stage 4 (candidate); a fresh-host test spanning stages 3 and 4 | The secrets controller and admin CLI are unusable without an installed host, so stage 3 was unacceptable on its own; a chain test that imports the runner would make stage 3 depend forward |
+| D-B35 | Tailnet data plane (round 6; owner: HTTP on the tailnet, one token per task, container friendly) | A second listener, **off by default**, bound directly to one explicit configured address validated inside `100.64.0.0/10` / `fd7a:115c:a1e0::/48` (never a wildcard or a name); WireGuard is the transport; `/mcp/<server>` and `{ok}`-only `/health` only | `tailscale serve` (HTTPS termination by tailscaled, proxy to loopback); the broker's own TLS with a pinned self-signed certificate; the relay listener only (candidate) | `serve` puts every request behind `127.0.0.1` and makes peer identity a proxy header, which §6.4's binding exists to avoid; own TLS distributes key material for no gain inside the tunnel; a validated single address keeps the listener off every other interface |
+| D-B36 | Token binding to listener kind and peer (round 6) | The mint record carries `listener: relay \| tailnet` and, for tailnet, the exact `peer_ip`; a token is refused on the other kind; on the tailnet listener the caller's stamp and forwarding headers are stripped and the task is only the record's; `Host` must be the bind literal, any `Origin` refused | Trust a caller-supplied `x-cortados-task` on the tailnet; bind by tailnet node name via MagicDNS; one token valid on both listeners | A header a container writes proves nothing; names need resolution and reopen DNS rebinding; a two-listener token doubles where a stolen token can be presented from |
+| D-B37 | Socket directories (round 6) | One directory per socket and per group: `/var/run/cortados-broker-mint/` (`cortadosmint`) and `/var/run/cortados-broker-owner/` (`cortadosadmin`); one entry per directory, else `socket_dir_invalid` | One `/var/run/cortados-broker/` holding both (candidate); one directory with per-socket ACLs | A directory traversable by one group exposes the other socket's path to that group's members; two groups on one directory cannot be expressed with POSIX modes, and ACLs add a second mechanism to verify |
+| D-B38 | Offline `audit verify` (round 6) | A fixed, closed-argument, owner-authenticated, read-only **root** entry point `cortados-broker-verify` (root-owned code in the install copy; sudoers rule with `""`, `timestamp_timeout=0`, `env_reset`, no NOPASSWD); online verify stays the daemon's over `owner.sock`; `cortadosadmin` gains no store, checkpoint or segment access | Add `cortadosadmin` to the `cortadosbroker` group or widen the checkpoint and segment modes (candidate, implicitly); a setgid helper; skip offline verify | Widening modes or groups gives the approving principal read access to the chain and, for the broker-owned segments, to the broker's home; a root entry point with no arguments and no environment reads exactly the inputs and nothing else, and is as small as a verifier can be |
+| D-B39 | Confirm-always servers (owner 2026-12-01) | Manifest `kind` with a closed list; `kind: email \| slack \| google-drive` must carry `confirm: always` or is refused at load; on such a server every write-or-above call stops for the §5.2 exact-call approval regardless of class, reads follow normal policy | A `confirm` tier per tool; confirm-always for every server; detection of the kind from the server URL | The owner's rule names the three kinds; per-server is the unit a manifest entry has; URL sniffing would be a second, guessable classifier |
+| D-B40 | Narrow one-off rules (owner 2026-12-01) | After 3 identical owner approvals (server, tool, manifest-declared target values) the broker **suggests** a rule in `pending`; it exists only after `rule_accept` on `owner.sock`; exact server + tool + target values, `owner-unattended` only, ≤ 10 uses, ≤ 24 h, never destructive/spend/unknown, not on a tainted run, not without declared targets; `rule_list` / `rule_remove`; every use audited; dropped on restart; the band floor still applies; numbers are config defaults | Automatic rule creation at the third approval; rules persisted across restarts; rules keyed on the full argument hash | "Suggest, never create" keeps the owner the only writer of authority (G4, §5.2 point 5); persistence would contradict D-B23; the full-argument hash would never match a second call with a new message body |
+| D-B41 | Env store, no release (round 6) | The store holds connector credentials and named env values for broker-run servers; a value leaves it only toward a broker-run stdio server's env/files; no op on any socket, CLI or listener returns a value to a task or container | A `secret_get` for the runner to inject into a container; per-task env release under approval | Either puts a vendor credential in a task (against G1); whether to do it later is the owner's (OD-2) |
+| D-B42 | Container consumer contract and GitHub (round 6, #138) | §10.5: URL shape per listener, bearer only, token placed by the runner principal before start and never requested from inside, fixed reasons, retry rules, a "never receive" list; the existing `gh` login via `cortados-gh-read` is the only GitHub path and **no PAT may be in a container** | Let the PRD define its own contract; `GH_TOKEN` in containers (PRD §5.4) | Two contracts drift; a PAT in a container is a credential in a task (D-B8) |
+| D-B43 | Remote minting for tailnet consumers (round 6) | Not in stages 2–4: the Air's `cortadosrunner` is the only minter, for sandboxes it starts; the tailnet listener and its bindings are built and tested in stage 2 regardless; the delivery path for a token to another host's runner is OD-3 | Deliver through the `--remote` ssh channel (an owner-uid process on the Air would hold the token); a mint route on the tailnet listener | Both put the token or the mint capability where G3 forbids it; deciding the channel is the owner's |
+
+### 14.1 Open owner decisions (each needs an issue with `needs-owner`; reported here, filed by the orchestrator)
+
+| # | Decision | Default until decided | Where |
+|---|---|---|---|
+| OD-1 | Narrow rules' interpretation: do the 3 approvals count across tasks within a boot or within one task; is "identical values" every argument or only the declared target fields; do `calendar` and `notes` join the confirm-always kinds; are 3 / 10 / 24 h the right defaults | Across tasks within a boot; target fields only; `email`, `slack`, `google-drive` only; 3 / 10 / 24 h, owner-tunable within the §5.6 bounds | §5.5, §5.6, D-B39, D-B40 |
+| OD-2 | Releasing a raw stored env value into a task or container (whether at all; if so, under which approval, scope and audit) | Not built; no op exists | §8.5, D-B41 |
+| OD-3 | How a runner on another tailnet host obtains a `tailnet` token without an owner-uid process on the Air holding it (a `cortadosrunner` principal per host with its own ssh identity to the Air's runner principal; or no remote consumers) | Not built; the tailnet listener exists, off, and only the Air's runner mints | §6.4, §10.5, D-B43 |
+| OD-4 | `tailscale serve` instead of a direct bind, should the owner want HTTPS on the tailnet or MagicDNS names for consumers | Direct bind on the validated address | §6.4, D-B35 |
+| OD-5 | The outward band floor value, after the shadow report (`band_floor_unset` until then) | Unset: every approved outward call denied | §5.4, D-B10 |
+| OD-6 | Which servers get `unattended_start: true` (R-START) | None | §4.3, D-B19 |
 
 ## 15. Downstream interfaces (for other tasks; reported, not edited here)
 
-- **Container PRD**: the relay entry runs in the runner principal's runtime, not the owner's (§10.3); the PRD should
+- **Container PRD** (#138): the relay entry runs in the runner principal's runtime, not the owner's (§10.3); the PRD should
   note that its owner-owned runtime cannot host broker tasks, and name the runtime the isolation spike picks. Lift the
-  `connectors` non-goal only for broker-enabled tasks. Revisit PRD §5.4's `GH_TOKEN` in containers against D-B8.
+  `connectors` non-goal only for broker-enabled tasks. Its container runner implements the consumer side of §10.5 (URL
+  shape, bearer only, retry rules, the "never receive" list) and obtains tokens only through the runner principal's
+  mint path. **Remove PRD §5.4's `GH_TOKEN` in containers** (D-B8, D-B42): the existing `gh` login via `/mcp/github` is
+  the only GitHub path. Tailnet consumers on other hosts wait for OD-3.
 - **Provider**: client scope `routes:band` and `GET /v1/cortados/run-band` (stage 4); a router `child` client token for
   the runner principal's tasks (issued by the owner through `clients.py`, rotated under #164).
 - **Bot gateway**: refuses `connectors` toward a host whose `capabilities` include `connector-broker` and switch on;
   `docs/BOT-INSTRUCTIONS.md` should say so then.
 - **Live view**: `/health` booleans, pending-ask and awaiting-start counts as a host card later.
-- **#60 / #76**: the orchestrator links this document from #76, records D-B1, D-B4, D-B8, D-B17–D-B21 and files the three
-  spikes. This task edits neither.
+- **#60 / #76**: the orchestrator links this document from #76, records D-B1, D-B4, D-B8, D-B17–D-B21, D-B34–D-B43,
+  files the three spikes and one `needs-owner` issue per open decision of §14.1. This task edits neither.
 - **#164**: the `routes:band` and runner `child` client tokens join the rotation list; `cbt_` rotate per task.
 
 ## 16. Honest limits
@@ -1206,6 +1539,13 @@ the full suite and future test modules are not claimed as executed here.
 - Band freshness is the task's latest routed turn, kept conservative by the 30-min bound and `band_unknown` → deny.
 - Approvals need the owner at a terminal with sudo (password or Touch ID); notification is the task's `pending` answer and
   the orchestrator's `steer_task`.
+- The tailnet listener protects the path, not the peer node: a `tailnet` token is usable by anything on the bound peer
+  host that can send from its tailnet address, for the task's life and scope (R-TAILNET-NODE). The owner's tailnet ACL
+  and the absence of `tailscale serve`/Funnel rules for 8435 are owner-maintained preconditions the broker cannot check.
+- Tailnet consumers on other hosts are not live in stages 2–4 (no remote minter: OD-3); the listener ships off.
+- A narrow rule lets up to 10 identical write/outward calls run without a per-call approval for 24 h after the owner
+  accepts it; the shape is exact, but the owner's acceptance is the judgement.
+- `kind` and `targets` are manifest declarations by the owner (R-KIND).
 - The sixteen decisions of 2026-11-04/05 were available only as #76's summary.
 
 ## 17. Sources
@@ -1218,7 +1558,13 @@ the full suite and future test modules are not claimed as executed here.
   `docs/GROKBOT-BRIDGE.md` §3.4 (per-bot user design); README "Delegating whole tasks from the Claude app".
 - Branch `prd-hybrid-harness-containers`: `docs/PRD-HYBRID-HARNESS-CONTAINERS.md` §2, §4.3–4.5, §5.4, §5.10, §6, §7
   (read by the candidate's author at `5a71cfc`; not re-read in this repair).
-- Review: task `t20261201181245-625ab045` REQUEST_CHANGES findings 1–3 (as relayed in this repair's brief).
+- Review: task `t20261201181245-625ab045` REQUEST_CHANGES findings 1–3 (as relayed in this repair's brief); round 6:
+  task `t20261202173704-e0fbefe5` REQUEST_CHANGES on `b41ee25`, four findings, and the owner's decisions of 2026-12-01
+  (confirm before any email / Slack / Drive action; narrow one-off rules; env store; container contract), as relayed.
+- Tailscale: the IPv4 range `100.64.0.0/10` (CGNAT) and IPv6 range `fd7a:115c:a1e0::/48` of tailnet addresses;
+  WireGuard per-peer keys; `tailscale serve` / Funnel semantics (`serve` proxies from loopback and identifies the caller
+  by headers). Python `ipaddress` (stdlib since 3.3). sudoers: the `""` empty-argument form, `env_reset`,
+  `timestamp_timeout`.
 - Issues: #76, #55, #117, #161, #164; #60 (read only, by the candidate's author).
 - Standards: `00-ENGINEERING-STANDARD.md` (ENG-01, ENG-03, ENG-04, ENG-08, ENG-10, ENG-11/12), `01-QA-GATES.md`
   (documentation-only changes get consistency checks), `cstack/LIFECYCLE.md` (roles, D-14 review, §6 ownership).
