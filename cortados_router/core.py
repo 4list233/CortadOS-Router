@@ -14,6 +14,7 @@ if _compat_root not in _compat_sys.path:
 from cortados_router.compat import getenv as _env_get
 
 import json
+import math
 import os
 import re
 import socket
@@ -1063,6 +1064,11 @@ def static_thresholds(pol: dict[str, Any] | None = None) -> tuple[float, float]:
     return float(pol.get("demote_above", 0.5)), float(pol.get("prefer_expiring_headroom_pct", 10))
 
 
+FAR_OVER_PACE_PTS = 15.0  # percentage points: #170's demoted class alone misses a pool whose raw scarcity reading is
+# capped low (scarcity.window_view caps it at 0.3 below 25% used, forces >= 0.8 at 90%+) yet is running far ahead of
+# its own pace; far_over catches that pool regardless of which scarcity class it landed in.
+
+
 def spared_reserves(cands: list[dict[str, Any]], ok_of: Callable[[dict[str, Any]], bool]) -> list[dict[str, Any]]:
     """Reserve accounts (accounts.json "reserve": true) to hold back: each one whose SAME model on the same base lane has
     an available non-reserve sibling. A reserve account is used once every non-reserve sibling for that model is spent.
@@ -1072,19 +1078,27 @@ def spared_reserves(cands: list[dict[str, Any]], ok_of: Callable[[dict[str, Any]
                                         and not k.get("reserve") and ok_of(k) for k in cands)]
 
 
-def static_scarcity_rank(h: dict[str, Any], demote: float, expiring: float) -> tuple[int, int, float]:
+def static_scarcity_rank(h: dict[str, Any], demote: float, expiring: float) -> tuple[int, int, int, float]:
     """The scarcity part of the static ranking for one candidate's health: first an account whose expiring credit would
-    otherwise be lost (and that is not scarce), last a scarce (demoted) one. Within either class, #170's pace
-    tie-break: the account furthest behind its own pace sorts first, measured as its tightest window's
-    used_pct - elapsed_pct (h["tightest"], scarcity.py's window_view), ascending — so the window furthest below its
-    own pace (and so least likely to need demoting again soon) is preferred over the caller's configured-order
-    fallback. A missing, None or non-numeric tightest/used_pct/elapsed_pct is neutral (0.0). Lower sorts first."""
+    otherwise be lost (and that is not scarce), last a scarce (demoted) one. demote_above stays as its own key (not
+    folded into pace) because a near-spent pool that is still on pace belongs behind a pool that is on pace and not
+    scarce, even though neither is running ahead of its own clock. Between the expiring class and that demoted class,
+    #170's pace tie-break: a pool running FAR_OVER_PACE_PTS points or more ahead of its own pace (used_pct - elapsed_pct
+    of h["tightest"], scarcity.py's window_view) ranks as over pace regardless of its demoted class — this catches a
+    pool whose raw scarcity reading window_view caps low early in its window (< 25% used) or forces high near the end
+    (>= 90% used), which the demoted class alone cannot tell apart from a pool genuinely on pace. Within far_over's own
+    class the demoted key cannot decide (two far-over pools differ only by how far over they are), so it is held at 0
+    there; outside it, the account furthest behind its own pace still sorts first via the trailing pace_excess, the
+    caller's configured-order fallback deciding only when pace_excess ties too. A missing, None, non-numeric, NaN or
+    infinite tightest/used_pct/elapsed_pct is neutral (0.0). Lower sorts first."""
     sc, exp = h.get("scarcity") or 0.0, h.get("expiring_pct") or 0
     tight = h.get("tightest") if isinstance(h.get("tightest"), dict) else {}
     used, elapsed = tight.get("used_pct"), tight.get("elapsed_pct")
-    numeric = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool)
+    numeric = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
     pace_excess = float(used) - float(elapsed) if numeric(used) and numeric(elapsed) else 0.0
-    return (0 if exp >= expiring and sc < demote else 1, 1 if sc >= demote else 0, pace_excess)
+    far_over = 1 if pace_excess >= FAR_OVER_PACE_PTS else 0
+    demoted = 1 if sc >= demote else 0
+    return (0 if exp >= expiring and sc < demote else 1, far_over, 0 if far_over else demoted, pace_excess)
 
 
 def ceiling_work_applies(cw: dict[str, Any], use_case: str | None, D: int | None) -> bool:
