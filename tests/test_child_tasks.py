@@ -4410,6 +4410,14 @@ class _DenialHelpers:
         with open(path, "w") as f:
             for e in events:
                 f.write(json.dumps(e) + "\n")
+        # the markers in `events` are the runner's: journaled, as the runner does (absent without any)
+        marks = [{"line": i, "event": e} for i, e in enumerate(events)
+                 if e.get("type") in (ct.ATTEMPT_EVENT, ct.ATTEMPT_FAILED_EVENT)]
+        journal = os.path.join(self.tmp, ct.ATTEMPT_INDEX)
+        if marks:
+            ct._write_json(journal, marks)
+        elif os.path.exists(journal):
+            os.unlink(journal)
         return path
 
     @staticmethod
@@ -5344,6 +5352,176 @@ class RequeueRevisionTests(_DenialHelpers, ChildTaskBase):
                 res["activity"].pop("last_attempt_denial_counts")
                 self.assertTrue(ct._release_recovered_logs(d, meta, res, ct.Redactor([])))
                 self.assertEqual(ct.classify(res), expected)
+
+    def _journal_task(self, events, journal=None, **res):
+        """A finished-looking task whose logs a recovery still has to release; `journal`: bytes, an object or None."""
+        tid, d = ChildTaskTests._manual_task(self)
+        ct._write_json(os.path.join(d, "meta.json"), {"task_id": tid, "started_at": time.time() - 1, "cwd": self.work,
+                                                      "cred_fingerprints": []})
+        with open(os.path.join(d, "stdout.log"), "w") as f:
+            f.write("".join(json.dumps(e) + "\n" for e in events))
+        with open(os.path.join(d, "stderr.log"), "w"):
+            pass
+        if isinstance(journal, bytes):
+            with open(os.path.join(d, ct.ATTEMPT_INDEX), "wb") as f:
+                f.write(journal)
+        elif journal is not None:
+            ct._write_json(os.path.join(d, ct.ATTEMPT_INDEX), journal)
+        res = {"exit_code": 0, "ended_at": time.time(), "output": self._record([], result="earlier"),
+               "logs_unredacted": True, **res}
+        ct._write_json(os.path.join(d, "result.json"), res)
+        return tid, d, res
+
+    def _assert_unreconstructable(self, tid, d):
+        st = ct.status(tid, red=ct.Redactor([]))
+        self.assertEqual(st["state"], "failed", st)
+        self.assertIn("re-queue cannot be reconstructed", st.get("output_error", ""))
+        res = _load(os.path.join(d, "result.json"))
+        self.assertNotIn("output", res)
+        rec = ct.build_export_record(d, _load(os.path.join(d, "meta.json")), res, ct.Redactor([]), None)
+        self.assertEqual(rec["state"], "failed")
+        self.assertTrue(st["export"]["ok"], st["export"])
+
+    def test_a_malformed_journal_never_raises_and_fails_the_task(self):
+        mark = {"type": ct.ATTEMPT_EVENT, "n": 2}
+        failed = {"type": ct.ATTEMPT_FAILED_EVENT, "n": 2}
+        bad = {
+            "reported": [{"bad": 1}], "not a list": {"line": 1, "event": mark}, "null": b"null", "empty list": [],
+            "not json": b"[{", "empty file": b"", "not utf-8": b"\xff\xfe", "deep": b"[" * 60000, "scalar entry": [7],
+            "oversized": b" " * (1 << 20) + json.dumps([{"line": 1, "event": mark}]).encode(),
+            "long int": b'[{"line": ' + b"9" * 5000 + b"}]",
+            "string line": [{"line": "1", "event": mark}], "bool line": [{"line": True, "event": mark}],
+            "float line": [{"line": 1.0, "event": mark}], "negative line": [{"line": -1, "event": mark}],
+            "list line": [{"line": [], "event": mark}], "string event": [{"line": 1, "event": "x"}],
+            "null event": [{"line": 1, "event": None}], "other event": [{"line": 1, "event": {"type": "result", "n": 2}}],
+            "unhashable type": [{"line": 1, "event": {"type": [], "n": 2}}],
+            "string n": [{"line": 1, "event": {**mark, "n": "2"}}], "bool n": [{"line": 1, "event": {**mark, "n": True}}],
+            "n skipped": [{"line": 1, "event": {**mark, "n": 3}}], "nested": [{"line": 1, "event": {**mark, "mode": {}}}],
+            "failed first": [{"line": 1, "event": failed}],
+            "failed twice": [{"line": 1, "event": mark}, {"line": 2, "event": failed}, {"line": 3, "event": failed}],
+            "repeated line": [{"line": 1, "event": mark}, {"line": 1, "event": failed}],
+            "good then bad": [{"line": 1, "event": mark}, {"bad": 1}],
+            "past the end": [{"line": 50, "event": mark}], "not at a marker": [{"line": 0, "event": mark}],
+            "other marker": [{"line": 1, "event": mark}, {"line": 2, "event": failed}],
+        }
+        for name, journal in bad.items():
+            with self.subTest(name):
+                tid, d, _ = self._journal_task([self._record([], result="one"), mark, self._record([], result="forged")],
+                                               journal)
+                self._assert_unreconstructable(tid, d)
+
+    def test_an_unreadable_journal_fails_the_task(self):
+        for kind in ("directory", "fifo", "symlink", "mode"):
+            with self.subTest(kind):
+                tid, d, _ = self._journal_task([self._record([])])
+                path = os.path.join(d, ct.ATTEMPT_INDEX)
+                if kind == "directory":
+                    os.mkdir(path)
+                elif kind == "fifo":
+                    if not hasattr(ct, "ATTEMPT_INDEX_MAX_BYTES"):
+                        self.fail("the reader would block on a FIFO")
+                    os.mkfifo(path)
+                elif kind == "symlink":
+                    os.symlink(os.path.join(d, "missing"), path)
+                else:
+                    with open(path, "w") as f:
+                        f.write("[]")
+                    os.chmod(path, 0)
+                self._assert_unreconstructable(tid, d)
+
+    def test_a_requeued_record_needs_its_whole_journal(self):
+        mark = {"type": ct.ATTEMPT_EVENT, "n": 2}
+        events = [self._record([], result="one"), mark, self._record([], result="two")]
+        for attempts, journal in ((2, None), (3, [{"line": 1, "event": mark}]), (1, [{"line": 1, "event": mark}])):
+            with self.subTest(attempts=attempts):
+                tid, d, _ = self._journal_task(events, journal, requeue={"attempts": attempts, "runs": []})
+                self._assert_unreconstructable(tid, d)
+        tid, d, _ = self._journal_task(events, [{"line": 1, "event": mark}], requeue={"attempts": 2, "runs": []})
+        self.assertEqual((ct.status(tid, red=ct.Redactor([]))["state"],
+                          _load(os.path.join(d, "result.json"))["output"]["result"]), ("succeeded", "two"))
+
+    def test_absent_journal_is_one_attempt_and_forged_markers_do_not_count(self):
+        cu = json.load(open(DENIAL_FIXTURE))["classifier_unavailable_texts"][0]["text"]
+        denied = [self._use("t1", "Bash", {"command": "make"}),
+                  self._denied("t1", "Bash", cu, decision_reason_type="classifier"), self._res("t1", cu)]
+        tid, d, _ = self._journal_task(denied + [{"type": ct.ATTEMPT_EVENT, "n": 2}, self._record([])])
+        st = ct.status(tid, red=ct.Redactor([]))
+        self.assertEqual((st["state"], st.get("blocked_by")), ("blocked", "classifier_unavailable"), st)
+        self.assertEqual(_load(os.path.join(d, "result.json"))["activity"]["attempt"], 1)
+
+    def test_crash_between_journal_and_marker_is_an_empty_attempt(self):
+        mark = {"type": ct.ATTEMPT_EVENT, "n": 2}
+        for tail in ("\n", ""):
+            tid, d, _ = self._journal_task([], [{"line": 1, "event": mark}])
+            with open(os.path.join(d, "stdout.log"), "w") as f:
+                f.write(json.dumps(self._record([], result="one")) + tail)
+            st = ct.status(tid, red=ct.Redactor([]))
+            self.assertEqual(st["state"], "failed", st)
+            res = _load(os.path.join(d, "result.json"))
+            self.assertNotIn("output", res)
+            self.assertIn("no result record", res["output_error"])
+            self.assertEqual(res["activity"]["attempt"], 2)
+
+    def test_boundary_is_synced_before_its_marker(self):
+        seen, real_sync, real_line = [], os.fsync, ct._append_stream_line
+        path = os.path.join(self.tmp, "stdout.log")
+        with mock.patch.object(ct.os, "fsync", side_effect=lambda fd: (seen.append("sync"), real_sync(fd))[1]), \
+                mock.patch.object(ct, "_append_stream_line", side_effect=lambda p, o: (seen.append("marker"), real_line(p, o))):
+            ct._append_attempt_marker(path, {"type": ct.ATTEMPT_EVENT, "n": 2}, [])
+        self.assertEqual(seen, ["sync", "sync", "marker"])      # the file, then its directory entry
+        self.assertEqual([n for n in os.listdir(self.tmp) if n.endswith(".tmp")], [])
+
+    def _run_here(self, d):
+        old = signal.getsignal(signal.SIGTERM)
+        self.addCleanup(signal.signal, signal.SIGTERM, old)
+        ct._run(d)
+        return _load(os.path.join(d, "result.json"))
+
+    def test_a_run_without_requeue_writes_no_journal(self):
+        _, d = ChildTaskTests._manual_task(self, "ok")
+        res = self._run_here(d)
+        self.assertEqual(ct.classify(res), "succeeded", res)
+        self.assertNotIn(ct.ATTEMPT_INDEX, os.listdir(d))
+
+    def test_runner_fails_when_the_journal_is_not_the_one_it_wrote(self):
+        original = ct._run_attempt
+        mark = {"type": ct.ATTEMPT_EVENT, "n": 2}
+        for mode, planted in (("ok", [{"line": 1, "event": mark}]), ("ok", [{"bad": 1}]),
+                              ("stream-requeue", None), ("stream-requeue", [{"bad": 1}])):
+            with self.subTest(mode=mode, planted=planted):
+                self.work = os.path.join(self.tmp, "work-" + os.urandom(4).hex())   # the fake counts its runs in cwd
+                os.mkdir(self.work)
+                tid, d = ChildTaskTests._manual_task(self, mode)
+                spec = _load(os.path.join(d, "cmd.json"))
+                spec["requeue"] = {"enabled": True, "delays_s": [0], "min_remaining_s": 0}
+                ct._write_json(os.path.join(d, "cmd.json"), spec)
+                journal = os.path.join(d, ct.ATTEMPT_INDEX)
+                calls = []
+
+                def run(*args, **kwargs):
+                    att = original(*args, **kwargs)
+                    calls.append(1)
+                    if mode == "ok" or len(calls) == 2:      # the last attempt tampers with it
+                        if planted is None:
+                            os.unlink(journal)
+                        else:
+                            ct._write_json(journal, planted)
+                    return att
+                with mock.patch.object(ct, "_run_attempt", side_effect=run):
+                    res = self._run_here(d)
+                self.assertEqual(ct.classify(res), "failed", res)
+                self.assertIn("re-queue cannot be reconstructed", res.get("output_error", ""))
+                self.assertNotIn("output", res)
+                self.assertEqual(ct.status(tid)["state"], "failed")
+
+    def test_prune_removes_a_task_with_its_journal_good_or_bad(self):
+        mark = {"type": ct.ATTEMPT_EVENT, "n": 2}
+        for journal in ([{"line": 1, "event": mark}], [{"bad": 1}]):
+            tid, d, _ = self._journal_task([self._record([]), mark, self._record([])], journal)
+            errors = []
+            removed = ct.prune(os.path.dirname(d), now=time.time() + ct.PRUNE_AGE_S + 60, errors=errors, red=ct.Redactor([]))
+            self.assertEqual((removed, errors), ([tid], []))
+            self.assertFalse(os.path.exists(d))
 
     def test_recovery_redacts_every_attempt_prompt_and_fails_closed(self):
         d, tok, meta, res = ChildTaskTests._recovered(self, lambda tok: [])
