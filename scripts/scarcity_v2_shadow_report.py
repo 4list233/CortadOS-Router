@@ -29,17 +29,22 @@ from pathlib import Path
 
 
 def refuse_live(path: Path) -> str | None:
-    p = path.resolve()
+    """Why `path` may not be used: it IS a live state directory (~/.cortados, $CORTADOS_HOME) or anything inside one.
+    Symlinks are resolved on both sides, and every existing ancestor is also compared by identity (samefile), so another
+    spelling of the same directory (a case-insensitive volume) is refused too. A path that cannot be resolved is
+    refused: the guard fails closed."""
     live = [Path.home() / ".cortados"]
     if os.environ.get("CORTADOS_HOME"):
         live.append(Path(os.environ["CORTADOS_HOME"]))
-    for d in live:
-        try:
+    try:
+        p = Path(path).resolve()
+        for d in live:
             d = d.resolve()
-        except OSError:
-            continue
-        if p == d / "router.db" or d in p.parents:
-            return f"{path} is inside the live state directory {d}: copy it elsewhere first"
+            for q in (p, *p.parents):
+                if q == d or (q.exists() and d.exists() and os.path.samefile(q, d)):
+                    return f"{path} is inside the live state directory {d}: copy it elsewhere first"
+    except (OSError, RuntimeError) as exc:
+        return f"{path} cannot be checked against the live state directory ({type(exc).__name__})"
     return None
 
 

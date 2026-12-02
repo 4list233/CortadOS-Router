@@ -894,11 +894,13 @@ How to read the table and the two checks:
 - **Check 1**: every planned pool with qualifying demand ends within 5 points of the others. Left out, and named: pools
   the owner alone brings to the water level or past it (E-H: owner-only baseline `f >= min(L, cap)`), the API grant
   (paced to its stop line), unsized pools. `L` is the shipped `allocate` on the readings at `--start` with the replay's
-  mean demand (the running `L` is 0 in quiet hours). Fewer than two pools left is `n/a`, never a PASS.
+  mean demand (the running `L` is 0 in quiet hours). Fewer than two pools left is `n/a (insufficient evidence: ...)`, never a PASS.
 - **Check 2**: a pool with a qualifying route and `cap - F > 5` in an hour when another pool was over its cap fails, with
   the hours. `F` is over the cap only through its baseline, so an account the owner himself pushes past 95 % fails this
   check even when the router leaves it alone; the count in brackets says in how many of those hours an over-cap pool
-  also took work (the router's own share of the finding).
+  also took work (the router's own share of the finding). No readings, no qualifying demand, or fewer than two pools
+  with a cap and a forecast in such an hour is `n/a (insufficient evidence: ...)`.
+- **Overall** is PASS only when both checks had evidence and passed, FAIL on any finding, else `n/a`.
 - Not simulated: 5-hour gates, failed (held) readings, Cursor's two model sub-pools, the overflow route onto a local
   node (it has no scored candidate; its capacity still shapes the allocation).
 

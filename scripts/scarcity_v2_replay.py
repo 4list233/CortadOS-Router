@@ -611,7 +611,7 @@ def measure_owner(sim, core, a):
 def check_paths(a):
     """The live-state guard (the shadow report's refuse_live) on every input and the output, before setup() drops the
     CORTADOS_* env; the output never goes into the copy's folders. Returns the reason to refuse, or None."""
-    paths = [a.data, a.db, a.out] + [x for x in (a.history, a.api_ledger, a.usage_db, a.vendor_lanes) if x]
+    paths = [a.data, a.db, a.out] + [os.path.join(a.data, n) for n in ("scarcity.json", "unit-cost.json")] + [x for x in (a.history, a.api_ledger, a.usage_db, a.vendor_lanes) if x]
     for x in paths:
         why = refuse_live(Path(x))
         if why:
@@ -926,6 +926,7 @@ def main():
         "pace": pace,
         "level": level,
         "idle_room": idle_room(sim.ticks, sim.qual, sim.worked),
+        "idle_evidence": idle_evidence(sim.ticks, sim.qual),
         "ticks": {lane: {"interval_s": sim.interval[lane], "samples": len(v), "fetched_at": v[:50]}
                   for lane, v in sim.fetched.items()},
         "pins_by": dict(sim.pins_by),
@@ -1085,12 +1086,23 @@ def idle_room(ticks, qual, worked):
     return out
 
 
+def idle_evidence(ticks, qual):
+    """What check 2 had to look at: the readings taken, the pools with a qualifying route, the pools with a cap and a
+    forecast end, and the hours in which such a pool had a qualifying route next to another measured one."""
+    measured = collections.defaultdict(set)
+    for hour, pools in ticks:
+        measured[hour].update(p for p, v in pools.items() if v.get("cap") is not None and v.get("F") is not None)
+    hours = [h_ for h_, m in measured.items() if len(m) >= 2 and m & set(qual.get(h_, ()))]
+    return {"ticks": len(ticks), "qualified": sorted(set().union(*qual.values())) if qual else [],
+            "measured": sorted(set().union(*measured.values())) if measured else [], "hours": len(hours)}
+
+
 def hour_label(epoch):
     return time.strftime("%m-%d %H:00", time.localtime(epoch))
 
 
 def check_spread(r):
-    """Check 1 (plan stage 4, review round 1 E-H), as lines."""
+    """Check 1 (plan stage 4, review round 1 E-H): (lines, verdict PASS | FAIL | n/a)."""
     L, ends, out = float((r.get("level") or {}).get("L") or 0.0), {}, []
     for p, v in r["pace"].items():
         why = None
@@ -1108,27 +1120,43 @@ def check_spread(r):
             ends[p] = v["end_pct"]
     head = f"check 1 ({r['policy']}), pools end within {SPREAD_PTS:g} points: "
     if len(ends) < 2:
-        line = head + "n/a (fewer than two pools to compare)"
+        verdict = "n/a"
+        line = head + "n/a (insufficient evidence: " + (f"only {pool_name(next(iter(ends)))} has" if ends else "no pool has") + \
+            " qualifying demand to compare)"
     else:
         spread = max(ends.values()) - min(ends.values())
+        verdict = "PASS" if round(spread, 2) <= SPREAD_PTS else "FAIL"
         line = head + ", ".join(f"{pool_name(p)} {e:.1f}" for p, e in ends.items()) + \
-            f"; spread {spread:.1f} points: {'PASS' if round(spread, 2) <= SPREAD_PTS else 'FAIL'}"
-    return [line] + (["  excluded: " + "; ".join(out)] if out else [])
+            f"; spread {spread:.1f} points: {verdict}"
+    return [line] + (["  excluded: " + "; ".join(out)] if out else []), verdict
 
 
 def check_idle(r):
-    """Check 2 (plan stage 4), as lines: every hour listed, one line per pool with room."""
-    idle = r["idle_room"]
+    """Check 2 (plan stage 4): (lines, verdict). Every hour listed, one line per pool with room; nothing to look at is
+    n/a, never a PASS."""
+    idle, ev = r["idle_room"], r.get("idle_evidence") or {}
     head = f"check 2 ({r['policy']}), no unused pool while another was over its cap: "
     if not idle:
-        return [head + "PASS"]
+        why = ("no readings in the replay" if not ev.get("ticks") else
+               "no qualifying demand" if not ev.get("qualified") else
+               "no measurable pool (none with a cap and a forecast end)" if not ev.get("measured") else
+               "only one measurable pool: " + pool_name(ev["measured"][0]) if len(ev["measured"]) < 2 else
+               "no hour with a reading and qualifying demand on a measured pool" if not ev.get("hours") else None)
+        if why:
+            return [head + f"n/a (insufficient evidence: {why})"], "n/a"
+        return [head + f"PASS ({ev['hours']} hours with qualifying demand)"], "PASS"
     lines = [head + f"FAIL ({len({x['hour'] for x in idle})} hours; in "
              f"{len({x['hour'] for x in idle if x['over_took_work']})} of them an over-cap pool also took routed work)"]
     for p in sorted({x["pool"] for x in idle}):
         mine = [x for x in idle if x["pool"] == p]
         lines.append(f"  {pool_name(p)} had room: " + ", ".join(
             f"{hour_label(x['hour'])} (over: {', '.join(pool_name(q) for q in x['over'])})" for x in mine))
-    return lines
+    return lines, "FAIL"
+
+
+def overall(verdicts):
+    """FAIL on any finding; PASS only when every check had evidence and passed; n/a otherwise."""
+    return "FAIL" if "FAIL" in verdicts else "PASS" if set(verdicts) == {"PASS"} else "n/a (insufficient evidence)"
 
 
 POOL_NAMES = {"claude": "Claude A", "claude#b": "Claude B", "codex": "Codex", "anthropic-api": "API grant",
@@ -1184,7 +1212,8 @@ def compare(results):
             lines.append(f"{pool_name(p):24s} " + "  ".join(
                 f"{fmt(v.get('end_pct')):>16s} {fmt(v.get('owner_pct')):>6s} {fmt(v.get('routed_pct')):>7s}" for v in vs))
         for _, r in paced:
-            lines += check_spread(r) + check_idle(r)
+            (l1, v1), (l2, v2) = check_spread(r), check_idle(r)
+            lines += l1 + l2 + [f"overall ({r['policy']}): {overall((v1, v2))}"]
     return "\n".join(lines)
 
 
