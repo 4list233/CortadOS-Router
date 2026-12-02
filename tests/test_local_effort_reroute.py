@@ -1,6 +1,7 @@
 """#122: the client's reasoning effort is held to what the local node accepts, and a node's pre-byte HTTP 5xx on a
 cost-profile opening turn is routed elsewhere (never for a sensitive bind, a pin, or after bytes were sent).
 Fakes only: test_provider_local's in-thread fake Ollama, the fake Claude CLI, a stubbed select and core.decide."""
+import io
 import json
 import os
 import tempfile
@@ -127,6 +128,89 @@ class NodeErrorRerouteRuleTests(unittest.TestCase):
                            local_lane.GATE_KEY: {"limit": 1, "inflight": 1, "reason": "owner idle"}}).encode()
         self.assertEqual(self.serve(529, busy, auto_routed=True, bind_reason="index", reroute=True, cloud_ok=True),
                          ("rejected", 529))
+
+
+class _WatchedWrites:
+    """A client socket that notes, at each write, how many turns the node is counted as relaying: what a client that
+    acts the instant it receives those bytes finds (local_lane.busy)."""
+
+    def __init__(self):
+        self.writes = []
+
+    def write(self, raw):
+        self.writes.append((bytes(raw), dict(local_lane._inflight)))
+
+    def flush(self):
+        pass
+
+
+class SlotReleasedBeforeTheAnswerEndsTests(unittest.TestCase):
+    """#182: the node's in-flight count is given back BEFORE the bytes that complete the answer reach the client. Given
+    back after them, a client that retries at once raced the server thread: the node still counted busy, so a local
+    route pick was refused and the index route went elsewhere, for a turn already over."""
+
+    NODE, MODEL = NodeErrorRerouteRuleTests.NODE, NodeErrorRerouteRuleTests.MODEL
+    MESSAGE = {"id": "msg_1", "type": "message", "role": "assistant", "model": TAG, "stop_reason": "end_turn",
+               "content": [{"type": "text", "text": "hi"}], "usage": {"input_tokens": 1, "output_tokens": 1}}
+
+    def setUp(self):
+        local_lane._inflight.clear()
+        self.addCleanup(local_lane._inflight.clear)
+        self.addCleanup(local_lane._gate_reports.clear)
+
+    def serve(self, conn, stream=False, **kw):
+        h = FakeHandler()
+        h.wfile = _WatchedWrites()
+        if conn.response is not None:
+            conn.response.getheader = lambda name, default=None: default
+        with patch.object(local_lane, "_connection", lambda base, timeout: conn):
+            outcome = local_lane.serve(h, {**body(), "stream": stream}, self.NODE, self.MODEL, echo_model="cortados",
+                                       **kw)
+        self.assertEqual(local_lane._inflight, {})                 # given back exactly once, never below zero
+        return outcome, h.wfile.writes
+
+    def test_every_single_body_answer(self):
+        busy = {"type": "error", "error": {"type": "overloaded_error", "message": local_lane.GATE_BUSY},
+                local_lane.GATE_KEY: {"limit": 1, "inflight": 1, "reason": "owner idle"}}
+        cases = {"node 500": RelayConnection(500, JINJA_500), "gate token": RelayConnection(401, b"{}"),
+                 "gate busy": RelayConnection(529, json.dumps(busy).encode()),
+                 "unreachable": RelayConnection(connect_error=ConnectionRefusedError("refused")),
+                 "answered": RelayConnection(200, json.dumps(self.MESSAGE).encode()),
+                 "unreadable answer": RelayConnection(200, b"{not json")}
+        for name, conn in cases.items():
+            with self.subTest(name):
+                _outcome, writes = self.serve(conn)
+                self.assertEqual([seen for _raw, seen in writes], [{}])
+
+    def test_another_turns_count_is_kept(self):
+        local_lane._inflight["pro"] = 1
+        h = FakeHandler()
+        h.wfile = _WatchedWrites()
+        with patch.object(local_lane, "_connection", lambda base, timeout: RelayConnection(500, JINJA_500)):
+            local_lane.serve(h, body(), self.NODE, self.MODEL, echo_model="cortados")
+        self.assertEqual([seen for _raw, seen in h.wfile.writes], [{"pro": 1}])
+        self.assertEqual(local_lane._inflight, {"pro": 1})
+
+    def stream(self, *events):
+        raw = b"".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n".encode() for e in events)
+        conn = RelayConnection(200, raw)
+        conn.response.readline = io.BytesIO(raw).readline
+        return self.serve(conn, stream=True)
+
+    START = {"type": "message_start", "message": {**MESSAGE, "content": [], "stop_reason": None}}
+    TEXT = ({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hi"}})
+
+    def test_a_stream_is_counted_until_its_message_stop(self):
+        outcome, writes = self.stream(self.START, *self.TEXT, {"type": "message_stop"})
+        self.assertEqual(outcome, "completed")
+        self.assertEqual([seen for raw, seen in writes if b"message_stop" in raw], [{}])
+        self.assertEqual([seen for raw, seen in writes if b"message_stop" not in raw], [{"pro": 1}] * 3)
+
+    def test_a_broken_stream_is_given_back_before_its_error_event(self):
+        outcome, writes = self.stream(self.START, *self.TEXT)
+        self.assertEqual(outcome, "incomplete")
+        self.assertEqual([seen for raw, seen in writes if b"event: error" in raw], [{}])
 
 
 class SensitivityPrecedenceTests(unittest.TestCase):
