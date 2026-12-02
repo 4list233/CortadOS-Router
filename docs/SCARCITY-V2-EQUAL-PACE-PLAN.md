@@ -36,9 +36,43 @@ touching #60 (the top-level orchestrator is #60's only writer).
 | 4 | Replay with the new pools, per-account human use, per-lane ticks, `--policy equal-pace`, compare table | `scripts/scarcity_v2_replay.py`, `scripts/scarcity_v2_shadow_report.py`, `tests/test_scarcity_v2_replay.py`, `docs/SCARCITY-V2.md` §8 addendum | stages 2 and 3 merged |
 
 Stages 2 and 3 run in parallel on disjoint paths. Stage 3 codes against the **contract** of stage 2's
-`cortados_router/reading_state.py` (its tests use a fake callback) and its `core.py` wiring imports the real module, so
-stage 3 is **integrated after stage 2** (CORE-13: another task's path is a dependency). Stage 3b follows 3 (same
-`core.py`); stage 4 follows both.
+`cortados_router/reading_state.py` (its tests use a fake callback). Review round 1 (E-D below): stage 3 does **not**
+import `reading_state` (its branch would not pass its own suite); the one-line `core.standard_usage_pools` wiring that
+passes `reading_state(...)` as the `state` callback is **stage 3c**, a small task after stages 2 and 3 are both merged.
+`reading_age_s` needs only the cached reading's `fetched_at` and stays in stage 3. The `tests/test_provider_routing.py`
+case moves to stage 3b (its owner). Stage 3b follows 3 (same `core.py`); stage 4 follows 2, 3 and 3c.
+
+## Review round 1 corrections (2026-12-01, reviewer t20261201162132-50665059: PASS WITH CHANGES)
+
+These override the stage texts below where they differ. The builders read this section first.
+
+- **E-A (stage 3, high).** `allocate` gives every rate 0 also when the forecast flexible demand is 0 (`L = 0`,
+  pools under cap). The local capacity pool is taken first in `pick` **only** when `overflow_eq_h > 0` or every open
+  subscription pool has `cap − F < 0`; with `flex = 0` and room under the caps the pick is a subscription pool. Test:
+  `flex = 0`, pools at 40 % and 30 %, local open → a subscription pool, `why` names most room.
+- **E-B (stage 2, high).** Hold **until the reading's `reset_epoch`**, not 3 × `POLL_INTERVAL` (E7 as amended).
+  `s1/outcome/quota.py:126` consumes `lane_scarcity(max_reading_age_s=3600)` and refuses on `scarcity None`: a held
+  figure would make that gate more permissive. Holding is **opt-in**: `lane_scarcity(..., hold=False)` keeps today's
+  None; the routing view (`core.lane_health`) opts in; `quota.py` stays strict. Both tested. The design doc's "95 % cap
+  test" means: a held reading keeps its used % for the controller's `cap_of` comparison and `refusing` for the gates.
+- **E-C (stage 2).** Stage 2 **does change routing with the flag off**: held scarcity and `refusing` feed the v21
+  ranking and availability. Intended by the owner's polling rule; no `core.resolve` hard rule is touched. The handback
+  states it and carries the verify-router evidence block with a flag-off decision diff.
+- **E-D (stage map).** As amended above (stage 3c; `test_provider_routing.py` to 3b).
+- **E-F (labels).** E1's 95 is built as recommended; `plan` joins `CONFIDENT_K_SOURCES` (Cursor's cap is 95, tested);
+  E5 (local as overflow sink) and E6 (retire `reserve_for_forest_interactive_pct`) are built as recommended and
+  reverted if the owner decides otherwise.
+- **E-G (stage 3).** No `local_bind` column exists. Local rows in `demand_from_routes` count as **absorbing only**
+  (never flexible) until a stage adds the bind reason to the routes row; the doc says so.
+- **E-H (tests).** Stage 2: `Scheduler.tick()` under `CORTADOS_SCARCITY_REFRESH=off` never calls `sample`; the health
+  test goes through `core.health()` / `candidate_health` on a FakeSc; named tests for the hung-probe bound and the
+  top-level stamp. Stage 3: the nine-pool shadow record under `V2_SHADOW_MAX`; the `flex = 0` fallback; the five-hour
+  gate keyed **by pool id** in `standard_usage.gated_lanes` and in `core.resolve` (today both key by lane, so a gemini
+  gate would also block claude-gpt routes) with a resolve-level test. Stage 3b: `test_pin_account_follows_the_rates`
+  asserts B's share within ±5 points of `w_B / (w_A + w_B)` over 1,000 ids. Stage 4: check (1) excludes pools whose
+  owner-only baseline `f ≥ L`.
+- **Risks** added under "Risks across stages": polling host, long locks, per-lane history lines, Cursor's `info`
+  promotion confined to `standard_usage`, the floor's refusals unchanged.
 
 ### The `reading_state` contract (stage 2 provides, stage 3 consumes)
 
@@ -352,8 +386,10 @@ others; none left unused while demand exceeded another's room; the API grant's p
 Owner formula: just behind the vendor's own limit; never faster than the vendor allows; never hours old. Readings taken
 on schedule while the router is idle. Evidence: the Air's `scarcity-history.jsonl`, last 7 days (261 rows); the
 orchestrator's read-only scan of the Claude Code 2.1.333 binary and of the public `openai/codex` source
-(`codex-rs/tui/src/app/background_requests.rs`, `app_event.rs`, `rate_limit_refresh.rs`, read 2026-12-01); the
-scope doc §1. No vendor CLI was opened for this plan.
+(`codex-rs/tui/src/app/background_requests.rs`, `app_event.rs`, `codex-rs/tui/src/chatwidget/rate_limits.rs`, read
+2026-12-01); the scope doc §1. No vendor CLI was opened for this plan. The Claude 60 s / 1 h constants are the CLI's
+own cache rules, not the server's limit; "the figure moves within 20 min" is bounded by the sampling itself (nothing
+sampled faster), so it is a lower bound on the vendor's cadence, not a measurement of it.
 
 | Lane | Vendor limit / cadence (source) | Observed (Air history, 7 d) | `MIN_INTERVAL` today (floor, kept) | **`POLL_INTERVAL`** (recommended) | Held max age (3×) | Label |
 |---|---|---|---|---|---|---|
@@ -380,7 +416,9 @@ by the existing two-press retry; the general panel's 60-s floor is 20× under th
 | E4 | **Lift `ceiling_tokens.antigravity = 0`** (the 2026-10-04 containment) and sign agy in on the Air (#170 says "Antigravity to be signed in on the Air"). | Sign in first (quota reading only; no routing changes). Lift the ceiling only after the stateless agy lane (#175) is on and the byte guard is verified, as `budgets.json`'s own note requires. Not part of stages 2–4. |
 | E5 | **Local as a pool**: L1 overflow sink (recommended) vs L2 competing at every level with its utilisation as its "used %". | L1. In $-eq a local hour is cents, so under L2 local's weight is negligible anyway; L1 serves "never overflow" directly and leaves the existing local bindings (sensitive, prefer, R0 auto_route, index route) as the only ways local is chosen below the caps. |
 | E6 | **`budgets.json` `policy.reserve_for_forest_interactive_pct: 30`**: read by no code; retire or re-purpose as a cap. | Retire (stage 2 owns `budgets.json`). Re-purposing it as a cap (70 %) contradicts the no-reserve decision. |
-| E7 | **Held max age** (3 × `POLL_INTERVAL`: Claude 60 min, Cursor/agy 105 min) and the **spent-bit hold** until the reading's own `reset_epoch`. | Adopt both. The 6-hour `lane_scarcity` default stays as the outer bound for lanes without a poll interval. |
+| E7 | **Hold duration.** Review round 1: a failed probe holds the last good reading's scarcity, refusing, pools and tightest **until that reading's binding window `reset_epoch`** (used % cannot fall before a reset), marked `held` and `stale`; the 3 × `POLL_INTERVAL` age only marks the display state and keeps the expiring credit at 0. The earlier "expire the pace after 3 × POLL_INTERVAL" would have made a 97 % account look neutral again after an hour of failures. | Adopt the until-reset hold. The 6-hour `lane_scarcity` default stays as the outer bound for lanes without a reset in their reading. |
+| E12 | **Claude and Codex poll values (20 min)** break the owner's formula literally: both vendors allow a read every ≥ 60 s (the CLIs' own cadence), so "just behind the limit" would be ~61 s. 20 min is **cost-bound** (each Claude probe is two `claude` TUI processes for 15–100 s on the 16 GB Air). | Adopt 20 min now (one TUI at a time, staggered). If the owner wants closer tracking, the cheap path is the reactive scope's heartbeat (`docs/REACTIVE-SCARCITY-SCOPE.md` stage 1: the Pro's sessions refresh `cachedUsageUtilization` and the heartbeat carries it), not faster PTY probes. |
+| E13 | **"Lowest used % relative to its pace" is read as "the same forecast end level L at each pool's own reset"** (water-fill with expiry pressure `1 / H_p`), not as a comparison of raw used %. Worked example: A at 80 % resetting in 24 h and Codex at 20 % resetting in 6 days both take work: A's rate is `12.5 × (L − 80) / 23`, Codex's `11 × (L − 20) / 143`; with L = 95 that is $8.2/h to A and $5.8/h to Codex, so A still gets work in its last day while Codex, far behind, gets a steady share for six days. Under a raw-% comparison Codex would take everything and A's last 15 points would lapse at its reset — the "unused pool" the owner forbids. The owner's example (Codex/Cursor/agy first until ~80 %, then Claude) holds when the windows are in similar phases. | Adopt the water-fill reading; show the owner this example. |
 | E8 | **`sample(force=True)`** (the CLI's `--force`): bypass `POLL_INTERVAL` only, or `MIN_INTERVAL` too (today's behaviour)? | Bypass `POLL_INTERVAL` only. "Never faster than the vendor allows" should hold for the owner's own `--force` too; a probe within `MIN_INTERVAL` is refused with a message naming the floor. |
 | E9 | **Cursor and Antigravity poll values** (35 min) rest on an assumed 30-min vendor cadence. | Adopt 35 min and read the actual cadence off the first two weeks of history (the stage-4 shadow report prints per-lane change intervals); adjust the table then. |
 | E10 | **Owner-active rule (2 h)** stays for drain and burn-up (§6, §7) but not for routing: should an account the owner used in the last N minutes also get no *pins* (scope doc E8)? | No: under equal pace his use raises the account's baseline and that is the whole protection the owner asked for ("no fixed reserve on A"). Revisit only if the shadow report shows pins landing on an account he is actively using above `L`. |
@@ -390,8 +428,21 @@ by the existing two-press retry; the general panel's 60-s floor is 20× under th
 
 - **Two cadences in one process** (scheduler + lazy trigger) sample twice: handled by skipping the lazy trigger while
   the scheduler runs and by the flock; tested.
-- **Shadow record growth**: `age_s`/`held` per pool add ~30 bytes per pool; `V2_SHADOW_MAX` (4000) still holds with
-  nine pools; tested in `test_long_record_is_cut`.
+- **Shadow record growth**: `age_s`/`held` per pool add ~30 bytes per pool; `V2_SHADOW_MAX` (4000) must still hold
+  with nine pools: a NEW test builds a nine-pool record with `excluded`, `why`, `age_s` and `held` and asserts it is
+  under 4000 and not cut (`test_long_record_is_cut` cuts a synthetic 5000-char blob and proves nothing about this).
+- **Several providers**: `start_default()` runs in every provider process; today only the Air runs one (the Studio's
+  and the Pro's `provider_url` point at the Air), so "one vendor CLI at a time" holds. The scheduler's log line names
+  its host; a second provider host would need its own accounts and is out of scope.
+- **Long locks**: the serial run must release `scarcity.lock` / `_lock` between lanes, or a synchronous `sample()`
+  caller in another process blocks for the whole backlog (≤ 5 × 100 s).
+- **History lines per lane**: each scheduled lane now writes its own history line; `unitcost.learn`, the 24-hour
+  change readout and `scripts/scarcity_v2_replay.py` must not assume one line holds every lane (stage 2 checks and
+  reports).
+- **Cursor's `info` promotion** is confined to `standard_usage`; `scarcity.pool_for`, `_roll` and `provider/usage.py`
+  keep excluding `info`.
+- **The floor's 95 % stop and the last-hour rule** (`provider/floor.py`) still refuse header clients as today; "never
+  refuses for overflow" is about the controller only.
 - **Flag on by accident**: every stage's `test_checked_in_table_has_the_flag_off` stays; the table check prints the
   version.
 - **The 5-hour gate**: no Claude input today; Antigravity's groups bring the first live five-hour gates. The

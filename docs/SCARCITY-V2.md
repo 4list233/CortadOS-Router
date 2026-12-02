@@ -82,7 +82,8 @@ never defaults to Claude) stay invariant; any change there is an [ESCALATE], not
 ### What changes in the controller
 
 1. **One uniform cap.** `cap_p` is the same for every subscription pool: **95 %** (the provider floor's stop line,
-   `reserve_base_pct`), **100 %** for a spend-down pool (its 100 % already is the stop line). The owner-reserve term
+   `reserve_base_pct`; the value is [ESCALATE E1], built as recommended), **100 %** for a spend-down pool (its 100 %
+   already is the stop line). The owner-reserve term
    `− 0.5 × o_p` is gone (`reserve_owner_factor` retired; `cap_of` no longer reads `owner_pct`). The §2.4 "unsized K"
    10-point penalty stays. Every pool that receives work is therefore forecast to end its window at the same level
    `L`, and `L` can reach 95 for all of them at once: that is "similar, steady rate until its reset".
@@ -91,20 +92,27 @@ never defaults to Claude) stay invariant; any change there is an [ESCALATE], not
    (`standard_usage.owner_direct_rates` + his routed orchestrator sessions), `g_p` the forced demand. That is
    "counting both": the owner's use raises `f_p`, so a pool he is spending on needs less routed work to reach `L`, and
    none once `f_p ≥ L`. No reserve is needed for his share: his forecast is already in the water level.
-3. **The fallback is "lowest forecast end relative to its cap".** When every rate is 0 (every eligible pool's baseline
-   is at or above `L`, which with uniform caps means at or above cap) or a pool is over its cap, the pick among the
-   pools with a qualifying route is the one with the **most room, or the least over**, its cap: `max(cap_p − F_p)`,
-   negatives included; a tie by the conversation hash, never by configured order. This is the owner's "lowest used %
-   relative to its pace" at the limit, and it means the controller **never refuses a turn for overflow** while any
-   planned pool has a qualifying route (the 5-hour gate of §2.3 is the one remaining refusal, and it is retryable).
-   A route onto a pool over its cap is recorded as such in the rule text (`over its cap by N points`).
+3. **The fallback is "lowest forecast end relative to its cap".** Every rate is 0 in two cases (review round 1,
+   2026-12-01): when the forecast flexible demand is 0 (`allocate` then solves `L = 0` while the pools still have
+   room: a fresh history, a quiet night), and when every eligible pool's baseline is at or above its cap. In both,
+   and whenever a pool is over its cap, the pick among the pools with a qualifying route is the one with the **most
+   room, or the least over**, its cap: `max(cap_p − F_p)`, negatives included; a tie by the conversation hash, never
+   by configured order. The local capacity pool (item 4) goes first **only** when `overflow_eq_h > 0` or every open
+   subscription pool is over its cap — never because demand is merely absent. This reads the owner's "lowest used %
+   relative to its pace" as "the same forecast end level `L` at each pool's own reset" (water-fill with expiry
+   pressure `1 / H_p`): pools in different phases of their windows are compared by the rate each needs, not by raw
+   used % ([ESCALATE E13], with a worked example in the plan). It means the controller **never refuses a turn for
+   overflow** while any planned pool has a qualifying route (the 5-hour gate of §2.3 is the one remaining
+   controller refusal, retryable; the provider floor's 95 % stop and the last-hour rule still refuse as today). A
+   route onto a pool over its cap is recorded as such in the rule text (`over its cap by N points`).
 4. **Pools.** Everything the router can send work to is a pool, including lanes with no provider backend today (a pool
    with no qualifying route simply has no weight in `pick`; its rate still shapes `L`):
    - **Cursor** as one pool, `cursor`: its main window is the reading's `month (included, both pools)` (pool key
      `info` today, promoted to the lane's main pool for the controller); `cursor-models` and `other-models` stay
      sub-pools that draw on it (as the Fable week draws on its account), so `route_pool` counts a Cursor route against
      `cursor`. `K_cursor` = the plan's included dollars ÷ 100: Cursor Pro includes $20 of API-priced usage a month →
-     **0.20 $-eq per %** (source `plan`, confident; [ESCALATE E2] confirms the amount). The reading's value has not
+     **0.20 $-eq per %** (source `plan`, added to `scarcity_v2.CONFIDENT_K_SOURCES` so the −10 unsized penalty
+     does not apply to it; [ESCALATE E2] confirms the amount). The reading's value has not
      moved in 140 samples (1 % used): under equal pace Cursor will take work as soon as a route qualifies there (the
      stateless Cursor lane's switches, #175), which is the rule's intent.
    - **Antigravity** as TWO pools, `antigravity:gemini` and `antigravity:claude-gpt`: each group has its own week and
@@ -117,7 +125,9 @@ never defaults to Claude) stay invariant; any change there is an [ESCALATE], not
      `r_local = spare admissions × tokens/s × 3600 × blended $/1M ÷ 1e6 ÷ 2` in $-eq/h (spare admissions = the gate's
      `limit − inflight`; tokens/s from the model's catalogue `tokens_per_s`, or the deployment's
      `measured_tokens_per_second` when recorded; no figure → unsized, not planned). It competes only for the bands its
-     models clear, and only as the **overflow sink** (recommended, [ESCALATE E5]): demand the subscription pools cannot
+     models clear, and only as the **overflow sink** (recommended, [ESCALATE E5]; this departs from the literal
+     "local models all compete" and is built as recommended, reverted if the owner decides otherwise): demand the
+     subscription pools cannot
      absorb at `L = cap` (R exceeds Σ_p K_p (cap_p − f_p)/H_p plus the spend-down paces) is offered to local, and in
      the all-zero fallback an open local pool with spare capacity is taken before a subscription pool over its cap.
      In $-eq a local hour is worth cents, so letting it compete at every level would make it negligible anyway (its

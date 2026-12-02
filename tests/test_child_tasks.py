@@ -69,9 +69,11 @@ def write_office_vectors():
 FAKE = textwrap.dedent('''\
     #!{py}
     import json, os, signal, subprocess, sys, time
+    sys.path.insert(0, {fixture_dir!r})
+    from fake_output import atomic_output
     prompt = sys.stdin.read()
     mode = os.environ.get("FAKE_CLAUDE_MODE", "ok")
-    with open(os.path.join(os.getcwd(), "fake-argv.json"), "w") as f:
+    with atomic_output(os.path.join(os.getcwd(), "fake-argv.json")) as f:
         json.dump({{"argv": sys.argv[1:], "prompt": prompt, "nested": os.environ.get("CORTADOS_CHILD_TASK"),
                    "subagent": os.environ.get("CLAUDE_CODE_SUBAGENT_MODEL"),
                    "claudecode": os.environ.get("CLAUDECODE"),
@@ -92,7 +94,7 @@ FAKE = textwrap.dedent('''\
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         g = subprocess.Popen([sys.executable, "-c",
                               "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(120)"])
-        with open(os.path.join(os.getcwd(), "grandchild.pid"), "w") as f:
+        with atomic_output(os.path.join(os.getcwd(), "grandchild.pid")) as f:
             f.write(str(g.pid))
         time.sleep(120)
     if mode == "termok":
@@ -118,7 +120,7 @@ FAKE = textwrap.dedent('''\
     if mode == "crash-orphan":
         g = subprocess.Popen([sys.executable, "-c",
                               "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(120)"])
-        with open(os.path.join(os.getcwd(), "grandchild.pid"), "w") as f:
+        with atomic_output(os.path.join(os.getcwd(), "grandchild.pid")) as f:
             f.write(str(g.pid))
         time.sleep(0.3)
         sys.exit(3)
@@ -391,7 +393,7 @@ class ChildTaskBase(unittest.TestCase):
         isolate_git(self)                                 # repo tasks settle real worktrees: no machine git config (#119)
         bin_ = os.path.join(self.tmp, "fake-claude")
         with open(bin_, "w") as f:
-            f.write(FAKE.format(py=sys.executable))
+            f.write(FAKE.format(py=sys.executable, fixture_dir=str(Path(__file__).parent / "fixtures")))
         os.chmod(bin_, 0o755)
         tok = os.path.join(self.tmp, "token")
         with open(tok, "w") as f:
@@ -858,7 +860,11 @@ class ChildTaskTests(ChildTaskBase):
         os.environ["FAKE_CLAUDE_MODE"] = "sleep"
         tid = self.start(chrome=True)
         self.assertTrue(_wait_file(os.path.join(self.work, "fake-argv.json")))   # the first holds Chrome
-        tid2 = self.start(chrome=True)
+        second_work = os.path.join(self.tmp, "second")
+        other_work = os.path.join(self.tmp, "other")
+        os.mkdir(second_work)
+        os.mkdir(other_work)
+        tid2 = self.start(chrome=True, cwd=second_work)
         self.assertTrue(_wait_file(os.path.join(ct.task_path(tid2), ct.QUEUED_MARKER)))
         for t in (tid, tid2):
             meta = _load(os.path.join(ct.task_path(t), "meta.json"))
@@ -870,16 +876,16 @@ class ChildTaskTests(ChildTaskBase):
         self.assertIn("queued", st2["phase"])
         _, st1 = self.call("task_status", task_id=tid)
         self.assertNotIn("phase", st1)
-        other = self.start()                                  # a routed child does not queue behind Chrome
+        other = self.start(cwd=other_work)                    # distinct readiness: never impersonates tid2
         self.assertNotIn("--chrome", _load(os.path.join(ct.task_path(other), "meta.json"))["argv"])
         r, _ = self.call("start_task", task="x", cwd=self.work, chrome="yes")
         self.assertIn("chrome must be true or false", r["content"][0]["text"])
         # the first ends: the second leaves the queue and spawns its child
-        os.unlink(os.path.join(self.work, "fake-argv.json"))
+        # No shared output path: the unrelated child cannot signal that the queued child started.
         self.call("cancel_task", task_id=tid)
         _, w = self.call("wait_task", task_id=tid, timeout_s=30)
         self.assertEqual(w["state"], "cancelled")
-        self.assertTrue(_wait_file(os.path.join(self.work, "fake-argv.json")), "the queued chrome task did not start")
+        self.assertTrue(_wait_file(os.path.join(second_work, "fake-argv.json")), "the queued chrome task did not start")
         self.assertFalse(os.path.exists(os.path.join(ct.task_path(tid2), ct.QUEUED_MARKER)))
         for t in (tid2, other):
             self.call("cancel_task", task_id=t)

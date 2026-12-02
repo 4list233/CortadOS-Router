@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.parse
 
 # kind -> retryable (the conversation re-routes to another lane for this turn). All are retryable for the turn; the
 # kind is metadata for the views and logs. Messages are fixed words, never vendor output or prompt text.
@@ -95,14 +96,38 @@ def _path(path):
     return '"' + path + '"'
 
 
-# Local services on this machine a loopback-enabled lane must never reach (R2 finding 2c): S1 (8431), the provider
-# (8432), Ollama (11434) and the local gate (local_gate.DEFAULT_PORT 11435, or CORTADOS_LOCAL_GATE_PORT). Seatbelt
-# cannot restrict loopback to the port the vendor binds itself, so these are denied explicitly AFTER the allow.
-LOCAL_SERVICE_PORTS = (8431, 8432, 11434, 11435)
+# Local services on this machine a loopback-enabled lane must never reach (R2 finding 2c): this repo's own vllm-mlx
+# backend (local_backend.SERVE_DEFAULTS port 8000, behind the gate's token and governor; #175 finding 2), S1 (8431),
+# the provider (8432), Ollama (11434) and the local gate (local_gate.DEFAULT_PORT 11435, or CORTADOS_LOCAL_GATE_PORT).
+# Seatbelt cannot restrict loopback to the port the vendor binds itself, so these are denied explicitly AFTER the allow.
+# The node's configured backend ports (vllm_mlx.serve.port, the upstream address) are added by _backend_ports.
+LOCAL_SERVICE_PORTS = (8000, 8431, 8432, 11434, 11435)
 
 # Refusal patterns are searched over a rolling tail of each stream (R2 finding 4): every pattern must match within
 # this many bytes. The full buffer is kept only for the result.
 SCAN_WINDOW = 4096
+
+
+def _backend_ports():
+    """The loopback ports the node's configured local backend listens on, read through local_backend's own config
+    reader (one owner, #175 finding 2): vllm_mlx.serve.port and the port of the `upstream` address the gate relays to.
+    A missing or invalid config, or any failure reading it, is no extra port: LOCAL_SERVICE_PORTS still denies the
+    default 8000, and the profile never fails open."""
+    try:
+        from cortados_router import local_backend
+        cfg = local_backend.load()
+        ports = []
+        serve = cfg.get('serve') or {}
+        if isinstance(serve.get('port'), int) and not isinstance(serve['port'], bool):
+            ports.append(serve['port'])
+        upstream = cfg.get('upstream')
+        if isinstance(upstream, str):
+            port = urllib.parse.urlparse(upstream).port
+            if port is not None:
+                ports.append(port)
+        return [p for p in ports if 0 < p < 65536]
+    except Exception:
+        return []
 
 
 def _local_service_ports():
@@ -110,6 +135,9 @@ def _local_service_ports():
     raw = os.environ.get('CORTADOS_LOCAL_GATE_PORT', '')
     if raw.isdigit() and 0 < int(raw) < 65536 and int(raw) not in ports:
         ports.append(int(raw))
+    for port in _backend_ports():
+        if port not in ports:
+            ports.append(port)
     return ports
 
 
@@ -181,7 +209,11 @@ def build_profile(spec, *, workdir, home, user_temp=None):
 
 
 def run(argv, *, spec, env, timeout_s, refusal_patterns=(), stdin_text=None,
-        tmp_root=None, sandbox_exec='/usr/bin/sandbox-exec', max_output_bytes=4_000_000):
+        tmp_root=None, sandbox_exec='/usr/bin/sandbox-exec', max_output_bytes=4_000_000, before_start=None):
+    """One sandboxed vendor process (contract: docs/STATELESS-VENDOR-LANES.md "Build contract" 2). `before_start`
+    (#175 finding 3), when given, is called with the fresh workdir's path once it exists and before the process
+    starts: the driver's per-turn check on the actual directory (agy's dotenv guard). Whatever it raises ends the run
+    as the runner's own failures do: nothing was started, the workdir and profile are removed, `.workdir` is set."""
     if not argv or argv[0] != spec.binary:
         raise ValueError('binary mismatch')
     if timeout_s <= 0 or max_output_bytes < 0:
@@ -266,6 +298,8 @@ def run(argv, *, spec, env, timeout_s, refusal_patterns=(), stdin_text=None,
         content = build_profile(spec, workdir=workdir, home=env.get('HOME', os.path.expanduser('~')))
         with os.fdopen(os.open(profile, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as f:
             f.write(content)
+        if before_start is not None:
+            before_start(workdir)                    # the turn's own fresh directory, checked, not assumed (#175)
         try:
             proc = subprocess.Popen([sandbox_exec, '-f', profile, *argv], cwd=workdir, env=env,
                                     start_new_session=True,

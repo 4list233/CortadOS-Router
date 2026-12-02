@@ -1,5 +1,49 @@
 import os
+from pathlib import Path
+import shutil
 import tempfile
+
+# #88: isolate before importing any router module: core caches TABLES at import.
+# paths.tables_dir documents CORTADOS_ROUTER_TABLES. Copy shipped data, excluding
+# every local tables/ entry in .gitignore; never read accounts/addresses/keywords
+# from this checkout. No git executable is needed (git archive works too).
+_SUITE_CONFIG = Path(tempfile.mkdtemp(prefix="cortados-test-config-"))
+_SOURCE_TABLES = Path(__file__).resolve().parents[1] / "tables"
+_SUITE_TABLES = _SUITE_CONFIG / "tables"
+shutil.copytree(_SOURCE_TABLES, _SUITE_TABLES, ignore=shutil.ignore_patterns(
+    "accounts.json", "resources.json", "s1-endpoints.json", "sensitive-keywords.txt",
+    "raw", "__pycache__", "*.pyc", "*.db", "*.safetensors", ".venv*",
+))
+os.environ["CORTADOS_ROUTER_TABLES"] = str(_SUITE_TABLES)
+
+# Empty overrides preserve the absent/default behavior; an explicitly missing
+# S1 endpoints/resources file would instead raise. New names shadow legacy aliases.
+os.environ["CORTADOS_S1_ENDPOINTS"] = ""  # tables/s1-endpoints.json, now absent in the clean copy
+os.environ["CORTADOS_S1_ENDPOINT"] = ""  # no host-selected entry in that map
+os.environ["CORTADOS_S1_URL"] = ""  # no inherited remote scorer endpoint
+os.environ["CORTADOS_LOCAL_RESOURCES_CONFIG"] = ""  # resources.json; no nodes or referenced gate tokens/keywords
+os.environ["CORTADOS_ROUTING_TABLE"] = ""  # use the shipped routing-table.json, not an inherited override
+
+# Each default below otherwise reads a private file outside CORTADOS_HOME.
+# Missing paths are intentional: config-specific tests supply their own fixtures.
+for _name, _file in {
+    "CORTADOS_EXEC_HOSTS_FILE": "exec-hosts.json",  # ~/.config/cortados execution hosts
+    "CORTADOS_PROVIDER_CLIENTS": "clients.json",  # ~/.config/cortados scoped client credentials
+    "CORTADOS_BOT_TOKEN_FILE": "bot-gateway-token",  # inherited bot credential path
+    "CORTADOS_PROVIDER_TOKEN_FILE": "provider-token",  # ~/.config/cortados provider credential
+    "CORTADOS_PROVIDER_URL_FILE": "provider-url",  # ~/.config/cortados provider address
+    "CORTADOS_CONNECTORS_MCP_CONFIG": "connectors.mcp.json",  # ~/.config/cortados connector definitions
+    "CORTADOS_OFFICE_SALT_FILE": "office-salt",  # ~/.config/cortados private session hashing salt
+    "CORTADOS_HEARTBEAT_CONFIG": "heartbeat.json",  # ~/.config/cortados heartbeat/token configuration
+    "CORTADOS_LOCAL_GATE_TOKEN_FILE": "local-gate-token",  # ~/.config/cortados gate credential
+}.items():
+    os.environ[_name] = str(_SUITE_CONFIG / _file)
+
+# local_backend.load treats an explicitly missing file as an error. A minimal
+# Ollama fixture preserves the unconfigured backend instead of reading the owner's
+# ~/.config/cortados/local-backend.json (the MLX example would change behavior).
+(_SUITE_CONFIG / "local-backend.json").write_text('{"backend": "ollama"}\n')
+os.environ["CORTADOS_LOCAL_BACKEND_CONFIG"] = str(_SUITE_CONFIG / "local-backend.json")
 
 # #126 review round 6: every gate a test starts (a vllm-mlx text node) takes its epoch from a throwaway file, never the
 # node's own ~/.config/cortados/local-gate-epoch (cortados_router/local_gate.py next_epoch).
@@ -50,3 +94,65 @@ def _guarded_tasks_dir() -> str:
 
 
 _child_tasks.tasks_dir = _guarded_tasks_dir
+
+# #171: no test opens a vendor CLI. scarcity.current() starts a background `/usage` probe of claude / codex /
+# cursor-agent / agy (the owner's REAL subscriptions) whenever the reading on disk is "due", and a throwaway
+# CORTADOS_HOME is always due; core.resolve reads it on every scored decision (core._pool_size, _expected_loss_pct,
+# headroom_pct_for), so tests/test_router.py and tests/test_provider_routing.py opened the real CLIs unless the shell
+# happened to set the switch. Set, not setdefault: the environment the suite was started from cannot turn it back on.
+# Tests that need the refresh scheduled (tests/test_local_resources.py, tests/test_resources.py, tests/test_usage.py)
+# patch it "on" per test with scarcity.sample replaced. Guard test: tests/test_scarcity_guard.py.
+os.environ["CORTADOS_SCARCITY_REFRESH"] = "off"
+
+# Belt and braces for the same rule: even a test that turns the refresh on, or calls a sampler directly, must not reach
+# a vendor CLI. Replacing an attribute of `cortados_router.scarcity` is NOT enough: core loads scarcity.py by file path
+# as a second module object (core._scarcity_module, name cortados_router_scarcity), tests/test_router.py loads core
+# itself by file path (a third copy), and each copy has its own tui_capture / SAMPLERS. What every copy shares is the
+# `pty` module: scarcity.tui_capture's `pty.fork()` is the one PTY spawn of all four vendor probes (claude, codex,
+# cursor-agent, agy; agy's `prepare` only resolves the binary and env, the spawn is the same fork), so the guard lives
+# there. It lets through only what the suite made itself: a CLI under the temp dir (the fake agy / codex scripts of
+# tests/test_agy_lane.py, tests/test_router_usage_capture.py) or the Python interpreter; a bare `claude`, `cursor-agent`,
+# a codex inside an app bundle or any binary outside the temp dir raises AssertionError naming this rule, and the argv
+# is recorded in VENDOR_SPAWN_REFUSED for the guard test. A pty.fork from anywhere but tui_capture is refused too (no
+# other PTY spawn exists in the package; a new one must declare itself). Not covered on purpose: agy_isolation.run_models
+# (`agy models`, subprocess.run) is reached only by bin/refresh-inventory.sh and by tests running fakes, never by a
+# refresh. The managed local telemetry refresh (scarcity._sample_local_managed, no vendor CLI) is untouched.
+import pty as _pty  # noqa: E402
+import sys as _sys  # noqa: E402
+
+_real_pty_fork = _pty.fork
+VENDOR_SPAWN_REFUSED = []     # argv[0] of every refused spawn, in order
+_FAKE_CLI_ROOTS = tuple(os.path.realpath(p) for p in (tempfile.gettempdir(), "/tmp"))
+
+
+def _is_test_fake(argv0) -> bool:
+    """Only the suite's own fakes run: the interpreter, or an absolute path under the temp dir."""
+    argv0 = str(argv0)
+    if argv0 == _sys.executable:
+        return True
+    if not os.path.isabs(argv0):
+        return False
+    real = os.path.realpath(argv0)
+    return any(real.startswith(root + os.sep) for root in _FAKE_CLI_ROOTS)
+
+
+def _guarded_pty_fork():
+    caller = _sys._getframe(1)
+    argv = caller.f_locals.get("argv") if caller.f_code.co_name == "tui_capture" else None
+    argv0 = str(argv[0]) if isinstance(argv, (list, tuple)) and argv else f"<pty.fork from {caller.f_code.co_name}>"
+    if not _is_test_fake(argv0):
+        VENDOR_SPAWN_REFUSED.append(argv0)
+        raise AssertionError(f"test isolation: pty.fork would open {argv0!r}; a vendor CLI's /usage probe reads the "
+                             "owner's real subscription (#171). Tests run fake CLIs under the temp dir only; a usage "
+                             "refresh in a test must replace scarcity.sample (CORTADOS_SCARCITY_REFRESH is off suite-wide).")
+    return _real_pty_fork()
+
+
+_pty.fork = _guarded_pty_fork
+
+# The stateless vendor lanes' switches (cortados_router/provider/vendor_lanes_config.py) default to the owner's real
+# ~/.config/cortados/vendor-lanes.json; with the cursor lane switched on there, five tests of
+# tests/test_provider_routing.py failed on the Air (seen while fixing #171). The suite reads a throwaway path that does
+# not exist (every lane off, "config-missing"); tests/test_vendor_lanes_routing.py points it at its own file per test.
+os.environ["CORTADOS_VENDOR_LANES_CONFIG"] = os.path.join(tempfile.mkdtemp(prefix="cortados-test-vendor-lanes-"),
+                                                          "vendor-lanes.json")

@@ -1,4 +1,5 @@
 import os
+from fake_output import atomic_output
 import signal
 import subprocess
 import sys
@@ -21,7 +22,7 @@ elif mode == "timeout":
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     child = subprocess.Popen([sys.executable, "-c",
         "import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); time.sleep(60)"])
-    with open(sys.argv[2], "w") as f:
+    with atomic_output(sys.argv[2]) as f:
         f.write(str(os.getpid()) + " " + str(child.pid))
     time.sleep(60)
 elif mode == "json-mentions":

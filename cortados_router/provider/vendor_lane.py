@@ -87,13 +87,18 @@ def _prompt_bytes(prompt):
 def _complete(body, adapter, model, *, timeout_s, runner=None) -> dict:
     """Return an Anthropic message. Exactly one corrective retry, each run cleaned independently. One deadline per
     turn (R2 finding 7): the retry gets only what is left of timeout_s and is skipped (bad-output) with less than
-    MIN_RETRY_S left; each run's cleanup command adds at most CLEANUP_TIMEOUT_S."""
+    MIN_RETRY_S left; each run's cleanup command adds at most CLEANUP_TIMEOUT_S. The adapter's preflight runs up
+    front (before any prompt is rendered) and again on each run's actual fresh workdir, through the runner's
+    `before_start` hook (#175 finding 3: agy's dotenv guard covers the turn's own directory, as its contract says)."""
     from cortados_router.provider import text_tools
     runner = runner if runner is not None else vendor_sandbox.run
     deadline = time.monotonic() + timeout_s
     adapter.preflight()
     if model not in adapter.models():
         raise LaneError("model-unavailable")
+
+    def recheck(workdir):
+        adapter.preflight(workdir=workdir)
     try:
         prompt = text_tools.render_prompt(body)
     except text_tools.Unsupported:
@@ -113,7 +118,7 @@ def _complete(body, adapter, model, *, timeout_s, runner=None) -> dict:
             try:
                 result = runner(adapter.argv(prompt, model, run_timeout), spec=adapter.sandbox_spec(),
                                 env=adapter.env(), timeout_s=run_timeout,
-                                refusal_patterns=adapter.refusal_patterns())
+                                refusal_patterns=adapter.refusal_patterns(), before_start=recheck)
             except LaneError as exc:
                 failed_workdir = getattr(exc, "workdir", None)    # the runner's turn dir (already removed)
                 raise

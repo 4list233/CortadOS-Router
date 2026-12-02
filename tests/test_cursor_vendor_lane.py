@@ -72,6 +72,12 @@ class CursorTests(unittest.TestCase):
         env.symlink_to(self.home / "missing")
         self.assert_kind("forbidden-env", self.adapter.env)
 
+    def test_175_preflight_takes_the_turn_workdir(self):
+        # #175 finding 3: the driver's before_start hook calls preflight(workdir=<the real turn dir>) on every adapter;
+        # cursor has no dotenv walk, so the argument is accepted and changes nothing.
+        self.adapter.preflight(workdir="/private/var/folders/ab/abcdef0123/T/cortados-vendor-1")
+        self.assertEqual(self.adapter.binary, str(self.binary))
+
     def test_preflight_binary(self):
         self.adapter.preflight()
         self.assertEqual(self.adapter.binary, str(self.binary))

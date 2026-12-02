@@ -528,28 +528,26 @@ with mock.patch.object(bridge.BridgeSession, "_read_stdout"):
     def test_subprocess_shim_aborts_before_cli_timeout_can_resume(self):
         from cortados_router.provider import timeouts
         self.assertGreater(timeouts.CLI_TOOL_TIMEOUT_S, timeouts.CALL_TIMEOUT_S + timeouts.ABORT_TIMEOUT_S)
-        # Scale all production budgets equally; real child kills its fake CLI owner on double transport failure.
+        # Virtual transport time, real process termination. Startup/scheduling consumes none of the
+        # CLI tool budget; only the two requested network timeouts do (#157). The owner has no
+        # competing wall-clock timer. The outer timeout is solely a deadlock watchdog.
         child = """
-import time
-import types
 from cortados_router.provider import mcp_shim as shim, timeouts
-shim.CALL_TIMEOUT_S = timeouts.CALL_TIMEOUT_S / 1000
-shim.ABORT_TIMEOUT_S = timeouts.ABORT_TIMEOUT_S / 1000
+elapsed = 0
 def fail(req, timeout):
-    time.sleep(timeout)
+    global elapsed
+    elapsed += timeout
+    if elapsed >= timeouts.CLI_TOOL_TIMEOUT_S:
+        print("SYNTHETIC TOOL RESULT", flush=True)
+        raise SystemExit(2)
     raise OSError("transport unavailable")
 shim.urllib.request.urlopen = fail
 shim._forward("http://unused", "s", "t", {"_meta":{"claudecode/toolUseId":"t"}})
 """
         owner = """
 import subprocess, sys
-from cortados_router.provider import timeouts
 p = subprocess.Popen([sys.executable, "-B", "-c", sys.argv[1]])
-try:
-    p.wait(timeout=timeouts.CLI_TOOL_TIMEOUT_S / 1000)
-except subprocess.TimeoutExpired:
-    print("SYNTHETIC TOOL RESULT", flush=True)
-    p.kill()
+p.wait()
 """
         result = subprocess.run([sys.executable, "-B", "-c", owner, child], capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, -9, result.stderr)

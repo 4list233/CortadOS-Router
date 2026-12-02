@@ -34,7 +34,9 @@ class CursorAdapter:
             Path(__file__).resolve().parents[2] / "tables/inventory/cursor.txt")
         self.settings_keys = ()
 
-    def preflight(self):
+    def preflight(self, workdir=None):
+        # `workdir` (#175 finding 3): the driver calls preflight again on each run's fresh directory, through the
+        # sandbox runner's before_start hook; cursor-agent loads no dotenv, so the directory changes nothing here.
         try:
             _path(self.configured)
             _path(self.binary)
