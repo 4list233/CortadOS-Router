@@ -198,6 +198,18 @@ class PinnedTurnTests(LaneHarness):
         self.assertAlmostEqual(spent, (1000 * 2.0 + 100 * 10.0) / 1e6, places=6)
         self.assertNotIn(KEY, json.dumps(got))
 
+    def test_170_settlement_receives_request_ttl_speed_and_global_geo(self):
+        FakeAPI.usage = {"input_tokens": 10, "output_tokens": 20, "cache_creation_input_tokens": 1000,
+                         "cache_read_input_tokens": 210000}
+        body = {**self.BODY, "model": "api/claude-opus-5-5", "speed": "fast", "inference_geo": "global",
+                "cache_control": {"type": "ephemeral", "ttl": "1h"}}
+        self.post(body)
+        self.assertAlmostEqual(self.ledger_totals()[0], (10 * 4 + 20 * 20 + 1000 * 8 + 210000 * 0.2) * 2 / 1e6)
+        FakeAPI.usage["cache_creation"] = {"ephemeral_5m_input_tokens": 1000, "ephemeral_1h_input_tokens": 0}
+        self.post(body)
+        self.assertAlmostEqual(self.ledger_totals()[0],
+                               ((10 * 4 + 20 * 20 + 210000 * 0.2) * 2 * 2 + (8000 + 5000) * 2) / 1e6)
+
     def test_the_stop_line_refuses_before_anything_is_sent(self):
         self.write_config(config(20, amount=1.0))         # stop line $0.95
         rid = api_credits.reserve(0.949, time.time())
@@ -616,6 +628,49 @@ class RoutedConversationTests(LaneHarness):
         self.post(self.follow(first, got["content"]))
         self.assertEqual(len(FakeAPI.seen), 2)
         self.assertEqual(self.rechecks, [self.routed[0]])
+
+    def test_170_api_tokens_persist_in_router_db_for_json_and_sse(self):
+        from cortados_router import core
+        original_router = self.reg.router
+        done = threading.Semaphore(0)
+        outcomes = []
+        FakeAPI.usage = {"input_tokens": 123, "output_tokens": 45,
+                         "cache_read_input_tokens": 6789, "cache_creation_input_tokens": 234}
+
+        def router(*a, **kw):
+            route = original_router(*a, **kw)
+            db = core._db()
+            try:
+                db.execute("INSERT INTO routes (turn_id, ts, provider, lane, model) VALUES (?, ?, ?, ?, ?)",
+                           (route["route_id"], time.time(), "anthropic-api", "anthropic-api", route["model"]))
+                db.commit()
+            finally:
+                db.close()
+            return route
+
+        def record(*a, **kw):
+            try:
+                outcomes.append(core.log_tokens(*a, **kw))
+            finally:
+                done.release()
+
+        with mock.patch.object(core, "STATE", self.home):
+            self.reg.router = router
+            self.reg.log_tokens = record
+            for stream in (False, True):
+                first = self.opener(stream=stream)
+                # Separate histories ensure a new route for each wire mode.
+                first["messages"][0]["content"] += str(stream)
+                self.post(first)
+                self.assertTrue(done.acquire(timeout=10), "API tokens were not written")
+                db = core._db()
+                try:
+                    row = db.execute("SELECT tok_input, tok_output, tok_cache_read, tok_cache_write, tok_turns "
+                                     "FROM routes WHERE turn_id=?", (self.routed[-1],)).fetchone()
+                finally:
+                    db.close()
+                self.assertEqual(row, (123, 45, 6789, 234, 1))
+            self.assertEqual(outcomes, [True, True])
 
     def test_each_turn_is_logged_with_office_tags_like_the_cli_lanes(self):
         # #168: the API lane's routes rows must carry the same Office columns (office_session/_run/_origin/_via) and

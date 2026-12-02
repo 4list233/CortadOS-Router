@@ -2,7 +2,8 @@
 self-contained subtask to the CortadOS router. The main session keeps its own model; when it wants to offload work it
 calls this tool, which posts the subtask to the `cortados` provider endpoint (S1 scores it, the router picks the
 cheapest capable lane in the resource pool, and the chosen model answers), and returns the answer as text. It does not
-replace the session's model or touch its login.
+replace the session's model or touch its login. No model pins unless the owner names the model:
+child callers route by S1 band with scarcity across all vendors; only depth 0 may name a pin.
 
 It also serves `local_switch`: see or flip a local node's manual local-models switch (the Pro's), through the
 provider's GET /v1/cortados/local and POST /v1/cortados/local/switch (owner token). Unlike route_task it is NOT refused
@@ -91,14 +92,16 @@ TOOL = {
                     "scores the subtask and routes it to the cheapest capable model in the resource pool; the chosen "
                     "model runs it and returns its answer. Use this to offload work (analysis, drafting, a focused "
                     "reasoning or coding question) when you want a result, not to run tools on this machine. The "
-                    "delegate has NO access to this conversation or your files — put everything it needs in `task`."),
+                    "delegate has NO access to this conversation or your files — put everything it needs in `task`. "
+                    "No model pins unless the owner names the model; otherwise S1 band and scarcity across all vendors."),
     "inputSchema": {
         "type": "object",
         "properties": {
             "task": {"type": "string", "description": "The complete, self-contained subtask or question to delegate."},
             "context": {"type": "string", "description": "Optional extra input or background to include with the task."},
             "max_tokens": {"type": "integer", "description": f"Max tokens for the answer (default {DEFAULT_MAX_TOKENS})."},
-            "model": {"type": "string", "description": "Optional. Omitted or 'cortados': S1 routes the subtask. Otherwise "
+            "model": {"type": "string", "description": "No model pins unless the owner names the model; pins are refused inside child tasks. "
+                      "Omitted or 'cortados': S1 band and scarcity across all vendors. At depth 0 only, "
                       "a pinnable model or alias (fable, opus, sonnet, claude-*, gpt-*) or a friendly name ('GPT 6.1', "
                       "'Sonnet 5', 'ollama 27b q3km': every word must belong to exactly one pool model; an ambiguous "
                       "name is refused with its candidates), sent as sub/<id> (no S1)."},
@@ -141,7 +144,8 @@ CHILD_TOOLS = [
     {"name": "start_task",
      "description": ("Start a WHOLE task as a separate headless Claude Code session on the configured EXECUTION HOST "
                      "(default: the always-on Air; `host` picks another configured one), routed through CortadOS (S1 "
-                     "picks the model per turn unless an orchestrator model is pinned). The child has every tool and MCP "
+                     "picks the band and scarcity chooses across all vendors). No model pins unless the owner names "
+                     "the model; only depth 0 may set an orchestrator pin. The child has every tool and MCP "
                      "server Claude Code has THERE, and runs unattended; only its final result comes back. Where it "
                      "works: give `repo` (+ optional `branch`) and the host clones/fetches the repository and creates a "
                      "git worktree under its CortadOS/active/<task_id>; give nothing and it gets a plain folder there; "
@@ -179,7 +183,9 @@ CHILD_TOOLS = [
          "parent_task_id": {"type": "string", "description": "Optional: the task id (t<14 digits>-<8 hex>) of the "
                             "task this one is part of, recorded in the run export. Omitted: CORTADOS_PARENT_TASK_ID "
                             "if this session sets it, else the export marks the parent as missing."},
-         "orchestrator": {"type": "string", "description": "'cortados' (default: S1 routes every turn) or a pinnable "
+         "orchestrator": {"type": "string", "description": "No model pins unless the owner names the model (depth 0 only). "
+                          "Sub-orchestrators must use cortados; review_of/exclude_models gives reviewer independence. "
+                          "'cortados' (default): S1 band and scarcity across all vendors. An owner may name a pinnable "
                           "model such as fable, opus, sonnet, gpt-6.1-sol, or a friendly name ('GPT 6.1', 'Sonnet 5', "
                           "'ollama 27b q3km'; an ambiguous name is refused with its candidates): that pins the child's "
                           "MAIN model; the child's subagents are still routed by S1."},
@@ -615,6 +621,12 @@ def route_task(provider_url: str, token: str, task: str, context: str = "", max_
     # token (a real one is a long random string) is refused instead of sent, so the scrub never has to choose between
     # leaking a short credential and mangling ordinary words that happen to contain it.
     scrub = lambda s: s.replace(token, "***") if token else s
+    if model not in (None, "", "cortados"):
+        try:
+            ct = _child_module()
+            ct.check_model_pin(ct.caller_identity(), model)
+        except Exception as exc:
+            return _err(f"route_task: {scrub(str(exc))}")
     if os.environ.get(NESTED_ENV) and not _sub_orchestrator():
         return _err("route_task is not available inside a CortadOS child task: do the work yourself")
     if not (provider_url and token):

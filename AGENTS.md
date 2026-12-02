@@ -19,7 +19,8 @@ is the long form.
   `python3 -B -m cortados_router.agy_isolation models`); deny-all checked on every read and before every write; the
   `/usage` pager read to its end or `partial-reading`; quota only, not routed, docs/AGY-LANE.md, #144), `unitcost.py`,
   `api_credits.py` (#114: the API credit lane's grants budget, 95 % stop line, flock'd reserve/settle ledger, upper-bound
-  cost estimate; fails closed; executor `provider/anthropic_proxy.py`, README "API credit lane"),
+  cost estimate; actual-rate settlement with cache-duration breakdowns, and explicit audited `reconcile` baseline/stale-release
+  commands (#170, docs/API-CREDIT-170.md); fails closed; executor `provider/anthropic_proxy.py`, README "API credit lane"),
   `standard_usage.py` + `scarcity_v2.py` (#147 scarcity v2 steps 1–3, docs/SCARCITY-V2.md "Build status": each pool's
   standardized usage in $-eq; the equal-usage controller, in shadow on every scored decision (router.db `v2_pick` /
   `v2_shadow`, `scripts/scarcity_v2_shadow_report.py`), routing only behind `selection.scarcity_v2.enabled`, off),
@@ -213,6 +214,12 @@ It needs `CORTADOS_PROVIDER_URL` and `CORTADOS_PROVIDER_TOKEN` in the environmen
 is unconfigured or the provider is unreachable it returns a clear error; fall back to an ordinary subagent then.
 
 ## Delegating whole tasks from the Claude app
+**Owner rule 2026-12-02 (#170): no model pins unless the owner names the model.** Everything else routes by S1
+band with scarcity across all vendors. Depth ≥ 1 callers may not set `start_task.orchestrator` or `route_task.model`
+except unset/`cortados`; use `review_of`/`exclude_models` for reviewer independence. Requester and host enforce the
+deeper depth, with `refused` reason `model_pin_depth`. Child bare Claude ids are band hints, never vendor filters;
+side queries retain at least Sonnet's band and a subscription fallback on lane failure. Launcher defaults all use
+`cortados`; login-mode children strip them. Explicit depth-0 owner pins use `sub/<model>` and stay pins.
 The same server serves `start_task` / `task_status` / `wait_task` / `list_tasks` / `cancel_task`
 (`cortados_router/child_tasks.py`): each task runs as a separate headless Claude Code session on the configured
 EXECUTION HOST (`cortados_router/exec_hosts.py`; `~/.config/cortados/exec-hosts.json`, the same file on every machine,

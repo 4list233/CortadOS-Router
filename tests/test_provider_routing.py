@@ -1141,6 +1141,77 @@ class SideQueryTests(unittest.TestCase):
         return routing.choose(core, body, client="claude-cli", conversation_id="conv", claude_bin="python3",
                               codex_bin="python3", **kw)
 
+    def test_child_bare_claude_is_scored_with_family_floor_and_non_claude_winner(self):
+        core.lane_health = lambda: {"claude": {"ok": False, "why": "spent"}}
+        for tools in ([], [{"name": "Read", "input_schema": {"type": "object"}}]):
+            with self.subTest(tools=bool(tools)), mock.patch.object(routing, "api_lane_pairs", return_value=[]):
+                r = self.choose(self.classifier(tools=tools), run_id="test-run-170")
+            self.assertNotIn("error", r)
+            self.assertEqual(r["pin_demoted"], "claude-sonnet-5")
+            self.assertNotEqual(r["band"], "pin")
+            self.assertGreaterEqual(r["band"], "R2")
+            self.assertEqual(r["provider"], "codex-cli")
+            with sqlite3.connect(core.STATE / "router.db") as db:
+                row = db.execute("SELECT engine, hard_rules FROM routes WHERE turn_id=?", (r["route_id"],)).fetchone()
+            self.assertNotEqual(row[0], "pin")
+            self.assertIn("pin_demoted: claude-sonnet-5", row[1])
+        self.assertTrue(self.scored)
+
+    def test_child_family_floor_overrides_lower_window_without_vendor_restriction(self):
+        r = self.choose(self.classifier(model="claude-opus-5-5[1m]", tools=[{"name": "Read"}]),
+                        run_id="test-run-170", band_window=("R1", "R1"))
+        self.assertNotIn("error", r)
+        self.assertGreaterEqual(r["band"], "R3")
+        self.assertEqual(r["pin_demoted"], "claude-opus-5-5")
+
+    def test_child_lane_failure_forces_existing_subscription_path(self):
+        with mock.patch.object(routing.execution_routing, "select",
+                               side_effect=AssertionError("fallback must not rescore")):
+            r = self.choose(self.classifier(), run_id="test-run-170", side_query_fallback=True)
+        self.assertEqual(r["provider"], "claude-cli")
+        self.assertEqual(r["band"], "pin")
+        self.assertFalse(r["side_query_fallback_allowed"])
+
+    def test_child_haiku_side_query_keeps_sonnet_floor(self):
+        r = self.choose(self.classifier(model="claude-haiku-4-5[1m]"), run_id="test-run-170")
+        self.assertNotIn("error", r)
+        self.assertGreaterEqual(r["band"], "R2")
+        self.assertTrue(self.scored)
+
+    def test_child_explicit_pin_is_unchanged(self):
+        r = self.choose(self.classifier(model="sub/claude-sonnet-5"), run_id="test-run-170")
+        self.assertEqual(r["band"], "pin")
+        self.assertNotIn("pin_demoted", r)
+        self.assertEqual(self.scored, [])
+
+    def test_child_classifier_selection_refusal_falls_back_to_subscription(self):
+        with mock.patch.object(routing.execution_routing, "select", return_value={"error": "lane unavailable"}):
+            r = self.choose(self.classifier(), run_id="test-run-170")
+        self.assertEqual(r["band"], "pin")
+        self.assertEqual(r["provider"], "claude-cli")
+        self.assertEqual(r["pin_demoted"], "claude-sonnet-5")
+
+    def test_child_subscription_fallback_prefers_non_avoided_model(self):
+        with mock.patch.object(routing.execution_routing, "select", return_value={"error": "lane unavailable"}):
+            r = self.choose(self.classifier(), run_id="test-run-170", avoid_model="claude-sonnet-5")
+        self.assertNotIn("error", r)
+        self.assertNotEqual(r["model"], "claude-sonnet-5")
+        self.assertNotIn("exclude_relaxed", r)
+
+    def test_child_subscription_fallback_records_necessary_avoidance_relaxation(self):
+        with mock.patch.object(routing.execution_routing, "select", return_value={"error": "lane unavailable"}), \
+                mock.patch.object(routing, "pinnable_models", return_value=[("claude-cli", "claude-sonnet-5")]):
+            r = self.choose(self.classifier(), run_id="test-run-170", avoid_model="sub/sonnet")
+        self.assertNotIn("error", r)
+        self.assertEqual(r["model"], "claude-sonnet-5")
+        relaxed = r["exclude_relaxed"]
+        self.assertEqual(relaxed["model"], r["model"])
+        self.assertEqual(relaxed["avoided"], ["claude-sonnet-5"])
+        self.assertEqual(relaxed["reason"], "no other route available")
+        with sqlite3.connect(core.STATE / "router.db") as db:
+            row = db.execute("SELECT exclude_relaxed FROM routes WHERE turn_id=?", (r["route_id"],)).fetchone()
+        self.assertEqual(json.loads(row[0]), relaxed)
+
     def test_the_classifier_request_runs_on_the_named_claude_model_without_s1_or_the_api_lane(self):
         lanes = mock.Mock(return_value=[(routing.API_PROVIDER, "claude-sonnet-5")])
         with mock.patch.object(routing, "api_lane_pairs", lanes):
@@ -1250,6 +1321,48 @@ class SideQueryTests(unittest.TestCase):
                          label="cortados@:claude-opus-5-5")
         with mock.patch.object(routing, "choose_side_query", mock.Mock(side_effect=AssertionError("pick ignored"))):
             self.choose(self.classifier(), route_pick=pick)
+
+
+class ChildSideQueryTransportTests(unittest.TestCase):
+    """A failed lane must not publish a terminal classifier refusal before the fallback."""
+    def attempt(self, *, stream=False, allow=True, fail=True, incomplete=False):
+        import io
+        from cortados_router.provider import server
+        h = object.__new__(server.Handler)
+        output = h.wfile = io.BytesIO()
+        h.send_response = lambda code, message=None: h.wfile.write(str(code).encode() + b"\n")
+        attempts = []
+
+        def messages(body, wire):
+            attempts.append(h._side_query_fallback)
+            h._side_query_fallback_allowed = allow
+            if len(attempts) == 1 and fail:
+                h.send_response(200 if stream else 503)
+                h.wfile.write(b"event: message_start\n\n" if incomplete else
+                              b"event: error\ndata: {}\n\n")
+            else:
+                h.send_response(200)
+                h.wfile.write(b"event: message_stop\n\n" if stream else b'{"type":"message"}')
+        h._messages = messages
+        h._child_side_query({"stream": stream}, server.ANTHROPIC)
+        self.assertIs(h.wfile, output)
+        return attempts, output.getvalue()
+
+    def test_lane_errors_retry_once_without_publishing_failed_response(self):
+        for stream in (False, True):
+            attempts, reply = self.attempt(stream=stream)
+            self.assertEqual(attempts, [False, True])
+            self.assertNotIn(b"503", reply)
+            self.assertNotIn(b"event: error", reply)
+        self.assertEqual(self.attempt(stream=True, incomplete=True)[0], [False, True])
+
+    def test_sensitive_or_picked_requests_never_fall_back(self):
+        attempts, reply = self.attempt(allow=False)
+        self.assertEqual(attempts, [False])
+        self.assertIn(b"503", reply)
+
+    def test_success_is_not_retried(self):
+        self.assertEqual(self.attempt(fail=False)[0], [False])
 
 
 class NoApiLaneFlagTests(unittest.TestCase):

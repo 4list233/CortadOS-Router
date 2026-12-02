@@ -202,6 +202,20 @@ class DepthRuleTests(NestedBase):
     PLAIN = dict(SUB, delegate=False)
     WORKER = dict(SUB, depth=2, delegate=False)
 
+    def test_nested_model_pin_refused_on_requester_before_start(self):
+        with mock.patch.object(ct, "caller_identity", return_value=self.SUB):
+            with self.assertRaisesRegex(ct.TaskError, "no model pins unless the owner"):
+                ct._start({}, task="test", orchestrator="sonnet")
+        self.assertEqual(self.events()[-1]["reason"], "model_pin_depth")
+
+    def test_pin_authority_keeps_deeper_remote_depth(self):
+        ct.check_model_pin(None, "sonnet")
+        ct.check_model_pin(self.SUB, "cortados")
+        for caller, depth in ((None, 2), (self.SUB, 1), (self.WORKER, None)):
+            with self.assertRaisesRegex(ct.TaskError, "no model pins unless the owner"):
+                ct.check_model_pin(caller, "sonnet", requested_depth=depth)
+        self.assertTrue(all(e["reason"] == "model_pin_depth" for e in self.events()))
+
     def test_allowed(self):
         self.assertEqual(ct.check_depth(None, False, False), 1)
         self.assertEqual(ct.check_depth(None, True, False), 1)
@@ -503,6 +517,16 @@ class RemoteNestingTests(NestedBase):
             out = self.start_task(cwd=None, host="air", delegate=True)
         self.assertTrue(any("did not confirm depth 1 or delegate: true" in x for x in out["warnings"]), out)
         self.wait_done(out["task_id"])
+
+    def test_remote_host_refuses_nested_model_pin(self):
+        self._air()
+        req = {"v": ct.exec_hosts.PROTOCOL, "op": "start", "host": "air",
+               "args": {"task": "x", "depth": 2, "orchestrator": "sonnet"}}
+        code, so, _ = self._run_air(req)
+        self.assertIn("no model pins unless the owner", json.loads(so)["error"])
+        with open(os.path.join(self.air_home, "state", "child-tasks.jsonl")) as f:
+            events = [json.loads(line) for line in f]
+        self.assertTrue(any(e.get("reason") == "model_pin_depth" for e in events))
 
     def test_the_host_refuses_what_the_sent_depth_forbids(self):
         self._air()

@@ -86,8 +86,8 @@ WORKLOAD_MODES = ("batch",)
 #   - the x-cortados-band header, for any client whose every request should be windowed;
 #   - a model name `cortados@<window>` on the Anthropic wire. The whole-session launcher (session.py) gives it to the
 #     main loop only (`--model cortados@R2`): Claude Code sends the main loop's --model on every main-loop request,
-#     while its subagents are forced to `cortados` (CLAUDE_CODE_SUBAGENT_MODEL[_FORCE]) and side calls are pinned to
-#     haiku, so the window reaches exactly the main loop. A header (ANTHROPIC_CUSTOM_HEADERS) would reach all three.
+#     while its subagents are forced to `cortados` (CLAUDE_CODE_SUBAGENT_MODEL[_FORCE]) and side calls also use
+#     cortados, so the window reaches exactly the main loop. A header (ANTHROPIC_CUSTOM_HEADERS) would reach all three.
 # Both come only from a caller holding the owner token (the model endpoints refuse every other token before routing),
 # the same trust as x-cortados-workload and x-cortados-exclude-model. An invalid window is refused (400), never
 # ignored: the person asked for a window, and routing without it could spend R3 or drop to R0 unannounced. A `sub/`
@@ -1169,6 +1169,9 @@ def choose_pinned(core, body: dict[str, Any], model: str, *, client: str, conver
             **({"codex_home": bound["codex_login"]} if min_left_pct is not None and bound else {})}
 
 
+# #170 amends #162 for child runs: bare model ids go through S1 with a family band floor,
+# at least Sonnet for side queries. The subscription path below is the availability
+# fallback, not the default. Without a run id, #162's original rule below still holds.
 # Claude Code's side queries (#162). Its auto-mode safety classifier asks "may this Bash call run?" with a tool-less
 # Messages request that names a bare Claude model (claude-sonnet-5 by default, CLAUDE_CODE_AUTO_MODE_MODEL or a
 # server-configured one otherwise; querySource auto_mode, max_tokens 64, stop_sequences ["</block>"]). The model name is
@@ -1511,7 +1514,81 @@ def choose_vendor_pin(core, body, name, *, client, conversation_id):
             "pinned": True, "route_id": route_id, "vendor_lane": lane, "decision": decision, "route": route}
 
 
-def choose(core, body: dict[str, Any], *, client: str, conversation_id: str, claude_bin: str = "claude",
+def child_model_band(core, model: str, *, side_query: bool) -> str:
+    """A bare Claude family's table reference is a band hint, never a model filter."""
+    family = model.split("-")[1]
+    references = core.table()["tiering"]["band_references"]
+    bands = [band for band, models in references.items()
+             if any(ref.startswith("claude-" + family + "-") for ref in models)]
+    if side_query:
+        bands += [band for band, models in references.items()
+                  if any(ref.startswith("claude-sonnet-") for ref in models)]
+    if not bands:
+        raise ValueError("no band reference for the named Claude family")
+    return max(bands)
+
+
+def choose(core, body: dict[str, Any], *, run_id: str | None = None,
+           side_query_fallback: bool = False, **kwargs) -> dict[str, Any]:
+    """#170: only a child run's bare Claude ids are hints; explicit owner pins stay pins."""
+    named = side_query_model(dict(body, tools=[])) if run_id else None
+    if not named:
+        return _choose(core, body, **kwargs)
+    logger.info("pin_demoted: %s", shown_pin(named))
+    side = not body.get("tools")
+    try:
+        minimum = child_model_band(core, named, side_query=side)
+    except (KeyError, ValueError):
+        return {"router": execution_routing.ROUTER, "error": "child model band reference unavailable",
+                "pin_demoted": named}
+    window = kwargs.get("band_window")
+    pick = kwargs.get("route_pick")
+    if pick is not None:
+        window = pick.window
+    window = (max(minimum, window[0]), max(minimum, window[1])) if window else (minimum, "R4")
+    scored_kwargs = dict(kwargs, band_window=window)
+    if pick is not None:
+        scored_kwargs["route_pick"] = Pick(window, pick.models, pick.star, pick.local, pick.label)
+    routed_body = dict(body, model="cortados")
+    r = ({"error": "scored lane unavailable"} if side and side_query_fallback else
+         _choose(core, routed_body, **scored_kwargs))
+    # #162's availability protection remains, but only AFTER normal S1/scarcity selection.
+    # Never override a sensitive request or an explicit restricting pick with a cloud pin.
+    if side and r.get("error") and not r.get("client_error") \
+            and request_sensitivity(body, r, kwargs.get("local")) is None \
+            and not (pick is not None and pick.restricts):
+        excluded = {model_key(normalize_model(m.strip())) for m in
+                    (kwargs.get("exclude_model") or "").split(",") if m.strip()}
+        avoided = [normalize_model(m.strip()) for m in
+                   (kwargs.get("avoid_model") or "").split(",") if m.strip()]
+        avoided_keys = {model_key(m) for m in avoided}
+        fallback_kwargs = {k: v for k, v in kwargs.items() if k in (
+            "client", "conversation_id", "claude_bin", "codex_bin", "min_left_pct", "codex_home")}
+        r = choose_side_query(core, body, named, **fallback_kwargs,
+                              excluded=lambda model: model_key(model) in excluded | avoided_keys)
+        if r.get("error") and avoided_keys:
+            r = choose_side_query(core, body, named, **fallback_kwargs,
+                                  excluded=lambda model: model_key(model) in excluded)
+            if not r.get("error") and model_key(r.get("model")) in avoided_keys:
+                relaxed = {"avoided": [shown_pin(m) for m in avoided],
+                           "reason": "no other route available", "model": r["model"]}
+                r = {**r, EXCLUDE_RELAXED_KEY: relaxed}
+    r = dict(r, pin_demoted=named)
+    r["side_query_fallback_allowed"] = bool(side and not r.get("pinned") and not r.get("client_error")
+        and request_sensitivity(body, r, kwargs.get("local")) is None
+        and not (pick is not None and pick.restricts))
+    if r.get("route_id") and r.get("route"):
+        route = dict(r["route"])
+        route["hard_rules"] = list(route.get("hard_rules") or []) + ["pin_demoted: " + named]
+        r["route"] = route
+        _log_moved(core, body, r, client=kwargs["client"], conversation_id=kwargs["conversation_id"])
+        # Rewriting the route clears auxiliary columns: persist the relaxation after the final rewrite.
+        if r.get(EXCLUDE_RELAXED_KEY):
+            core.log_exclude_relaxed(r["route_id"], r[EXCLUDE_RELAXED_KEY])
+    return r
+
+
+def _choose(core, body: dict[str, Any], *, client: str, conversation_id: str, claude_bin: str = "claude",
            codex_bin: str = "codex", exclude_model: str | None = None,
            min_left_pct: float | None = None, codex_home: str | None = None,
            local: str | None = None, workload: str | None = None,
