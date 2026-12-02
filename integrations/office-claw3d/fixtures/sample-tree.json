@@ -27,6 +27,7 @@
      "waiting": 0,
      "done": 1,
      "failed": 0,
+     "blocked": 0,
      "unknown": 1
     },
     "attention": 1,
@@ -213,6 +214,7 @@
      "waiting": 0,
      "done": 0,
      "failed": 1,
+     "blocked": 0,
      "unknown": 0
     },
     "attention": 1,
@@ -312,6 +314,7 @@
      "waiting": 0,
      "done": 1,
      "failed": 0,
+     "blocked": 0,
      "unknown": 0
     },
     "attention": 0,
@@ -382,6 +385,7 @@
      "waiting": 0,
      "done": 3,
      "failed": 0,
+     "blocked": 0,
      "unknown": 0
     },
     "attention": 0,

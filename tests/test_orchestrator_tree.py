@@ -259,7 +259,8 @@ class TreeTest(unittest.TestCase):
         self.assertEqual((nested["origin_via"], nested["parent_task_id"]), ("parent", ROOT))
         self.assertEqual([(t["task_id"], t["status"], t["origin_via"]) for t in nested["tasks"]],
                          [(NESTED2, "done", "parent")])
-        self.assertEqual(mine["counts"], {"running": 2, "waiting": 0, "done": 1, "failed": 0, "unknown": 1})
+        self.assertEqual(mine["counts"],
+                         {"running": 2, "waiting": 0, "done": 1, "failed": 0, "blocked": 0, "unknown": 1})
 
     def test_a_follow_up_with_its_own_origin_stays_with_its_orchestrator(self):
         g = groups(view())
@@ -321,7 +322,8 @@ class TreeTest(unittest.TestCase):
         self.assertIn(("c-000000000020", "failed"), [(s["ref"], s["status"]) for s in root["sub_sessions"]])
         theirs = next(t for t in g[OTHER]["tasks"] if t["task_id"] == THEIRS)
         self.assertEqual(theirs["sub_sessions_failed"], 2)
-        self.assertEqual(g[MINE]["counts"], {"running": 2, "waiting": 0, "done": 1, "failed": 0, "unknown": 1})
+        self.assertEqual(g[MINE]["counts"],
+                         {"running": 2, "waiting": 0, "done": 1, "failed": 0, "blocked": 0, "unknown": 1})
         # the same in the session's own view, and a failed sub-session past the list cap still counts
         busy = [{"key": "r:" + ROOT, "ref": f"c-0000000003{i:02x}", "opened_at": NOW - 10, "busy": True}
                 for i in range(live.SUBSESSIONS_MAX + 2)]
