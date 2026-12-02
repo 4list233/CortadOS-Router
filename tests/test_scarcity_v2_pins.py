@@ -79,6 +79,14 @@ class Pins(PinBase):
                                         "claude#b": {"ok": True, "scarcity": -.8}}
             self.assertEqual(self.pin()["account"], "b")
 
+    def test_malformed_selection_does_not_break_pin(self):
+        for selection in (["bad"], "bad", 1):
+            with self.subTest(selection=selection):
+                table = table_with(enabled=True)
+                table["selection"] = selection
+                core.table = lambda: table
+                self.assertEqual(self.pin()["account"], "a")
+
     def test_controller_error_keeps_static_rank(self):
         with mock.patch.object(core, "standard_usage_pools", side_effect=RuntimeError("fixture")):
             r = self.pin()
