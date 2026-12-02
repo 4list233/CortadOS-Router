@@ -385,6 +385,11 @@ parent can see how far it got instead of losing all the work. The whole refusal 
 child's prompt also ends with: "If a tool returns nothing useful twice in a row, stop and report what you have and
 what failed."
 
+An exception before the configured foreground deadline also names `tool.call(Agent)`, `$.process.run`, that
+deadline, and the detached `start_task` alternative. It explicitly leaves the cause unconfirmed: the 2026-11-08
+~220 s abort is not evidence of a 220 s timer in this repository. The known foreground host cap is 600 s; parent
+hook cancellation and child failure cannot be distinguished from the historical error string alone.
+
 ## Pinning one subagent's model
 
 A subagent prompt can ask for a named model instead of the configured `model`. The one form that counts is the very first line of the prompt:

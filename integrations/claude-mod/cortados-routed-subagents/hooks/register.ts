@@ -2978,7 +2978,9 @@ export const register: Register = (on, options) => {
       // have started, so refuse cleanly instead of re-dispatching natively — but hand back what it left behind.
       // The host's own message words its timeout oddly ("still running after 60000s" for 600000 ms), so state it.
       const timedOut = Date.now() - startedAt >= subagentTimeoutMs - 1_000
-      const limit = timedOut ? ` (timeout ${fmtSecs(subagentTimeoutMs)})` : ''
+      const limit = timedOut ? ` (timeout ${fmtSecs(subagentTimeoutMs)})` :
+        ` (tool.call(Agent): $.process.run ended before configured deadline ${fmtSecs(subagentTimeoutMs)}; ` +
+        'cause unconfirmed, not a confirmed timeout; use mcp__cortados-route__start_task for a detached whole task)'
       return { deny: scrubToken(`routed subagent failed${limit}: ${err}\n${await partialNote()}`, token) }
     } finally {
       // Guarded: a throw here would escape to the outer .catch and trigger a native re-dispatch (replay). Never
