@@ -16,6 +16,7 @@ from unittest import mock
 
 from cortados_router import scarcity_v2 as sv2
 from cortados_router import standard_usage as su
+from cortados_router.provider import local_lane
 from tests.test_routing_underuse_143 import MS, SERVED, WITH_API, core, dec, model
 from tests.test_scarcity_v2 import TABLE, ShadowBase, audit_pools, split, table_with
 from tests.test_standard_usage import LOCAL_REPORT, audit_reading, equal_pace_reading, wk
@@ -161,6 +162,78 @@ class Fallback(unittest.TestCase):
                 a = sv2.allocate(su.pools_from_reading(reading(NOW, claude_b=used[0], codex=used[1]), NOW), flex)
                 for i in range(10):
                     self.assertIsNotNone(sv2.pick({"claude#b": 4.0, "codex": 4.0}, f"n{i}", a, split)["pool"])
+
+
+class LocalGateReportsTokensPerSecond(unittest.TestCase):
+    """core.local_gate_reports (#170 review round 2, finding 1): tokens_per_s is the matching deployment's
+    `measured_tokens_per_second` (docs/SCARCITY-V2-EQUAL-PACE-PLAN.md "Local": "the deployment's
+    measured_tokens_per_second, else the model's catalogue tokens_per_s") before the catalogue's, per node + model."""
+
+    NODE = {"node": "pro", "models": [{"id": "qwen3.8-27b-heretic:q4"}]}
+
+    def setUp(self):
+        self._keep = (core._sc_mod, core.model_scores)
+        self.addCleanup(lambda: setattr(core, "_sc_mod", self._keep[0]))
+        self.addCleanup(lambda: setattr(core, "model_scores", self._keep[1]))
+        p = mock.patch.object(local_lane, "nodes", return_value=[self.NODE])
+        p.start(); self.addCleanup(p.stop)
+        p = mock.patch.object(local_lane, "gate_report", return_value={"limit": 2, "inflight": 0})
+        p.start(); self.addCleanup(p.stop)
+
+    def catalogue(self, **kw):
+        core.model_scores = lambda: {"models": [],
+                                     "local_models": [{"local_id": "qwen3.8-27b-heretic:q4",
+                                                       "price_1m_blended_usd": 0.2, **kw}]}
+
+    def deployments(self, dep):
+        core._sc_mod = mock.Mock(lane_scarcity=mock.Mock(return_value={"local": {"deployments": dep}}))
+
+    def test_deployment_measured_only_sizes_the_node(self):
+        # the catalogue gives a price but no throughput; the deployment's measurement alone sizes the pool.
+        self.catalogue()
+        self.deployments({"qwen3.8-27b-heretic:q4": {"nodes": ["pro"], "measured_tokens_per_second": 55.0}})
+        out = core.local_gate_reports()
+        self.assertEqual(out, [{"node": "pro", "limit": 2, "inflight": 0, "tokens_per_s": 55.0, "price": 0.2,
+                                "age_s": None}])
+
+    def test_deployment_wins_over_the_catalogue(self):
+        # both the catalogue and the deployment carry a measurement: the deployment's wins.
+        self.catalogue(measured_tokens_per_second=40.0)
+        self.deployments({"qwen3.8-27b-heretic:q4": {"nodes": ["pro"], "measured_tokens_per_second": 70.0}})
+        out = core.local_gate_reports()
+        self.assertEqual(out[0]["tokens_per_s"], 70.0)
+
+    def test_neither_leaves_the_node_unsized(self):
+        self.catalogue()
+        self.deployments({})
+        out = core.local_gate_reports()
+        self.assertIsNone(out[0]["tokens_per_s"])
+
+    def test_catalogue_alone_still_sizes_the_node(self):
+        # no deployment entry for this node/model: the fallback still works.
+        self.catalogue(measured_tokens_per_second=33.0)
+        self.deployments({})
+        out = core.local_gate_reports()
+        self.assertEqual(out[0]["tokens_per_s"], 33.0)
+
+    def test_a_deployment_naming_a_different_node_is_not_used(self):
+        # the deployment exists for this model but this node is not one of its members: the catalogue still wins.
+        self.catalogue(measured_tokens_per_second=33.0)
+        self.deployments({"qwen3.8-27b-heretic:q4": {"nodes": ["studio"], "measured_tokens_per_second": 70.0}})
+        out = core.local_gate_reports()
+        self.assertEqual(out[0]["tokens_per_s"], 33.0)
+
+    def test_integration_through_pools_from_reading(self):
+        # (d) not an injected capacity report: the real core.local_gate_reports, through standard_usage.capacity_pool,
+        # sizes local:pro from the deployment's measured_tokens_per_second.
+        self.catalogue()
+        self.deployments({"qwen3.8-27b-heretic:q4": {"nodes": ["pro"], "measured_tokens_per_second": 55.0}})
+        p = mock.patch.object(local_lane, "_gate_reports", {"pro": (time.monotonic(), {})})
+        p.start(); self.addCleanup(p.stop)
+        pools = su.pools_from_reading(reading(NOW, codex=30), NOW, local=core.local_gate_reports)
+        loc = by(pools)["local:pro"]
+        self.assertIsNone(loc["excluded"], loc)
+        self.assertAlmostEqual(loc["capacity_eq_h"], 2 * 55.0 * 3600 / 1e6 * 0.2 / 2, places=6)
 
 
 class NewPools(unittest.TestCase):
