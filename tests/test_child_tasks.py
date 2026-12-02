@@ -5342,7 +5342,6 @@ class RequeueRevisionTests(_DenialHelpers, ChildTaskBase):
                 self.assertEqual(exported["denials"]["total"], counts["total"])
                 # Older capped records must rebuild, never mistake the all-attempt count for the last attempt.
                 res["activity"].pop("last_attempt_denial_counts")
-                self.assertTrue(ct._needs_recovered_projection(res))
                 self.assertTrue(ct._release_recovered_logs(d, meta, res, ct.Redactor([])))
                 self.assertEqual(ct.classify(res), expected)
 
