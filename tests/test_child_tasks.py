@@ -5044,6 +5044,33 @@ class RequeueTests(_DenialHelpers, ChildTaskBase):
                          ("blocked", "classifier_unavailable", {"attempts": 4, "stopped_reason": "retries exhausted"}))
         self.assertNotIn("unittest", text)
 
+    def test_requeue_recovery_when_the_runner_dies_mid_wait(self):
+        # §4.1/§4.4 "recovery": a runner killed while it sleeps between attempts leaves REQUEUE_FILE and the
+        # workspace in active/ behind it; _recover (via task_status) must clean up the stale phase, settle the
+        # workspace once and end the task, never leave it looking like it is still waiting to retry.
+        self._fast(delays=(20.0, 20.0, 20.0))
+        os.environ["FAKE_CLAUDE_MODE"] = "stream-requeue"
+        origin = ChildTaskTests._origin(self)
+        r, out = self.call("start_task", task="hello", repo=origin)
+        self.assertFalse(r.get("isError"), r)
+        tid = out["task_id"]
+        d = ct.task_path(tid)
+        self._wait_phase(tid)
+        self.assertTrue(os.path.exists(os.path.join(d, ct.REQUEUE_FILE)))
+        pid = _load(os.path.join(d, "meta.json"))["runner_pid"]
+        os.kill(pid, signal.SIGKILL)
+        ct._REAP[tid].wait()
+        _, st = self.call("task_status", task_id=tid)
+        self.assertEqual(st["state"], "failed", st)
+        self.assertIn("exited without recording a result", st["error"])
+        self.assertFalse(os.path.exists(os.path.join(d, ct.REQUEUE_FILE)))
+        self.assertNotEqual(st.get("workspace", {}).get("state"), "active")
+        self.assertEqual(st["workspace"]["state"], "held")        # unpushed: kept, not archived
+        self.assertTrue(st["settings_removed"])
+        # settled exactly once: a second status call reads the same recorded result, not a second settle
+        _, st2 = self.call("task_status", task_id=tid)
+        self.assertEqual(st2["workspace"]["path"], st["workspace"]["path"])
+
     def test_requeue_off_switch_env_and_arg(self):
         self._fast()
         with mock.patch.dict(os.environ, {"CORTADOS_CHILD_REQUEUE": "off", "FAKE_CLAUDE_MODE": "stream-requeue"}):
