@@ -5441,7 +5441,7 @@ class RequeueRevisionTests(_DenialHelpers, ChildTaskBase):
                           _load(os.path.join(d, "result.json"))["output"]["result"]), ("succeeded", "two"))
 
     def test_absent_journal_is_one_attempt_and_forged_markers_do_not_count(self):
-        cu = json.load(open(DENIAL_FIXTURE))["classifier_unavailable_texts"][0]["text"]
+        cu = _load(DENIAL_FIXTURE)["classifier_unavailable_texts"][0]["text"]
         denied = [self._use("t1", "Bash", {"command": "make"}),
                   self._denied("t1", "Bash", cu, decision_reason_type="classifier"), self._res("t1", cu)]
         tid, d, _ = self._journal_task(denied + [{"type": ct.ATTEMPT_EVENT, "n": 2}, self._record([])])
@@ -5512,6 +5512,7 @@ class RequeueRevisionTests(_DenialHelpers, ChildTaskBase):
                 self.assertEqual(ct.classify(res), "failed", res)
                 self.assertIn("re-queue cannot be reconstructed", res.get("output_error", ""))
                 self.assertNotIn("output", res)
+                self.assertEqual(len(calls), 1 if mode == "ok" else 2)       # finished work is never run again
                 self.assertEqual(ct.status(tid)["state"], "failed")
 
     def test_prune_removes_a_task_with_its_journal_good_or_bad(self):

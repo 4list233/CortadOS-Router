@@ -262,8 +262,12 @@ The runner appends one line of its own between attempts: `{"type": "cortados_att
 "reason": "classifier_unavailable"}`. `summarize_stream` tags every later event with `attempt: n`; the §3.1 rule reads
 the last attempt's denials; `tool_uses`/`files_written` stay cumulative (what the child really did overall); the export
 carries `attempt` per event. The runner journals its own marker line positions in `attempt-boundaries.json`
-before appending each marker; parsers of new logs use that journal, ignoring lookalike markers emitted by a child.
-Line positions survive structural redaction. Older logs without a journal retain their marker-delimited interpretation.
+(synced to disk) before appending each marker; parsers use only that journal, ignoring lookalike markers emitted by a
+child. Line positions survive structural redaction. The file exists only once a boundary was recorded: no journal
+means a single attempt. A crash between journal and marker leaves an empty last attempt. A journal that is malformed,
+unreadable, over 64 KiB, not matching the markers in `stdout.log`, not the one the live runner wrote, or not covering
+the recorded `requeue.attempts` (a missing one included) never raises: the log is read as one attempt and the task is
+`failed` with `output_error` saying its re-queue cannot be reconstructed.
 Final output is parsed only from the effective last attempt; an empty or invalid result fails, never inherits a
 previous attempt's result. A failed resume/fresh launch restores its predecessor as §4.2 specifies.
 All `prompt-attempt-N.txt` stdin files share `prompt.txt`'s redaction boundary, including crash recovery;

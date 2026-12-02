@@ -734,12 +734,16 @@ def _read_json(path: str, max_bytes: int | None = None):
         raise RecordError(os.path.basename(os.path.dirname(path)), os.path.basename(path), exc) from None
 
 
-def _write_json(path: str, obj) -> None:
+def _write_json(path: str, obj, durable: bool = False) -> None:
+    # `durable`: on disk (file and directory entry synced) before this returns.
     # Unique temp file per write (concurrent writers never share one), then an atomic rename: no reader sees half a file.
     fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(path) + ".", suffix=".tmp", dir=os.path.dirname(path))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(obj, f, indent=2, sort_keys=True)
+            if durable:
+                f.flush()
+                os.fsync(f.fileno())
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -747,6 +751,12 @@ def _write_json(path: str, obj) -> None:
         except FileNotFoundError:
             pass
         raise
+    if durable:
+        dfd = os.open(os.path.dirname(path), os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
 
 
 class Redactor(redact.Redactor):
@@ -3281,8 +3291,8 @@ def _release_recovered_logs(d: str, meta: dict, res: dict, red: "Redactor") -> b
             res["redact_unparsed_lines"] = res.get("redact_unparsed_lines", 0) + n
     except OSError as exc:
         res["activity_error"] = f"could not read stdout.log: {type(exc).__name__}"
-    if "output" in res or res.get("exit_code") == 0:
-        out, err = _parse_attempt_output(stdout)
+    if "output" in res or res.get("exit_code") == 0 or _attempts_problem(stdout, requeue=res.get("requeue")):
+        out, err = _parse_attempt_output(stdout, requeue=res.get("requeue"))
         res.pop("output", None)
         res.pop("output_error", None)
         if out is not None and not err:
@@ -6502,44 +6512,134 @@ def _append_stream_line(path: str, obj: dict) -> None:
 ATTEMPT_INDEX = "attempt-boundaries.json"  # runner-owned line positions; never inferred from child-emitted markers
 
 
-def _append_attempt_marker(path: str, obj: dict) -> None:
-    """Journal the runner's boundary before appending its display marker. Line positions survive redaction."""
+ATTEMPT_INDEX_MAX_BYTES = 64 * 1024         # hundreds of boundaries; a re-queued task has a handful
+
+
+def _append_attempt_marker(path: str, obj: dict, journal: list) -> None:
+    """Journal the runner's boundary, durably, before appending its display marker. Line positions survive redaction.
+    `journal` is the runner's own list (extended here): the file is written from it, never from what is on disk."""
     try:
         with open(path, "rb") as f:
             data = f.read()
     except FileNotFoundError:
         data = b""
     line = data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
-    index_path = os.path.join(os.path.dirname(path), ATTEMPT_INDEX)
-    index = _read_json(index_path) or []
-    _write_json(index_path, index + [{"line": line, "event": obj}])
+    _write_json(os.path.join(os.path.dirname(path), ATTEMPT_INDEX), journal + [{"line": line, "event": obj}], durable=True)
+    journal.append({"line": line, "event": obj})
     _append_stream_line(path, obj)
 
 
+def _marker(line: str):
+    """The line as an attempt marker (the runner's, or a lookalike a child printed), else None."""
+    try:
+        obj = json.loads(line)
+    except (ValueError, RecursionError):
+        return None
+    return obj if isinstance(obj, dict) and obj.get("type") in (ATTEMPT_EVENT, ATTEMPT_FAILED_EVENT) else None
+
+
+def _journal_entries(d: str):
+    """(entries, problem) of the task's ATTEMPT_INDEX: ([], None) when there is none (a single attempt), (None, why)
+    when it is not one the runner writes. Total: whatever is on disk, it never raises or blocks."""
+    try:
+        fd = os.open(os.path.join(d, ATTEMPT_INDEX), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return [], None
+    except OSError as exc:
+        return None, f"unreadable ({type(exc).__name__})"
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None, "not a regular file"
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            data = f.read(ATTEMPT_INDEX_MAX_BYTES + 1)
+        if len(data) > ATTEMPT_INDEX_MAX_BYTES:
+            return None, "too large"
+        index = json.loads(data.decode("utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
+        return None, f"unreadable ({type(exc).__name__})"
+    finally:
+        os.close(fd)
+    if not isinstance(index, list) or not index:
+        return None, "malformed"
+    prev_line, n, launched = -1, 1, False       # the attempt reached, and whether its launch may still be handed back
+    for x in index:
+        line, ev = (x.get("line"), x.get("event")) if isinstance(x, dict) else (None, None)
+        if type(line) is not int or line <= prev_line or not isinstance(ev, dict) or type(ev.get("n")) is not int \
+                or any(isinstance(v, (dict, list)) for v in ev.values()):
+            return None, "malformed"
+        if ev.get("type") == ATTEMPT_EVENT:
+            # the next attempt; or, after a failed launch, the same number again (the fresh start of §4.2)
+            ok = ev["n"] == n + 1 or (n > 1 and not launched and ev["n"] == n)
+            launched = True
+        else:
+            ok = ev.get("type") == ATTEMPT_FAILED_EVENT and launched and ev["n"] == n
+            launched = False
+        if not ok:
+            return None, "malformed"
+        prev_line, n = line, ev["n"]
+    return index, None
+
+
+def _attempt_boundaries(path: str):
+    """({line: event}, entries, problem) for the stdout.log at `path`. Every journaled boundary must be the runner's
+    marker at that line, except the last one at the very end (a crash between journal and marker: an empty attempt)."""
+    entries, problem = _journal_entries(os.path.dirname(path))
+    if problem is None and entries:
+        want = {x["line"]: x["event"] for x in entries}
+        left, n = dict(want), -1
+        try:
+            with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
+                for n, line in enumerate(f):
+                    ev = left.pop(n, None)
+                    if ev is not None:
+                        m = _marker(line)
+                        if m is None or (m.get("type"), m.get("n")) != (ev["type"], ev["n"]):
+                            problem = "not matching stdout.log"
+                            break
+        except FileNotFoundError:
+            pass
+        if problem is None and left and list(left) != [n + 1]:
+            problem = "not matching stdout.log"
+        if problem is None:
+            return want, entries, None
+    return {}, entries, problem
+
+
 def _attempt_lines(path: str):
-    """Use the runner's journal, not a JSON marker a child can print. Legacy logs retain their old interpretation."""
-    index = _read_json(os.path.join(os.path.dirname(path), ATTEMPT_INDEX))
-    boundaries = {x["line"]: x["event"] for x in index} if isinstance(index, list) else None
+    """stdout.log with the runner's journaled boundaries in place of every marker line (a child can print one). No
+    journal: one attempt. A journal that cannot be trusted: read as one attempt here, so no denial is lost, and
+    _parse_attempt_output refuses the result."""
+    boundaries, _, _ = _attempt_boundaries(path)
     with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
         n = -1
         for n, line in enumerate(f):
-            if boundaries is not None:
-                if n in boundaries:
-                    yield json.dumps(boundaries[n]) + "\n"
-                try:
-                    obj = json.loads(line)
-                except (ValueError, RecursionError):
-                    obj = None
-                if isinstance(obj, dict) and obj.get("type") in (ATTEMPT_EVENT, ATTEMPT_FAILED_EVENT):
-                    continue
-            yield line
+            if n in boundaries:
+                yield json.dumps(boundaries[n]) + "\n"
+            if _marker(line) is None:
+                yield line
         # A crash between journaling and writing the marker still starts an empty attempt.
-        if boundaries is not None and n + 1 in boundaries:
+        if n + 1 in boundaries:
             yield json.dumps(boundaries[n + 1]) + "\n"
 
 
-def _parse_attempt_output(path: str):
-    """Only the effective last attempt may supply a result; a failed resume launch restores its predecessor."""
+def _attempts_problem(path: str, expected=None, requeue=None):
+    """Why the attempts in stdout.log cannot be told apart, or None. `expected`: the journal the live runner wrote
+    (anything else on disk is not its record); `requeue`: a result's requeue block, whose attempt count must agree."""
+    _, entries, problem = _attempt_boundaries(path)
+    if problem is None and expected is not None and entries != expected:
+        problem = "not the one the runner wrote"
+    attempts = requeue.get("attempts") if isinstance(requeue, dict) else None
+    if problem is None and type(attempts) is int and max([1] + [x["event"]["n"] for x in entries]) != max(1, attempts):
+        problem = "not covering the recorded attempts"
+    return f"the task's re-queue cannot be reconstructed: {ATTEMPT_INDEX} is {problem}" if problem else None
+
+
+def _parse_attempt_output(path: str, expected=None, requeue=None):
+    """Only the effective last attempt may supply a result; a failed resume launch restores its predecessor. Attempts
+    that cannot be reconstructed supply none: the reason is the error, which fails the task (classify)."""
+    problem = _attempts_problem(path, expected, requeue)
+    if problem:
+        return None, problem
     segments, attempt = {1: []}, 1
     try:
         for line in _attempt_lines(path):
@@ -6652,6 +6752,7 @@ def _run(d: str, lock_fd=None, sleep=time.sleep, clock=time.time, mono=time.mono
     # #166 stage C (§4): the re-queue schedule as the start decided it (cmd.json), and this run's record of attempts
     rq_spec = spec.get("requeue") if isinstance(spec.get("requeue"), dict) else requeue_spec()
     requeue = {"attempts": 0, "runs": []}
+    journal: list = []                          # the boundaries this runner wrote: ATTEMPT_INDEX, absent without any
     stdout_path = os.path.join(d, "stdout.log")
     requeue_file = os.path.join(d, REQUEUE_FILE)
     if spec.get("launchd"):
@@ -6675,7 +6776,6 @@ def _run(d: str, lock_fd=None, sleep=time.sleep, clock=time.time, mono=time.mono
         # starts fresh once with the original prompt plus the note when the session cannot be resumed (§4.2). The
         # max_s deadline is the whole task's, across attempts; the settings file, the workspace and the task dir stay
         # as they are between attempts (the finally below and the settle after the loop run once, at the end).
-        _write_json(os.path.join(d, ATTEMPT_INDEX), [])
         deadline = mono() + max_s
         steer_seen: set = set()
         attempt, mode, session_id, note = 1, "start", None, None
@@ -6686,7 +6786,7 @@ def _run(d: str, lock_fd=None, sleep=time.sleep, clock=time.time, mono=time.mono
                 stdin_path = _attempt_input(d, attempt, mode, note)
                 argv = list(spec["argv"]) + (["--resume", session_id] if mode == "resume" else [])
                 _append_attempt_marker(stdout_path, {"type": ATTEMPT_EVENT, "n": attempt, "at": round(clock(), 3),
-                                                  "reason": "classifier_unavailable", "mode": mode})
+                                                  "reason": "classifier_unavailable", "mode": mode}, journal)
             offset = os.path.getsize(stdout_path) if os.path.exists(stdout_path) else 0
             run_started = clock()
             requeue["attempts"] = attempt       # the attempt number reached, a failed launch included
@@ -6699,7 +6799,7 @@ def _run(d: str, lock_fd=None, sleep=time.sleep, clock=time.time, mono=time.mono
                 # number. The fresh start failing the same way ends the task on the attempt before ("cannot resume").
                 run_rec["outcome"] = "launch_failed"
                 _append_attempt_marker(stdout_path, {"type": ATTEMPT_FAILED_EVENT, "n": attempt, "mode": mode,
-                                                  "exit_code": att.get("exit_code")})
+                                                  "exit_code": att.get("exit_code")}, journal)
                 if mode == "resume":
                     mode = "fresh"
                     log_event("resumed", task_id=tid, attempt=attempt, mode=mode)
@@ -6711,6 +6811,8 @@ def _run(d: str, lock_fd=None, sleep=time.sleep, clock=time.time, mono=time.mono
                 break                           # classify: cancelled / failed, never retried
             # A provisional classification of this attempt, in memory only (the stream is redacted after the loop).
             try:
+                if _attempts_problem(stdout_path, expected=journal):
+                    break                       # the attempts cannot be told apart: never retried, failed below
                 act = summarize_stream(stdout_path, spec.get("cwd") or d)
             except OSError:
                 break
@@ -6797,7 +6899,7 @@ def _run(d: str, lock_fd=None, sleep=time.sleep, clock=time.time, mono=time.mono
     # The prompt too (in place: temp file 0600, atomic rename): a late export (status after a crash, prune after the
     # credentials rotated) may only know other credentials, so nothing raw may stay for it to read (#91 review, P1).
     _redact_prompts(d, result, red)
-    out, err = _parse_attempt_output(os.path.join(d, "stdout.log"))
+    out, err = _parse_attempt_output(os.path.join(d, "stdout.log"), expected=journal)
     if out is not None and not err:
         result["output"], n = redact_record(red, out)  # fails closed: what cannot be walked is WITHHELD, and counted
         if n:
