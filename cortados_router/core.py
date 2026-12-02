@@ -775,6 +775,7 @@ def standard_usage_pools(now: float | None = None) -> tuple[list[dict[str, Any]]
     """Scarcity v2 step 1: every pool's standardized usage (standard_usage.pools_from_reading) from the cached reading
     and the measured inputs of CORTADOS_HOME. Cache-only: never opens a vendor CLI (scarcity.current refresh=False)."""
     from cortados_router import standard_usage as su
+    from cortados_router.reading_state import reading_state, held_max_age_s
     sc = _scarcity_module()
     now = time.time() if now is None else now
     reading = sc.current(refresh=False)
@@ -787,20 +788,10 @@ def standard_usage_pools(now: float | None = None) -> tuple[list[dict[str, Any]]
                                   owner_band_eq_h=d["owner_band_eq_h"], forced_eq_h=d["forced_eq_h"],
                                   absorbing_eq_h=d["absorbing_eq_h"],
                                   flex_absorbing_eq_h=d["flex_absorbing_eq_h"],
-                                  state=lambda lane, v: _freshness_state(sc, lane, v, now),
+                                  state=lambda lane, v: reading_state(lane, v, held_max_age_s(lane), now),
                                   other_login=_other_login_lanes(reading),
                                   local=lambda: local_gate_reports(prices))
     return pools, got
-
-
-def _freshness_state(sc: Any, lane: str, v: dict[str, Any], now: float) -> dict[str, Any]:
-    """The reading_state contract built from scarcity.reading_freshness (fresh, failed), never held: the controller's
-    inputs exactly as before #170 stage 3. Stage 3c replaces this with stage 2's reading_state (held readings)."""
-    fresh, failed = sc.reading_freshness(lane, v, now=now)
-    fa = v.get("fetched_at")
-    fa = float(fa) if isinstance(fa, (int, float)) and not isinstance(fa, bool) else None
-    return {"fresh": bool(fresh), "failed": bool(failed), "held": False, "spent_hold": False, "fetched_at": fa,
-            "age_s": round(max(0.0, now - fa), 1) if fa is not None else None}
 
 
 def local_gate_reports(prices: dict[str, float] | None = None) -> list[dict[str, Any]]:
