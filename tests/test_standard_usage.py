@@ -33,6 +33,29 @@ def audit_reading(now):
                                        "elapsed_pct": 5.0}]}}}
 
 
+def equal_pace_reading(now):
+    """audit_reading plus the lanes the equal-pace controller adds (#170 stage 3): Cursor (its included month 1 % used,
+    the two model sub-pools, reset in 225 h; plan Cursor Pro) and Antigravity (two groups, a week and a five-hour window
+    each, no `all` window; plan Google AI Pro)."""
+    r = audit_reading(now)
+    month = lambda used, name, pool: {"window": name, "pool": pool, "used_pct": used, "headroom_pct": 100 - used,
+                                      "elapsed_pct": 69.2, "reset_epoch": now + 225 * H}
+    r["lanes"]["cursor"] = {"fetched_at": now, "plan": "Cursor Pro", "windows": [
+        month(1.0, "month (included, both pools)", "info"),
+        month(0.0, "month (Cursor models: Grok, Composer, Auto)", "cursor-models"),
+        month(2.0, "month (other models: Claude, GPT, Gemini …)", "other-models")]}
+    agy = lambda used, kind, pool, h: {"window": f"{kind} ({pool})", "pool": pool, "used_pct": used,
+                                       "headroom_pct": 100 - used, "elapsed_pct": 40.0, "reset_epoch": now + h * H}
+    r["lanes"]["antigravity"] = {"fetched_at": now, "plan": "Google AI Pro", "windows": [
+        agy(30.0, "week", "gemini", 100), agy(20.0, "5-hour", "gemini", 3),
+        agy(10.0, "week", "claude-gpt", 50), agy(5.0, "5-hour", "claude-gpt", 2)]}
+    return r
+
+
+# A local node's gate report as core.local_gate_reports injects it (limit 2, nothing running, 40 tokens/s, $0.2/1M).
+LOCAL_REPORT = {"node": "pro", "limit": 2, "inflight": 0, "tokens_per_s": 40.0, "price": 0.2, "age_s": 3.0}
+
+
 class Metric(unittest.TestCase):
     def setUp(self):
         self.now = 1_800_000_000.0
@@ -140,9 +163,12 @@ class Metric(unittest.TestCase):
     def test_stale_failed_and_other_login_readings_are_excluded(self):
         n = self.now
         r = audit_reading(n)
+        # #170 stage 3: the `freshness` callback became `state` (the reading_state contract); not held, the two
+        # exclusions are as before
         fresh = {"claude": (False, False), "codex": (False, True)}
-        pools = self.by(su.pools_from_reading(r, n, freshness=lambda lane, v: fresh.get(lane, (True, False)),
-                                              other_login={"claude#b"}))
+        state = lambda lane, v: dict(zip(("fresh", "failed"), fresh.get(lane, (True, False))), held=False,
+                                     age_s=0.0, fetched_at=n, spent_hold=False)
+        pools = self.by(su.pools_from_reading(r, n, state=state, other_login={"claude#b"}))
         self.assertEqual(pools["claude"]["excluded"], "stale reading")
         self.assertEqual(pools["codex"]["excluded"], "last reading failed")
         self.assertEqual(pools["claude#b"]["excluded"], "reading is for another login")
