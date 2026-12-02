@@ -474,10 +474,12 @@ def tui_capture(argv: list[str], command: str, done: str, env: dict[str, str], b
                                trust_prompt_seen=trust_seen())
             if eof and stage in {"boot", "trust"}:
                 diagnostics["boot_failure"] = _boot_failure_kind(_plain(buf))
-        _reaper.reap(pid, fd, reap_root, my_dir if reap_root is not None else None, claim=reap_claim)  # one claim shared with the exit-time reaper (#144 round 8)
+        left = _reaper.reap(pid, fd, reap_root, my_dir if reap_root is not None else None, claim=reap_claim)  # one claim shared with the exit-time reaper (#144 round 8)
         if on_reaped is not None:
             on_reaped(pid)
-        if own_dir:
+        if left and diagnostics is not None:
+            diagnostics["cleanup_incomplete"] = list(left)
+        if own_dir and not left:                 # incomplete: the folder stays for the stale sweep (probe_reaper, #110)
             try:
                 os.rmdir(my_dir)
             except OSError:

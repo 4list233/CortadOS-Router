@@ -5320,17 +5320,30 @@ def _stop_recorded_child(d: str, grace: float) -> str:
     return "child group stopped"
 
 
-def _stop_group(proc, pgid: int, grace: float) -> None:
+# How long a child may take to be reaped after SIGKILL. Delivery takes milliseconds; a process that survives this is in
+# an uninterruptible kernel wait or could not be signalled at all, and waiting longer would hold the runner forever.
+KILL_REAP_S = 10
+
+
+def _stop_group(proc, pgid: int, grace: float) -> bool:
     """SIGTERM claude's process group, wait up to `grace` for claude and the rest of the group to exit, then SIGKILL the
-    group; claude is reaped either way."""
-    _killpg(pgid, signal.SIGTERM)
+    group; claude is reaped either way. When the group signal is not delivered (_killpg refused the id, EPERM), claude
+    itself is signalled instead: our own unreaped Popen, whose pid cannot have been reissued. False when claude was
+    still not reaped KILL_REAP_S after SIGKILL (the wait is bounded, #110 review)."""
+    if not _killpg(pgid, signal.SIGTERM) and proc.poll() is None:
+        proc.terminate()
     end = time.monotonic() + grace
     while time.monotonic() < end:
         if proc.poll() is not None and not _killpg(pgid, 0):
-            return
+            return True
         time.sleep(0.1)
-    _killpg(pgid, signal.SIGKILL)               # escalate: something ignored SIGTERM
-    proc.wait()
+    if not _killpg(pgid, signal.SIGKILL) and proc.poll() is None:    # escalate: something ignored SIGTERM
+        proc.kill()
+    try:
+        proc.wait(timeout=KILL_REAP_S)
+    except subprocess.TimeoutExpired:
+        return False
+    return True
 
 
 LAUNCH_TOKEN_KEYS = ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "CORTADOS_PROVIDER_TOKEN")
@@ -5832,6 +5845,7 @@ def _run(d: str, lock_fd=None) -> int:
                                     start_new_session=True, preexec_fn=_child_record_writer(d))
             holder["proc"] = proc
             pgid = proc.pid
+            reaped = True
             steer_seen, steer_next = set(), 0.0     # before the try: the final _log_deliveries below always has them
             try:
                 if flag["pre"]:
@@ -5850,16 +5864,19 @@ def _run(d: str, lock_fd=None) -> int:
                             result["timed_out"] = True
                             result["error"] = (f"child exceeded {max_s} s ({spec.get('max_s_env') or MAX_S_ENV}) "
                                                "and was terminated")
-                        _stop_group(proc, pgid, grace)
+                        reaped = _stop_group(proc, pgid, grace)
                         break
                     time.sleep(0.1)
                 if _killpg(pgid, 0):
                     # On EVERY exit (clean, crash, stop): a tool process left in claude's group would be orphaned.
-                    _stop_group(proc, pgid, grace)
+                    reaped = _stop_group(proc, pgid, grace)
             except BaseException as exc:
                 # Anything failing after the spawn (even writing child.pid) must not orphan claude: stop its group first.
                 result["error"] = f"runner error after the child started: {type(exc).__name__}: {exc}"
-                _stop_group(proc, pgid, grace)
+                reaped = _stop_group(proc, pgid, grace)
+            if not reaped:
+                note = f"the child (pid {proc.pid}) was still not reaped {KILL_REAP_S} s after SIGKILL; it may still run"
+                result["error"] = "; ".join(x for x in (result.get("error"), note) if x)
             result["exit_code"] = proc.returncode
             result["cancelled"] = flag["term"]
             _log_deliveries(d, steer_seen)     # a note the child took in its last moments

@@ -1165,14 +1165,27 @@ created with `start_new_session` and still holds the live `Popen` for (an unreap
 so neither can have been reissued), or a recorded group whose leader still carries the recorded start time
 (`child_tasks._stop_recorded_child`, `s1/overnight.group_is_ours`); `child_tasks._killpg` refuses group id 0 (the
 caller's own group), 1 and negatives outright. Never by command-line pattern. The usage-probe reaper
-(`probe_reaper.reap`) is the one place that walks the process table: its SIGKILL pass re-reads each snapshotted
-descendant's start time and skips a pid that exited and was reissued meanwhile, and its kill by working directory stays
-inside the probe's own private folder. #110's report (concurrent full-suite runs on the Air dying with "exit 144" and
-no unittest summary, 2026-11-13) was not reproduced from the suite's own kill paths: `tests/test_concurrent_suites.py`
-runs two lanes of every process-signalling module at once, each in its own process group with a canary whose command
-line reads like the suite, and both finish untouched. A background run started through an agent's shell tool with its
-default time limit is stopped by that tool at the limit, with no unittest summary; start a 47-minute suite detached
-(`nohup … > /tmp/suite-<id>.log 2>&1 &`) or with a long enough tool timeout.
+(`probe_reaper.reap`, `sweep_stale`) is the one place that walks the process table: every individual pid it signals from
+a listing goes through `_signal_verified`, which re-reads start times right before the signal (SIGTERM, SIGKILL and the
+kill by working directory inside the probe's own private folder) and skips a pid that was reissued meanwhile. A check that
+cannot be made signals nobody, is retried, and is reported; the folder then keeps a record and the next stale sweep ends
+those same processes. Residual limits (the moment between check and signal, `lstart`'s one second) are in its docstring.
+
+**#110 is PARTIAL: its killer is not proven.** The report (full-suite runs on the Air dying with "exit 144" and no
+unittest summary, 2026-11-13) was not reproduced from the suite: `tests/test_concurrent_suites.py` runs two lanes of the
+process-signalling modules, each in its own process group with a canary whose command line reads like the suite, and both
+finish untouched. What was established on 2026-12-02 (Claude Code 2.1.334, on the Pro):
+- 144 is not signal 16. Claude Code reports a background shell ended by **SIGTERM** as `failed with exit code 144`; a
+  command at its background time limit is reported as `killed … background time limit` instead, so the time limit, which
+  this section used to suggest, does not explain the report.
+- Agent sessions on that host ran `pkill -f "unittest discover -s tests -t ."` just before starting their own suite
+  (recorded 2026-11-02T21:46:59Z, with a "Run focused and full suites" command reported as 144 at 21:47:01Z; and again
+  2026-12-02T20:11:44Z). `pkill -f` also matches the shell whose command line holds the pattern, in every session of the
+  user. That is the reported symptom, including that a run started with another command line survived. No record of the
+  Air's 2026-11-13 runs was available, so this is the leading explanation, not a demonstrated cause.
+
+A code change cannot stop an agent's own `pkill`. So: stop a suite by the pid you started (or the tool's own task stop),
+never with `pkill`/`killall`/`kill $(pgrep …)` on a pattern.
 
 ### Nested tasks: sub-orchestrators (one more layer)
 

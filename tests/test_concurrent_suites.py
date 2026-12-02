@@ -17,7 +17,7 @@ the test.
 Ad hoc, with any module list and the logs kept:
     python3 -B tests/test_concurrent_suites.py --repro /tmp/t110 tests.test_router_probe_reaper tests.test_child_tasks
 The default module list is DEFAULT_MODULES; CORTADOS_TEST_CONCURRENT_MODULES (space-separated) overrides it and
-CORTADOS_TEST_CONCURRENT_LANES the lane count.
+CORTADOS_TEST_CONCURRENT_LANES the lane count (never below two).
 """
 from __future__ import annotations
 
@@ -75,7 +75,8 @@ def canary_main(log_path: str) -> None:
         except (OSError, ValueError, RuntimeError):
             pass
     Path(log_path + ".ready").write_text(str(os.getpid()))
-    while True:
+    parent = os.getppid()
+    while os.getppid() == parent:             # backstop: a canary never outlives its lane leader
         time.sleep(1)
 
 
@@ -153,21 +154,39 @@ def read_lane(lane: Path) -> dict:
     return out
 
 
+def lane_count() -> int:
+    """CORTADOS_TEST_CONCURRENT_LANES, never below two: one lane would pass without testing anything concurrent."""
+    return max(2, int(os.environ.get("CORTADOS_TEST_CONCURRENT_LANES") or 2))
+
+
+def exited_unreaped(proc: subprocess.Popen) -> bool:
+    """Whether the leader is a zombie, without reaping it: until it is reaped its pid and group id cannot be reissued, so
+    stop_lane's killpg reaches only this lane. (os.waitid(WNOWAIT) is missing on macOS before Python 3.13.)"""
+    r = subprocess.run(["/bin/ps", "-o", "stat=", "-p", str(proc.pid)], capture_output=True, text=True)
+    return r.stdout.strip().startswith("Z")
+
+
+def stop_lane(proc: subprocess.Popen) -> None:
+    """End every process left in the lane's group (a leader that died first leaves its canary and runner there), then
+    reap the leader. proc must not have been polled before."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):      # only the zombie leader is left (EPERM on macOS)
+        pass
+    proc.wait()
+
+
 def run_lanes(root: Path, modules: list[str], lanes: int, timeout_s: float) -> list[dict]:
-    procs = [start_lane(root / f"lane{i}", modules) for i in range(lanes)]
-    deadline = time.monotonic() + timeout_s
-    for p in procs:
-        try:
-            p.wait(timeout=max(0.0, deadline - time.monotonic()))
-        except subprocess.TimeoutExpired:
-            pass
-    for p in procs:                                 # a lane past the deadline: stop the group we made (ours, Popen held)
-        if p.poll() is None:
-            try:
-                os.killpg(p.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
-            p.wait()
+    procs: list[subprocess.Popen] = []
+    try:
+        for i in range(lanes):
+            procs.append(start_lane(root / f"lane{i}", modules))
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline and not all(exited_unreaped(p) for p in procs):
+            time.sleep(0.5)
+    finally:
+        for p in procs:
+            stop_lane(p)
     return [dict(read_lane(root / f"lane{i}"), leader_rc=p.returncode) for i, p in enumerate(procs)]
 
 
@@ -200,7 +219,7 @@ class ConcurrentSuiteRuns(unittest.TestCase):
     def test_two_concurrent_runs_both_finish_and_no_lane_is_signalled(self):
         root = Path(tempfile.mkdtemp(prefix="cortados-test-concurrent-"))
         self.addCleanup(shutil.rmtree, root, True)
-        lanes = int(os.environ.get("CORTADOS_TEST_CONCURRENT_LANES") or 2)
+        lanes = lane_count()
         results = run_lanes(root, modules_under_test(), lanes, LANE_TIMEOUT_S)
         problems = {i: lane_verdict(r) for i, r in enumerate(results)}
         if any(problems.values()):
@@ -304,7 +323,7 @@ def _main(argv: list[str]) -> int:
         root = Path(argv[1])
         root.mkdir(parents=True, exist_ok=True)
         modules = argv[2:] or modules_under_test()
-        lanes = int(os.environ.get("CORTADOS_TEST_CONCURRENT_LANES") or 2)
+        lanes = lane_count()
         print(f"lanes={lanes} modules={modules} root={root}", flush=True)
         results = run_lanes(root, modules, lanes, LANE_TIMEOUT_S)
         ok = True
