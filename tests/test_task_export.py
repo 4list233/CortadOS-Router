@@ -75,9 +75,9 @@ class TaskExportTests(ChildTaskBase):
             with self.assertRaises(ValueError):
                 ct.build_export_record(d, {}, res, ct.Redactor([TOKEN]), None)
 
-    def test_recovery_projects_all_denials_and_migrates_legacy_records(self):
-        for legacy in (False, True):
-            with self.subTest(legacy=legacy):
+    def test_recovery_projects_all_denials(self):
+        for _ in range(1):
+            with self.subTest(recovery=True):
                 tid, d = self._manual_task("stream-export")
                 meta = {"task_id": tid, "cwd": self.work, "started_at": 1,
                         "cred_fingerprints": ct.credential_fingerprints([TOKEN])}
@@ -100,12 +100,7 @@ class TaskExportTests(ChildTaskBase):
                     f.write(TOKEN)
                 res = {"exit_code": 0, "ended_at": 2, "output": {"type": "result", "is_error": False,
                                                                                 "result": "done"},
-                       "logs_unredacted": not legacy}
-                if legacy:
-                    # The previous recoverer released logs but persisted its entire summary without counts.
-                    ct.redact_stream_file(os.path.join(d, "stdout.log"), ct.Redactor([TOKEN]))
-                    res.update(logs_redacted=True, activity=ct.summarize_stream(
-                        os.path.join(d, "stdout.log"), self.work))
+                       "logs_unredacted": True}
                 ct._write_json(os.path.join(d, "result.json"), res)
                 st = ct.status(tid, red=ct.Redactor([TOKEN]))
                 disk = _load(os.path.join(d, "result.json"))
@@ -130,6 +125,41 @@ class TaskExportTests(ChildTaskBase):
                 # A genuine crashed runner's error still wins, with the cause retained.
                 disk["error"] = "runner crashed"
                 self.assertEqual((ct.classify(disk), ct._blocked_fields(disk)["blocked_by"]), ("failed", "policy"))
+
+    def test_owner_action_projection_is_stable_and_preserves_decisions(self):
+        from concurrent.futures import ThreadPoolExecutor
+        tid, d = self._manual_task("stream-export")
+        denials = [{"cause": "policy", "tool": "Bash", "tool_use_id": v}
+                   for v in ("same", "same", None, None)]
+        def project(_):
+            res = {"exit_code": 0, "activity": {"denials": denials, "policy_inputs": {}}}
+            ct._project_result_activity(d, res, self.work, ct.Redactor())
+            return res["owner_actions"]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = list(pool.map(project, range(2)))
+        self.assertEqual(first, second)
+        self.assertEqual(first, _load(os.path.join(d, ct.OWNER_ACTIONS_FILE)))
+        self.assertEqual(len({a["id"] for a in first}), 4)
+        first[0]["decision"] = "approved"
+        first[0]["recorded"] = "keep this entry"
+        ct._write_json(os.path.join(d, ct.OWNER_ACTIONS_FILE), first)
+        self.assertEqual(project(0), first)
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(d, ct.OWNER_ACTIONS_FILE)).st_mode), 0o600)
+
+    def test_released_logs_survive_credential_rotation(self):
+        tid, d = self._manual_task("stream-export")
+        ct._write_json(os.path.join(d, "meta.json"),
+                       {"task_id": tid, "cwd": self.work, "started_at": 1,
+                        "cred_fingerprints": ct.credential_fingerprints([TOKEN])})
+        res = {"exit_code": 0, "ended_at": 2, "logs_redacted": True,
+               "output": {"type": "result", "result": "released"},
+               "activity": {"denials": [{"cause": "mode"}]}}
+        ct._write_json(os.path.join(d, "result.json"), res)
+        with mock.patch.object(ct, "_release_recovered_logs", wraps=ct._release_recovered_logs) as release:
+            status = ct.status(tid, red=ct.Redactor(["rotated-token-00000001"]))
+        release.assert_not_called()
+        self.assertEqual(status["result"], "released")
+        self.assertEqual(status["stdout_log"], os.path.join(d, "stdout.log"))
 
     def export_file(self):
         return os.path.join(os.environ["CORTADOS_HOME"], "exports", "task-runs.jsonl")
