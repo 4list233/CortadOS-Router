@@ -143,7 +143,9 @@ _MODES = ["auto", "acceptEdits", "manual", "plan", "dontAsk"]   # mirrors child_
 CHILD_TOOLS = [
     {"name": "start_task",
      "description": ("Start a WHOLE task as a separate headless Claude Code session on the configured EXECUTION HOST "
-                     "(default: the always-on Air; `host` picks another configured one), routed through CortadOS (S1 "
+                     "(default: the always-on Air, the session powerhouse; `host` picks another configured one). "
+                     "Studio is for heavy local-model work only, capped at 1 child to protect S1. "
+                     "At a host cap start_task refuses and suggests the Air; never silently redirects. Routed through CortadOS (S1 "
                      "picks the band and scarcity chooses across all vendors). No model pins unless the owner names "
                      "the model; only depth 0 may set an orchestrator pin. The child has every tool and MCP "
                      "server Claude Code has THERE, and runs unattended; only its final result comes back. Where it "
@@ -176,7 +178,7 @@ CHILD_TOOLS = [
                   "(~/.config/cortados/exec-hosts.json). Default: the file's default, the Air. 'here' (or 'local'): "
                   "the machine this server runs on; use it when the task needs this machine's signed-in browser "
                   "(e.g. Duo/SSO sites like Quercus), local files or local apps. 'studio' for heavy local-model/GPU "
-                  "work once set up. Chrome serves one client at a time per machine: while a 'here' chrome task "
+                  "work only (recommended cap 1; Air is the session powerhouse). Chrome serves one client at a time per machine: while a 'here' chrome task "
                   "runs, do not use Chrome yourself. No entry for this machine is an error, never another host."},
          "title": {"type": "string", "description": "Optional short label for the task (1-80 printable ASCII "
                    "characters), shown in the CortadOS Office view. A label only: never secrets or file contents."},

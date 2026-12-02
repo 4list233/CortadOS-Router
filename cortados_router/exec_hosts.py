@@ -70,7 +70,7 @@ def short_hostname() -> str:
 class Host:
     """One configured execution host (validated on load so a bad entry fails at start_task with a clear message)."""
 
-    FIELDS = ("ssh", "hostnames", "root", "router", "python", "claude", "path", "gui", "provider_url")
+    FIELDS = ("ssh", "hostnames", "root", "router", "python", "claude", "path", "gui", "provider_url", "max_concurrent_tasks")
 
     def __init__(self, name: str, cfg: dict):
         if not isinstance(name, str) or not HOST_NAME_RE.fullmatch(name):
@@ -80,6 +80,10 @@ class Host:
         unknown = sorted(set(cfg) - set(self.FIELDS) - {"_comment"})
         if unknown:
             raise HostError(f"exec host {name!r}: unknown field(s) {', '.join(unknown)}; known: {', '.join(self.FIELDS)}")
+        self.max_concurrent_tasks = cfg.get("max_concurrent_tasks")
+        if self.max_concurrent_tasks is not None and (type(self.max_concurrent_tasks) is not int
+                                                     or self.max_concurrent_tasks < 1):
+            raise HostError(f"exec host {name!r}: max_concurrent_tasks must be a positive integer or null (uncapped)")
         self.name = name
         self.ssh = self._opt_str(cfg, "ssh")
         hn = cfg.get("hostnames", [])

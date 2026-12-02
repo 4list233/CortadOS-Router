@@ -1,3 +1,5 @@
 ts	phase	decision	why	evidence	result
+2026-12-02	BUILD	[BOUNDED] Host-owned admission extends child_tasks._start and _state; separate task_admission guard	Reuse canonical task liveness; one lock through launch prevents double admission without a slot ledger	docs/HOST-TASK-ADMISSION.md; tests/test_task_admission.py	Studio 1 / Pro 2 / Air uncapped recommendations; no live change
+2026-12-02	BUILD	[FIXED] Nested workers use configured default Air, not implicit here	Owner says Air default everywhere sessions start	child_tasks._start; integrations/orchestrator-directive.md	Explicit host here remains available
 2026-12-02	BUILD	[BOUNDED] Extend existing SpawnSiteTests for both Claude account backends	Reuse fake-CLI subprocess coverage; do not start vendor CLIs or access live account files	tests/test_child_env.py	New test checks all four model aliases and subagent/side-call defaults
 2026-12-02	BUILD	[FIXED] Integrate requested branches and current origin/main without manual conflict edits	Owner explicitly requested combined candidate	Merge commits ef9324a, 56aaccc, 5cb8910	All merges clean; no deploy or manual push

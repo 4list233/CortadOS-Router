@@ -1,5 +1,6 @@
 """Host admission uses fake Claude and isolated host records only."""
 import concurrent.futures
+import json
 import os
 import threading
 from unittest import mock
@@ -42,8 +43,69 @@ class HostAdmissionTests(ChildTaskBase):
     def test_remote_stubs_do_not_consume_local_capacity(self):
         self.cap()
         root = ct._private_root()
-        ct._new_stub(root, "air", {}, None)  # requester record only, not local work
+        _, fd = ct._new_stub(root, "air", {}, None)  # requester record only, not local work
+        os.close(fd)
         self.start()
+
+    def test_remote_host_counts_under_cross_process_concurrent_starts(self):
+        self._air()
+        # Only the host's config has the cap: the requester cannot estimate its load.
+        path = os.path.join(self.air_home, "exec-hosts.json")
+        with open(path) as f:
+            cfg = json.load(f)
+        cfg["hosts"]["air"]["max_concurrent_tasks"] = 1
+        with open(path, "w") as f:
+            json.dump(cfg, f)
+        os.environ["FAKE_CLAUDE_MODE"] = "sleep"
+        barrier = threading.Barrier(3)
+        def launch(_):
+            barrier.wait(timeout=10)
+            return self.call("start_task", task="remote", cwd=None)
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+                results = list(pool.map(launch, range(3)))
+            successes = [out for r, out in results if not r.get("isError")]
+            self.assertEqual(len(successes), 1, results)
+            failures = [r["content"][0]["text"] for r, _ in results if r.get("isError")]
+            self.assertEqual(len(failures), 2)
+            self.assertTrue(all("max_concurrent_tasks=1" in msg and "start_failed" in msg for msg in failures),
+                            failures)
+        finally:
+            for tid in os.listdir(ct._private_root()):
+                if ct.TASK_ID_RE.fullmatch(tid):
+                    ct.cancel(tid)
+
+    def test_two_slots_and_null_are_not_a_hardcoded_one(self):
+        self.cap(2)
+        os.environ["FAKE_CLAUDE_MODE"] = "sleep"
+        self.start()
+        self.start()
+        r, _ = self.call("start_task", task="third", cwd=self.work)
+        self.assertTrue(r.get("isError"), r)
+        self.cap(None)
+        self.start()
+
+    def test_nested_default_is_configured_air_not_parent_host(self):
+        self.write_hosts({"default": "air", "hosts": {
+            "air": {"root": self.ws_root}, "here": {"root": self.ws_root}}})
+        # A real task record supplies the caller/children guard, but no real nesting or vendor CLI runs.
+        tid = self.start()
+        caller = {"task_id": tid, "dir": ct.task_path(tid), "depth": 1,
+                  "delegate": True, "host": "here"}
+        with mock.patch.object(ct, "caller_identity", return_value=caller):
+            r, out = self.call("start_task", task="nested", cwd=self.work)
+        self.assertFalse(r.get("isError"), r)
+        self.assertEqual(out["host"], "air")
+
+    def test_existing_remote_id_replay_is_not_refused_at_capacity(self):
+        from cortados_router import task_admission
+        self.cap()
+        os.environ["FAKE_CLAUDE_MODE"] = "sleep"
+        tid = self.start()
+        target = ct._resolve_host(None)
+        # The guard must leave replay to the existing idempotency implementation.
+        with task_admission.guard(target, ct._private_root(), tid, ct.TASK_ID_RE, ct._state, ct.TaskError):
+            self.assertEqual(ct._duplicate_start(ct.task_path(tid), tid, target, 1, False)["task_id"], tid)
 
     def test_launch_failure_does_not_leak_capacity(self):
         self.cap()
