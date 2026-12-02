@@ -159,7 +159,7 @@ class TaskExportTests(ChildTaskBase):
     def test_corrupt_owner_actions_do_not_break_status_or_watch(self):
         cases = [b"{", b"42", b"{}", b"[null, 42, []]",
                  b'[{"decision":"approved"}]', b'[{"id":42,"decision":"approved"}]',
-                 b" " * (1024 * 1024 + 1), b"\xff",
+                 b" " * (1024 * 1024 + 1), b"\xff", b"[" * 2000 + b"]" * 2000,
                  json.dumps([{"id": "retained", "decision": "rejected"}, None]).encode()]
         for raw in cases:
             for entrypoint in ("status", "watch"):

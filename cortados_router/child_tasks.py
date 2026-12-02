@@ -5908,12 +5908,30 @@ def _owner_actions(d: str, denials, inputs, cwd, red: "Redactor") -> list:
     fd = os.open(path + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
+        # Bound recovery parsing to 1 MiB (+ one overflow byte). Larger records are
+        # preserved for inspection, not trusted as decisions; an unbounded read can exhaust status/watch.
+        corrupt = False
         try:
-            with open(path, encoding="utf-8") as f:
-                recorded = json.load(f)
+            with open(path, "rb") as f:
+                raw = f.read(1024 * 1024 + 1)
+            if len(raw) > 1024 * 1024:
+                raise ValueError("owner actions exceed recovery budget")
+            recorded = json.loads(raw.decode("utf-8"))
+            if not isinstance(recorded, list):
+                raise ValueError("owner actions must be a list")
         except FileNotFoundError:
             recorded = []
-        decided = {a["id"]: a for a in recorded if a.get("decision") is not None}
+        except (OSError, ValueError, RecursionError):
+            recorded, corrupt = [], True
+        valid = [a for a in recorded if isinstance(a, dict) and isinstance(a.get("id"), str)]
+        if corrupt or len(valid) != len(recorded):
+            backup = path + ".corrupt"
+            # Never overwrite evidence from an earlier corrupt record.
+            if os.path.lexists(backup):
+                raise FileExistsError(backup)
+            os.chmod(path, 0o600)
+            os.rename(path, backup)
+        decided = {a["id"]: a for a in valid if a.get("decision") is not None}
         out = [decided.pop(a["id"], a) for a in out]
         out.extend(decided.values())
         _write_json(path, out)
