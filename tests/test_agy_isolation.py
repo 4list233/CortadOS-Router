@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -268,9 +269,180 @@ class SubscriptionProof(unittest.TestCase):
         self.assertEqual(iso.scrub_account("Account: a.b+c@mail.example.co.uk |"), "Account: <account> |")
         self.assertEqual(iso.scrub_account("user@example.com (Google AI Pro)"), "<account> (Google AI Pro)")
 
+    # ---- agy 1.5.22 (2026-12-02): the banner's account line is gone. The account and the tier are two lines,
+    # `Logged in as <email>.` and `Your Plan: Google AI Pro` (the binary's own format strings; docs/AGY-LANE.md "1.5.22").
+    BANNER_1522 = (ROOT / "tests" / "fixtures" / "agy-banner-1.5.22.txt").read_text().replace(
+        "user@example.com", "someone.private@example.com")
+
+    def test_1522_plan_line_form_passes(self):
+        self.assertEqual(iso.check_subscription(self.BANNER_1522, self.USAGE), "AI Pro")
+        self.assertEqual(iso.check_subscription(self.BANNER_1522, self.USAGE, form=iso.BANNER_PLAN_LINE), "AI Pro")
+        self.assertEqual(iso.banner_tier(self.BANNER_1522), "Pro")
+        self.assertEqual(iso.check_subscription("Logged in as a@b.co.\r\n Your Plan: Google AI Ultra\r\n"), "AI Ultra")
+        self.assertEqual(iso.check_subscription(" Your Plan: Google AI Pro\n Logged in as a@b.co.\n"), "AI Pro")   # either order
+        self.assertTrue(iso.PLAN_PATTERN_CONFIRMED)
+
+    def test_1522_truncated_login_without_period_is_not_proof(self):
+        for banner in ("Logged in as user@example.com\nYour Plan: Google AI Pro\n",
+                       "Your Plan: Google AI Pro\nLogged in as user@example.com\n"):
+            with self.subTest(banner=banner):
+                self.assertIsNone(iso.banner_tier(banner))
+                self.assertEqual(iso.proof_spans(iso.scrub_account(banner)), [])
+                with self.assertRaisesRegex(iso.SubscriptionUnproven, "no personal"):
+                    iso.check_subscription(banner, self.USAGE, form=iso.BANNER_PLAN_LINE)
+
+    def test_banner_forms_are_bound_to_the_version(self):
+        with self.assertRaisesRegex(iso.SubscriptionUnproven, "no personal"):
+            iso.check_subscription(self.BANNER_1522, self.USAGE, form=iso.BANNER_ACCOUNT_LINE)   # 1.5.16's proof only
+        with self.assertRaisesRegex(iso.SubscriptionUnproven, "no personal"):
+            iso.check_subscription(self.BANNER, self.USAGE, form=iso.BANNER_PLAN_LINE)           # 1.5.22's proof only
+        self.assertIsNone(iso.banner_tier(self.BANNER_1522, form=iso.BANNER_ACCOUNT_LINE))
+        self.assertIsNone(iso.banner_tier(self.BANNER, form=iso.BANNER_PLAN_LINE))
+        with self.assertRaises(ValueError):
+            iso.banner_tier(self.BANNER, form="some-other-form")
+
+    def test_plan_line_form_needs_both_lines_and_a_personal_tier(self):
+        for banner in ("Antigravity CLI 1.5.22\nYour Plan: Google AI Pro\n",                 # no account
+                       "Antigravity CLI 1.5.22\nLogged in as x@y.com.\n",                    # no plan
+                       "Logged in as x@y.com.\nYour Plan: Google AI Plus\n",
+                       "Logged in as x@y.com.\nYour Plan: Free\n",
+                       "Logged in as x@y.com.\nYour Plan: Google AI Pro trial\n",            # trailing text: not pinned
+                       "Logged in as x@y.com.\nYour Plan: Google AI\nPro\n",                 # the tier off the plan line
+                       "Logged in as Some Name.\nYour Plan: Google AI Pro\n",                # no account email
+                       "Logged in as\nx@y.com.\nYour Plan: Google AI Pro\n",
+                       "Choose account: x@y.com\nYour Plan: Google AI Pro\n"):
+            with self.subTest(banner=banner), self.assertRaisesRegex(iso.SubscriptionUnproven, "no personal") as cm:
+                iso.check_subscription(banner, self.USAGE)
+            self.assertNotIn("x@y.com", str(cm.exception)); self.assertNotIn("Some Name", str(cm.exception))
+
+    def test_unconfirmed_plan_pattern_refuses_that_form_only(self):
+        with mock.patch.object(iso, "PLAN_PATTERN_CONFIRMED", False):
+            with self.assertRaisesRegex(iso.SubscriptionUnproven, "not confirmed") as cm:
+                iso.check_subscription(self.BANNER_1522, self.USAGE)
+            self.assertNotIn("someone.private", str(cm.exception))
+            self.assertEqual(iso.check_subscription(self.BANNER, self.USAGE), "AI Pro")
+
+    def test_proofs_are_located_for_the_refusal_facts(self):
+        s = iso.scrub_account(self.BANNER_1522)
+        (start, end, tier, form), = iso.proof_spans(s)
+        self.assertEqual((tier, form), ("Pro", iso.BANNER_PLAN_LINE))
+        self.assertEqual(s[start:end], "Logged in as <account>.\n Your Plan: Google AI Pro")
+        (_, _, tier, form), = iso.proof_spans(iso.scrub_account(self.BANNER))
+        self.assertEqual((tier, form), ("Pro", iso.BANNER_ACCOUNT_LINE))
+        self.assertEqual(iso.proof_spans("Your Plan: Google AI Pro"), [])
+        self.assertEqual(iso.proof_spans(s, form=iso.BANNER_ACCOUNT_LINE), [])
+
+
+FAKE_VERSION = r'''#!{py}
+import os, sys
+with open({log!r}, "a") as f:
+    f.write(repr(sys.argv[1:]) + " " + os.getcwd() + "\n")
+sys.stdout.write({out!r})
+raise SystemExit({code})
+'''
+
+
+class VersionAllowlist(unittest.TestCase):
+    """agy 1.5.22 (2026-12-02, #144): every agy process is gated on `agy --version` (run through the allowlisted env in
+    the checked folder, after the other guards): a version the isolation was not checked against refuses
+    `unsupported-version`, never a misleading sign-in failure. Fake binaries only."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.home = self.tmp / "home"
+        (self.home / iso.SETTINGS_RELPATH).parent.mkdir(parents=True)
+        (self.home / iso.SETTINGS_RELPATH).write_text(json.dumps(GOOD))
+        self.work = self.tmp / "work"
+        self.work.mkdir()
+        self.log = self.tmp / "ran"
+        self.environ = {"HOME": str(self.home), "USER": "t", "PATH": "/usr/bin:/bin", "GEMINI_API_KEY": "gk"}
+        iso._VERSION_CACHE.clear()
+        self.addCleanup(iso._VERSION_CACHE.clear)
+
+    def binary(self, out: str, code: int = 0, name: str = "agy") -> str:
+        p = self.tmp / "bin" / name
+        p.parent.mkdir(exist_ok=True)
+        p.write_text(FAKE_VERSION.format(py=sys.executable, log=str(self.log), out=out, code=code))
+        p.chmod(0o755)
+        return str(p)
+
+    def runs(self) -> list[str]:
+        return self.log.read_text().splitlines() if self.log.exists() else []
+
+    def test_supported_versions_name_their_banner_form(self):
+        self.assertEqual(iso.SUPPORTED_VERSIONS["1.5.16"], iso.BANNER_ACCOUNT_LINE)
+        self.assertEqual(iso.SUPPORTED_VERSIONS["1.5.22"], iso.BANNER_PLAN_LINE)
+        self.assertTrue(set(iso.SUPPORTED_VERSIONS.values()) <= set(iso.BANNER_FORMS))
+
+    def test_prepare_returns_the_version_and_form_and_runs_version_once(self):
+        binary = self.binary("1.5.22\n")
+        got = iso.prepare(binary, self.environ, {}, workdir=self.work)
+        self.assertEqual((got[0], got[2]), (binary, iso.AgyVersion("1.5.22", iso.BANNER_PLAN_LINE)))
+        self.assertNotIn("GEMINI_API_KEY", got[1])
+        self.assertEqual(self.runs(), [f"['--version'] {os.path.realpath(self.work)}"])     # in the checked folder
+        iso.prepare(binary, self.environ, {}, workdir=self.work)
+        self.assertEqual(len(self.runs()), 1)                                              # cached per binary
+        iso._VERSION_CACHE.clear()
+        iso.prepare(binary, self.environ, {}, workdir=self.work)
+        self.assertEqual(len(self.runs()), 2)
+        self.assertEqual(iso.prepare(self.binary("1.5.16\n", name="agy16"), self.environ, {}, workdir=self.work)[2],
+                         iso.AgyVersion("1.5.16", iso.BANNER_ACCOUNT_LINE))
+
+    def test_unknown_version_is_refused_by_name_and_nothing_else_runs(self):
+        binary = self.binary("9.9.9\n")
+        with self.assertRaises(iso.UnsupportedVersion) as cm:
+            iso.prepare(binary, self.environ, {}, workdir=self.work)
+        msg = str(cm.exception)
+        self.assertEqual(cm.exception.kind, "unsupported-version")
+        self.assertIn("9.9.9", msg); self.assertIn("1.5.22", msg)                          # the version and the supported ones
+        self.assertNotIn(str(self.tmp), msg)                                               # never the binary's path
+        self.assertEqual(sc.lane_state(sc._failed_record("antigravity", None, cm.exception)),
+                         sc.LANE_STATE_TEXT["unsupported-version"])
+        self.assertIn("version", sc.LANE_STATE_TEXT["unsupported-version"])
+        with mock.patch("subprocess.run", side_effect=AssertionError("must not run")):
+            with self.assertRaises(iso.UnsupportedVersion):
+                iso.run_models(binary, self.environ, {}, workdir=self.work)                 # refused before `agy models`
+
+    def test_unreadable_version_output_is_refused_and_never_echoed(self):
+        for i, (out, code) in enumerate((("", 0), ("Antigravity CLI\nPRIVATE-LINE-7f3\n", 0),
+                                         ("1.5.22\nPRIVATE-LINE-7f3\n", 0), ("1.5.22\n", 3), ("v1.5.22\n", 0), ("1.5\n", 0))):
+            with self.subTest(out=out, code=code):
+                with self.assertRaises(iso.UnsupportedVersion) as cm:
+                    iso.prepare(self.binary(out, code, name=f"agy{i}"), self.environ, {}, workdir=self.work)
+                self.assertEqual(cm.exception.kind, "unsupported-version")
+                self.assertNotIn("PRIVATE-LINE", str(cm.exception))
+
+    def test_version_runs_only_after_the_guards_pass(self):
+        binary = self.binary("1.5.22\n")
+        with self.assertRaises(iso.ForbiddenEnv):
+            iso.prepare(binary, self.environ, {"GOOGLE_API_KEY": "x"}, workdir=self.work)
+        (self.home / iso.SETTINGS_RELPATH).unlink()
+        with self.assertRaises(iso.FirstRunPending):
+            iso.prepare(binary, self.environ, {}, workdir=self.work)
+        self.assertEqual(self.runs(), [])                                                  # no agy process at all
+
+    def test_a_binary_that_cannot_start_is_exec_failed(self):
+        bad = self.tmp / "bin" / "agy-bad"
+        bad.parent.mkdir(exist_ok=True)
+        bad.write_text("#!/nonexistent/interpreter\n")
+        bad.chmod(0o755)
+        with self.assertRaises(iso.AgyExecFailed) as cm:
+            iso.prepare(str(bad), self.environ, {}, workdir=self.work)
+        self.assertEqual(cm.exception.kind, "exec-failed")
+        self.assertEqual(sc.lane_state(sc._failed_record("antigravity", None, cm.exception)), "could not start")
+
+    def test_version_runs_in_the_nearest_existing_checked_folder(self):
+        binary = self.binary("1.5.22\n")
+        missing = self.work / "not-yet" / "workspace"                 # the probe's folder before its first run
+        iso.prepare(binary, self.environ, {}, workdir=missing)
+        self.assertEqual(self.runs(), [f"['--version'] {os.path.realpath(self.work)}"])
+
 
 FAKE_AGY = r'''#!{py}
 import os, sys
+if sys.argv[1:] == ["--version"]:          # the version gate asks first (agy_isolation.check_version, 2026-12-02)
+    print("1.5.22"); raise SystemExit(0)
 with open({log!r}, "w") as f:
     f.write(repr(sys.argv[1:]) + "\n" + os.getcwd() + "\n" + "\n".join(sorted(os.environ)))
 print("gemini-4-neon-high        Gemini 4 Neon (High)")
@@ -433,7 +605,15 @@ class DotenvGuard(unittest.TestCase):
             d = real_mkdtemp(*a, **k)
             Path(d, ".env").write_text("GOOGLE_API_KEY=k\n")
             return d
-        with mock.patch("tempfile.mkdtemp", planted), mock.patch("subprocess.run", side_effect=AssertionError("must not run")):
+        real_run = subprocess.run
+
+        def no_models(argv, *a, **k):
+            # the version gate's `agy --version` runs in the fixed parent before the per-run folder exists (prepare);
+            # `agy models`, the process the planted folder would reach, must never start
+            if argv[1:] == ["models"]:
+                raise AssertionError("agy models must not run")
+            return real_run(argv, *a, **k)
+        with mock.patch("tempfile.mkdtemp", planted), mock.patch("subprocess.run", no_models):
             with self.assertRaises(iso.ForbiddenEnv):
                 self.models()
         self.assertEqual(list(self.work.iterdir()), [])                   # the per-run folder is removed
