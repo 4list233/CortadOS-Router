@@ -1072,11 +1072,19 @@ def spared_reserves(cands: list[dict[str, Any]], ok_of: Callable[[dict[str, Any]
                                         and not k.get("reserve") and ok_of(k) for k in cands)]
 
 
-def static_scarcity_rank(h: dict[str, Any], demote: float, expiring: float) -> tuple[int, int]:
+def static_scarcity_rank(h: dict[str, Any], demote: float, expiring: float) -> tuple[int, int, float]:
     """The scarcity part of the static ranking for one candidate's health: first an account whose expiring credit would
-    otherwise be lost (and that is not scarce), last a scarce (demoted) one. Lower sorts first."""
+    otherwise be lost (and that is not scarce), last a scarce (demoted) one. Within either class, #170's pace
+    tie-break: the account furthest behind its own pace sorts first, measured as its tightest window's
+    used_pct - elapsed_pct (h["tightest"], scarcity.py's window_view), ascending — so the window furthest below its
+    own pace (and so least likely to need demoting again soon) is preferred over the caller's configured-order
+    fallback. A missing, None or non-numeric tightest/used_pct/elapsed_pct is neutral (0.0). Lower sorts first."""
     sc, exp = h.get("scarcity") or 0.0, h.get("expiring_pct") or 0
-    return (0 if exp >= expiring and sc < demote else 1, 1 if sc >= demote else 0)
+    tight = h.get("tightest") if isinstance(h.get("tightest"), dict) else {}
+    used, elapsed = tight.get("used_pct"), tight.get("elapsed_pct")
+    numeric = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool)
+    pace_excess = float(used) - float(elapsed) if numeric(used) and numeric(elapsed) else 0.0
+    return (0 if exp >= expiring and sc < demote else 1, 1 if sc >= demote else 0, pace_excess)
 
 
 def ceiling_work_applies(cw: dict[str, Any], use_case: str | None, D: int | None) -> bool:
