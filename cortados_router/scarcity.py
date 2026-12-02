@@ -23,6 +23,7 @@ if _compat_root not in _compat_sys.path:
 
 from cortados_router.compat import getenv as _env_get
 from cortados_router import agy_isolation as _agy_iso
+from cortados_router.reading_state import select_binding, binding_windows, reset_epoch as _reset_epoch
 
 import fcntl
 import json
@@ -49,6 +50,41 @@ CACHE = STATE / "scarcity.json"
 HISTORY = STATE / "scarcity-history.jsonl"   # one line per sample: the series the unit-cost learner and the crons read
 PROBE_DIR = STATE / "usage-probe"            # empty folder the interactive CLIs are opened in
 MIN_INTERVAL = {"claude": 900, "codex": 900, "cursor": 1800, "antigravity": 1800, "local": 60, "anthropic-api": 300}
+POLL_DEFAULTS = {"claude": 1200, "codex": 1200, "cursor": 2100, "antigravity": 2100, "local": 60, "anthropic-api": 300}
+POLL_OFFSET = {"claude": 0, "codex": 300, "claude#b": 600, "cursor": 900, "antigravity": 1500}
+HOLD_MAX_AGE_FACTOR = 3
+# Outer watchdogs include the PTY's boot, read and retry budgets. A timed-out
+# thread is quarantined under scarcity.lock until it exits: no overlapping probe.
+PROBE_TIMEOUT_S = {"claude": 120, "codex": 90, "cursor": 60, "antigravity": 120, "local": 30, "anthropic-api": 30}
+_pending_probes: list[threading.Thread] = []
+
+
+def load_poll_intervals(path: Path | None = None) -> dict[str, float]:
+    from cortados_router.paths import tables_dir
+    path = path if path is not None else tables_dir() / "budgets.json"
+    try:
+        lanes = json.loads(path.read_text()).get("lanes", {})
+    except FileNotFoundError:
+        lanes = {}
+    intervals = dict(POLL_DEFAULTS)
+    for lane, cfg in lanes.items():
+        if "poll_interval_s" not in cfg:
+            continue
+        value = float(cfg["poll_interval_s"])
+        floor = MIN_INTERVAL.get(lane, MIN_INTERVAL.get(lane.split("#", 1)[0], 900))
+        if not math.isfinite(value) or value < floor:
+            raise ValueError(f"{lane}.poll_interval_s must be >= MIN_INTERVAL ({floor})")
+        intervals[lane] = value
+    return intervals
+
+
+POLL_INTERVAL = load_poll_intervals()
+
+
+def poll_interval_s(lane: str) -> float:
+    return POLL_INTERVAL.get(lane, POLL_INTERVAL.get(lane.split("#", 1)[0], 900))
+
+
 H5, D7 = 5 * 3600.0, 7 * 86400.0
 _lock = threading.Lock()
 _refreshing = threading.Event()
@@ -1657,27 +1693,63 @@ def agy_pool(model: str) -> str:
 
 
 def _roll(wins: list[dict[str, Any]]) -> dict[str, Any]:
-    tight = max(wins, key=lambda w: w["scarcity"], default=None)     # the binding window; a 5-hour window at 0 never hides a week at −0.9 …
-    if tight and tight["scarcity"] <= 0.3:
-        low = min(wins, key=lambda w: w["scarcity"])
-        if low["scarcity"] < 0:                                       # … because when nothing is tight, the expiring credit wins
-            tight = low
+    tight = select_binding(wins)      # the binding window (reading_state.select_binding: the one rule the hold binds with too, #170 round 3)
     return {"scarcity": tight["scarcity"] if tight else None, "tightest": tight, "expiring_pct": min([w.get("expiring_pct", 0) for w in wins if not w["window"].startswith("5-hour")], default=0),   # only if EVERY long window it draws on has spare
             "spent": any(w["used_pct"] >= 99 for w in wins)}
+
+
+def _pool_windows(wins: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """Each separately-metered pool's windows: the lane's general windows plus its own (a model draws on both)."""
+    general = [w for w in wins if w.get("pool", "all") == "all"]
+    return {p: general + [w for w in wins if w.get("pool") == p]
+            for p in sorted({w.get("pool", "all") for w in wins} - {"all", "info"})}
+
+
+def _overflow(lane: str, pools: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Cursor's spent cursor-models pool draws on other-models (one rule for the fresh roll and the held one)."""
+    if lane == "cursor" and pools.get("cursor-models", {}).get("spent") and "other-models" in pools:
+        pools["cursor-models"] = {**pools["other-models"], "note": "Cursor-models pool spent: overflow draws on other-models"}
+    return pools
+
+
+def _spent_is_one(roll: dict[str, Any]) -> dict[str, Any]:
+    return {**roll, "scarcity": 1.0 if roll["spent"] else roll["scarcity"]}
 
 
 def finish(lane: str, rec: dict[str, Any]) -> dict[str, Any]:
     """Lane scarcity = its general windows; every other pool is scored on its own and combined with the general ones when a model draws on it."""
     wins = rec.get("windows") or []
     general = [w for w in wins if w.get("pool", "all") == "all"]
-    pools = {}
-    for p in sorted({w.get("pool", "all") for w in wins} - {"all", "info"}):
-        pools[p] = _roll(general + [w for w in wins if w.get("pool") == p])
-    if lane == "cursor" and pools.get("cursor-models", {}).get("spent") and "other-models" in pools:
-        pools["cursor-models"] = {**pools["other-models"], "note": "Cursor-models pool spent: overflow draws on other-models"}
+    pools = _overflow(lane, {p: _roll(ws) for p, ws in _pool_windows(wins).items()})
     base = _roll(general) if general else _roll([w for w in wins if w.get("pool") == {"cursor": "cursor-models", "antigravity": "gemini"}.get(lane)])
     return {**rec, "scarcity": 1.0 if base["spent"] else base["scarcity"], "refusing": base["spent"], "pools": {
-        p: {**v, "scarcity": 1.0 if v["spent"] else v["scarcity"]} for p, v in pools.items()}}
+        p: _spent_is_one(v) for p, v in pools.items()}}
+
+
+def _unreset(wins: list[dict[str, Any]], now: float) -> list[dict[str, Any]]:
+    """The windows a failed probe may still hold: those whose own reset_epoch has not passed (used % cannot fall before
+    a reset). A window without a reset_epoch cannot be held at all."""
+    return [w for w in wins if (_reset_epoch(w) or 0) > now]
+
+
+def _held_pools(lane: str, wins: list[dict[str, Any]], now: float) -> dict[str, dict[str, Any]]:
+    """A failed probe's pools, each on its OWN windows (#170 round 3): a pool is held while ITS binding window (the
+    same rule as its roll, select_binding over the general windows plus its own) has not reset, and its figures are
+    re-rolled from the windows that have not reset — so a pool whose own spent week reset is never still published
+    spent on a cached figure, and a pool drawing on an unreset spent window is never published fresh (nor dropped)
+    because the lane's general window reset: it stays spent (scarcity None, spent True) until that window's own reset.
+    Expiring credit is 0 under hold: a failed probe never improves a standing. Independent of the lane's own hold."""
+    pools: dict[str, dict[str, Any]] = {}
+    for p, ws in _pool_windows(wins).items():
+        live = _unreset(ws, now)
+        binding = select_binding(ws)
+        if binding is not None and any(binding is w for w in live):
+            pools[p] = {**_spent_is_one(_roll(live)), "expiring_pct": 0}
+        else:
+            spent = [w for w in live if w["used_pct"] >= 99]
+            if spent:
+                pools[p] = {"scarcity": None, "tightest": spent[0], "expiring_pct": 0, "spent": True}
+    return _overflow(lane, pools)
 
 
 def _anthropic_api() -> dict[str, Any]:
@@ -1716,23 +1788,34 @@ def _plans() -> dict[str, str]:
         return {}
 
 
-def sample(force: bool = False, only: list[str] | None = None) -> dict[str, Any]:
+def sample(force: bool = False, only: list[str] | None = None, *, serial: bool = False) -> dict[str, Any]:
     import fcntl as _f
     STATE.mkdir(parents=True, exist_ok=True)
     lockf = open(STATE / "scarcity.lock", "w")
     try:
         _f.flock(lockf, _f.LOCK_EX | _f.LOCK_NB)          # one sampler at a time across processes (gateway, route-crons, crons' refresh)
     except OSError:
-        _f.flock(lockf, _f.LOCK_EX)                       # someone else is sampling: wait for them, then return their fresh cache
+        # The scheduler must never wait for another process (or a quarantined probe).
+        logging.getLogger("cortados.scarcity").info("scarcity.lock busy; using cache")
         lockf.close()
         try:
             return json.loads(CACHE.read_text())
         except Exception:
             return {"fetched_at": 0, "lanes": {}}
     try:
-        return _sample_locked(force, only)
+        return _sample_locked(force, only, serial=serial)
     finally:
-        _f.flock(lockf, _f.LOCK_UN); lockf.close()
+        pending = [t for t in _pending_probes if t.is_alive()]
+        _pending_probes.clear()
+        def release():
+            for t in pending:
+                t.join()
+            _f.flock(lockf, _f.LOCK_UN)
+            lockf.close()
+        if pending:
+            threading.Thread(target=release, daemon=True, name="cortados-probe-quarantine").start()
+        else:
+            release()
 
 
 _write_lock = threading.Lock()
@@ -1767,7 +1850,7 @@ def _learn_unit_costs() -> None:
     um.learn()
 
 
-def _sample_locked(force: bool = False, only: list[str] | None = None) -> dict[str, Any]:
+def _sample_locked(force: bool = False, only: list[str] | None = None, *, serial: bool = False) -> dict[str, Any]:
     with _lock:
         prev: dict[str, Any] = {}
         try:
@@ -1791,75 +1874,108 @@ def _sample_locked(force: bool = False, only: list[str] | None = None) -> dict[s
             return lane.split("#", 1)[0]
 
         def _interval(lane: str) -> float:
-            return MIN_INTERVAL.get(lane) or MIN_INTERVAL.get(_base(lane), 900)
+            return (MIN_INTERVAL.get(lane) or MIN_INTERVAL.get(_base(lane), 900)) if force else poll_interval_s(lane)
 
         def _wanted(lane: str) -> bool:
-            return not only or lane in only or _base(lane) in only
-        due = [l for l in plan if _wanted(l) and (force or now - float((lanes.get(l) or {}).get("tried_at") or 0) >= _interval(l))]
-        results: dict[str, Any] = {}
-        skipped: set[str] = set()
+            return not only or lane in only or (not serial and _base(lane) in only)
+        due = [l for l in plan if _wanted(l) and (not (lanes.get(l) or {}).get("tried_at") or now - float(lanes[l]["tried_at"]) >= _interval(l))]
+        if force:
+            for lane in plan:
+                if _wanted(lane) and lane not in due:
+                    logging.getLogger("cortados.scarcity").info(
+                        "%s probe refused: MIN_INTERVAL floor %.0fs", lane, _interval(lane))
+    # _lock released: a backlog of several due lanes (after a sleep) must not hold it for the whole run, only while
+    # deciding what is due and, per lane below, while that one lane's probe is in flight (#170 round 2, risk 5).
+    results: dict[str, Any] = {}
+    skipped: set[str] = set()
 
-        def run(lane: str) -> None:
+    def run(lane: str, results=results) -> None:
+        try:
+            rec = plan[lane](lanes.get(lane), claude_dir[lane]) if lane in claude_dir else plan[lane]()
+            results[lane] = {**(finish(lane, rec) if lane != "local" else rec), "fetched_at": time.time(), "tried_at": time.time(), "error": None, "error_kind": None}
+        except _lane_not_configured() as exc:
+            # Not a failure and not a reading (#144): no CLI was opened. No windows, no fetched_at (never fresh), so
+            # nothing routes on it, and the views say "not configured" instead of "FAILED".
+            results[lane] = {"state": "not-configured", "note": str(exc)[:200], "windows": [], "pools": {},
+                             "scarcity": None, "refusing": False, "fetched_at": None, "tried_at": time.time(),
+                             "error": None, "error_kind": None}
+        except ProbeSkipped as exc:   # not a failure: the last reading stays, the next sample tries again
+            old = lanes.get(lane) or {}
+            at = time.time()
+            prev_skip = current_skip(old)
+            # `since`: when this run of skips for the same reason began (published, and the stale rule's clock)
+            since = prev_skip["since"] if prev_skip and prev_skip["reason"] == exc.kind else at
+            results[lane] = {**old, "last_skip": {"reason": exc.kind, "at": at, "since": since}}
+            skipped.add(lane)         # the old reading is not a new sample: kept out of the history below
             try:
-                rec = plan[lane](lanes.get(lane), claude_dir[lane]) if lane in claude_dir else plan[lane]()
-                results[lane] = {**(finish(lane, rec) if lane != "local" else rec), "fetched_at": time.time(), "tried_at": time.time(), "error": None, "error_kind": None}
-            except _lane_not_configured() as exc:
-                # Not a failure and not a reading (#144): no CLI was opened. No windows, no fetched_at (never fresh), so
-                # nothing routes on it, and the views say "not configured" instead of "FAILED".
-                results[lane] = {"state": "not-configured", "note": str(exc)[:200], "windows": [], "pools": {},
-                                 "scarcity": None, "refusing": False, "fetched_at": None, "tried_at": time.time(),
-                                 "error": None, "error_kind": None}
-            except ProbeSkipped as exc:   # not a failure: the last reading stays, the next sample tries again
-                old = lanes.get(lane) or {}
-                at = time.time()
-                prev_skip = current_skip(old)
-                # `since`: when this run of skips for the same reason began (published, and the stale rule's clock)
-                since = prev_skip["since"] if prev_skip and prev_skip["reason"] == exc.kind else at
-                results[lane] = {**old, "last_skip": {"reason": exc.kind, "at": at, "since": since}}
-                skipped.add(lane)         # the old reading is not a new sample: kept out of the history below
+                print(f"cortados scarcity: {lane} sample skipped ({exc.kind}): {exc}", file=sys.stderr, flush=True)
+            except (OSError, ValueError):
+                pass
+        except Exception as exc:      # keep the last good reading, say so
+            results[lane] = _failed_record(lane, lanes.get(lane), exc)
+            if lane == "claude":
                 try:
-                    print(f"cortados scarcity: {lane} sample skipped ({exc.kind}): {exc}", file=sys.stderr, flush=True)
-                except (OSError, ValueError):
+                    import traceback as _tb
+                    with open("/tmp/claude_probe_tb.log", "a") as _f:
+                        _f.write(f"--- {time.ctime()} ---\n"); _tb.print_exc(file=_f); _f.write("\n")
+                except Exception:
                     pass
-            except Exception as exc:      # keep the last good reading, say so
-                results[lane] = _failed_record(lane, lanes.get(lane), exc)
-                if lane == "claude":
-                    try:
-                        import traceback as _tb
-                        with open("/tmp/claude_probe_tb.log", "a") as _f:
-                            _f.write(f"--- {time.ctime()} ---\n"); _tb.print_exc(file=_f); _f.write("\n")
-                    except Exception:
-                        pass
+    threads = []
+    timed_out = []
+    if serial:
+        for lane in due:
+            # Held only around this one lane's launch-and-join, then released before the next lane: a multi-lane
+            # backlog never keeps another sample() call (another thread, the scheduler's next tick) waiting for the
+            # whole run, only for the lane currently probing.
+            with _lock:
+                t = threading.Thread(target=run, args=(lane,), daemon=True)
+                threads.append(t)
+                t.start()
+                t.join(PROBE_TIMEOUT_S.get(_base(lane), 120))
+                if t.is_alive():
+                    timed_out.append(lane)
+                    _pending_probes.append(t)
+                    break  # never start a second CLI while the first is still alive
+    else:
         threads = [threading.Thread(target=run, args=(l,), daemon=True) for l in due]
-        [t.start() for t in threads]
-        [t.join(240) for t in threads]          # the Claude /usage probe can take ~100 s when it retries the per-model panel
-        for lane, v in results.items():
-            v["plan"] = plans.get(lane) or plans.get(_base(lane)) or v.get("plan")   # account lanes inherit the vendor's plan
-            lanes[lane] = v
-        # The top-level stamp means "last sample that covered the subscription lanes": a partial run (e.g. the 60-second
-        # local refresh) keeps the previous one, or current() would never find the probes due again (Codex review 2026-10-21).
-        covers_subscriptions = not only or all(l in only for l in SAMPLERS if l != "local")
-        out = _write_cache({l: lanes[l] for l in results}, now if covers_subscriptions else None, {"probe_sweep": sweep})
-        if results and "--learn" in sys.argv or (results and time.time() - float(prev.get("learned_at") or 0) > 6 * 3600):
+        with _lock:
+            [t.start() for t in threads]
+            [t.join(240) for t in threads]
+        for lane, t in zip(due, threads):
+            if t.is_alive():
+                timed_out.append(lane)
+                _pending_probes.append(t)
+    # Late completions write only the abandoned dict, never this publication.
+    results = dict(results)
+    for lane in timed_out:
+        results[lane] = _failed_record(lane, lanes.get(lane), TimeoutError("usage probe deadline exceeded"))
+    for lane, v in results.items():
+        v["plan"] = plans.get(lane) or plans.get(_base(lane)) or v.get("plan")   # account lanes inherit the vendor's plan
+        lanes[lane] = v
+    # The top-level stamp means "last sample that covered the subscription lanes": a partial run (e.g. the 60-second
+    # local refresh) keeps the previous one, or current() would never find the probes due again (Codex review 2026-10-21).
+    covers_subscriptions = not only or all(l in only for l in SAMPLERS if l != "local")
+    out = _write_cache({l: lanes[l] for l in results}, now if covers_subscriptions else None, {"probe_sweep": sweep})
+    if results and "--learn" in sys.argv or (results and time.time() - float(prev.get("learned_at") or 0) > 6 * 3600):
+        try:
+            _learn_unit_costs()
+            # Persisted, not only returned: the 6-hour gate reads learned_at from disk, and a stale learn_error on disk
+            # would keep reporting a failure that a later learn already recovered from.
+            out = _write_cache({}, None, {"learned_at": time.time(), "learn_error": None, "learn_error_at": None})
+        except Exception as exc:      # visible, not swallowed: the router falls back to price-only weights while this fails
+            msg = f"{type(exc).__name__}: {str(exc)[:160]}"
+            logging.getLogger("cortados.scarcity").warning("unit-cost learning failed (%s)", msg)
+            out["learn_error"] = msg
             try:
-                _learn_unit_costs()
-                # Persisted, not only returned: the 6-hour gate reads learned_at from disk, and a stale learn_error on disk
-                # would keep reporting a failure that a later learn already recovered from.
-                out = _write_cache({}, None, {"learned_at": time.time(), "learn_error": None, "learn_error_at": None})
-            except Exception as exc:      # visible, not swallowed: the router falls back to price-only weights while this fails
-                msg = f"{type(exc).__name__}: {str(exc)[:160]}"
-                logging.getLogger("cortados.scarcity").warning("unit-cost learning failed (%s)", msg)
-                out["learn_error"] = msg
-                try:
-                    _write_cache({}, None, {"learn_error": msg, "learn_error_at": time.time()})
-                except Exception as wexc:
-                    logging.getLogger("cortados.scarcity").warning("could not record the learn error in the cache (%s)", type(wexc).__name__)
-        if results:
-            with HISTORY.open("a") as h:
-                h.write(json.dumps({"ts": now, "lanes": {l: {"scarcity": v.get("scarcity"), "windows": [[w["window"], w["used_pct"], w["elapsed_pct"]] for w in v.get("windows") or []]}
-                                                        for l, v in results.items() if not v.get("error") and not v.get("state")
-                                                        and l not in skipped}}) + "\n")
-        return out
+                _write_cache({}, None, {"learn_error": msg, "learn_error_at": time.time()})
+            except Exception as wexc:
+                logging.getLogger("cortados.scarcity").warning("could not record the learn error in the cache (%s)", type(wexc).__name__)
+    if results:
+        with HISTORY.open("a") as h:
+            h.write(json.dumps({"ts": now, "lanes": {l: {"scarcity": v.get("scarcity"), "windows": [[w["window"], w["used_pct"], w["elapsed_pct"]] for w in v.get("windows") or []]}
+                                                    for l, v in results.items() if not v.get("error") and not v.get("state")
+                                                    and l not in skipped}}) + "\n")
+    return out
 
 
 def current(max_age_s: int = 1200, *, refresh: bool = True) -> dict[str, Any]:
@@ -1876,7 +1992,8 @@ def current(max_age_s: int = 1200, *, refresh: bool = True) -> dict[str, Any]:
     managed_local = bool(_env_get("CORTADOS_LOCAL_RESOURCES_CONFIG"))
     global_due = time.time() - float(d.get("fetched_at") or 0) > max_age_s
     local_due = managed_local and time.time() - float((d.get("lanes", {}).get("local") or {}).get("tried_at") or 0) >= MIN_INTERVAL["local"]
-    if global_due and not _refreshing.is_set():
+    from cortados_router import scarcity_poll
+    if global_due and not scarcity_poll.running() and not _refreshing.is_set():
         _refreshing.set()
 
         def bg() -> None:
@@ -1922,36 +2039,44 @@ def _sample_local_managed() -> dict[str, Any]:
 def reading_freshness(lane: str, v: dict[str, Any], max_reading_age_s: int = 6 * 3600, now: float | None = None) -> tuple[bool, bool]:
     """(fresh, failed) of one lane's cached reading: the routing view's freshness rule (lane_scarcity), shared so every
     reader of a reading (core.headroom_pct_for) trusts it by the same standard routing does."""
-    now = time.time() if now is None else now
-    if lane == "local" and bool(_env_get("CORTADOS_LOCAL_RESOURCES_CONFIG")):
-        # A managed local reading expires with its node telemetry: `expires_at` is the earliest member node's sample
-        # plus the configured max_age_s (local_resources.sample), never later than the sampler's own 120-second cap.
-        fresh = 0 <= now - float(v.get("fetched_at") or 0) < min(max_reading_age_s, 120) and now < float(v.get("expires_at") or 0)
-    else:
-        fresh = 0 <= now - float(v.get("fetched_at") or 0) < max_reading_age_s
-    # A try that failed after the last good reading (the parser refused the screen, the CLI did not boot) makes the
-    # lane stale in the routing view at once; the reading stays on disk for diagnostics (Codex adversarial review
-    # 2026-10-21: a refused screen had kept a 15-minute-old reading "fresh" for up to six hours).
-    failed = bool(v.get("error")) and float(v.get("tried_at") or 0) > float(v.get("fetched_at") or 0)
-    # Skipped for longer than SKIP_STALE_INTERVALS sample intervals (#144 fix round 7): the retained reading is stale,
-    # with the skip's reason as its state (lane_state), not a failure.
-    sk = current_skip(v)
-    if sk and now - sk["since"] > SKIP_STALE_INTERVALS * (MIN_INTERVAL.get(lane) or MIN_INTERVAL.get(lane.split("#", 1)[0], 900)):
-        fresh = False
-    return fresh and not failed, failed
+    from cortados_router.reading_state import reading_state
+    state = reading_state(lane, v, max_reading_age_s, time.time() if now is None else now)
+    return state["fresh"], state["failed"]
 
 
-def lane_scarcity(max_reading_age_s: int = 6 * 3600, *, refresh: bool = True) -> dict[str, dict[str, Any]]:
+def lane_scarcity(max_reading_age_s: int = 6 * 3600, *, refresh: bool = True, hold: bool = False) -> dict[str, dict[str, Any]]:
+    """`hold=False` (default) is today's behaviour, byte for byte: a failed try's scarcity/refusing/pools go
+    None/{}/unset exactly as before #170 — s1/outcome/quota.py's strict quota door relies on this and is untouched.
+    `hold=True` (the routing view, core.lane_health) additionally retains a failed lane's last good figures until
+    its binding window resets (#170 round 2 revision): held, stale, age_s, fetched_at, spent_hold all come from
+    reading_state. Under hold the figures are re-rolled from the windows that have not reset (#170 round 3): the
+    lane's scarcity/tightest from its general windows, refusing from its own unreset spent windows (spent_hold), and
+    every pool from its own windows (`_held_pools`), each against its own binding window's reset — a pool is
+    published, as held or as still spent, whether or not the lane's own hold runs. Expiring credit is 0 while held."""
+    from cortados_router.reading_state import reading_state
     out = {}
+    now = time.time()
     managed_local = bool(_env_get("CORTADOS_LOCAL_RESOURCES_CONFIG"))
     for lane, v in (current(refresh=refresh).get("lanes") or {}).items():
-        fresh, failed = reading_freshness(lane, v, max_reading_age_s)
-        general = [w for w in v.get("windows") or [] if w.get("pool", "all") == "all"] or (v.get("windows") or [])
-        # Every routing signal goes with freshness: a stale lane's window and expiring credit are as unknown as its
-        # scarcity (second adversarial review: a refused sample still won on its old "expiring unused" bonus).
-        roll = _roll(general) if fresh else {"tightest": {}, "expiring_pct": 0}
-        out[lane] = {"scarcity": v.get("scarcity") if fresh else None, "tightest": roll["tightest"], "expiring_pct": roll["expiring_pct"],
-                     "refusing": bool(v.get("refusing")) and fresh, "pools": (v.get("pools") or {}) if fresh else {},
+        state = reading_state(lane, v, max_reading_age_s, now)
+        fresh, failed = state["fresh"], state["failed"]
+        held = bool(hold and state["held"])
+        spent_hold = bool(hold and state["spent_hold"])
+        wins = [w for w in v.get("windows") or [] if isinstance(w, dict)]
+        general = binding_windows(wins)
+        if fresh:
+            roll = _roll(general)
+            figure, refusing, pools = v.get("scarcity"), bool(v.get("refusing")) or spent_hold, (v.get("pools") or {})
+        else:
+            # held: the binding window is unreset, so the roll over the unreset general windows has it; its figure is
+            # the lane's. Spent only while a spent window of its own is unreset (reading_state.spent_hold).
+            roll = _roll(_unreset(general, now)) if held else {"tightest": {}, "expiring_pct": 0}
+            figure = (1.0 if spent_hold else roll["scarcity"]) if held else None
+            refusing, pools = spent_hold, _held_pools(lane, wins, now) if hold else {}
+        out[lane] = {"scarcity": figure, "tightest": roll["tightest"],
+                     "expiring_pct": 0 if held else roll["expiring_pct"],
+                     "refusing": refusing, "pools": pools,
+                     "held": held, "stale": bool(hold and state["stale"]), "age_s": state["age_s"], "fetched_at": state["fetched_at"],
                      "error": v.get("error") if failed else None, "config_dir": v.get("config_dir")}
         if lane == "local" and managed_local:
             usable = fresh and v.get("resource_managed") is True

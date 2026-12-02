@@ -959,7 +959,7 @@ def lane_health(*, refresh: bool = True) -> dict[str, dict[str, Any]]:
     `pools` holds the separately metered pools of a lane (Claude Fable week, Cursor models vs other models, …): see candidate_health."""
     sc = _scarcity_module()
     out: dict[str, dict[str, Any]] = {}
-    for lane, v in sc.lane_scarcity(refresh=refresh).items():
+    for lane, v in sc.lane_scarcity(refresh=refresh, hold=True).items():
         out[lane] = {**_health_row(v.get("scarcity"), v.get("tightest"), v.get("expiring_pct"), v.get("refusing")),
                      "pools": {p: _health_row(pv.get("scarcity"), pv.get("tightest"), pv.get("expiring_pct"), pv.get("spent")) for p, pv in (v.get("pools") or {}).items()},
                      "config_dir": v.get("config_dir")}   # the login this reading was sampled from (account identity, not the positional lane name)

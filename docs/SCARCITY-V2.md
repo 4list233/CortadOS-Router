@@ -147,9 +147,11 @@ never defaults to Claude) stay invariant; any change there is an [ESCALATE], not
 
 ### What changes in the readings (polling)
 
-Today the sampler is lazy: `scarcity.current(max_age_s=1200)` starts a background `sample()` only when a routing
-decision finds the top-level reading older than 20 min, and `MIN_INTERVAL` gates each lane. While the router is idle
-nothing samples: the Air's history shows 5–10 h gaps (median 20.6 min, p90 55 min, max 624 min over the last 7 days).
+The provider now owns a 60-second timer (`scarcity_poll.Scheduler`) independent of routing decisions. Cadences:
+Claude A/B and Codex 20 min (start offsets A +0, B +10, Codex +5 min), Cursor 35 min (+15), Antigravity 35 min
+(+25), API 5 min, local telemetry 60 s unchanged. `tables/budgets.json` `lanes.<lane>.poll_interval_s` tunes
+these values; loading a value below `MIN_INTERVAL` raises. The provider needs **one owner-run restart** to start
+the scheduler; until then the lazy path continues. Fixed-model providers start no scheduler.
 
 1. **A per-lane `POLL_INTERVAL` is the cadence; `MIN_INTERVAL` stays as the never-faster floor.** Values and sources
    in the plan's "Polling" table. Owner formula: just behind the vendor's own limit (30 min → 31–35; 1 h → 1 h 05);
@@ -158,19 +160,50 @@ nothing samples: the Air's history shows 5–10 h gaps (median 20.6 min, p90 55 
    Air) the value is cost-bound and labelled so.
 2. **A scheduler independent of decisions**: a timer thread in the provider process (`provider/server.py` startup)
    ticks every 60 s and runs `sample()` for the lanes past their `POLL_INTERVAL`, **one probe at a time**, lanes
-   staggered by a start offset so at most one vendor CLI is open. The existing cross-process `scarcity.lock` covers
-   other samplers; `CORTADOS_SCARCITY_REFRESH=off` disables it like every probe. The lazy trigger in `current()` stays
-   for processes without a scheduler and is skipped where one runs. Needs one provider restart (owner-run).
+   staggered by a start offset so at most one vendor CLI is open. One tick still clears a whole multi-lane backlog
+   (after a sleep) serially, but as **one `sample()` call per lane**, not one call naming the whole backlog
+   (review round 1, risk "long locks"): each call fully acquires and releases both the cross-process `scarcity.lock`
+   and the in-process scheduling lock on its own, so neither is ever held across the whole backlog — only while
+   deciding what is due, and per lane while that lane's probe is in flight. `CORTADOS_SCARCITY_REFRESH=off` disables
+   the scheduler's own calls (`Scheduler.tick()` checks the switch itself: `sample()` does not). The lazy trigger in
+   `current()` stays for processes without a scheduler and is skipped where one runs. Needs one provider restart
+   (owner-run).
 3. **A failed probe never makes an account look better.** Today `reading_freshness` → `lane_scarcity` publishes
    `scarcity None` for a lane whose last try failed, `core._health_row` reads None as "unknown: routed on price only"
-   (ok True), and `standard_usage` excludes the pool: both improve the account's standing. New: the lane **holds its
-   last good reading** (`held: true`) while that reading is younger than the lane's max age (3 × `POLL_INTERVAL`):
-   the gates and the ranking (`scarcity`, `tightest`, `refusing`, `pools`) use the held figures, the expiring credit
-   is 0 while held (a credit would improve it), and `standard_usage` plans the pool on them (`held: true`, `age_s` in
-   its record) instead of excluding it. Beyond the max age the pace signal expires (`scarcity None`, the pool
-   excluded as `stale reading`, as today) but the **spent / refusing bit and the 95 % cap test keep the last good
-   reading until that reading's own `reset_epoch` passes** (an account read at 99 % cannot have improved before its
-   reset). [ESCALATE E7] confirms the two ages.
+   (ok True), and `standard_usage` excludes the pool: both improve the account's standing. New (review round 1
+   correction, E-B/E7 amended, 2026-12-01): the lane **holds its last good reading** (`held: true`) **until that
+   reading's own BINDING window `reset_epoch` passes** — used % cannot fall before a reset, so the figure stays a
+   safe lower bound for however long that takes, not for a fixed age. While held, the gates and the ranking
+   (`scarcity`, `tightest`, `refusing`, `pools`) use the held figures, the expiring credit is 0 (a credit would
+   improve it), and `standard_usage` plans the pool on them (`held: true`, `age_s` in its record) instead of
+   excluding it. A separate, purely cosmetic `stale` flag (age ≥ 3 × `POLL_INTERVAL`: Claude/Codex 60 min, Cursor/agy
+   105 min, API 15 min) marks the display state only — a reading can be both `held: true` and `stale: true` at once
+   (old, but its window has not reset yet); `stale` never clears a hold on its own. Only the reset passing does: past
+   it, `scarcity` goes `None`, the pool is excluded as `stale reading`, exactly as before this change. Managed local
+   keeps its separate 120-second telemetry expiry (never held).
+
+   **Which window binds, and per pool (round 3, review t20261202103830-7e298131).** The binding window is chosen by
+   the ONE rule the roll itself uses (`reading_state.select_binding`, shared with `scarcity._roll`): the tightest
+   window, unless it is ≤ 0.3 and some window is negative — then the lowest (the expiring credit) binds. It is chosen
+   first and its `reset_epoch` read second: a week at −0.9 binds over a five-hour window at 0, so the hold ends with the
+   week's reset; a binding window with no `reset_epoch` gives no hold. Under hold the figures are re-rolled from the
+   windows that have **not** reset: the lane's `scarcity`/`tightest` from its general windows (else all, as
+   `lane_scarcity` always rolled them), `refusing` from its own unreset spent windows only. Each pool is evaluated on
+   its own windows (the general ones plus its own), against its own binding window's reset and its own spent windows'
+   resets, independently of the lane's hold: a Fable week that reset is never still published spent on the cached
+   figure while the all-models week is held (it re-rolls to the general figure it still draws on), and an unreset spent
+   Fable week is never dropped — or published fresh — because the all-models week reset (it stays `spent: true`,
+   `scarcity: None`, until its own reset). A hold never outlives a reset and never improves a standing (`expiring_pct`
+   is 0 while held).
+
+   **Holding is opt-in** (`scarcity.lane_scarcity(..., hold: bool = False)`): the default stays today's behaviour
+   byte for byte, because `s1/outcome/quota.py`'s quota door (`lane_scarcity(max_reading_age_s=3600)`, refuses on
+   `scarcity None`) must stay strict — a held figure there would make the quota gate *more* permissive than today,
+   which is not this change's intent. Only the routing view (`core.lane_health`, one line: `sc.lane_scarcity(refresh=
+   refresh, hold=True)`) opts in. This means **stage 2 does change routing with the `scarcity_v2` flag off**: held
+   `scarcity`/`refusing` feed the existing v21 ranking and availability through `core.lane_health` →
+   `candidate_health`, same as any other reading would. This is intended (the owner's polling rule), and touches no
+   `core.resolve` hard rule.
 4. **The reading's age is recorded per decision**: `routes.reading_age_s` (seconds since the chosen lane's last good
    reading at decision time; NULL for a lane without one), added through `core.EXTRA_COLUMNS`, and per pool `age_s`
    and `held` in the v2 record (`v2_shadow`).
