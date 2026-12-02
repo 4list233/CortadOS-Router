@@ -1702,10 +1702,13 @@ def _choose(core, body: dict[str, Any], *, client: str, conversation_id: str, cl
                                      codex_home=codex_home, excluded=hit)
         # A sensitive transcript keeps the sensitive routing (it must not leave for a cloud classifier unasked).
         logger.info("side query naming %s: sensitive (%s), routed as any request", shown_pin(named), sensitive)
-    constraints: dict[str, Any] = {"allowed_routes": list(served_routes(core))}
+    from cortados_router.provider import vendor_lane
+    eligible = (frozenset() if body.get(NO_LOCAL_KEY) or body.get("_no_vendor_lanes")
+                else vendor_lane.eligible_lanes(body))
+    vendor_providers = set(vendor_lanes_config.PROVIDERS.values())
+    eligible_providers = {vendor_lanes_config.PROVIDERS[lane] for lane in eligible}
     constraints: dict[str, Any] = {"allowed_routes": [p for p in served_routes(core)
-        if not ((body.get(NO_LOCAL_KEY) or body.get("_no_vendor_lanes"))
-                and p[0] in vendor_lanes_config.PROVIDERS.values())]}
+        if p[0] not in vendor_providers or p[0] in eligible_providers]}
     # #143: the API credit lane competes as a scored candidate for a request it may take (api_lane_pairs). Added before
     # the exclusions below, so x-cortados-exclude-model keeps a review off a model on this lane too.
     constraints["allowed_routes"] += api_lane_pairs(core, body, constraints["allowed_routes"], local=local)

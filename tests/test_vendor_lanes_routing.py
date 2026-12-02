@@ -97,6 +97,31 @@ class VendorRoutingBase(unittest.TestCase):
                               claude_bin="python3", codex_bin="python3", **kw)
 
 
+class VendorCapabilityTests(unittest.TestCase):
+    def test_renderer_and_lane_size_boundaries(self):
+        from cortados_router.provider import vendor_lane, text_tools
+        from cortados_router.provider.cursor_lane import MAX_PROMPT_BYTES
+        from cortados_router.provider.agy_lane import AgyAdapter
+        body = {"messages": [{"role": "user", "content": "hello"}]}
+        size = len(text_tools.render_prompt(body).encode("utf-8"))
+        self.assertEqual(vendor_lane.eligible_lanes(body), {"cursor", "antigravity"})
+        for limit, lane in ((MAX_PROMPT_BYTES, "cursor"), (AgyAdapter.max_prompt_bytes, "antigravity")):
+            with self.subTest(lane=lane):
+                exact = {"messages": [{"role": "user", "content": "hello" + "x" * (limit - size)}]}
+                self.assertIn(lane, vendor_lane.eligible_lanes(exact))
+                exact["messages"][0]["content"] += "x"
+                self.assertNotIn(lane, vendor_lane.eligible_lanes(exact))
+
+    def test_tool_history_and_impossible_choice_are_not_automatic(self):
+        from cortados_router.provider import vendor_lane
+        for block in ({"type": "tool_use", "id": "a", "name": "Read", "input": {}},
+                      {"type": "tool_result", "tool_use_id": "a", "content": "ok"}):
+            body = {"messages": [{"role": "user", "content": [block]}]}
+            self.assertFalse(vendor_lane.eligible_lanes(body))
+        body = {"messages": [{"role": "user", "content": "hi"}], "tool_choice": {"type": "any"}}
+        self.assertFalse(vendor_lane.eligible_lanes(body))
+
+
 class VendorRoutingTests(VendorRoutingBase):
     def test_served_enabled(self):
         providers = {p for p, _ in routing.served_routes(core)}
@@ -302,7 +327,9 @@ class VendorEndpointTests(VendorEndpointBase):
 
     def test_continuation_becomes_outward_moves_off(self):
         body = dict(self.body, model="cortados", tools=[{"name": "Read", "input_schema": {"type": "object"}}])
-        self.post(body)
+        # Seed a legacy automatic tool-bearing binding (new selections cannot create one).
+        with patch("cortados_router.provider.vendor_lane.eligible_lanes", return_value={"cursor"}):
+            self.post(body)
         self.reg.local_recheck = lambda body, route: (False, "outward effect")
         later = dict(body, messages=body["messages"] + [{"role": "assistant", "content": self.reply["content"]},
                      {"role": "user", "content": "publish it"}])
@@ -369,7 +396,9 @@ class VendorEndpointR2Tests(VendorEndpointBase):
 
     def test_finding3_reaped_auto_conversation_reroutes_when_switch_off(self):
         body = dict(self.body, model="cortados", tools=[{"name": "Read", "input_schema": {"type": "object"}}])
-        self.post(body)
+        # Seed a legacy binding to exercise retirement across the capability-gate upgrade.
+        with patch("cortados_router.provider.vendor_lane.eligible_lanes", return_value={"cursor"}):
+            self.post(body)
         self.assertEqual(self.complete.call_count, 1)
         self.reap_all()
         self.assertEqual(self.reg.sessions, {})
