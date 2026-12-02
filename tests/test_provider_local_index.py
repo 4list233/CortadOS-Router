@@ -22,6 +22,7 @@ from cortados_router.provider import local_lane, routing
 from tests.test_provider_local import FakeOllama, LocalHarness, TAG, write_config
 from tests.test_provider_local_auto import AutoLocalBase, S1_ROUTE, body
 from tests.test_provider_sensitive import OUTWARD_TEXT, SECRET_TERM, ContinuationRecheckBase, SensitiveBase, scored
+from tests import test_provider_sensitive as sensitive_tests
 from tests.test_provider_sensitive import write_config as write_sensitive_config
 from cortados_router.provider import server
 from tests.test_provider import TOKEN
@@ -614,8 +615,8 @@ class ForcedOffEndToEndTests(ContinuationRecheckBase):
 
 class IndexBoundContinuationTests(ContinuationRecheckBase):
     """A conversation the index route moved to the local lane is an AUTOMATIC bind (its route is not `pinned`), so every
-    later turn takes local-sensitive's re-check (server.Handler._local_continuation_refused → continuation_admission):
-    an outward continuation is refused with the terminal 400 before it reaches the node; a safe one is relayed."""
+    later turn takes the local re-check: a COST bind moves to cloud on failure (#170);
+    a safe continuation stays local."""
 
     BAND = "R1"
 
@@ -626,6 +627,9 @@ class IndexBoundContinuationTests(ContinuationRecheckBase):
         self._scores = core.model_scores
         core.model_scores = lambda: json.loads(json.dumps(SCORES))
         selected = scored_route(14.0)                     # qwen-27b's code index 15.1 clears it at max_tokens 64
+        # #170 can now execute the cloud fallback; keep it on LocalHarness's FAKE Claude CLI.
+        selected.update(provider="claude-cli", model="claude-opus-test")
+        selected["route"]["chosen"].update(lane="claude", provider="claude-cli", model="claude-opus-test")
         routing.execution_routing.select = lambda core_, **kw: json.loads(json.dumps(
             {**selected, "route_id": "execution:provider:call:" + uuid.uuid4().hex[:8]}))
         local_lane._inflight.clear()
@@ -644,13 +648,11 @@ class IndexBoundContinuationTests(ContinuationRecheckBase):
         self.assertTrue(route["route"]["chosen"]["proxy"])
         self.assertTrue(any(h.startswith("local index route:") for h in route["route"]["hard_rules"]))
 
-    def test_outward_continuation_of_an_index_bound_conversation_is_refused_json(self):
-        self.assertRefusedOutward(stream=False)
-        self.assertIndexBound()
+    def test_outward_continuation_of_an_index_bound_conversation_moves_json(self):
+        sensitive_tests.AutoRouteBoundContinuationTests.assertMoved(self, stream=False)
 
-    def test_outward_continuation_of_an_index_bound_conversation_is_refused_streaming(self):
-        self.assertRefusedOutward(stream=True)
-        self.assertIndexBound()
+    def test_outward_continuation_of_an_index_bound_conversation_moves_streaming(self):
+        sensitive_tests.AutoRouteBoundContinuationTests.assertMoved(self, stream=True)
 
     def test_safe_continuation_of_an_index_bound_conversation_reaches_the_node(self):
         first, got = self.open()

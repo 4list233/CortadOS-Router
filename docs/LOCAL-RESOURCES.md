@@ -456,7 +456,7 @@ log and the routes row say). Per-node checks stay with the caller: the node's au
 lane by an automatic rule (auto_route, the sensitive flag / prefer / keyword, the refusal fallback) used to relay every
 later turn to the node unchecked, so "now email the signed invoice and mark it paid" after a harmless opening reached
 the node. Now every continuation of such a conversation is rescored by S1 before anything reaches the node
-(`server.Handler._local_continuation_refused` → `Registry.local_recheck` → `routing.continuation_admission` →
+(`server.Handler._local_continuation_why` → `Registry.local_recheck` → `routing.continuation_admission` →
 `local_admission`, under the band the conversation was bound with). S1 scores, through `core.decide` (the same scorer
 call, timeout and retry as the opening's routing call; a degraded result fails closed), `routing.continuation_text`:
 the latest user words (client reminders removed; on a tool-result turn with no words, the latest earlier user words)
@@ -476,15 +476,19 @@ and would be unusable. An admission is reused for 180 s
 (`routing.CONTINUATION_CACHE_S`) only for the same conversation, the same scored text and the same message count, so
 a new tool result, or the same words later in the conversation, is scored again; a client retrying the identical
 request reuses it. A refusal is never cached. A turn that is not admitted (outward, blast_radius 2 or more, a degraded
-or failed scorer, missing or garbled answers, no user words at all, no checker configured) is refused with a terminal
-**400** (`x-should-retry: false`, `invalid_request_error`): the conversation is bound to a local model and this turn
-needs a cloud model; start a new conversation (routed again) or pin a cloud model. Nothing was sent, so the
-conversation is untouched: a later turn on the same history that passes the gate continues it. The log names the
-route id and the gate's reason only. **An explicit local pin** (`sub/<local model or alias>`, the client's own choice)
-is **not rescored**. Moving a refused conversation to a cloud lane mid-way is a separate feature (#43, re-route when the
-Pro is unplugged); its seam is `server.Handler._local_continuation_refused`. `core.resolve`'s hard rule (outward
-effects floor the blast radius to 3, strong cloud models) is untouched: an outward request is never moved, whatever
-the trigger.
+or failed scorer, missing or garbled answers, no user words at all, no checker configured) never reaches the node.
+For a **COST-profile bind** (auto_route, published-index, cheapness), it **moves to cloud** (#170):
+`Handler._move_off_lane` routes afresh through S1 and scarcity with all local lanes excluded
+(`routing.NO_LOCAL_KEY`), seeding the new conversation from the request's history and keeping its floor and route pick.
+Under the registry move gate and old turn lock, it drops the old binding before writing the new route's
+`moved off local-<node>: <gate reason>; routed again with the conversation's history (was route <old>)` note.
+Concurrent duplicates get busy; history advanced while waiting gets 409; if the new route refuses, the old binding stays.
+For **sensitive, unknown or missing bind reasons**, privacy wins: the terminal **400**
+(`x-should-retry: false`, `invalid_request_error`) remains, with history untouched so a safe retry can continue locally.
+The log and route note use metadata reasons only, never request text. **An explicit local pin**
+(`sub/<local model or alias>`, the client's own choice) is **not rescored**.
+This implements the cost-continuation part of the #43 seam, not node-disconnection recovery.
+`core.resolve`'s hard rule (outward effects floor the blast radius to 3, strong cloud models) is untouched.
 
 **Effect boundary.** Scoring judges what the person (and the tools) said, not what the local model then does: asked to
 "draft a message locally; do not send", a model may still answer with a `send_email` call. So every turn an automatic
