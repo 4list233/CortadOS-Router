@@ -787,9 +787,69 @@ def standard_usage_pools(now: float | None = None) -> tuple[list[dict[str, Any]]
                                   owner_band_eq_h=d["owner_band_eq_h"], forced_eq_h=d["forced_eq_h"],
                                   absorbing_eq_h=d["absorbing_eq_h"],
                                   flex_absorbing_eq_h=d["flex_absorbing_eq_h"],
-                                  freshness=lambda lane, v: sc.reading_freshness(lane, v, now=now),
-                                  other_login=_other_login_lanes(reading))
+                                  state=lambda lane, v: _freshness_state(sc, lane, v, now),
+                                  other_login=_other_login_lanes(reading),
+                                  local=lambda: local_gate_reports(prices))
     return pools, got
+
+
+def _freshness_state(sc: Any, lane: str, v: dict[str, Any], now: float) -> dict[str, Any]:
+    """The reading_state contract built from scarcity.reading_freshness (fresh, failed), never held: the controller's
+    inputs exactly as before #170 stage 3. Stage 3c replaces this with stage 2's reading_state (held readings)."""
+    fresh, failed = sc.reading_freshness(lane, v, now=now)
+    fa = v.get("fetched_at")
+    fa = float(fa) if isinstance(fa, (int, float)) and not isinstance(fa, bool) else None
+    return {"fresh": bool(fresh), "failed": bool(failed), "held": False, "spent_hold": False, "fetched_at": fa,
+            "age_s": round(max(0.0, now - fa), 1) if fa is not None else None}
+
+
+def local_gate_reports(prices: dict[str, float] | None = None) -> list[dict[str, Any]]:
+    """The local nodes' gate capacity reports as standard_usage.capacity_pool takes them (#170 item 4): one per node
+    with a fresh report (provider/local_lane.gate_report, kept in this process from the gate's own answers; no network
+    here): {node, limit, inflight, tokens_per_s, price, age_s}. tokens_per_s is the node's first configured model's
+    verified deployment `measured_tokens_per_second` (scarcity.lane_scarcity's local lane, cache-only, matched by node
+    membership and exact model id, docs/LOCAL-RESOURCES.md "Per-model admission"), else the catalogue's
+    (model-scores local_models, matched by local_id); price is the catalogue's blended price, or `prices`. Without a
+    tokens_per_s and price the pool is unsized. Never raises: [] when there is no local config or it cannot be read."""
+    try:
+        from cortados_router.provider import local_lane
+        nodes = local_lane.nodes()
+    except Exception:
+        return []
+    cat: dict[str, dict[str, Any]] = {}
+    for m in (model_scores() or {}).get("local_models") or []:
+        if isinstance(m, dict) and isinstance(m.get("local_id"), str):
+            cat.setdefault(m["local_id"].casefold(), m)
+    try:
+        deployments = (_scarcity_module().lane_scarcity(refresh=False).get("local") or {}).get("deployments") or {}
+    except Exception:
+        deployments = {}
+    prices = prices or {}
+    out = []
+    for node in nodes:
+        try:
+            rep = local_lane.gate_report(node)
+            if rep is None:
+                continue
+            stamp = (getattr(local_lane, "_gate_reports", {}).get(node["node"]) or (None,))[0]
+            age = max(0.0, time.monotonic() - stamp) if isinstance(stamp, (int, float)) else None
+            tps = price = None
+            for m in node.get("models") or []:
+                mid = str(m.get("id") or "")
+                c = cat.get(mid.casefold()) or {}
+                deployment = deployments.get(mid) or {}
+                if node["node"] not in (deployment.get("nodes") or []):
+                    deployment = {}
+                t = deployment.get("measured_tokens_per_second") or c.get("measured_tokens_per_second") or c.get("tokens_per_s")
+                p = c.get("price_1m_blended_usd") or prices.get(mid)
+                if t and p:
+                    tps, price = t, p
+                    break
+            out.append({"node": node["node"], "limit": rep.get("limit"), "inflight": rep.get("inflight"),
+                        "tokens_per_s": tps, "price": price, "age_s": age})
+        except Exception:
+            continue
+    return out
 
 
 def _iso_utc(epoch: float) -> str:
@@ -818,9 +878,10 @@ def _scarcity_v2_pick(cands: list[dict[str, Any]], key: str | None, qualifies: C
     index >= the target, the host's admission check). Each pool is represented by its base model, the cheapest
     qualifying route on it (price, then the stronger). Routes are grouped by the pool id they count against
     (standard_usage.route_pool: the same ids pools_from_reading and allocate use; account lanes stay apart).
-    {"alloc": summary, "pick": {pool, weights, why} | None, "route": the route | None, "gates": {lane: 5-hour reset
-    epoch | None} of the lanes behind their 5-hour gate}; {"error": <exception name>} when the controller could not
-    run (never raises)."""
+    {"alloc": summary, "pick": {pool, weights, why} | None, "route": the route | None, "gates": {POOL ID: 5-hour reset
+    epoch | None} of the pools behind their 5-hour gate, "route_pools": {id(candidate): the pool id it counts against}
+    (every candidate: core.resolve's gate handling is keyed by pool id, #170 E-H)}; {"error": <exception name>} when the
+    controller could not run (never raises)."""
     from cortados_router import scarcity_v2 as sv2
     from cortados_router import standard_usage as su
     try:
@@ -829,10 +890,11 @@ def _scarcity_v2_pick(cands: list[dict[str, Any]], key: str | None, qualifies: C
         planned = alloc.get("pools") or {}
         sc = _scarcity_module()
         base: dict[str, dict[str, Any]] = {}
+        route_pools = {id(c): su.route_pool(c["lane"], _v2_sub_pool(sc, c), planned) for c in cands}
         for c in cands:
             if not qualifies(c):
                 continue
-            pid = su.route_pool(c["lane"], _v2_sub_pool(sc, c), planned)
+            pid = route_pools[id(c)]
             cur = base.get(pid)
             price = c.get("price") if c.get("price") is not None else float("inf")
             if cur is None or (price, -c["index"]) < (cur.get("price") if cur.get("price") is not None else float("inf"),
@@ -840,7 +902,7 @@ def _scarcity_v2_pick(cands: list[dict[str, Any]], key: str | None, qualifies: C
                 base[pid] = c
         pk = sv2.pick({pid: c.get("price") for pid, c in base.items()}, key, alloc, split_pick)
         out = {"alloc": sv2.summary(alloc), "pick": pk, "route": base[pk["pool"]] if pk and pk.get("pool") else None,
-               "gates": su.gated_lanes(pools, time.time())}
+               "gates": su.gated_lanes(pools, time.time()), "route_pools": route_pools}
         if got.get("errors"):
             out["input_errors"] = list(got["errors"])
         return out
@@ -1654,21 +1716,26 @@ def resolve(decision: dict[str, Any], unit_kind: str = "interactive", history_ch
                 # local or Cursor, included). No qualifying route left: a retryable refusal (gate_blocked: the
                 # provider answers 429 with Retry-After at the earliest gate reset), never a route onto a gated pool.
                 gates = v2["gates"]
+                # #170 review round 1 (E-H): gates are keyed by POOL id (standard_usage.gated_lanes), and a route is
+                # behind a gate when the pool it counts against is (route_pools: standard_usage.route_pool, the same
+                # key the pick uses), so Antigravity's gemini gate never takes out its claude-gpt routes.
+                rp = v2.get("route_pools") or {}
+                gpool = lambda c: rp.get(id(c), c["lane"])
                 # Review round 3 of #147: the refusal's lanes and Retry-After come only from routes that qualify (the
                 # same predicate as the pick: available, index >= the target, admitted), taken before the gate marks
                 # them unavailable. A gated route below the target or refused by admission never shortens Retry-After
                 # or names a lane the request could not have used.
-                gated_q = [c for c in cands if c["lane"] in gates and ok_of(c) and c["index"] >= target and admits(c)]
+                gated_q = [c for c in cands if gpool(c) in gates and ok_of(c) and c["index"] >= target and admits(c)]
                 for c in cands:
-                    if c["lane"] in gates and ok_of(c):
-                        at = gates[c["lane"]]
+                    if gpool(c) in gates and ok_of(c):
+                        at = gates[gpool(c)]
                         ch_of[id(c)] = {**ch_of[id(c)], "ok": False, "why": "5-hour window at its limit (scarcity v2 "
                                         "gate)" + (f" until {_iso_utc(at)}" if at is not None else "")}
                 if any(ok_of(c) and c["index"] >= target and admits(c) for c in cands):
                     rules.append(f"scarcity v2: {pk2['why']}; today's ranking stands among the routes not behind a "
                                  "5-hour gate")
                 else:
-                    resets = [gates[c["lane"]] for c in gated_q if gates[c["lane"]] is not None]
+                    resets = [gates[gpool(c)] for c in gated_q if gates[gpool(c)] is not None]
                     gate_blocked = {"reset_epoch": min(resets) if resets else None,
                                     "lanes": sorted({c["lane"] for c in gated_q})}
                     rules.append("scarcity v2: every qualifying pool is at its 5-hour limit; refused, retry after "
@@ -1679,8 +1746,13 @@ def resolve(decision: dict[str, Any], unit_kind: str = "interactive", history_ch
                 cands.remove(pick); cands.insert(0, pick)
                 v2_routed = True
                 al = v2["alloc"]
-                rules.append(f"scarcity v2: {pick['lane']}/{pick['model']} for this conversation (water level "
-                             f"{al['L']:g}%, {al['flex']:g} $-eq/h flexible demand; {v2['pick']['why']})")
+                if v2["pick"].get("over_by") is not None:
+                    # #170: the controller never refuses for overflow; a route onto a pool over its cap says so
+                    rules.append(f"scarcity v2: {pick['lane']}/{pick['model']} for this conversation (over its cap "
+                                 f"by {v2['pick']['over_by']:g} points; least over)")
+                else:
+                    rules.append(f"scarcity v2: {pick['lane']}/{pick['model']} for this conversation (water level "
+                                 f"{al['L']:g}%, {al['flex']:g} $-eq/h flexible demand; {v2['pick']['why']})")
             else:
                 rules.append("scarcity v2: " + (f"controller failed ({v2['error']})" if v2.get("error")
                                                 else (v2.get("pick") or {}).get("why")
@@ -1876,9 +1948,11 @@ TOKEN_COLUMNS = (("tok_input", "INTEGER"), ("tok_output", "INTEGER"), ("tok_cach
 # when it had no pick or did not run, and on every row from before it); v2_shadow is its record as JSON
 # (_scarcity_v2_record: today's pick, agree, the water level and each pool's rate / cap / forecast end; metadata only,
 # never request text). scripts/scarcity_v2_shadow_report.py reads them from a COPY of router.db.
+# #170 (equal pace): reading_age_s is the seconds since the chosen lane's last good usage reading at decision time
+# (scarcity.current(refresh=False)'s fetched_at for that lane), NULL for a lane without one (a local node's route).
 EXTRA_COLUMNS = TOKEN_COLUMNS + (("sensitive_cloud", "TEXT"), ("workload", "TEXT"), ("band_window", "TEXT"),
                                  ("route_pick", "TEXT"), ("exclude_relaxed", "TEXT"), ("v2_pick", "TEXT"),
-                                 ("v2_shadow", "TEXT"))
+                                 ("v2_shadow", "TEXT"), ("reading_age_s", "REAL"))
 V2_SHADOW_MAX = 4000        # a v2_shadow record longer than this is cut to its pick, today and agree (pools dropped)
 
 
@@ -1964,8 +2038,27 @@ def log_route(turn_id: str, meta: dict[str, Any], decision: dict[str, Any], r: d
             c.execute('UPDATE routes SET band_window=? WHERE turn_id=?', (str(meta["band_window"])[:8], turn_id))
         if shadow is not None:
             c.execute('UPDATE routes SET v2_pick=?, v2_shadow=? WHERE turn_id=?', (*shadow, turn_id))
+        if age is not None:
+            c.execute('UPDATE routes SET reading_age_s=? WHERE turn_id=?', (age, turn_id))
     shadow = _v2_columns(r.get("scarcity_v2"))
+    age = reading_age_s(ch.get("lane"), row[1])
     return _write_routes("log_route", write, raise_final=False)
+
+
+def reading_age_s(lane: str | None, now: float) -> float | None:
+    """Seconds since `lane`'s last good usage reading (its cached fetched_at; a failed try keeps the last good one's),
+    from the cache only (scarcity.current(refresh=False): never opens a vendor CLI). None for no lane, a lane without
+    a reading (a local node) or when the cache cannot be read: a lost age never fails the route's log (#99)."""
+    if not lane:
+        return None
+    try:
+        v = (_scarcity_module().current(refresh=False).get("lanes") or {}).get(lane)
+        fa = v.get("fetched_at") if isinstance(v, dict) else None
+        if not isinstance(fa, (int, float)) or isinstance(fa, bool):
+            return None
+        return round(max(0.0, float(now) - float(fa)), 1)
+    except Exception:
+        return None
 
 
 def _v2_columns(rec: Any) -> tuple[str | None, str] | None:
