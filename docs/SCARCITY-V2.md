@@ -182,6 +182,20 @@ the scheduler; until then the lazy path continues. Fixed-model providers start n
    it, `scarcity` goes `None`, the pool is excluded as `stale reading`, exactly as before this change. Managed local
    keeps its separate 120-second telemetry expiry (never held).
 
+   **Which window binds, and per pool (round 3, review t20261202103830-7e298131).** The binding window is chosen by
+   the ONE rule the roll itself uses (`reading_state.select_binding`, shared with `scarcity._roll`): the tightest
+   window, unless it is ≤ 0.3 and some window is negative — then the lowest (the expiring credit) binds. It is chosen
+   first and its `reset_epoch` read second: a week at −0.9 binds over a five-hour window at 0, so the hold ends with the
+   week's reset; a binding window with no `reset_epoch` gives no hold. Under hold the figures are re-rolled from the
+   windows that have **not** reset: the lane's `scarcity`/`tightest` from its general windows (else all, as
+   `lane_scarcity` always rolled them), `refusing` from its own unreset spent windows only. Each pool is evaluated on
+   its own windows (the general ones plus its own), against its own binding window's reset and its own spent windows'
+   resets, independently of the lane's hold: a Fable week that reset is never still published spent on the cached
+   figure while the all-models week is held (it re-rolls to the general figure it still draws on), and an unreset spent
+   Fable week is never dropped — or published fresh — because the all-models week reset (it stays `spent: true`,
+   `scarcity: None`, until its own reset). A hold never outlives a reset and never improves a standing (`expiring_pct`
+   is 0 while held).
+
    **Holding is opt-in** (`scarcity.lane_scarcity(..., hold: bool = False)`): the default stays today's behaviour
    byte for byte, because `s1/outcome/quota.py`'s quota door (`lane_scarcity(max_reading_age_s=3600)`, refuses on
    `scarcity None`) must stay strict — a held figure there would make the quota gate *more* permissive than today,

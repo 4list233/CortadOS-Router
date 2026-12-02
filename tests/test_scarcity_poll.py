@@ -139,8 +139,12 @@ class PollTests(unittest.TestCase):
         now = time.time()
         window = {"window": "week", "pool": "all", "used_pct": 97, "scarcity": .8,
                   "expiring_pct": 15, "reset_epoch": now + 3600}
+        # #170 round 3: a cached pool is re-rolled under hold from the windows it draws on (finish derives pools from
+        # the windows), so the fixture carries the Fable window its pool came from.
+        fable = {"window": "week", "pool": "fable", "used_pct": 50, "scarcity": .4,
+                 "expiring_pct": 15, "reset_epoch": now + 3600}
         lane = {"fetched_at": now - 1200, "tried_at": now - 10, "error": "RuntimeError",
-                "scarcity": .8, "refusing": False, "windows": [window],
+                "scarcity": .8, "refusing": False, "windows": [window, fable],
                 "pools": {"fable": {"scarcity": .8, "expiring_pct": 15}}}
         self.cache["lanes"] = {"claude": lane}
         self.save()
@@ -344,14 +348,21 @@ class HoldPoolTests(unittest.TestCase):
         self.assertEqual(row["pools"]["fable"]["expiring_pct"], 0)
 
     def test_fable_resets_first_not_spent(self):
-        # Fable's week (.9, the pool's binding) reset; the general week (.8) live: the pool re-rolls to the general
-        # figure it still draws on; the lane is held on the general week.
+        # Fable's week (.9, the pool's binding window) reset; the general week (.8) live: the pool's own hold is over
+        # (a hold never outlives its binding window's reset), so the pool is not published; the lane is held on the
+        # general week, and a Fable candidate falls back to that held lane figure (candidate_health).
         self.publish("claude", [window("all", .8, 80, FUTURE), window("fable", .9, 90, PAST)])
         row = self.row("claude")
         self.assertTrue(row["held"])
         self.assertEqual(row["scarcity"], .8)
-        self.assertEqual(row["pools"]["fable"]["scarcity"], .8)
-        self.assertFalse(row["pools"]["fable"]["spent"])
+        self.assertEqual(row["pools"], {})
+        from cortados_router import core
+        with patch.object(core, "_scarcity_module", return_value=sc):
+            cand = core.candidate_health({"provider": "claude-cli", "lane": "claude", "model": "claude-fable-5-1"},
+                                         core.lane_health(refresh=False))
+        self.assertTrue(cand["ok"])
+        self.assertEqual(cand["scarcity"], .8)
+        self.assertIsNone(cand["pool"])
         # Both reset: nothing to hold on, nothing published (today's None / {}).
         self.publish("claude", [window("all", .8, 80, PAST), window("fable", .9, 90, PAST)])
         row = self.row("claude")
@@ -401,14 +412,21 @@ class HoldPoolTests(unittest.TestCase):
         self.assertEqual(row["pools"]["gemini"]["scarcity"], .7)
 
     def test_a_pool_window_without_reset_epoch_cannot_hold(self):
+        # The pool's binding window (fable, .9) has no reset_epoch: no hold for the pool, whatever the general week does.
         self.publish("claude", [window("all", .8, 80, PAST), window("fable", .9, 90, None)])
         row = self.row("claude")
         self.assertFalse(row["held"])
         self.assertEqual(row["pools"], {})
-        # ... but with the general week live, the pool still draws on it (rolled without the unbound window).
         self.publish("claude", [window("all", .8, 80, FUTURE), window("fable", .9, 90, None)])
         row = self.row("claude")
+        self.assertTrue(row["held"])
+        self.assertEqual(row["pools"], {})
+        # The general week (.8) binding and live, the unbound fable window below it: the pool holds on the general week
+        # alone (the window without a reset_epoch is left out of the roll, never held).
+        self.publish("claude", [window("all", .8, 80, FUTURE), window("fable", .5, 50, None)])
+        row = self.row("claude")
         self.assertEqual(row["pools"]["fable"]["scarcity"], .8)
+        self.assertEqual(row["pools"]["fable"]["tightest"]["pool"], "all")
 
     def test_cursor_overflow_rule_applies_under_hold(self):
         # cursor-models spent and live, other-models held: the overflow rule (finish) holds the same way.

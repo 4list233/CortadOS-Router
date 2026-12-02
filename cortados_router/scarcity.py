@@ -23,6 +23,7 @@ if _compat_root not in _compat_sys.path:
 
 from cortados_router.compat import getenv as _env_get
 from cortados_router import agy_isolation as _agy_iso
+from cortados_router.reading_state import select_binding, binding_windows, reset_epoch as _reset_epoch
 
 import fcntl
 import json
@@ -1692,27 +1693,63 @@ def agy_pool(model: str) -> str:
 
 
 def _roll(wins: list[dict[str, Any]]) -> dict[str, Any]:
-    tight = max(wins, key=lambda w: w["scarcity"], default=None)     # the binding window; a 5-hour window at 0 never hides a week at −0.9 …
-    if tight and tight["scarcity"] <= 0.3:
-        low = min(wins, key=lambda w: w["scarcity"])
-        if low["scarcity"] < 0:                                       # … because when nothing is tight, the expiring credit wins
-            tight = low
+    tight = select_binding(wins)      # the binding window (reading_state.select_binding: the one rule the hold binds with too, #170 round 3)
     return {"scarcity": tight["scarcity"] if tight else None, "tightest": tight, "expiring_pct": min([w.get("expiring_pct", 0) for w in wins if not w["window"].startswith("5-hour")], default=0),   # only if EVERY long window it draws on has spare
             "spent": any(w["used_pct"] >= 99 for w in wins)}
+
+
+def _pool_windows(wins: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """Each separately-metered pool's windows: the lane's general windows plus its own (a model draws on both)."""
+    general = [w for w in wins if w.get("pool", "all") == "all"]
+    return {p: general + [w for w in wins if w.get("pool") == p]
+            for p in sorted({w.get("pool", "all") for w in wins} - {"all", "info"})}
+
+
+def _overflow(lane: str, pools: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Cursor's spent cursor-models pool draws on other-models (one rule for the fresh roll and the held one)."""
+    if lane == "cursor" and pools.get("cursor-models", {}).get("spent") and "other-models" in pools:
+        pools["cursor-models"] = {**pools["other-models"], "note": "Cursor-models pool spent: overflow draws on other-models"}
+    return pools
+
+
+def _spent_is_one(roll: dict[str, Any]) -> dict[str, Any]:
+    return {**roll, "scarcity": 1.0 if roll["spent"] else roll["scarcity"]}
 
 
 def finish(lane: str, rec: dict[str, Any]) -> dict[str, Any]:
     """Lane scarcity = its general windows; every other pool is scored on its own and combined with the general ones when a model draws on it."""
     wins = rec.get("windows") or []
     general = [w for w in wins if w.get("pool", "all") == "all"]
-    pools = {}
-    for p in sorted({w.get("pool", "all") for w in wins} - {"all", "info"}):
-        pools[p] = _roll(general + [w for w in wins if w.get("pool") == p])
-    if lane == "cursor" and pools.get("cursor-models", {}).get("spent") and "other-models" in pools:
-        pools["cursor-models"] = {**pools["other-models"], "note": "Cursor-models pool spent: overflow draws on other-models"}
+    pools = _overflow(lane, {p: _roll(ws) for p, ws in _pool_windows(wins).items()})
     base = _roll(general) if general else _roll([w for w in wins if w.get("pool") == {"cursor": "cursor-models", "antigravity": "gemini"}.get(lane)])
     return {**rec, "scarcity": 1.0 if base["spent"] else base["scarcity"], "refusing": base["spent"], "pools": {
-        p: {**v, "scarcity": 1.0 if v["spent"] else v["scarcity"]} for p, v in pools.items()}}
+        p: _spent_is_one(v) for p, v in pools.items()}}
+
+
+def _unreset(wins: list[dict[str, Any]], now: float) -> list[dict[str, Any]]:
+    """The windows a failed probe may still hold: those whose own reset_epoch has not passed (used % cannot fall before
+    a reset). A window without a reset_epoch cannot be held at all."""
+    return [w for w in wins if (_reset_epoch(w) or 0) > now]
+
+
+def _held_pools(lane: str, wins: list[dict[str, Any]], now: float) -> dict[str, dict[str, Any]]:
+    """A failed probe's pools, each on its OWN windows (#170 round 3): a pool is held while ITS binding window (the
+    same rule as its roll, select_binding over the general windows plus its own) has not reset, and its figures are
+    re-rolled from the windows that have not reset — so a pool whose own spent week reset is never still published
+    spent on a cached figure, and a pool drawing on an unreset spent window is never published fresh (nor dropped)
+    because the lane's general window reset: it stays spent (scarcity None, spent True) until that window's own reset.
+    Expiring credit is 0 under hold: a failed probe never improves a standing. Independent of the lane's own hold."""
+    pools: dict[str, dict[str, Any]] = {}
+    for p, ws in _pool_windows(wins).items():
+        live = _unreset(ws, now)
+        binding = select_binding(ws)
+        if binding is not None and any(binding is w for w in live):
+            pools[p] = {**_spent_is_one(_roll(live)), "expiring_pct": 0}
+        else:
+            spent = [w for w in live if w["used_pct"] >= 99]
+            if spent:
+                pools[p] = {"scarcity": None, "tightest": spent[0], "expiring_pct": 0, "spent": True}
+    return _overflow(lane, pools)
 
 
 def _anthropic_api() -> dict[str, Any]:
@@ -2012,7 +2049,10 @@ def lane_scarcity(max_reading_age_s: int = 6 * 3600, *, refresh: bool = True, ho
     None/{}/unset exactly as before #170 — s1/outcome/quota.py's strict quota door relies on this and is untouched.
     `hold=True` (the routing view, core.lane_health) additionally retains a failed lane's last good figures until
     its binding window resets (#170 round 2 revision): held, stale, age_s, fetched_at, spent_hold all come from
-    reading_state."""
+    reading_state. Under hold the figures are re-rolled from the windows that have not reset (#170 round 3): the
+    lane's scarcity/tightest from its general windows, refusing from its own unreset spent windows (spent_hold), and
+    every pool from its own windows (`_held_pools`), each against its own binding window's reset — a pool is
+    published, as held or as still spent, whether or not the lane's own hold runs. Expiring credit is 0 while held."""
     from cortados_router.reading_state import reading_state
     out = {}
     now = time.time()
@@ -2022,13 +2062,20 @@ def lane_scarcity(max_reading_age_s: int = 6 * 3600, *, refresh: bool = True, ho
         fresh, failed = state["fresh"], state["failed"]
         held = bool(hold and state["held"])
         spent_hold = bool(hold and state["spent_hold"])
-        usable = fresh or held
-        general = [w for w in v.get("windows") or [] if w.get("pool", "all") == "all"] or (v.get("windows") or [])
-        roll = _roll(general) if usable else {"tightest": {}, "expiring_pct": 0}
-        out[lane] = {"scarcity": v.get("scarcity") if usable else None, "tightest": roll["tightest"],
+        wins = [w for w in v.get("windows") or [] if isinstance(w, dict)]
+        general = binding_windows(wins)
+        if fresh:
+            roll = _roll(general)
+            figure, refusing, pools = v.get("scarcity"), bool(v.get("refusing")) or spent_hold, (v.get("pools") or {})
+        else:
+            # held: the binding window is unreset, so the roll over the unreset general windows has it; its figure is
+            # the lane's. Spent only while a spent window of its own is unreset (reading_state.spent_hold).
+            roll = _roll(_unreset(general, now)) if held else {"tightest": {}, "expiring_pct": 0}
+            figure = (1.0 if spent_hold else roll["scarcity"]) if held else None
+            refusing, pools = spent_hold, _held_pools(lane, wins, now) if hold else {}
+        out[lane] = {"scarcity": figure, "tightest": roll["tightest"],
                      "expiring_pct": 0 if held else roll["expiring_pct"],
-                     "refusing": (bool(v.get("refusing")) and usable) or spent_hold,
-                     "pools": ({p: {**r, "expiring_pct": 0} for p, r in (v.get("pools") or {}).items()} if held else (v.get("pools") or {})) if usable else {},
+                     "refusing": refusing, "pools": pools,
                      "held": held, "stale": bool(hold and state["stale"]), "age_s": state["age_s"], "fetched_at": state["fetched_at"],
                      "error": v.get("error") if failed else None, "config_dir": v.get("config_dir")}
         if lane == "local" and managed_local:
