@@ -302,6 +302,70 @@ class HoldPoolTests(unittest.TestCase):
     def row(self, lane, hold=True):
         return sc.lane_scarcity(refresh=False, hold=hold)[lane]
 
+    def test_reset_group_has_independent_unknown_candidate_health(self):
+        from cortados_router import core
+        unknown = dict(scarcity=None, spent=False, expiring_pct=0, tightest={}, held=False)
+        for reset_pool, live_pool in (("claude-gpt", "gemini"), ("gemini", "claude-gpt")):
+            with self.subTest(reset_pool=reset_pool):
+                self.publish("antigravity", [window(live_pool, 1, 100, FUTURE),
+                                             window(reset_pool, 1, 100, PAST)])
+                row = self.row("antigravity")
+                self.assertEqual(row["pools"][reset_pool], unknown)
+                self.assertTrue(core._health_row(None, {}, 0, False)["ok"])
+                with patch.object(core, "_scarcity_module", return_value=sc):
+                    health = core.lane_health(refresh=False)
+                    candidate = core.candidate_health(
+                        dict(lane="antigravity", model="unused", pool=reset_pool), health)
+                    self.assertTrue(candidate["ok"], candidate)
+                    self.assertIsNone(candidate["scarcity"])
+                    self.assertFalse(core.candidate_health(
+                        dict(lane="antigravity", model="unused", pool=live_pool), health)["ok"])
+        # The general window really is shared: its refusal must still reach Fable.
+        self.publish("claude", [window("all", 1, 100, FUTURE), window("fable", 1, 100, PAST)])
+        with patch.object(core, "_scarcity_module", return_value=sc):
+            self.assertFalse(core.candidate_health(
+                dict(lane="claude", model="claude-fable-5-1"), core.lane_health(refresh=False))["ok"])
+
+    def test_fresh_and_held_figures_match_for_every_lane_shape(self):
+        shapes = [
+            ("claude", [("all", .6, 60), ("fable", 1, 100)]),
+            ("codex", [("all", .7, 70), ("all", 1, 100)]),
+            ("cursor", [("info", 1, 100)]),
+            ("cursor", [("info", 1, 100), ("cursor-models", .4, 40), ("other-models", .9, 90)]),
+            ("cursor", [("info", 1, 100), ("cursor-models", 1, 100), ("other-models", .4, 40)]),
+            ("antigravity", [("gemini", .4, 40), ("claude-gpt", 1, 100)]),
+            ("anthropic-api", [("all", 1, 100)]),
+        ]
+        with patch.object(sc.time, "time", return_value=NOW):
+            for lane, shape in shapes:
+                wins = [window(p, s, u, FUTURE + i, name="window-%d" % i)
+                        for i, (p, s, u) in enumerate(shape)]
+                with self.subTest(lane=lane, shape=shape):
+                    fresh = self.publish(lane, wins)
+                    held = self.row(lane)
+                    self.assertEqual((held["scarcity"], held["refusing"]),
+                                     (fresh["scarcity"], fresh["refusing"]))
+                    self.assertEqual(held["expiring_pct"], 0)
+                    self.assertEqual({p: (r["scarcity"], r["spent"]) for p, r in held["pools"].items()},
+                                     {p: (r["scarcity"], r["spent"]) for p, r in fresh["pools"].items()})
+                    self.assertTrue(all(r["expiring_pct"] == 0 for r in held["pools"].values()))
+                    self.assertIsNone(self.row(lane, hold=False)["scarcity"])
+                    for i in range(len(wins)):
+                        reset = [dict(w, reset_epoch=PAST) if j == i else dict(w)
+                                 for j, w in enumerate(wins)]
+                        self.publish(lane, reset)
+                        row = self.row(lane)
+                        for figure in [row] + list(row["pools"].values()):
+                            tight = figure.get("tightest") or {}
+                            self.assertNotEqual(tight.get("window"), wins[i]["window"])
+                    self.publish(lane, [dict(w, reset_epoch=PAST) for w in wins])
+                    row = self.row(lane)
+                    self.assertIsNone(row["scarcity"])
+                    self.assertFalse(row["refusing"])
+                    for pool in row["pools"].values():
+                        self.assertEqual(pool, dict(scarcity=None, spent=False, expiring_pct=0,
+                                                    tightest={}, held=False))
+
     def test_a_reset_fable_pool_is_not_published_spent_while_the_general_hold_runs(self):
         # Repro 2a: general week live (binding, .8); Fable's own week spent (99 %) but ALREADY RESET. The cached pool
         # says scarcity 1.0 / spent — under the general hold it must be re-rolled from the windows that have not reset.
