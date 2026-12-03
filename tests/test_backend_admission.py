@@ -81,6 +81,10 @@ class RegistryBase(unittest.TestCase):
         self.reg.ended_runs = lambda: set()
         self.turn = wire.parse_request({"tools": [READ], "messages": [{"role": "user", "content": "x"}]})
 
+    def tearDown(self):
+        for s in self.made:                             # ends the registry's watcher thread
+            s.proc.rc = 0
+
     def open(self, provider="claude-cli", conv=None, waiting=False, idle=0.0, **route):
         s = self.reg.new(self.turn, keep=True, route={"provider": provider, "model": "m", **route},
                          scope=conv, wire_path="/v1/messages")
@@ -118,6 +122,59 @@ class CountingTests(RegistryBase):
         # Reused helper pid is not the old process.
         entry.observe({102: (1, "another process")})
         self.assertEqual(self.view()["mb"], 0)
+
+    def real_tree(self):
+        """(root, helper pid): a real process and its helper, which outlives it in another session."""
+        code = ("import subprocess, sys, time; p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'], "
+                "start_new_session=True, stdout=subprocess.DEVNULL); print(p.pid, flush=True); time.sleep(120)")
+        root = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE)
+        self.addCleanup(root.stdout.close)
+        self.addCleanup(lambda: (root.kill(), root.wait()))
+        helper = int(root.stdout.readline())
+
+        def end():
+            try:
+                os.kill(helper, 9)                      # ours: it sleeps 120 s, longer than this test
+            except ProcessLookupError:
+                pass
+        self.addCleanup(end)
+        return root, helper
+
+    def test_a_backend_without_a_run_counts_its_orphaned_helper(self):
+        b = self.reg.reserve_transient()
+        root, helper = self.real_tree()
+        with run_procs.holding(b):                      # an ordinary session: no x-cortados-run-id, so no scope
+            run_procs.track(root, "claude")
+        self.assertEqual(self.reg._run_procs, {})       # run-ended release stays run-scoped
+        self.assertTrue(until(lambda: any(helper in e.helpers() for e in b.trees)))
+        self.reg.release_transient(b)
+        root.kill()
+        root.wait()
+        self.assertTrue(b.running())
+        self.assertEqual(self.view()["mb"], CLAUDE)
+        self.reg.release_run(RUN)                       # another run's end is not this session's
+        os.kill(helper, 0)
+        os.kill(helper, 9)
+        self.assertTrue(until(lambda: self.view()["mb"] == 0))
+        self.assertTrue(until(lambda: not self.reg._watching))  # the watcher ends with the last tree
+
+    def test_a_conversation_without_a_run_is_tracked(self):
+        with mock.patch.object(threading.Thread, "start"):
+            s = self.open()
+        (entry,) = s.admitted.trees
+        self.assertIs(entry.proc, s.proc)
+        self.assertEqual(self.reg._run_procs, {})
+
+    def test_a_run_and_its_admission_share_one_entry(self):
+        with mock.patch.object(threading.Thread, "start"), run_procs.scope(self.reg, RUN):
+            s = self.open()
+        self.assertEqual([id(e) for e in self.reg._run_procs[RUN]], [id(e) for e in s.admitted.trees])
+
+    def test_a_root_that_is_no_real_child_has_no_descendants(self):
+        # pid 0's children are the whole machine: a stand-in's tree must never be that.
+        entry = run_procs.Tracked(Proc())
+        entry.observe({1: (0, "launchd"), 50: (1, "x")})
+        self.assertEqual(entry.helpers(), {})
 
     def test_kinds_and_weights(self):
         self.open()
