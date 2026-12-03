@@ -417,6 +417,36 @@ def one_shot_content(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [{"type": "text", "text": "Conversation so far:\n" + transcript_text(messages)}]
 
 
+def marked_side_query(messages: list[dict[str, Any]], content: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+    """`content` (one_shot_content of `messages`) with one cache marker, for Claude Code's auto-mode classifier on the
+    Claude CLI (docs/SIDE-QUERY-CACHE.md); None for any other request, which is then sent as it is.
+
+    The classifier marks the action under review, which is history in its next call. The CLI marks only the last block,
+    which no later call repeats, so without this marker nothing is reused. The text is the same, character for character
+    (checked below); a flattened conversation is only cut at the client's own block boundaries, where the API looks for
+    earlier cache entries. The marker is the provider's own: the client's carry TTLs that collide with the CLI's
+    (without_cache_control). Never the last block: the CLI marks that one itself."""
+    raw = [(m.get("role"), b) for m in messages if isinstance(m.get("content"), list)
+           for b in m["content"] if isinstance(b, dict)]
+    texts = [b["text"] if b.get("type") == "text" and isinstance(b.get("text"), str) else "" for _, b in raw]
+    start = next((i for i, t in enumerate(texts) if t.strip() == "<transcript>"), len(raw))
+    at = max((i for i in range(start + 1, len(raw) - 1) if raw[i][1].get("cache_control") and texts[i].strip()),
+             default=None)
+    if at is None:
+        return None
+    if len(messages) == 1:
+        out = list(content)
+    else:
+        lines = [transcript_text([{"role": role, "content": [b]}]) for role, b in raw]
+        out = [{"type": "text", "text": ("\n" if i else "Conversation so far:\n") + line} for i, line in enumerate(lines)]
+        if "".join(b["text"] for b in out) != content[0].get("text"):
+            return None
+    if len(out) != len(raw):                            # a block one_shot_content left out: positions would not match
+        return None
+    out[at] = dict(out[at], cache_control={"type": "ephemeral"})
+    return out
+
+
 # ------------------------------------------------------------------ rebuild (server.Registry.rebuild, issue #43)
 # A conversation whose client compacted or edited its history no longer matches its backend session, which holds the
 # old history. The endpoint then starts a fresh backend and seeds it with the client's CURRENT history, as text: a

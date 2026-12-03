@@ -74,6 +74,10 @@ SCRATCH_REFUSED = ("cortados: not run. This call names {name}, the relay backend
 # which run_turn checks as well. This bridge passes no --fallback-model, so a refusal always reaches it.
 REFUSAL_EVENT = "model_refusal_no_fallback"
 
+# Set when the API refused a side query's cache marker (BridgeSession.marked_prompt), e.g. because a newer CLI uses all
+# four markers itself: none is sent again until the provider restarts. Those calls then cost more but still get a verdict.
+_marker_refused = False
+
 
 def names_scratch(args: Any, scratch: Path) -> bool:
     """Whether a tool call's input names the backend's scratch dir. Its basename (cortados-bridge-<random>) is unique,
@@ -166,16 +170,21 @@ class BridgeSession:
         # independent of the shim's abort, which may never be sent if the shim dies with its owner.
         self._exited = False
         self._closing = False
+        self.marked_prompt: list[dict[str, Any]] | None = None     # anthropic_wire.marked_side_query of the one turn
         self._exit_handler: Callable[[Any], None] | None = None
         self.dir = Path(tempfile.mkdtemp(prefix=SCRATCH_PREFIX, dir=scratch_root))
         self._stderr = None
         prefix = [claude_bin] if isinstance(claude_bin, str) else list(claude_bin)   # a list lets tests run a fake CLI
         try:
             (self.dir / SCRATCH_WORK).mkdir()
+            # A tool-less session is one call on its own CLI, so it can only reuse a cache another CLI wrote: its system
+            # prompt must not name this CLI's random directory (docs/SIDE-QUERY-CACHE.md). With tools it must: the model
+            # can aim a call at that path.
+            named = self.dir if tools else self.dir.with_name(SCRATCH_PREFIX + "*")
             args = prefix + ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
                     "--tools", "", "--setting-sources", "", "--settings", json.dumps({"disableAllHooks": True}),
                     "--system-prompt", (system or "You are a helpful assistant.") + "\n\n"
-                    + SCRATCH_NOTE.format(work=self.dir / SCRATCH_WORK)]
+                    + SCRATCH_NOTE.format(work=named / SCRATCH_WORK)]
             if tools:
                 (self.dir / "tools.json").write_text(json.dumps(tools))
                 (self.dir / "mcp.json").write_text(json.dumps({"mcpServers": {BRIDGE_SERVER: {
@@ -195,7 +204,9 @@ class BridgeSession:
                 args += ["--strict-mcp-config"]
             if model:
                 args += ["--model", model]
-            env = claude_env(config_dir, {"MCP_TOOL_TIMEOUT": str(int(CLI_TOOL_TIMEOUT_S * 1000))})  # call + abort + startup slack
+            env = claude_env(config_dir, {"MCP_TOOL_TIMEOUT": str(int(CLI_TOOL_TIMEOUT_S * 1000)),  # call + abort + startup slack
+                                          # marked_prompt's marker lasts 5 minutes; the API refuses a longer one after it
+                                          **({} if tools else {"FORCE_PROMPT_CACHING_5M": "1"})})
             self._stderr = open(self.dir / "stderr.log", "w")
             self.proc = popen(args, cwd=self.dir / SCRATCH_WORK, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=self._stderr, text=True, bufsize=1)
@@ -243,6 +254,8 @@ class BridgeSession:
     def send_user(self, content: list[dict[str, Any]], timeout: float) -> None:
         """Write one user message, under write_line's deadline rule."""
         self.last_used = time.time()
+        if self.marked_prompt and not _marker_refused:
+            content = self.marked_prompt                # the same text, with its cache marker
         write_line(self.proc, json.dumps({"type": "user", "message": {"role": "user", "content": content}}) + "\n",
                    timeout, "the headless CLI")
 
@@ -393,6 +406,11 @@ class BridgeSession:
                     # error: the conversation stays usable and the server decides what the client sees.
                     return blocks, "refusal", usage or ev.get("usage") or {}
                 if ev.get("is_error"):
+                    if self.marked_prompt and "cache_control" in str(ev.get("result")):
+                        global _marker_refused
+                        _marker_refused = True
+                        logger.warning("cortados bridge %s: the API refused the side query's cache marker; sent without "
+                                       "one from now on", self.id[:8])
                     raise BridgeError("the headless CLI reported an error: "
                                       f"{log_text(ev.get('result') or ev.get('subtype'))}")
                 return blocks, "end_turn", usage or ev.get("usage") or {}

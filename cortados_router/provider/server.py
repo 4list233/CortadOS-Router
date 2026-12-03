@@ -4527,6 +4527,8 @@ class Handler(BaseHTTPRequestHandler):
                     reg.drop(session)
                 return
         outcome: dict[str, Any] = {}
+        if one_shot and wire is ANTHROPIC and isinstance(session, BridgeSession):
+            session.marked_prompt = anthropic_wire.marked_side_query(body["messages"], turn.content)
         office_key = self._office_turn_start(session, one_shot=one_shot)
 
         def work():
