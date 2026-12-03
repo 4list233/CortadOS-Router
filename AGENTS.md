@@ -19,7 +19,7 @@ is the long form.
   `scripts/host_capacity_measure.py` samples host RSS read-only, never configures capacity.
   Tests: `tests/test_container_images.py`, `tests/test_host_capacity_measure.py`;
   evidence and owner-only prerequisites: `docs/runbooks/CONTAINER-SPIKE-REPORT.md`,
-  `docs/runbooks/CONTAINER-HOST-SETUP.md`. Live Docker evidence remains pending.
+  `docs/runbooks/CONTAINER-HOST-SETUP.md`. Air arm64 pilot run 2026-12-03; amd64 not run.
 - `cortados_router/` — router package. `core.py` resolve/decide (CLI: `table`, `decide`),
   `scarcity.py` quota reading via vendor CLIs (`scarcity_codex.py` parses Codex's `/status`; the agy probe runs through
   `agy_isolation.py`: allowlisted env, configured absolute binary, allowlists of agy 1.5.16's real config files (missing settings = first-run pending), the subscription proven from

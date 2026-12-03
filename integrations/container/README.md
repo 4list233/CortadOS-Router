@@ -14,7 +14,7 @@ scripts/container_image.sh build cortados-task
 scripts/container_image.sh verify cortados-task
 ```
 
-No Docker has been run by this change. See
+First built on the Air (linux/arm64) on 2026-12-03. See
 [owner setup](../../docs/runbooks/CONTAINER-HOST-SETUP.md) and
 [spike report](../../docs/runbooks/CONTAINER-SPIKE-REPORT.md).
 The first build resolves `debian:12-slim` with Docker, records its registry digest
@@ -28,14 +28,13 @@ Both arm64 and amd64 use the same Dockerfile. Build on the target host; Node's D
 `TARGETARCH` mapping selects the checksum and maps amd64 to Node's x64 name.
 On Windows use Linux amd64 containers under WSL2, not Windows containers; the
 RTX3060 is not required by this CPU-only image. Architecture-specific image IDs
-will differ. Both native builds remain unproven; see the recovery handback and
-owner checklist in the spike report, including the base index/platform check.
+will differ. The arm64 build is proven on the Air; the amd64
+build is not. The pinned base digest is an index holding both; see the spike report.
 
 ## Provenance and package policy
 
 - Base: [official Debian image](https://hub.docker.com/_/debian), `12-slim`;
-  digest is deliberately `pending-first-build` until the first authorized build.
-  An anonymous registry lookup could not be completed under the worker's shell policy.
+  digest recorded in the table by the first build (2026-12-03), an OCI index with arm64 and amd64.
 - Node **22.23.5**: [official checksums](https://nodejs.org/dist/v22.23.5/SHASUMS256.txt).
   arm64: `2babb9eb5264860d540849f4b064a6fbdebcdc323657d9d382ce23d313fd5e09`;
   x64: `cdeb8670a0c81f51b4dc4ac61919f9b1ad917b304bf8221eb939570663d240f8`.

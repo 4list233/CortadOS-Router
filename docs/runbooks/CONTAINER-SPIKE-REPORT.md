@@ -1,10 +1,8 @@
 # Container spike report — stage 1
 
-**NOT RUN — Docker Desktop not installed on the Air (owner action, see
-[CONTAINER-HOST-SETUP.md](CONTAINER-HOST-SETUP.md)).**
-
-No Docker commands, installs, real children or provider calls were executed by the worker.
-Offline definitions are not evidence of a successful image build or containment.
+**Air pilot RUN 2026-12-03** (task t20261203173519-d2f8724e, linux/arm64). The final synthetic
+spike passes; amd64/WSL2, the Pro and the Studio are NOT RUN. Independent verification and
+review are pending. Sections from "Offline worker evidence" down are earlier records.
 
 ## Commands after owner setup
 
@@ -12,6 +10,7 @@ From this checkout on the Air, with Docker in PATH:
 
 ```sh
 export PATH="$HOME/.docker/bin:/usr/local/bin:$PATH"
+# Non-GUI session: the Keychain credential helper refuses; see build 3 below.
 scripts/container_image.sh build cortados-task
 # Review/commit the first-build table digest before distributing the image.
 scripts/container_image.sh verify cortados-task
@@ -30,22 +29,60 @@ a successful body cannot mask failed cleanup. Synthetic mount artifacts remain u
 No token is passed and no home/repository mount is used.
 No proxy/learn mode or five-minute real prompt here: those are deferred to stage 3.
 
-## Docker results — pending
+## Docker results — Air, 2026-12-03
+
+Values are from [attempt 8](container-spike-results/20261203-attempt-8.txt), script at `3b4b0b2`,
+exit 0. Raw files: [`container-spike-results/`](container-spike-results/).
 
 | Check | Measured result | Evidence |
 |---|---|---|
-| Docker client/server version | | |
-| Image ID and registry digest / pins label | | |
-| Fake-child stdout under identical-path task/workspace mounts | | |
-| File owner through VirtioFS matches host uid | | |
-| Only named bind mounts visible; sentinel, SSH home, socket absent | | |
-| Internal network; curl example.com fails within 5 seconds | | |
-| Detached setsid/env -i/nohup sleep alive before kill | | |
-| docker kill: host sleep absent; docker ps -a empty | | |
-| Boot time <5 seconds | | |
-| docker stats --no-stream memory sample | | |
-| cgroup memory.peak bytes | | |
-| Cleanup on success/failure | | |
+| Docker client/server version | PASS: 29.10.1 / 29.10.1, Docker Desktop 4.101.0, linux/arm64, cgroup v2, 8 CPUs, 8319696896 bytes | attempt 8; `docker info` |
+| Image ID and registry digest / pins label | PASS: ID `sha256:735db724f3c0dc6c4ece0d75a09dcf663c429af45e08cd4136b223fac6fdffd2`; base `debian:12-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e`; pins `e0405247f26a688561211b8210e37920765e0d93146ade759477309b075cc0f2`; 1201028625 bytes (1.2 GB on disk, 328 MB content). Local image, not published | attempt 8; image inspect |
+| Fake-child stdout under identical-path task/workspace mounts | PASS | attempt 8 |
+| File owner through VirtioFS matches host uid | PASS: container uid 1000, host file uid 501 gid 20 | attempt 8 |
+| Only named bind mounts visible; sentinel, SSH home, socket absent | PASS: exactly the two binds | attempt 8 |
+| Internal network; curl example.com fails within 5 seconds | PASS: example.com exit 6 (no DNS), 1.1.1.1 exit 7 (no connection); ready in 0.194 s including both. Reachability of host services (gateway, `host.docker.internal`): NOT TESTED | attempt 8 |
+| Detached setsid/env -i/nohup sleep alive before kill | PASS | attempt 8 |
+| docker kill: host sleep absent; docker ps -a empty | PASS: state after kill `false 0 137`, zero containers. The macOS `ps` scan is also empty but cannot see inside the VM, so it is weak evidence | attempt 8 |
+| Boot time <5 seconds | PASS: 0.153 s (clean attempts 2, 6, 7, 8: 0.177, 0.147, 0.146, 0.153) | `docker run -d` return, wall clock |
+| docker stats --no-stream memory sample | 1.695 MiB of 768 MiB (synthetic `sleep` child, not a real task) | attempt 8 |
+| cgroup memory.peak bytes | 9453568 (synthetic child, not a real task) | attempt 8 |
+| Cleanup on success/failure | PASS: success leaves none (8); SIGTERM mid-run exits 143, no container or network left (4); another run's container is left running, listed, and the spike exits 1 (5) | attempts 4, 5, 8 |
+
+Failed and superseded attempts (kept):
+
+- **Builds 1 and 2 FAILED** ([1](container-spike-results/20261203-build-1-failed-keychain.log),
+  [2](container-spike-results/20261203-build-2-failed-keychain.log)): `docker pull` calls the Keychain
+  credential helper, which refuses in a non-GUI session. Build 2 used an empty client config, but the
+  client auto-detects the helper on PATH. The Keychain was not touched.
+- **Build 3 PASS**, 38.88 s: anonymous pull. `DOCKER_CONFIG` held only `cliPluginsExtraDirs`,
+  `DOCKER_HOST` was the Desktop socket and PATH held `docker` but no helper. No Docker setting or
+  pin changed. Node checksum `OK`; Anthropic key fingerprint and exact apt version enforced.
+  Log sha256 `ce2cc7f5442c97b6c9257f5f6c9345d1542833123420e3ea2438afc5889619f2` (not committed).
+- **Attempt 1 INVALID though exit 0:** `boot_seconds=-0.0002` (Python 3.9's monotonic clock is per
+  process here), and the network check accepted any curl failure. Fixed in `15e8fd8`.
+- **Attempt 2** exit 0, superseded: its bare `[[ ]]` checks could not fail.
+- **Attempt 3** expected failure, wrong detail: with another run's container present it exited 1 but
+  printed `ORPHAN=PASS` first. macOS bash 3.2 ignores `set -e` for a bare `[[ ]]`. Fixed in `7c28e9f`.
+- **Attempts 6 and 7** exit 0, superseded by 8: they saved the host process list. Fixed in `3b4b0b2`.
+
+Base digest: `application/vnd.oci.image.index.v1+json` with linux/amd64 and linux/arm64/v8
+(`docker buildx imagetools inspect`). The amd64 **build** is still unproven.
+
+Tools under the spike's lockdown flags with `--network none` all start: Claude Code 2.1.333,
+Node v22.23.5, Python 3.11.2, git 2.39.5, ripgrep 13.0.0. `/tmp` measured
+`tmpfs rw,nosuid,nodev,noexec`; nothing in this synthetic pilot needed an executable `/tmp`.
+**BLOCKED (owner decision pending):** running anything from a temporary mount; `noexec` stays.
+
+Host: free disk 19 → 16 GiB (`df`, host-wide). Docker: images 1.203 GB, build cache 1.137 GB
+(overlapping). Process RSS seen: com.docker.sailor 401280 KiB, com.docker.backend 133792 KiB.
+The VM process was not identified, so total VM memory use is NOT MEASURED.
+Docker's default bridge network was recreated at 22:42:04Z, around build 3; cause unknown
+(this task did not restart Docker or change settings).
+
+Left on the host: eight `~/CortadOS/active/container-spike.*` folders (0700, under 1 MB each).
+Six (`MdefKC QmstFT dYc5TX cVW5Pa NPbDAw VEFm6C`) hold `host-ps.txt`, a full host process list written
+by the old script. Deleting them was refused (outside this task's worktree): an orchestrator action.
 
 The stats sample is instantaneous, not a peak. The script separately reads cgroup v2
 `memory.peak`; both must be retained. Boot is measured through detached docker run's
