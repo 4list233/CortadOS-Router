@@ -1,5 +1,26 @@
 # Scarcity v2: one standardized usage, equal end-of-window use, expiry pressure, burn-up and drain work
 
+## API pacing target override (step 4, 2026-12-02)
+
+`api-credit.json` accepts optional per-grant `spend_by` (ISO 8601 with offset,
+after granted and no later than expires minus one hour). `api_credits.window_numbers`
+owns the pacing window used by `core.api_pace`, scarcity and the v2 controller's
+expiry-pressure terms: the earliest counting grant's spend-by replaces the real
+last counting hour. Omitted means the old last-counting-hour target. The binding
+percentage remains max(grant usage/grant limit, monthly usage/monthly limit),
+normalized to the configured stop fraction, so monthly headroom still binds.
+
+A passed spend-by is not an expiry: keep a rolling one-hour urgent pacing horizon,
+never beyond the real counting cutoff. This avoids zero share from a past reset
+while still refusing work at the actual expiry boundary. Legacy expiry preference
+also uses spend-by. Real expiry metadata and reservation admission remain unchanged;
+changing a pacing target does not invalidate a Console accounting baseline.
+The rolling hour limits numerical urgency without adding an admission exception.
+
+December recommendation: `2026-12-16T20:16:00-05:00`, org limit unchanged at $200,
+monthly stop line $190. See README “API credit lane” for the $143-headroom calculation,
+turn-cost sensitivity and the distinction between budget share and routing share.
+
 Design 2026-11-24 (branch `scarcity-v2-design`, on top of #143). The replay script is `scripts/scarcity_v2_replay.py`;
 it runs offline on a read-only copy of the router's state.
 

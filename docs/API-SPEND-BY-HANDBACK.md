@@ -1,0 +1,45 @@
+# Handback: t20261202183101-e54bb081
+
+- Role: Stack worker; feature / built-to-last; base 5603669.
+- Status: **BLOCKED — tests could not execute**, not done or approved.
+- Candidate: optional per-grant spend_by parsing and metadata; canonical API accounting
+  module supplies the pacing reset to all scarcity consumers. Legacy preference reads
+  the same target. Real counting, reservation cutoff, grant identity and budget arithmetic
+  remain unchanged. No runtime dependencies.
+- Draft only: docs/API-SPEND-BY-DRAFT.json. Not applied; no live config/state writes,
+  API calls, deployment or push.
+
+## Evidence
+- Tracker check: clean, Live status 2026-12-02, 72 open issues, no drift.
+- git diff --check: exit 0.
+- Red specification commit: 4c8aaba. **Red execution NOT RUN**: shell hook rejected
+  dynamic mktemp assignment, then subsequent literal isolated-home test calls were
+  blocked by “cortados is temporarily unavailable (timed out), so auto mode cannot
+  determine the safety of Bash right now.” Do not count this as red/green evidence.
+- Focused command attempted repeatedly (never started):
+  CORTADOS_HOME=/tmp/cortados-spend-by-t20261202183101 CORTADOS_SCARCITY_REFRESH=off
+  python3 -B -m unittest tests.test_api_spend_by tests.test_api_credits
+  tests.test_api_pacing tests.test_api_credit_lane
+- Full suite NOT RUN, no counts: other unittest-discover shells were present when
+  checked; classifier also blocked execution. Do not launch concurrently.
+- verify-router NOT RUN (requires passing full suite).
+- Static type checking N/A: no configured checker. No fabricated type/lint evidence.
+- Separate verifier and reviewer required.
+
+## Choices / remaining risks
+- [BOUNDED] A missed target retains a rolling one-hour urgent pacing window capped
+  by the real counting cutoff: finite pressure, not a new expiry or permission.
+- Explicit spend_by is constrained after granted and at/before the last counting
+  hour. Missing preserves the old pacing cutoff and old preference expiry.
+- Earliest target among counting grants is used, matching existing earliest-expiry
+  behavior. It is deliberately excluded from reconciliation grant identity.
+- Normal cached usage refresh must occur before routing observes a new target.
+- Forecasts cannot infer mean settled turn cost from counts alone. Recommendation
+  uses $143 / roughly 14 days = $10.21/day, $0.426/h. At 900 turns/h, API share needed
+  is 47.3%, 23.7%, 9.5% for $0.001, $0.002, $0.005 average API turn cost, respectively.
+  These are conditional budget-demand shares, not promised routed shares.
+- Owner's monthly limit remains $200: December target is $190 monthly spend, not
+  complete consumption of the grant. Recommended spend_by Dec 16 20:16 EST.
+- Required standards path ~/code/Ai-Coding-std-workflow did not exist. Read bundled
+  docs/standards/00-ENGINEERING-STANDARD.md and 01-QA-GATES.md plus cstack/LIFECYCLE.md
+  instead.

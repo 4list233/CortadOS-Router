@@ -560,6 +560,29 @@ fails if a literal value is ever placed there.
 
 ## API credit lane (#114)
 
+**Optional early spend-down (2026-12-02).** Each grant may set `spend_by`, an ISO 8601
+timestamp **with offset**, after `granted` and no later than one hour before `expires`.
+It changes pacing and expiry preference only; it does not change grant identity, accounting,
+expiry admission, reservations, the 95% stop line or the org monthly limit. Without it,
+pacing still targets the last counting hour. Multiple counting grants use the earliest target.
+After a missed target the pacing window rolls forward one hour (bounded by the real counting
+cutoff), so remaining credit stays available and urgently paced until actually exhausted or expired.
+Cached readings take effect on the next normal API usage refresh.
+
+For December 2026, the owner keeps the org limit at **$200**: target **$190 monthly
+spend**, not all $200 of the grant. Recommended draft: add
+`"spend_by": "2026-12-16T20:16:00-05:00"` to **API credit (Ultra) Dec** only.
+Do not change the real Dec 30 expiry or the org limit. With about $143 headroom on Dec 2,
+roughly 14 days remain: about **$10.21/day ($0.426/hour)** is needed.
+The supplied 206 API turns out of ~900/hour establish today's share, **22.9%**, but
+not dollars per turn; an exact forecast requires measured settled cost.
+At unchanged traffic the required share is `0.426 / (900 × mean_API_turn_USD)`:
+47.3% at $0.001/turn, 23.7% at $0.002, 9.5% at $0.005. Only eligible work participates;
+these are budget/volume estimates, not a guaranteed routing fraction. The router's actual
+underuse split uses needed/(needed+recent burn), then subscription eligibility/proportions.
+This recommendation leaves about two weeks to catch up if demand is lower than expected.
+
+
 A pay-per-use Anthropic API lane that can only ever spend **free promotional credit** and can never cause a bill. It
 reuses the earlier `anthropic-api` lane (`cortados_router/api_credits.py` accounting, `provider/anthropic_proxy.py`
 executor, `server.Handler._api_turn`), rebuilt on 2026-11-22 around the owner's grants instead of a monthly refill.

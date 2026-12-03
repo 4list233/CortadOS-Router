@@ -1,6 +1,5 @@
 """Spend-by pacing uses fake grants, keys and ledgers only."""
 import copy
-from unittest import mock
 
 from tests.test_api_credits import Base, CONFIG, NOW, ts
 from cortados_router import api_credits as ac
