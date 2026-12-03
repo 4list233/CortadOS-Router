@@ -173,6 +173,8 @@ BUSY_STATUS = 529
 # templates. Only these fixed strings are ever replayed; an error message can embed tool arguments (a malformed
 # item/tool/call), backend output or paths, and none of that may reach another request. First match wins.
 _FAILURE_CATEGORIES: tuple[tuple[str, str, str], ...] = (
+    (r"UnknownIssuer|invalid peer certificate", "backend_tls_error",
+     "the backend could not verify its TLS peer"),  # #103: before the generic failed-turn category; no raw text
     # Any status but "completed" (codex_bridge raises `the Codex turn {status}: ...` for every one of them, including
     # statuses this endpoint has never seen); a completed turn with leftover tool calls is a tool_result_mismatch.
     (r"^the Codex turn (?!completed )", "codex_turn_failed", "the Codex backend failed the turn"),
@@ -986,6 +988,10 @@ class Registry:
         # log_tokens(route_id, usage, office session tag or None, *, office_origin, office_run, office_via): one backend
         # turn's tokens onto its route's row (core.log_tokens). None: tokens are not recorded (fixed-model endpoint, tests).
         self.log_tokens: Callable[..., Any] | None = None
+        from cortados_router.provider.backend_admission import Admission
+        backend_limit = getenv("CORTADOS_PROVIDER_MAX_BACKENDS")
+        self.backend_admission = Admission(int(backend_limit) if backend_limit is not None else None,
+                                           queue_limit=MAX_SESSIONS, wait_s=TURN_TIMEOUT_S)
         self._factories = SESSION_FACTORIES if session_factories is None else session_factories
         self._lock = threading.Lock()
         # Orders a conversation's backend-exit Office transition against its requests' turn-end writes, so the exit's
@@ -1238,7 +1244,12 @@ class Registry:
             home = (route or {}).get("codex_home") or self.codex_home or getenv("CODEX_HOME") or "~/.codex"
             codex_login = os.path.realpath(os.path.abspath(os.path.expanduser(home)))
             kw["codex_home"] = codex_login
-        s = factory(self, **kw)
+        from cortados_router.provider.backend_admission import Busy
+        try:
+            s = (self.backend_admission.start(lambda: factory(self, **kw))
+                 if _base_provider(provider) in ("claude-cli", "codex-cli") else factory(self, **kw))
+        except Busy as exc:
+            raise UnservedProvider(str(exc)) from exc
         s.codex_login = codex_login
         s.route, s.route_logged, s.system = route, False, turn.system
         s.scope = scope                             # conversation_scope of the request that opened it (failure())
@@ -1246,7 +1257,8 @@ class Registry:
         s.client = client                           # the opener's User-Agent name: find's scope without an identity
         s.rebuild_budget = RebuildBudget()          # its lineage's rebuilds (REBUILD_MAX), shared on rebuild
         s.tool_names, s.tools_warned = {t["name"] for t in turn.tools}, False   # what the backend was started with
-        s.tools_note = None                         # TOOLS_ADDED_NOTE, sent with the next turn once
+        s.tools_note = None                         # legacy diagnostic; refreshes never set it
+        s.tools_signature = json.dumps(sorted(turn.tools, key=lambda t: t["name"]), sort_keys=True)
         s.awaiting_tool_result = False
         s.opened_at = time.time()                   # the live view's elapsed (live_conversations)
         return s
@@ -1468,7 +1480,7 @@ class Registry:
             return b
 
     def rebuild(self, old, turn: anthropic_wire.ClientTurn, *, superseded: bool, transcript: list,
-                scope: str | None, wire_path: str | None, client: str | None = None):
+                scope: str | None, wire_path: str | None, client: str | None = None, refresh: bool = False):
         """A fresh backend for `old`'s conversation, seeded with the client's current history (issue #43): the same
         route (provider, model, account, the frozen Codex home), so the routing decision and its quota reservation
         stand; the request's own system prompt and tools, so the rebuilt backend serves what the client sends now.
@@ -1513,13 +1525,17 @@ class Registry:
             win = ANY_WINDOW if _any_window(r) else r.get(ASKED_WINDOW_KEY)
             with self._lock:
                 joined = self._exact(turn.history, scope, wire_path, client, win)
+                if refresh:
+                    signature = json.dumps(sorted(turn.tools, key=lambda t: t["name"]), sort_keys=True)
+                    joined = [s for s in joined if s is not old and getattr(s, "tools_signature", None) == signature]
                 # Review round 3, P1: an identical request may have rebuilt AND finished its first turn while this
                 # one waited (before the gate, or on it). That session no longer matches exactly (it holds the
                 # reply), but it is this very request's rebuild: by the gate key and the new turn's fingerprint.
                 advanced = [] if joined else [
                     s for s in self.sessions.values()
                     if getattr(s, "rebuilt_for", None) == (key, fp) and _in_window(s, win)
-                    and len(s.history) == n + 1 and s.history[:n] == turn.history]
+                    and len(s.history) == n + 1 and s.history[:n] == turn.history
+                    and (not refresh or getattr(s, "tools_signature", None) == signature)]
                 last = getattr(advanced[0], "last_reply", None) if len(advanced) == 1 else None
                 if last and last[0] == n + 1 and last[1] == fp:
                     advanced[0].last_used = time.time()     # a retry loop's use, as in find()
@@ -1540,7 +1556,7 @@ class Registry:
                 raise LostSession("the conversation moved on while this request waited for it: another request "
                                   "with the same history was served first; send the current history")
             return self._rebuild_gated(old, turn, superseded=superseded, transcript=transcript, scope=scope,
-                                       wire_path=wire_path, client=client, anchor=anchor, rebuilt_for=(key, fp))
+                                       wire_path=wire_path, client=client, anchor=anchor, rebuilt_for=(key, fp), refresh=refresh)
 
     @contextlib.contextmanager
     def _gate(self, key, busy: str):
@@ -1579,7 +1595,7 @@ class Registry:
                                "band window; retry once it has finished")
 
     def _rebuild_gated(self, old, turn, *, superseded: bool, transcript: list, scope: str | None,
-                       wire_path: str | None, client: str | None, anchor, rebuilt_for=None):
+                       wire_path: str | None, client: str | None, anchor, rebuilt_for=None, refresh: bool = False):
         """rebuild()'s work once its in-flight gate is held: reserve, start, publish, retire the old session.
         `old` may be a ReapedConversation (#132 item 6): there is no live session to take over or close, so the new
         backend counts as a new conversation against MAX_SESSIONS, and the record is consumed once it is published."""
@@ -1592,9 +1608,9 @@ class Registry:
                 # retry gets the terminal no_writer): either way this request cannot use the record now.
                 raise ConversationBusy("cortados: conversation busy: this conversation was recovered or expired while "
                                        "this request was looked up; retry")
-            if budget.used >= REBUILD_MAX:
+            if not refresh and budget.used >= REBUILD_MAX:
                 raise RebuildLimit(rebuild_limit_message())
-            if budget.used + budget.pending >= REBUILD_MAX:
+            if not refresh and budget.used + budget.pending >= REBUILD_MAX:
                 raise ConversationBusy("cortados: conversation busy: another rebuild of this conversation is starting "
                                        "and holds its last rebuild; retry once it has finished")
             budget.pending += 1                         # pending; committed below with publication, else given back
@@ -1609,6 +1625,8 @@ class Registry:
                     raise ConversationBusy("cortados: the conversation was rebuilt or closed while this request was "
                                            "looked up; retry")
                 if not old.history or old.history[-1] != anchor:
+                    if refresh:
+                        raise ConversationBusy("cortados: conversation advanced during tool refresh; retry")
                     logger.info("conversation %s advanced after the rebuild lookup; served as a branch, kept",
                                 str(old.id)[:8])
                     old.lock.release()
@@ -1639,7 +1657,7 @@ class Registry:
                 new.run_id, new.run_since = old.run_id, getattr(old, "run_since", None)
             with self._lock:
                 budget.pending -= 1
-                budget.used += 1
+                budget.used += 0 if refresh else 1
                 new.rebuilds = number = budget.used
                 committed = True
             self._publish(new)                  # only now findable: every field above is set
@@ -4248,27 +4266,12 @@ class Handler(BaseHTTPRequestHandler):
                 # rather than nowhere (P2 known limit: the conversation would otherwise have to be restarted).
                 logger.warning("conversation %s: the system prompt changed mid-conversation; the running CLI keeps the "
                                "one it started with", session.id[:8])
-            names = {t["name"] for t in turn.tools}
-            if session is not None and not getattr(session, "tools_warned", True) and names != session.tool_names:
-                # Same limit for the tool set: find() continues by history and the backend was started with the
-                # opening request's tools (Codex declares them once, on thread/start), so a tool added or dropped
-                # mid-conversation is never re-declared. Said once per conversation, names only; routing is unchanged.
-                session.tools_warned = True
-                added, dropped = sorted(names - session.tool_names), sorted(session.tool_names - names)
-                # The usual cause of an ADDED tool is a Claude Code client with tool search on (#117): it declares an
-                # MCP tool only once ToolSearch has loaded it. The backend cannot call it ("No such tool available"),
-                # so this says so plainly, and the model is told once (TOOLS_ADDED_NOTE) so it can tell the user
-                # instead of retrying. Growing the backend's tool set is #121; launch bounded clients with tool search
-                # off (session.TOOL_SEARCH_OFF).
-                logger.warning("conversation %s: the tool set changed mid-conversation (added %s, dropped %s); the "
-                               "running backend keeps the tools it started with, so an added tool CANNOT be called in "
-                               "this conversation (calls fail as \"No such tool available\"; the model is told). "
-                               "Usual cause: a Claude Code client with tool search on; start it with "
-                               "ENABLE_TOOL_SEARCH=false or a new conversation (#117, #121)", session.id[:8],
-                               [anthropic_wire.shown_name(n) for n in added],
-                               [anthropic_wire.shown_name(n) for n in dropped])
-                if added:
-                    session.tools_note = TOOLS_ADDED_NOTE
+            refresh = (session is not None and isinstance(session, (BridgeSession, CodexSession))
+                       and getattr(session, "tools_signature", None) !=
+                       json.dumps(sorted(turn.tools, key=lambda t: t["name"]), sort_keys=True))
+            # #121: current schemas are authoritative, including drops and same-name edits. Stateless lanes already
+            # take the current catalog each turn. Stateful bridges are replaced through the canonical seeded rebuild,
+            # on the frozen route and only after its full replay fits; healthy refreshes spend no recovery budget.
             if one_shot:
                 # The transcript re-reads the whole history, so a shape error in an older user item surfaces here,
                 # not in parse_request: it is a request-shape error all the same and answers 400.
@@ -4302,6 +4305,10 @@ class Handler(BaseHTTPRequestHandler):
             open_body = dict(body, _no_vendor_lanes=True, _vendor_lane_error="settings-refused",
                              **{routing.NO_LOCAL_KEY: True})
             rebuild = None
+        if refresh:
+            session = self._rebuild(Rebuild(session, superseded=True), turn, body, wire, scope, pick, refresh=True)
+            if session is None:
+                return
         if rebuild is not None:
             session = self._rebuild(rebuild, turn, body, wire, scope, pick)
             if session is None:
@@ -4805,7 +4812,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, wire.message_json(msg_id, model, blocks, stop, usage), session=rp.session)
 
     def _rebuild(self, rb: "Rebuild", turn, body: dict[str, Any], wire: Wire, scope: str | None,
-                 pick: "routing.Pick | None" = None):
+                 pick: "routing.Pick | None" = None, *, refresh: bool = False):
         """Serve a continuation whose client rewrote the history on a rebuilt backend (Registry.rebuild); the new
         session, or None once a refusal has been answered. The conversation's model is fixed (a changed sub/ pin is
         refused exactly as on any continuation); a refusal to rebuild names its reason."""
@@ -4838,7 +4845,7 @@ class Handler(BaseHTTPRequestHandler):
             return None
         try:
             return reg.rebuild(rb.session, turn, superseded=rb.superseded, transcript=transcript, scope=scope,
-                               wire_path=self.path.split("?")[0], client=self._client())
+                               wire_path=self.path.split("?")[0], client=self._client(), refresh=refresh)
         except Refused as exc:                          # the limit, committed by a concurrent rebuild
             self._terminal(turn, wire, str(exc), reason=REFUSED_REASONS.get(exc.code, REBUILD_LIMIT_REASON))
         except Replay as rp:                            # an identical request rebuilt it and was answered first
@@ -5191,7 +5198,7 @@ class ProviderServer(ThreadingHTTPServer):
             h = exec_hosts.load()                       # a broken file is the hosts section's error (HostError)
             return {n: list(x.hostnames) for n, x in h.hosts.items()}, h.default
 
-        return live.collect(
+        view = live.collect(
             now=now, child_events=lambda: office.read_child_events(state / office.CHILD_EVENT_LOG, now,
                                                                    window_s=live.CHILD_WINDOW_S),
             office_view=office_of, tasks_view=lambda: self.tasks_view(registry),
@@ -5207,6 +5214,8 @@ class ProviderServer(ThreadingHTTPServer):
             api_credit=None if session_view else (lambda: api_credits.state(now)),
             session=session, peek_foreign=not session_view, untagged_machine=machine if session_view else None,
             machine_stubs=child_tasks.remote_stubs_for_machine)
+        view["backend_admission"] = registry.backend_admission.snapshot()
+        return view
 
     def live_usage_view(self, registry: Registry, now: float) -> dict[str, Any]:
         """Lanes, S1 and hardware for the live view (usage.collect_live): the same sources usage_view reads."""

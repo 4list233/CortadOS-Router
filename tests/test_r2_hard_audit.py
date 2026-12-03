@@ -4,6 +4,28 @@ from scripts import r2_hard_audit as audit
 
 
 class R2HardAuditTests(unittest.TestCase):
+    def test_real_resolve_can_legitimately_log_hard_work_as_r2(self):
+        from tests import test_router
+        fixture = test_router.ScoredSelection()
+        fixture.setUp()
+        try:
+            core = test_router.core
+            code = core.resolve(test_router.dec(steps=3, ambiguity=2, novelty=3, work_kind="code"))
+            self.assertEqual((code["D"], code["band"], code["required_index"]), (8, "R2", 80))
+            import copy
+            scores = copy.deepcopy(test_router.ScoredSelection.MS)
+            scores["use_cases"]["planning"] = ""
+            for row in scores["models"]:
+                row["index"]["planning"] = row["index"]["general"]
+            for ref in scores["reference_index"].values():
+                ref["planning"] = ref["general"]
+            core.model_scores = lambda: scores
+            plan = core.resolve(test_router.dec(steps=3, ambiguity=2, novelty=2, work_kind="planning"))
+            self.assertEqual((plan["D"], plan["band"]), (7, "R2"))
+            self.assertTrue(plan["chosen"]["ceiling"])
+        finally:
+            fixture.tearDown()
+
     def test_breakdown_separates_policy_caps_mismatch_and_missing(self):
         rows = [
             {"band": "R2", "D": 8, "answers": {"work_kind": "code"}, "hard_rules": []},
