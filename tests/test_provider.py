@@ -4185,6 +4185,18 @@ class ShimTransportTests(unittest.TestCase):
     def records(self):
         return [json.loads(x) for x in self.log.read_text().splitlines()]
 
+    def test_non_object_json_reply_aborts_without_stranding_worker(self):
+        for payload in (b"null", b"[]", b"123", b'"text"', b"true"):
+            with self.subTest(payload=payload):
+                port = self.port()
+                seen = self.serve(port, lambda body: self.ok(body) if body.get("abort") else (200, {}, payload))
+                result = self.forward(port)
+                self.assertTrue(result["isError"])
+                self.assertEqual(len(seen), 2)
+                self.assertTrue(seen[-1]["abort"])
+                self.assertEqual(self.records()[-1]["event"], "call-failed-aborting")
+                self.kill.assert_not_called()
+
     def test_connect_refused_then_ok_delivers_the_call_once(self):
         port, seen = self.port(), []
         self.on_pause = lambda n: seen.append(self.serve(port, self.ok)) if n == 2 else None
