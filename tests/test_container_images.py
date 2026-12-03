@@ -195,6 +195,21 @@ exit "$BODY"
                               if line.lstrip().startswith("[[") and line.rstrip().endswith("]]")],
                              [], name)
 
+    def test_spike_never_saves_the_host_process_list(self):
+        # Host command lines may hold private arguments; the scan reads them from a pipe.
+        lines = (ROOT / "scripts/container_spike.sh").read_text().splitlines()
+        scan = [line for line in lines if line.startswith("ps ")]
+        self.assertEqual(len(scan), 1)
+        self.assertIn("| python3 -c '", scan[0])
+        self.assertNotIn("ps.txt", "\n".join(lines))
+        code = scan[0].split("python3 -c '", 1)[1].split("'", 1)[0]
+        for listing, ok in (("1 /sbin/launchd\n", True), ("", False),
+                            ("1 /sbin/launchd\n7 sleep 100000\n", False)):
+            with self.subTest(listing=listing):
+                result = subprocess.run([sys.executable, "-c", code], input=listing,
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode == 0, ok, result.stderr)
+
     def test_scripts_and_dockerfile(self):
         for name in ("container_image.sh", "container_spike.sh"):
             script = ROOT / "scripts" / name
