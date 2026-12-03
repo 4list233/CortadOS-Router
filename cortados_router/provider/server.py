@@ -1056,7 +1056,8 @@ class Registry:
                 budget = budgets.get(row["lineage"])
                 if budget is None:
                     budget = budgets[row["lineage"]] = RebuildBudget()
-                    budget.used, budget.lineage = store.budgets.get(row["lineage"], 0), row["lineage"]
+                    # Present for every record that is not corrupt (Store._load); a lost one is never zero.
+                    budget.used, budget.lineage = store.budgets[row["lineage"]], row["lineage"]
                 try:
                     rec.route = recovery.route_of(row["binding"], self.model if self.router is None else None)
                 except recovery.RecoveryError as exc:
@@ -1108,10 +1109,11 @@ class Registry:
         if not s.history or not self._recordable(s):
             return
         rec = self._record(s, recovery.RUNNING_UNKNOWN)
+        b = s.rebuild_budget                            # set by _record
         try:
-            self.recovery.put(rec)
+            self.recovery.put(rec, used=b.used, pending=b.pending)
         except recovery.RecoveryError:
-            self.recovery.put_later({**rec, "state": recovery.COMMITTED})
+            self.recovery.put_later({**rec, "state": recovery.COMMITTED}, used=b.used, pending=b.pending)
             raise
 
     def record_commit(self, s, turn) -> None:
@@ -1120,7 +1122,8 @@ class Registry:
         if not self._recordable(s):
             return
         prev = (s.history[-2] if len(s.history) > 1 else None, anthropic_wire.turn_fingerprint(turn))
-        self.recovery.put(self._record(s, recovery.COMMITTED, prev=prev))
+        rec = self._record(s, recovery.COMMITTED, prev=prev)
+        self.recovery.put(rec, used=s.rebuild_budget.used, pending=s.rebuild_budget.pending)
         s.answered = prev
 
     def _record_end(self, s, *, failed: bool = False) -> None:
@@ -2136,7 +2139,8 @@ class Registry:
             return False
         if getattr(s, "history", None) and self._recordable(s):
             try:                                        # recorded first; unrecorded, the conversation stays open
-                self.recovery.put(self._record(s, recovery.COMMITTED, closed_at=now))
+                rec = self._record(s, recovery.COMMITTED, closed_at=now)
+                self.recovery.put(rec, used=s.rebuild_budget.used, pending=s.rebuild_budget.pending)
             except recovery.RecoveryError as exc:
                 logger.error("conversation %s not closed for idleness: its record could not be written (%s)",
                              str(s.id)[:8], exc.code)
@@ -2430,8 +2434,8 @@ _SURVIVOR_MESSAGES = {
                    "a new conversation"),
     "inflight_unknown": ("cortados: a turn of this conversation was interrupted by a restart of the endpoint, or failed, "
                          "and may already have run; it is not run again. Retrying cannot help: start a new conversation"),
-    "recovery_corrupt": ("cortados: the endpoint restarted and its record of this conversation is corrupt, so it cannot "
-                         "be continued; retrying cannot help: start a new conversation"),
+    "recovery_corrupt": ("cortados: the endpoint's recovery record of this conversation is corrupt, so it cannot be "
+                         "continued; retrying cannot help: start a new conversation"),
     "binding_unavailable": ("cortados: the endpoint restarted and the login or model this conversation runs on is no "
                             "longer available; it is never moved to another. Retrying cannot help: start a new "
                             "conversation"),
@@ -4841,6 +4845,10 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     reg.record_dispatch(session)        # #107: RUNNING_UNKNOWN before anything is sent (flag on only)
                 except recovery.RecoveryError as exc:
+                    if exc.code == "record_corrupt":    # its rebuild budget is gone: no retry can bring it back
+                        outcome["terminal"] = _SURVIVOR_MESSAGES["recovery_corrupt"]
+                        outcome["terminal_reason"] = REFUSED_REASONS["recovery_corrupt"]
+                        return
                     outcome["unrecorded"] = str(exc)    # nothing was sent: the conversation stands as it was
                     return
                 dispatched = True
@@ -5015,7 +5023,8 @@ class Handler(BaseHTTPRequestHandler):
                                       headers={"x-should-retry": "false"})
                 return self._json(409, wire.error_json("invalid_request_error", str(stale)))
             if "terminal" in outcome:
-                self._note_refusal(TERMINAL_STATUS, TERMINAL_ERROR, reason=REBUILD_TOO_LARGE_REASON)
+                self._note_refusal(TERMINAL_STATUS, TERMINAL_ERROR,
+                                   reason=outcome.get("terminal_reason", REBUILD_TOO_LARGE_REASON))
                 if client_gone:
                     return
                 if turn.stream:                         # the 200 is sent: the error event carries the terminal kind
@@ -5174,6 +5183,11 @@ class Handler(BaseHTTPRequestHandler):
         except ConversationBusy as exc:
             self._error(BUSY_STATUS, "overloaded_error", str(exc), wire)
         except recovery.RecoveryError as exc:           # #107: an unrecorded rebuild is not served; nothing was sent
+            if exc.code == "record_corrupt":            # its rebuild budget is gone: no retry can bring it back
+                logger.error("rebuild refused: conversation %s: recovery_corrupt; terminal", str(rb.session.id)[:8])
+                self._terminal(turn, wire, _SURVIVOR_MESSAGES["recovery_corrupt"],
+                               reason=REFUSED_REASONS["recovery_corrupt"])
+                return None
             self._error(503, "overloaded_error", f"cortados: {exc}", wire, reason=RECOVERY_WRITE_REASON)
         except UnservedProvider as exc:
             self._error(503, "overloaded_error", f"cortados: {exc}", wire)

@@ -12,7 +12,9 @@ runs: no lock, no read, no write.
 - One sqlite transaction per state change, synchronous=FULL (and fullfsync, which is what makes FULL true on macOS). Every
   failure is a RecoveryError with a fixed category; the message never carries sqlite's text.
 - A corrupt, unknown-schema, missing or unsafe store is refused and left as it is, never replaced by an empty one.
-  A single record that does not match its own digest is kept and reported as `corrupt` (the server refuses its anchors).
+  A single record that does not match its own digest, or whose lineage row (its rebuild budget) is missing or unusable,
+  is kept and reported as `corrupt` (the server refuses its anchors). A lost budget is never taken for zero used: not
+  when the store is opened (_load), nor when a record or a budget is written (_lineage).
 
 Files go through the audited primitives of compaction/store.py (anchored directory fds, no symlink on any component, one
 hard link, 0600); sqlite itself is given the canonical path those primitives walked.
@@ -168,6 +170,10 @@ def _check_row(row: dict[str, Any]) -> str | None:
     if row["schema"] != SCHEMA_VERSION or row["state"] not in STATES or row["digest"] != row_digest(row):
         return "record"
     return None
+
+
+def _lineage_ok(r: Any) -> bool:
+    return all(isinstance(r[k], int) and r[k] >= 0 for k in ("used", "pending"))
 
 
 def _expiry_base(row: dict[str, Any], run_max_s: float, ttl_s: float) -> float:
@@ -337,6 +343,7 @@ class Store:
     def _load(self) -> None:
         """Charge what a crash left pending, expire, bound, and read what remains."""
         rows, now = [], time.time()
+        budgets = {r["id"]: r["used"] for r in self._db.execute("SELECT * FROM lineage") if _lineage_ok(r)}
         for r in self._db.execute("SELECT * FROM conversation"):
             row = dict(r)
             bad = _check_row(row)
@@ -345,18 +352,23 @@ class Store:
             if bad:
                 logger.error("recovery store: a record is corrupt; its conversation is refused")
             # A corrupt record has no expiry that can be trusted: it counts as new, so only the count bounds it.
-            rows.append((row, bool(bad), now if bad else _expiry_base(row, self.run_max_s, self.ttl_s)))
+            lost = not bad and row["lineage"] not in budgets
+            if lost:
+                logger.error("recovery store: a record's lineage is missing or corrupt; its conversation is refused")
+            rows.append((row, bool(bad) or lost, now if bad else _expiry_base(row, self.run_max_s, self.ttl_s)))
         rows.sort(key=lambda x: x[2])
         keep = [x for x in rows if now - x[2] <= self.ttl_s][-self.max_records:]
         kept = {x[0]["id"] for x in keep}
 
         def change(db):
-            db.execute("UPDATE lineage SET used = used + pending, pending = 0 WHERE pending > 0")
+            # Only a usable one: sqlite arithmetic on a corrupt value would turn it into a small, believable number.
+            db.execute("UPDATE lineage SET used = used + pending, pending = 0 WHERE pending > 0 "
+                       "AND typeof(used) = 'integer' AND typeof(pending) = 'integer'")
             db.executemany("DELETE FROM conversation WHERE id = ?", [(x[0]["id"],) for x in rows if x[0]["id"] not in kept])
             db.execute("DELETE FROM lineage WHERE id NOT IN (SELECT lineage FROM conversation)")
         self._txn(change)
         self.survivors = keep
-        self.budgets = {r["id"]: r["used"] for r in self._db.execute("SELECT id, used FROM lineage")}
+        self.budgets = {r["id"]: r["used"] for r in self._db.execute("SELECT * FROM lineage") if _lineage_ok(r)}
 
     # ------------------------------------------------------------------ transactions
     def _txn(self, change: Callable[[sqlite3.Connection], None]) -> None:
@@ -391,20 +403,47 @@ class Store:
                    [row[k] for k in COLUMNS])
 
     @staticmethod
-    def _budget(db, lineage: str, used: int, pending: int) -> None:
+    def _lineage(db, lineage: str) -> bool:
+        """Whether the lineage has its row. RecoveryError record_corrupt when the row is unusable, or missing though a
+        conversation refers to it: its accounting is lost, and nothing may be written in its place."""
+        row = db.execute("SELECT * FROM lineage WHERE id = ?", (lineage,)).fetchone()
+        if row is not None:
+            if not _lineage_ok(row):
+                raise RecoveryError("record_corrupt")
+            return True
+        if db.execute("SELECT 1 FROM conversation WHERE lineage = ? LIMIT 1", (lineage,)).fetchone():
+            raise RecoveryError("record_corrupt")
+        return False
+
+    @classmethod
+    def _budget(cls, db, lineage: str, used: int, pending: int) -> None:
+        cls._lineage(db, lineage)
         db.execute("INSERT OR REPLACE INTO lineage (id, used, pending) VALUES (?, ?, ?)", (lineage, used, pending))
 
-    def put(self, rec: dict[str, Any]) -> None:
-        """One conversation's whole record. Its lineage row is made with it (0 used) if it has none yet."""
-        def change(db):
-            db.execute("INSERT OR IGNORE INTO lineage (id, used, pending) VALUES (?, 0, 0)", (rec["lineage"],))
-            self._put(db, rec)
-        self._txn(change)
+    @classmethod
+    def _put_with_lineage(cls, db, rec: dict[str, Any], used: int, pending: int) -> None:
+        if not cls._lineage(db, rec["lineage"]):
+            cls._budget(db, rec["lineage"], used, pending)
+        cls._put(db, rec)
 
-    def put_later(self, rec: dict[str, Any]) -> None:
+    def put(self, rec: dict[str, Any], *, used: int = 0, pending: int = 0) -> None:
+        """One conversation's whole record. Its lineage row is made with it (`used`, `pending`) if it has none yet."""
+        self._txn(lambda db: self._put_with_lineage(db, rec, used, pending))
+
+    def put_later(self, rec: dict[str, Any], *, used: int = 0, pending: int = 0) -> None:
         """Owe the record (the outcome of its last write is unknown, and this is what is true), and try to pay at once."""
-        self.owe(rec["id"], lambda db: self._put(db, rec))
+        self._owe_unless_corrupt(rec["id"], lambda db: self._put_with_lineage(db, rec, used, pending))
         self.settle()
+
+    def _owe_unless_corrupt(self, rid: str, change: Callable[[sqlite3.Connection], None]) -> None:
+        """Owe a change that is given up when its lineage turns out corrupt: it cannot become true later, and one that
+        raised would fail every other transaction. The damaged row stays as it is (it is refused)."""
+        def guarded(db):
+            try:
+                change(db)
+            except RecoveryError as exc:                # raised before anything was written (_lineage)
+                logger.error("recovery store: an owed change was given up: %s", exc.code)
+        self.owe(rid, guarded)
 
     def settle(self) -> None:
         """Write what is owed, if it can be written now; what cannot stays owed."""
@@ -417,7 +456,7 @@ class Store:
         self._txn(lambda db: self._budget(db, lineage, used, pending))
 
     def budget_later(self, lineage: str, used: int, pending: int) -> None:
-        self.owe("lineage:" + lineage, lambda db: self._budget(db, lineage, used, pending))
+        self._owe_unless_corrupt("lineage:" + lineage, lambda db: self._budget(db, lineage, used, pending))
 
     def publish(self, rec: dict[str, Any], used: int, pending: int, replaces: str | None) -> None:
         """A rebuilt conversation: its record, its lineage's rebuild turned from pending to used and the record it
