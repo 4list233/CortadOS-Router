@@ -3321,6 +3321,42 @@ class ChildTaskTests(ChildTaskBase):
         self.assertEqual(done, [True])
         self.assertIsNotNone(proc.returncode)
 
+    def test_unreaped_child_is_not_finalized_or_settled(self):
+        tid, d = self._manual_task("ok")
+        old = signal.getsignal(signal.SIGTERM)
+        self.addCleanup(signal.signal, signal.SIGTERM, old)
+        proc = mock.Mock(pid=123456, returncode=None)
+        proc.poll.return_value = None
+        attempts = []
+
+        def stop(*args):
+            attempts.append(True)
+            if len(attempts) == 1:
+                return False
+            self.assertFalse(os.path.exists(os.path.join(d, "result.json")))
+            ended.assert_not_called()
+            settle.assert_not_called()
+            removed.assert_not_called()
+            self.assertEqual(_load(os.path.join(d, "unreaped.json"))["reason"], "unreaped")
+            proc.returncode = -9
+            proc.poll.return_value = -9
+            return True
+
+        with mock.patch.object(ct, "_note_child", side_effect=OSError("record failed")), \
+                mock.patch.object(ct.subprocess, "Popen", return_value=proc), \
+                mock.patch.object(ct, "_stop_group", side_effect=stop), \
+                mock.patch.object(ct, "_run_ended_begin", return_value="pending") as ended, \
+                mock.patch.object(ct, "_run_ended_retry", return_value="pending"), \
+                mock.patch.object(ct.run_ended, "linger"), \
+                mock.patch.object(ct, "_settle_workspace", return_value=None) as settle, \
+                mock.patch.object(ct, "_remove_settings", return_value=True) as removed:
+            ct._run(d)
+        self.assertGreaterEqual(len(attempts), 2, "the runner must retain ownership until reaped")
+        res = _load(os.path.join(d, "result.json"))
+        self.assertTrue(res["unreaped"])
+        self.assertEqual(ct.classify(res), "failed")
+        self.assertEqual(res["exit_code"], -9)
+
     def test_stop_group_wait_is_bounded_when_the_child_cannot_be_reaped(self):
         class Stuck:
             pid, returncode = 0, None
