@@ -29,7 +29,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from cortados_router import router_db
+from cortados_router import router_db, s1_breaker
 from cortados_router.paths import s1_current, tables_dir
 
 REPO = Path(_env_get("CORTADOS_REPO") or Path.home() / "cortados")   # the CortadOS checkout (fleet roster faces.json); not this repo
@@ -141,6 +141,10 @@ def validate_table(t: dict[str, Any]) -> None:
             ceiling = c.get("tier") == "W-ceiling" or "fable" in c["model"].lower()
             if ceiling and band != "R4" and not (t.get("selection") or {}).get("ceiling_by_score"):
                 raise ValueError(f"ceiling model {c['model']!r} outside R4 (G112: ceiling is escalation only)")
+    if t.get("selection") is not None:
+        points = t["selection"].get("expiring_soon_points")      # #132: required, so no hidden default prices a route
+        if type(points) not in (int, float) or not math.isfinite(points) or points < 0:
+            raise ValueError("selection.expiring_soon_points must be a number >= 0")
     for b in t["bands"]:
         if not (b["when"].get("never") or b["when"].get("all") or b["when"].get("any")):
             raise ValueError(f"band {b['band']} has no condition")
@@ -170,6 +174,7 @@ S1_TIMEOUT_S = float(_env_get("CORTADOS_S1_TIMEOUT_S", "15"))
 S1_RETRIES = int(_env_get("CORTADOS_S1_RETRIES", "1"))   # retries when S1 was not reached at all (refused / reset); see _s1_unreached
 S1_RETRY_BACKOFF_S = float(_env_get("CORTADOS_S1_RETRY_BACKOFF_S", "0.3"))
 S1_TOKEN = _env_get("CORTADOS_S1_TOKEN")   # sent as a bearer when the chosen scorer requires one (a non-loopback bind)
+S1_BREAKER = s1_breaker.BREAKER   # #132: skips S1 for a while after repeated timeouts
 FAIL_UP_BELOW = float(_env_get("CORTADOS_S1_FAIL_UP", "0.75"))   # Forest 2026-09-24: the right answer over cost   # a feature whose top probability is below this takes the HIGHER of its two most likely levels
 OUTWARD_AT = float(_env_get("CORTADOS_S1_OUTWARD_AT", "0.25"))   # the destructive question is called at a lower probability (Jev: stricter gate for destructive actions)
 
@@ -192,8 +197,37 @@ def _s1_unreached(exc: BaseException) -> bool:
     return isinstance(reason, (ConnectionRefusedError, ConnectionResetError, ConnectionAbortedError))
 
 
+def _s1_spent_deadline(exc: BaseException) -> bool:
+    """The request waited for S1 until (nearly) its deadline without a score, which is what the breaker counts: a client
+    timeout, or S1's own 504 / 503 {"dropped": true} (s1/serve.py). A 503 shed at once, a refused connection or any other
+    status cost no wait."""
+    if isinstance(exc, urllib.error.HTTPError):
+        if exc.code == 504:
+            return True
+        if exc.code != 503:
+            return False
+        try:
+            body = json.loads(exc.read(4096))
+        except Exception:                                # no readable body: not known to be dropped, so not counted
+            return False
+        return isinstance(body, dict) and body.get("dropped") is True
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    return isinstance(reason, (socket.timeout, TimeoutError))
+
+
 def decide_s1(text: str, unit_kind: str = "interactive", *, task_context=None) -> dict[str, Any] | None:
-    """The trained scorer, CortadOS Router S1 (s1/serve.py): ~1 s, typed answers with probabilities. None when the service is down."""
+    """The trained scorer, CortadOS Router S1 (s1/serve.py): ~1 s, typed answers with probabilities; degraded (answers
+    None) when it gives no score or the breaker skips it."""
+    call = s1_breaker.Call()
+    try:
+        d = _ask_s1(text, unit_kind, call, task_context=task_context)
+    finally:                                             # a dying or cancelled probe must not keep the breaker half-open
+        S1_BREAKER.release(call)
+    S1_BREAKER.note(bool(d["degraded"]))
+    return d
+
+
+def _ask_s1(text: str, unit_kind: str, call: s1_breaker.Call, *, task_context=None) -> dict[str, Any]:
     t0 = time.time()
     from cortados_router.task_context import validate_context, context_digest
     digest = None
@@ -212,6 +246,10 @@ def decide_s1(text: str, unit_kind: str = "interactive", *, task_context=None) -
                                      headers=headers, method="POST")
     except Exception as exc:                             # building the request failed: nothing to retry
         return {"answers": None, "degraded": True, "engine": "s1", "engine_ms": int((time.time() - t0) * 1000), "error": f"{type(exc).__name__}: {str(exc)[:120]}"}
+    skip = S1_BREAKER.admit(S1_TIMEOUT_S, call)
+    if skip:
+        return {"answers": None, "degraded": True, "engine": "s1", "engine_ms": int((time.time() - t0) * 1000), "error": skip}
+    sent = S1_BREAKER.now()
     # Retry only when S1 was never reached (refused / reset: a restarting S1, or its connection cap). Never on a timeout
     # or an HTTP reply: see _s1_unreached for the 2026-11-22 change to the 2026-10-26 rule.
     d = None
@@ -224,11 +262,14 @@ def decide_s1(text: str, unit_kind: str = "interactive", *, task_context=None) -
             if _s1_unreached(exc) and _attempt < S1_RETRIES:
                 time.sleep(S1_RETRY_BACKOFF_S)
                 continue
+            if _s1_spent_deadline(exc):
+                S1_BREAKER.timed_out(sent, S1_TIMEOUT_S)
             busy = isinstance(exc, urllib.error.HTTPError) and exc.code == 503   # S1 shed it: queue full or no time left
             return {"answers": None, "degraded": True, "engine": "s1", "engine_ms": int((time.time() - t0) * 1000),
                     "error": ("S1 busy: " if busy else "") + f"{type(exc).__name__}: {str(exc)[:120]}"}
     if d.get("error") or not d.get("answers"):
         return {"answers": None, "degraded": True, "engine": "s1", "engine_ms": int((time.time() - t0) * 1000), "error": str(d.get("error"))[:200]}
+    S1_BREAKER.answered(call)
     if digest is not None and d.get('task_context_digest') != digest:
         return {'answers': None, 'degraded': True, 'engine': 's1',
                 'engine_ms': int((time.time()-t0)*1000),
@@ -1661,8 +1702,8 @@ def resolve(decision: dict[str, Any], unit_kind: str = "interactive", history_ch
             # past 85% elapsed, equal to the share wasted at the current pace. Gate it on sc <= 0: a lane whose tightest
             # window is scarce NOW (e.g. its 5-hour session is nearly spent, sc > 0) cannot spend the weekly credit anyway,
             # so the deadline discount must not override that immediate limit (Codex review 2026-10-26). Zero outside the
-            # expiring zone, so routing elsewhere is unchanged.
-            expiring_soon = float(sel.get("expiring_soon_points", 250)) * (exp_of(c) / 100.0) if sc <= 0 else 0.0
+            # expiring zone, so routing elsewhere is unchanged. The points and their reason: the table (_expiring_soon).
+            expiring_soon = float(sel["expiring_soon_points"]) * (exp_of(c) / 100.0) if sc <= 0 else 0.0
             # Underuse credit (#132, owner 2026-11-22): the capped scarcity sits at −1 for every comfortably underused
             # pool, so it cannot tell a pool that will lose 90 % at its reset from one that will lose 50 %. When the
             # pool's reset times are known, the credit is the share expected to be LOST at that reset (headroom minus
@@ -2378,7 +2419,8 @@ def usage_summary(limit: int = 12) -> dict[str, Any]:
     else:
         lat = {}
     recent = [{"ts": r["ts"], "platform": r["platform"], "band": r["band"], "lane": r["lane"], "model": r["model"],
-               "degraded": bool(r["degraded"]), "turn_ms": r["turn_ms"], "response_chars": r["response_chars"]}
+               "degraded": bool(r["degraded"]), "turn_ms": r["turn_ms"] or None,   # #132: a stored 0 is a missing measurement (as tasks.py): null, never 0
+               "response_chars": r["response_chars"]}
               for r in window[:limit]]
     return {"total_routes": total, "by_band": by_band, "by_lane": by_lane,
             "degraded": {"count": int(degraded), "of": scored}, "s1_latency_ms": lat, "recent": recent}

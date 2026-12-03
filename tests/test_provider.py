@@ -4542,6 +4542,17 @@ class RevealTests(unittest.TestCase):
                 with self.subTest(stream=stream):
                     self.assertEqual(self.send(dict(body, stream=stream)), "cortados")
 
+    def test_a_degraded_route_is_logged_above_info(self):              # #132: it was visible at INFO only
+        body = {"model": "cortados", "messages": [{"role": "user", "content": "hi"}]}
+        for degraded, level in ((True, "WARNING"), (False, "INFO")):
+            with self.subTest(degraded=degraded):
+                self.route(degraded=degraded)
+                with self.assertLogs("cortados.provider", "INFO") as logs:
+                    self.send(body)
+                rows = [r for r in logs.records if r.getMessage().startswith("route ")]
+                self.assertEqual([r.levelname for r in rows], [level])
+                self.assertEqual("(S1 degraded)" in rows[0].getMessage(), degraded)
+
     def test_a_crashing_reveal_never_fails_the_turn(self):
         self.route()
         with mock.patch.object(server, "reveal_model", side_effect=RuntimeError("boom")):

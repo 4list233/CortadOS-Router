@@ -85,8 +85,8 @@ class Cap(unittest.TestCase):
         self.assertFalse(hasattr(sv2, "RESERVE_OWNER_FACTOR"))
         self.assertEqual(sv2.CAP_PCT, 95.0)
 
-    def test_checked_in_table_is_v25_with_the_uniform_cap(self):
-        self.assertEqual(TABLE["version"], 25)
+    def test_checked_in_table_keeps_v25s_the_uniform_cap(self):
+        self.assertGreaterEqual(TABLE["version"], 25)
         self.assertEqual(CFG["cap_pct"], 95)
         self.assertNotIn("reserve_base_pct", CFG)
         self.assertNotIn("reserve_owner_factor", CFG)

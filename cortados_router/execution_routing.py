@@ -118,9 +118,11 @@ def select(core, *, prompt, session_id='', face='default', platform='', entrypoi
     else:
         # Plain request support is verified for the promoted adapter. Do not set
         # task_context_contract or forge its acknowledgement of a typed snapshot.
+        asked = time.monotonic()
         decision = core.decide(request, {'platform': platform, 'unit_kind': unit})
         if not isinstance(decision, dict):
-            decision = {'degraded': True, 'answers': None, 'error': 'scorer unavailable', 'engine': 's1', 'engine_ms': 0}
+            decision = {'degraded': True, 'answers': None, 'error': 'scorer unavailable', 'engine': 's1',
+                        'engine_ms': int((time.monotonic() - asked) * 1000)}   # the measured wait (#132)
         if not decision.get('degraded'):
             with _lock:
                 _scores[key] = (time.monotonic(), dict(decision))

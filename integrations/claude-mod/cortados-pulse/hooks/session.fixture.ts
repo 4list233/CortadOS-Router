@@ -274,7 +274,8 @@ export default {
       "status": "unknown",
       "windows": [],
       "warn_above_pct": null,
-      "warning": null
+      "warning": null,
+      "breaker": null
     },
     "guard": null
   },
