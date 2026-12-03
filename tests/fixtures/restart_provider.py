@@ -1,6 +1,8 @@
 """A real provider process (server.serve) on a fake in-process backend, for tests/test_restart_survival.py. Stdlib only.
 
-argv: <port> <work dir>. Every dispatched turn appends one line (its user text, or "result") to <work>/dispatched. A turn
+argv: <port> <work dir> [fake | claude | codex | hang]. `claude` / `codex`: the provider's own bridge to a real process
+(fixtures/restart_backend.py) instead of the in-process backend; `hang`: the in-process one, whose close() never returns.
+Of the in-process one: every dispatched turn appends one line (its user text, or "result") to <work>/dispatched. A turn
 whose text contains "block" waits for <work>/release, honouring its deadline; "wedge" ignores its deadline too. A turn
 whose text contains "use tool" asks for the Read tool; any other answers "echo: <last text>". No vendor CLI is started.
 """
@@ -18,6 +20,7 @@ from cortados_router.provider import server                                 # no
 from cortados_router.provider.bridge import BridgeError                      # noqa: E402
 
 WORK = Path(sys.argv[2])
+KIND = sys.argv[3] if len(sys.argv) > 3 else "fake"
 
 
 class Backend:
@@ -51,9 +54,15 @@ class Backend:
         return [{"type": "text", "text": "echo: " + self.text[-60:]}], "end_turn", {}
 
     def close(self):
-        pass
+        if KIND == "hang":
+            threading.Event().wait()
 
 
-server.SESSION_FACTORIES["claude-cli"] = lambda reg, **kw: Backend(reg, **kw)
-server.serve("127.0.0.1", int(sys.argv[1]), "test-token", claude_bin="none", codex_bin="none", codex_home=None,
+CLI = [sys.executable, "-B", str(Path(__file__).with_name("restart_backend.py")), str(WORK),
+       os.path.join(os.environ["CORTADOS_HOME"], "recovery", "v1", "provider.lock")]
+if KIND == "codex":
+    server.SESSION_FACTORIES["claude-cli"] = server._codex_session
+elif KIND != "claude":
+    server.SESSION_FACTORIES["claude-cli"] = lambda reg, **kw: Backend(reg, **kw)
+server.serve("127.0.0.1", int(sys.argv[1]), "test-token", claude_bin=CLI, codex_bin=CLI, codex_home=str(WORK),
              fixed_model="fake-model")

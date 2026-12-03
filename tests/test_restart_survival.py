@@ -2,6 +2,7 @@
 paid call. A "crash" in process abandons the server and the store exactly as a SIGKILL would (no record is written); the
 real-process tests SIGKILL / SIGTERM their own tests/fixtures/restart_provider.py on a throwaway home and port."""
 import contextlib
+import fcntl
 import json
 import os
 import shutil
@@ -740,8 +741,8 @@ class StoreTests(World):
 class Process:
     """tests/fixtures/restart_provider.py as a child of this test; nothing else is ever signalled."""
 
-    def __init__(self, case, **env):
-        self.case, self.home, self.work = case, tempfile.mkdtemp(), Path(tempfile.mkdtemp())
+    def __init__(self, case, kind="fake", **env):
+        self.case, self.kind, self.home, self.work = case, kind, tempfile.mkdtemp(), Path(tempfile.mkdtemp())
         case.addCleanup(shutil.rmtree, self.home, True)
         case.addCleanup(shutil.rmtree, str(self.work), True)
         with socket.socket() as s:
@@ -755,8 +756,8 @@ class Process:
 
     def start(self):
         with open(self.work / "log", "a") as log:
-            self.p = subprocess.Popen([sys.executable, "-B", str(FIXTURE), str(self.port), str(self.work)], env=self.env,
-                                      stdout=subprocess.DEVNULL, stderr=log)
+            self.p = subprocess.Popen([sys.executable, "-B", str(FIXTURE), str(self.port), str(self.work),
+                                       self.kind], env=self.env, stdout=subprocess.DEVNULL, stderr=log)
         end = time.time() + 30
         while time.time() < end:
             try:
@@ -783,9 +784,10 @@ class Process:
             self.case.assertLess(time.time(), end, "turn never dispatched")
             time.sleep(0.02)
 
-    def post(self, wire, items, timeout=40, stream=False):
+    def post(self, wire, items, timeout=40, stream=False, one_shot=False):
         path, key, tools = (("/v1/messages", "messages", [READ]) if wire == "messages" else
                             ("/v1/responses", "input", [READ_FN]))
+        tools = [] if one_shot else tools
         ident = {"X-Claude-Code-Session-Id": "e2e"} if wire == "messages" else {"session-id": "e2e"}
         req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", method="POST", headers={
             "content-type": "application/json", "authorization": f"Bearer {TOKEN}", "user-agent": "fake-child/1", **ident},
@@ -904,6 +906,191 @@ class DrainTests(unittest.TestCase):
         prov = Process(self, CORTADOS_PROVIDER_RESTART_SURVIVAL="off")
         prov.p.send_signal(signal.SIGTERM)
         self.assertEqual(prov.p.wait(10), -signal.SIGTERM)
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+class RetirementTests(unittest.TestCase):
+    """Real backend processes: every one is dead before the provider gives its lock up. The backend itself tries to take
+    the lock for as long as it lives (fixtures/restart_backend.py)."""
+
+    def stop(self, prov, text, *, one_shot=False, backends=1):
+        """Ask `text`, SIGTERM the provider while it is unanswered, and return how long the stop took."""
+        def ask():
+            with contextlib.suppress(Exception):
+                prov.post("messages", [u(text)], one_shot=one_shot)
+        t = threading.Thread(target=ask, daemon=True)
+        t.start()
+        end = time.time() + 20
+        while len(prov.lines("pids")) < backends:
+            self.assertLess(time.time(), end, "the backend never started: " + (prov.work / "log").read_text()[-2000:])
+            time.sleep(0.02)
+        began = time.time()
+        prov.term()
+        self.assertEqual(prov.p.wait(45), 0)
+        took = time.time() - began
+        t.join(10)
+        self.assertEqual([p for p in prov.lines("pids") if alive(int(p))], [])
+        self.assertFalse((prov.work / "lock_released_early").exists(), "the lock was free while a backend lived")
+        self.assertNotIn("not confirmed", (prov.work / "log").read_text())
+        return took
+
+    def provider(self, kind):
+        prov = Process(self, kind, CORTADOS_PROVIDER_TURN_TIMEOUT_S="2")
+        (prov.work / "stubborn").touch()                # ended only by the bridge's kill
+        return prov
+
+    def test_a_conversation_backend_is_retired_before_the_lock(self):
+        self.stop(self.provider("claude"), "wedge")
+
+    def test_a_one_shot_backend_is_retired_before_the_lock(self):
+        self.stop(self.provider("claude"), "wedge", one_shot=True)
+
+    def test_a_backend_still_starting_is_retired_before_the_lock(self):
+        self.assertLess(self.stop(self.provider("codex"), "hello"), 30)      # not the handshake's own 60 s
+
+    def test_several_backends_are_retired_in_one_close_time(self):
+        prov = self.provider("claude")
+        for i in range(3):
+            prov.post("messages", [u(f"hello {i}")])
+        self.assertLess(self.stop(prov, "wedge", backends=4), 20)
+
+    def test_a_backend_that_cannot_be_retired_keeps_the_lock_until_exit(self):
+        prov = Process(self, "hang", CORTADOS_PROVIDER_TURN_TIMEOUT_S="2")
+        prov.post("messages", [u("hello")])
+        prov.p.send_signal(signal.SIGTERM)
+        lock, early = os.path.join(prov.home, "recovery", "v1", "provider.lock"), False
+        end = time.time() + 45
+        while prov.p.poll() is None and not early:
+            self.assertLess(time.time(), end, "the provider never ended")
+            with open(lock, "r+") as f:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    time.sleep(0.5)                     # freed by the exit itself: the process is gone by now
+                    early = prov.p.poll() is None
+            time.sleep(0.02)
+        self.assertEqual((prov.p.poll(), early), (0, False))
+        self.assertIn("not confirmed", (prov.work / "log").read_text())
+
+
+class FenceTests(World):
+    """Registry.retire in process: what is still starting, unpublished or one-shot when the drain is over."""
+
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.object(server, "CLOSE_WAIT_S", 0.3)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def blocked(self, hook, **kw):
+        """A request held in `hook` (on_create / on_run) until go is set: (go, its status list, its thread)."""
+        at, go, out = threading.Event(), threading.Event(), []
+
+        def hold(*_):
+            at.set()
+            go.wait(20)
+
+        def ask():
+            try:
+                out.append(self.post([u("hello")], **kw)["content"])
+            except urllib.error.HTTPError as exc:
+                out.append(exc.code)
+        setattr(self, hook, hold)
+        t = threading.Thread(target=ask, daemon=True)
+        t.start()
+        self.assertTrue(at.wait(10))
+        setattr(self, hook, None)
+        return go, out, t
+
+    def test_a_backend_that_finishes_starting_after_the_fence_is_never_published(self):
+        for tools in (None, "one-shot"):
+            with self.subTest(tools=tools):
+                go, out, t = self.blocked("on_create")
+                n = []
+                r = threading.Thread(target=lambda: n.append(self.reg.retire()))
+                r.start()
+                time.sleep(0.1)
+                self.assertEqual(n, [])                                      # the start is waited for
+                go.set()
+                t.join(10)
+                r.join(10)
+                self.assertEqual((out, n, self.reg.sessions), ([503], [0], {}))
+                self.assertTrue(self.backends[-1].closed)
+                self.restart()
+
+    def test_nothing_starts_after_the_fence(self):
+        self.reg.fence()
+        n = len(self.backends)
+        self.assertEqual(self.refused([u("hello")])[0], 503)
+        self.assertEqual((len(self.backends), self.reg.sessions), (n, {}))
+
+    def test_a_start_that_never_ends_is_not_confirmed(self):
+        go, _, t = self.blocked("on_create")
+        began = time.time()
+        with self.assertLogs("cortados.provider", "ERROR") as logs:
+            self.assertEqual(self.reg.retire(), 1)
+        self.assertLess(time.time() - began, 5)
+        self.assertTrue(any("not confirmed" in line for line in logs.output))
+        go.set()
+        t.join(10)
+
+    def test_a_superseded_backend_still_closing_is_waited_for(self):
+        """Out of the registry is not retired: its close() is still running."""
+        self.converse("hello")
+        (s,) = self.reg.sessions.values()
+        go, closing = threading.Event(), threading.Event()
+
+        def slow(b):
+            closing.set()
+            go.wait(20)
+            b.closed = True
+        with mock.patch.object(Backend, "close", slow):
+            d = threading.Thread(target=self.reg.drop, args=(s,))
+            d.start()
+            self.assertTrue(closing.wait(5))
+            self.assertEqual(self.reg.sessions, {})
+            n = []
+            r = threading.Thread(target=lambda: n.append(self.reg.retire()))
+            r.start()
+            time.sleep(0.1)
+            self.assertEqual(n, [])
+            go.set()
+            r.join(10)
+            d.join(10)
+        self.assertEqual(n, [0])
+
+    def test_a_rebuild_past_the_fence_keeps_its_rebuild_charged(self):
+        history = self.converse("hello")
+        self.restart()
+        self.on_create = self.reg.fence                                      # the drain ends while its backend starts
+        self.assertEqual(self.refused(history + [u("x")])[0], 503)
+        self.assertEqual((self.reg.sessions, self.sent), ({}, ["hello"]))
+        self.assertTrue(self.backends[-1].closed)
+        self.restart()
+        (rec,) = self.reg.recoverable.values()
+        self.assertEqual(rec.rebuild_budget.used, 1)                         # a process had started
+
+    def test_closed_backends_are_forgotten(self):
+        self.converse("hello")
+        (s,) = self.reg.sessions.values()
+        self.assertEqual(self.reg.backends.count(), 1)
+        self.reg.drop(s)
+        self.assertEqual(self.reg.backends.count(), 0)
+
+    def test_flag_off_tracks_nothing(self):
+        self.crash()
+        with mock.patch.dict(os.environ, {"CORTADOS_PROVIDER_RESTART_SURVIVAL": "off"}):
+            self.start()
+        self.converse("hello")
+        self.assertIsNone(self.reg.backends)
+        self.assertNotIn("popen", self.backends[-1].kw)
+        self.assertNotIn("close", vars(self.backends[-1]))
 
 
 class Kill9Tests(unittest.TestCase):
