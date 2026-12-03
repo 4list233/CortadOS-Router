@@ -43,8 +43,12 @@ Raw `used_pct` and `headroom_pct` are never replaced. With credit left:
 * Client headroom floors, conservative in-flight reservations, projected quota
   stops and the last-hour reserve do not withhold the last 5%.
 * Identity, freshness, missing-reading and independent-pool checks still apply.
-* At 100%, or an observed vendor quota rejection, usage/live/dashboard and route
-  skips say **`reset available: owner action`**.
+* With the **weekly** meter at 100%, or a vendor quota rejection attributed to that
+  weekly window, usage/live/dashboard and route skips say
+  **`reset available: owner action`**. A 5-hour window waits for its own reset and
+  never prompts.
+* Credit needs a current meter. A failed, held, display-stale, carried-forward or
+  future-dated reading gets none and keeps its ordinary 99% hold.
 
 After the last credit is consumed, each existing stop/floor resumes unchanged.
 At expiry, the grant ceases affecting all doors.
@@ -69,8 +73,15 @@ past use. New expiry/count authorizes a new grant, not edits to the state ledger
 
 Vendor rejections are persisted as `vendor_exhausted` using compare-and-set on
 the observed sample timestamp under that same lock, **without inventing a new
-usage reading**. A successful fresh vendor sample replaces the rejection.
-A near-zero sample after rejection consumes the credit normally.
+usage reading**. A successful fresh vendor sample replaces the rejection; a failed
+or skipped probe republishing the same sample keeps it.
+
+The vendor names no window, so the record is `{"blocked": [...], "window": key|null}`
+(`attribute_refusal`): `window` is set only when, on a current reading where every
+window the model draws on is readable, exactly one is at 95% or more and it is at
+99% or more. Otherwise every window the model draws on is blocked, nobody is prompted
+and no credit is armed. A block ends at that window's own reset. Only a near-zero
+sample after a rejection attributed to the same weekly window consumes the credit.
 
 ## Conversation migration
 
@@ -82,7 +93,10 @@ text, not executed again.
 
 Exactly one reroute/retry runs under the existing request deadline, preserving
 pin/model exclusions, pick/window, stored quota floor and child identity policy.
-The normal router sees the exhausted lane as unavailable. Replacement is bound
+`core.candidate_health` reports the exhausted lane unavailable for that retry's own
+routing (`manual_resets.without_lanes`, in memory), so it is not reselected even when a
+newer sample won the compare-and-set and the rejection was not stored (`mark` returns
+False; no owner prompt then). Replacement is bound
 only after an answer exists, with its turn lock held through history publication.
 Both Messages and Responses, JSON and SSE, continue without a terminal error
 when another permitted subscription route succeeds. No eligible fallback yields

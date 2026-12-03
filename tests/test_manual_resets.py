@@ -126,7 +126,8 @@ class ManualResetTests(unittest.TestCase):
                 self.assertTrue(health["claude"]["scarcity"] < 1)
                 self.assertEqual(on_disk, (state / "scarcity.json").read_bytes())
                 cached = json.loads(on_disk)["lanes"]["claude"]
-                self.assertEqual(mr.project("claude", cached, NOW)["windows"][0]["manual_resets_remaining"], 0)
+                # at the reading's own time or later: a reading from the future is not a current meter
+                self.assertEqual(mr.project("claude", cached, NOW + 2)["windows"][0]["manual_resets_remaining"], 0)
 
     def test_expiry_iso_dates_and_invalid_config(self):
         from cortados_router import manual_resets as mr

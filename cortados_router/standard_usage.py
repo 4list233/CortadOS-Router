@@ -296,14 +296,16 @@ def pools_from_reading(reading: dict[str, Any], now: float, *, unit_costs: dict[
             # A pool's 5-hour gate: the highest of the lane's general 5-hour window and its own group's (E-H).
             five = [w for w in wins if is_five_hour(w) and w.get("pool", "all") in ("all", sub)
                     and w.get("used_pct") is not None]
-            gate = max(five, key=lambda w: float(w["used_pct"]), default=None)
+            # a window the vendor refused gates whatever its last meter says
+            gate = max(five, key=lambda w: (bool(w.get("manual_reset_blocked")), float(w["used_pct"])), default=None)
             rec: dict[str, Any] = {"pool": pid, "lane": lane, "sub": sub, "excluded": excluded,
                                    "spend_down": base_lane(lane) in SPEND_DOWN_LANES and sub == "all",
                                    "plannable": sub == "all" or not has_main, "age_s": age_s,
                                    "fetched_at": fetched_at, "held": held}
             if gate is not None:
                 rec["gate"] = {"window": gate.get("window"), "used_pct": float(gate["used_pct"]),
-                               "gated": float(gate["used_pct"]) >= stop_pct(gate, FIVE_HOUR_GATE_PCT),
+                               "gated": float(gate["used_pct"]) >= stop_pct(gate, FIVE_HOUR_GATE_PCT)
+                               or bool(gate.get("manual_reset_blocked")),
                                "reset_epoch": (float(gate["reset_epoch"]) if gate.get("reset_epoch") is not None
                                                else None)}
             if bw is None:

@@ -191,6 +191,7 @@ def verdict(windows: list[dict], reserved: dict | None = None, now: float | None
 
     Reservations are usage; the projection is recomputed from it the way scarcity.window_view computes it
     (used / elapsed share, the share floored at 5 %), so a reservation late in a window weighs what it really will."""
+    from cortados_router.manual_resets import STATUS, is_short
     now = time.time() if now is None else now
     reserved = reserved or {}
     notes = []
@@ -198,9 +199,15 @@ def verdict(windows: list[dict], reserved: dict | None = None, now: float | None
         used, elapsed, reset = w.get("used_pct"), w.get("elapsed_pct"), w.get("reset_epoch")
         if not all(isinstance(x, (int, float)) for x in (used, elapsed, reset, w.get("projected_pct_at_reset"))):
             return False, f"window {w.get('window')} reading is incomplete"
-        if w.get("manual_resets_remaining", 0) > 0:
-            if used >= 100 or reset <= now:
-                return False, "reset available: owner action" if used >= 100 else "usage window expired"
+        if w.get("manual_reset_blocked") and not w.get("manual_reset_status"):
+            return False, f"window {w.get('window')} is refused by the vendor"
+        if (w.get("manual_resets_remaining") or 0) > 0:
+            if reset <= now:
+                return False, "usage window expired"
+            if used >= 100 and is_short(w):
+                return False, f"window {w.get('window')} is full; waiting for its own reset"
+            if used >= 100 or w.get("manual_reset_blocked"):
+                return False, STATUS
             notes.append(f"{w.get('window')}: manual reset held; burn to vendor limit")
             continue
         # Scale the canonical lane cost to THIS window's budget: Fable has half the weekly cap.

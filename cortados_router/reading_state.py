@@ -52,7 +52,6 @@ def held_max_age_s(lane: str) -> float:
     """The display-stale budget follows the lane's poll cadence, including account lanes (#170 round 2: this no
     longer bounds `held` itself, which instead runs until the binding window's own reset_epoch)."""
     from cortados_router import scarcity
-    from cortados_router.manual_resets import stop_pct
     intervals = scarcity.POLL_INTERVAL
     interval = intervals.get(lane, intervals.get(lane.split("#", 1)[0], 900))
     return float(interval * scarcity.HOLD_MAX_AGE_FACTOR)
@@ -85,6 +84,9 @@ def reading_state(lane: str, v: dict, max_age_s: float, now: float) -> dict:
         valid = False
     spent = False
     binding_reset = None
+    stale = bool(age is not None and age >= held_max_age_s(lane))
+    # Reset credit lifts the stop line only on a current meter; a failed or stale one keeps the ordinary hold.
+    stop = (lambda w: 99) if failed or stale else (lambda w: stop_pct(w, 99))
     if fetched is not None and age is not None and age >= 0 and not managed:
         all_windows = [w for w in (v.get("windows") or []) if isinstance(w, dict)]
         # The binding window for `held`: the SAME rule _roll binds the lane's figure with (select_binding, ENG-03,
@@ -107,11 +109,10 @@ def reading_state(lane: str, v: dict, max_age_s: float, now: float) -> dict:
             used = _epoch(w.get("used_pct"))
             scarcity_value = _epoch(w.get("scarcity"))
             if reset is not None and reset > now and (
-                    (used is not None and used >= stop_pct(w, 99)) or
+                    (used is not None and used >= stop(w)) or
                     (scarcity_value is not None and scarcity_value >= 1.0)):
                 spent = True
                 break
     held = bool(failed and not managed and not skip_stale and binding_reset is not None and binding_reset > now)
-    stale = bool(age is not None and age >= held_max_age_s(lane))
     return {"fresh": bool(valid and not failed), "failed": failed, "held": held,
             "stale": stale, "age_s": age, "fetched_at": fetched, "spent_hold": spent}

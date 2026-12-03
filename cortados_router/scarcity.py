@@ -1850,10 +1850,12 @@ _write_lock = threading.Lock()
 
 
 def _write_cache(update: dict[str, Any], stamp: float | None, extra: dict[str, Any] | None = None,
-                 *, exhausted: tuple[str, float] | None = None) -> dict[str, Any]:
+                 *, exhausted: tuple[str, float, dict] | None = None) -> dict[str, Any]:
     """Merge the lanes this run sampled onto whatever is on disk NOW and write atomically. Two samplers can run at once
     (the managed local refresh never waits for the vendor probes), so neither may write back the lanes it read at its
-    start. `stamp` sets the top-level fetched_at; None keeps the one on disk."""
+    start. `stamp` sets the top-level fetched_at; None keeps the one on disk. `exhausted` (lane, the observed sample's
+    fetched_at, manual_resets.attribute_refusal) records a vendor refusal only while that sample is still the one on
+    disk: the caller reads the returned cache to learn whether it was written."""
     STATE.mkdir(parents=True, exist_ok=True)
     with _write_lock, open(STATE / "scarcity-write.lock", "w") as lockf:
         fcntl.flock(lockf, fcntl.LOCK_EX)
@@ -1861,12 +1863,20 @@ def _write_cache(update: dict[str, Any], stamp: float | None, extra: dict[str, A
             disk = json.loads(CACHE.read_text())
         except Exception:
             disk = {"fetched_at": 0, "lanes": {}}
+        from cortados_router.manual_resets import merge_refusal, observe
+        for lane, rec in list(update.items()):
+            # A failed or skipped probe republishes the reading it started from: it is no new sample, so it must not
+            # erase a refusal recorded on that same sample meanwhile.
+            kept = (disk.get("lanes") or {}).get(lane) or {}
+            if (kept.get("vendor_exhausted") and rec.get("fetched_at") is not None
+                    and rec.get("fetched_at") == kept.get("fetched_at")):
+                update = {**update, lane: {**rec, "vendor_exhausted": kept["vendor_exhausted"]}}
         if exhausted is not None:
-            lane, fetched = exhausted
+            lane, fetched, refusal = exhausted
             latest = (disk.get("lanes") or {}).get(lane) or {}
             if latest.get("fetched_at") == fetched:
-                update = {**update, lane: {**latest, "vendor_exhausted": True}}
-        from cortados_router.manual_resets import observe
+                update = {**update, lane: {**latest, "vendor_exhausted":
+                                           merge_refusal(latest.get("vendor_exhausted"), refusal)}}
         update = {lane: observe(lane, rec, (disk.get("lanes") or {}).get(lane, {}), time.time())
                   for lane, rec in update.items()}
         out = {**disk, **(extra or {}), "lanes": {**(disk.get("lanes") or {}), **update}}

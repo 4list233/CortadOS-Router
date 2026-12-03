@@ -1076,11 +1076,12 @@ def subscription_readings() -> dict[str, dict[str, Any]]:
         v = project(lane, v, time.time())
         out[lane] = {"fetched_at": v.get("fetched_at"), "failed": failed,
                      "manual_reset_state": v.get("manual_reset_state", {}),
-                     "vendor_exhausted": bool(v.get("vendor_exhausted")),
+                     "vendor_exhausted": v.get("vendor_exhausted") or False,
                      # #144: the known cause in words ("not installed", "not logged in", "not configured"), else None
                      "state": sc.lane_state(v),
-                     "windows": [{k: w.get(k) for k in ("window", "pool", "used_pct", "headroom_pct", "reset_epoch", "stale",
-                                                                      "manual_resets_remaining", "manual_reset_status")}
+                     "windows": [{**{k: w.get(k) for k in ("window", "pool", "used_pct", "headroom_pct", "reset_epoch", "stale")},
+                                  **{k: w[k] for k in ("manual_resets_remaining", "manual_reset_status",
+                                                       "manual_reset_blocked") if k in w}}
                                  for w in (v.get("windows") or []) if isinstance(w, dict)]}
         if "config_dir" in v:
             # The login the reading was sampled from (scarcity stamps Claude readings): provider/floor.py requires it to
@@ -1104,6 +1105,11 @@ def _health_row(s, w, expiring, spent) -> dict[str, Any]:
 def candidate_health(c: dict[str, Any], health: dict[str, dict[str, Any]]) -> dict[str, Any]:
     """A model is as scarce as the tightest pool it draws on: the lane's general windows plus its own pool when it has one."""
     lane = health.get(c["lane"]) or {}
+    from cortados_router.manual_resets import lane_excluded
+    if lane_excluded(c["lane"]):
+        # A quota move is routing away from the lane the vendor just refused, whatever the cache says by now.
+        return {"ok": False, "scarcity": 1.0, "expiring_pct": 0, "tightest": {}, "pool": None,
+                "why": "vendor refused this lane on the turn being moved"}
     if _reading_for_other_login(lane, c):
         # the cached reading under this positional lane key was sampled from a DIFFERENT login (accounts reordered, or a
         # default<->named transition — the default login's config_dir is None, a distinct identity). Do not trust it

@@ -53,18 +53,34 @@ class WindowAttributionTests(Base):
         self.assertTrue(scarcity.finish("claude", view)["refusing"])
 
     def test_refusal_names_only_the_window_that_is_full(self):
-        for week, five, prompt, refused_week, refused_five in (
+        for i, (week, five, prompt, refused_week, refused_five) in enumerate((
                 (50, 99.5, False, False, True), (99.5, 20, True, True, False),
-                (50, 50, False, True, True), (99.5, 97, False, True, True)):
+                (50, 50, False, True, True), (99.5, 97, False, True, True))):
             with self.subTest(week=week, five=five):
                 _, old, _ = self.make()
-                self.store(both(week, five))
+                self.store(both(week, five, NOW + i / 10))     # each case its own sample: a refusal stays with one
                 self.assertTrue(quota_move.mark(old))
                 windows = self.view()["windows"]
                 self.assertEqual([w.get("manual_reset_status") for w in windows], [mr.STATUS if prompt else None, None])
                 self.assertEqual([bool(w.get("manual_reset_blocked")) for w in windows], [refused_week, refused_five])
                 # the lane is unavailable either way: the vendor refused it
                 self.assertTrue(scarcity.lane_scarcity(refresh=False, hold=True)["claude"]["refusing"])
+
+    def test_unreadable_sibling_window_makes_the_refusal_unattributed(self):
+        for i, change in enumerate(("stale", "reset", "panel")):
+            with self.subTest(change=change):
+                _, old, _ = self.make()
+                raw = both(99.5, 20, NOW + i / 10)
+                if change == "stale":
+                    raw["windows"][1]["stale"] = True
+                elif change == "reset":
+                    raw["windows"][1]["reset_epoch"] = NOW
+                else:
+                    old.route["model"] = "claude-fable-5-2"
+                self.store(raw)
+                with patch.object(quota_move.time, "time", return_value=NOW + 1):
+                    self.assertTrue(quota_move.mark(old))
+                self.assertIsNone(self.view()["windows"][0]["manual_reset_status"])
 
     def test_short_or_unknown_refusal_does_not_consume_the_weekly_credit(self):
         for week, five in ((50, 99.5), (50, 50)):
