@@ -4,7 +4,9 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 
 from cortados_router import container_images as images
@@ -146,6 +148,43 @@ exit "$BODY"
                 self.assertEqual(removals, wanted)
                 if failure == "other_run":
                     self.assertIn("other-id listed", output)
+
+    def test_spike_boot_time_is_comparable_across_processes(self):
+        # Pilot attempt 1 "passed" with boot_seconds=-0.0002: system Python 3.9 on macOS
+        # counts time.monotonic() from process start, so two processes cannot share it.
+        text = (ROOT / "scripts/container_spike.sh").read_text()
+        self.assertNotIn("time.monotonic()", text)
+        check = next(line for line in text.splitlines() if '"boot_seconds=' in line)
+        code = check.split("python3 -c '", 1)[1].split("'", 1)[0]
+        for started, ok in ((time.time() - 1, True), (time.time() - 60, False),
+                            (time.time() + 60, False)):
+            with self.subTest(started=started):
+                result = subprocess.run([sys.executable, "-c", code, str(started)],
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
+
+    def test_spike_network_check_accepts_only_blocked_results(self):
+        # Run the container-side check with a fake curl: only "cannot resolve",
+        # "cannot connect" and "timed out" prove blocking, by name and by address.
+        text = (ROOT / "scripts/container_spike.sh").read_text()
+        block = text.split("# network-check begin\n", 1)[1].split("# network-check end", 1)[0]
+        self.assertIn("https://example.com", block)
+        self.assertIn("https://1.1.1.1", block)
+        for status, ok in ((6, True), (7, True), (28, True), (0, False), (127, False), (60, False)):
+            with self.subTest(status=status):
+                result = subprocess.run(
+                    ["bash", "-c", "set -eu\ncurl() { return %d; }\n%s" % (status, block)],
+                    capture_output=True, text=True)
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode == 0, ok, output)
+                self.assertEqual("network-check=PASS" in output, ok, output)
+
+    def test_spike_records_the_killed_state(self):
+        text = (ROOT / "scripts/container_spike.sh").read_text()
+        kill = text.index('docker kill "$name"')
+        state = text.index("killed-state=PASS")
+        self.assertLess(kill, state)
+        self.assertLess(state, text.index('docker rm "$name"'))
 
     def test_scripts_and_dockerfile(self):
         for name in ("container_image.sh", "container_spike.sh"):
