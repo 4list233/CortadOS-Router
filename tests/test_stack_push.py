@@ -681,9 +681,12 @@ class PushOnPassTests(_Base):
         self.assert_held_unpushed(d, rec, "skipped:branch_mismatch")
 
     def test_unsafe_clone_config_is_refused(self):
+        # a path in this test's own directory that does not exist: git opens include.path, so a shared path such as
+        # /tmp/x would make the test depend on what another program left there (#182)
+        private = os.path.join(self.tmp, "no-such-path")
         for i, (key, value) in enumerate((("credential.helper", "!cat >/dev/null"), ("core.sshCommand", "true"),
-                                          ("url./tmp/x.insteadOf", self.url), ("include.path", "/tmp/x"),
-                                          ("remote.origin.pushurl", "/tmp/x"), ("core.fsmonitor", "true"))):
+                                          (f"url.{private}.insteadOf", self.url), ("include.path", private),
+                                          ("remote.origin.pushurl", private), ("core.fsmonitor", "true"))):
             with self.subTest(key=key):
                 d, rec = self.task(tid=f"t2026110812030{i}-0000003{i}")
                 self.commit(rec)
