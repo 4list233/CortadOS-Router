@@ -1838,7 +1838,8 @@ def api_credit_section(st: dict[str, Any] | None, now: float, errors: list | Non
                     open_reservations=st.get("open_reservations"),
                     grant=({"amount_usd": _r(grant.get("amount_usd"), 2), "used_usd": _r(grant.get("used_usd"), 2),
                             "left_usd": _r(grant.get("left_usd"), 2), "stop_line_usd": _r(grant.get("stop_line_usd"), 2),
-                            "expires_at": exp, "expires_in_h": round((exp - now) / 3600, 1) if _num(exp) else None}
+                            "expires_at": exp, "expires_in_h": round((exp - now) / 3600, 1) if _num(exp) else None,
+                            "spend_by": grant.get("spend_by")}
                            if grant else None),
                     month=({"limit_usd": _r(month.get("limit_usd"), 2), "used_usd": _r(month.get("used_usd"), 2),
                             "stop_line_usd": _r(month.get("stop_line_usd"), 2), "resets_at": month.get("resets_at")}

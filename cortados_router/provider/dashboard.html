@@ -749,7 +749,8 @@ function renderApiCredit(box, s) {
   if (m) add(P.body, el("div", "sub", join(["this month " + money(m.used_usd) + " of the " + money(m.limit_usd) + " org limit",
     isNum(s.headroom_usd) ? money(s.headroom_usd) + " left before the stop line" : null,
     isNum(s.reserved_usd) && s.reserved_usd > 0 ? money(s.reserved_usd) + " reserved in flight" : null])));
-  if (s.expiring_soon) add(P.body, el("div", "sub", "grant expiring within " + s.prefer_within_days + " days: local-eligible work is preferred onto the API"));
+  if (s.expiring_soon) add(P.body, el("div", "sub", "grant pacing target" + (g && isNum(g.spend_by) ? " " + new Date(g.spend_by * 1000).toLocaleString() : "") +
+    " (preference starts " + s.prefer_within_days + " days before): local-eligible work is preferred onto the API"));
   (s.grants || []).forEach(x => add(P.body, el("div", "sub", join([x.name, money(x.amount_usd),
     x.expires_at ? "expires " + new Date(x.expires_at * 1000).toLocaleString() : null, x.counting ? "counting" : "not counting"]))));
   add(box, P.p);
