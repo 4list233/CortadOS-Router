@@ -4787,6 +4787,8 @@ def _settle_workspace(d: str, push_url=None, unreaped: bool = False):
         # An unreaped incident is never auto-pushed/archived, even after supervision
         # finally reaps it: retain the workspace for inspection.
         push = None if unreaped else _stack_push(d, ws, push_url)
+        if unreaped:
+            ws = {**ws, "unreaped": True}       # in the index too: workspaces._release_held must never archive it later
         if push is not None:
             ws = {**ws, **push}
             _write_json(os.path.join(d, WORKSPACE_FILE), ws)    # the push happened: record it before the move

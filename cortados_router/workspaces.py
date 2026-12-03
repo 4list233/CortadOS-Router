@@ -2432,7 +2432,8 @@ def _release_held(root: str, out: dict, deadline, unprotected: set, in_use) -> N
         here = os.path.join(root, "held", tid)
         if not TASK_ID_RE.fullmatch(tid) or not isinstance(path, str) or _settled_under(path, root) != "held" \
                 or os.path.islink(path) or not os.path.isdir(path) or not _same_dir(path, here) \
-                or os.path.islink(here) or rec.get("registry_conflict") or rec.get("repair_error"):
+                or os.path.islink(here) or rec.get("registry_conflict") or rec.get("repair_error") \
+                or rec.get("unreaped"):         # an incident kept for inspection (child_tasks._settle_workspace)
             continue
         repo_dir = rec.get("repo_dir")
         if not isinstance(repo_dir, str) or not os.path.isdir(repo_dir) or _in_dirs(repo_dir, unprotected):
