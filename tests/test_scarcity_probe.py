@@ -56,6 +56,38 @@ class Base(unittest.TestCase):
 
 
 class CaptureTests(Base):
+    def real_boot(self, lane, dialog=False):
+        screen = (Path(__file__).parent / "fixtures" / "usage-ready" / (lane + ".ansi")).read_text()
+        argv = self.argv(banner=screen, pieces=(CLAUDE if lane == "claude" else "limit: [===] 99% left",))
+        original = sc.tui_capture
+        def capture(args, command, done, env, **kw):
+            kw.update(boot_s=2, run_s=2)
+            if dialog:
+                args = self.argv(banner=screen + "\r\nEnter to confirm\r\n", pieces=())
+            return original(argv if not dialog else args, command, done, dict(os.environ), **kw)
+        with mock.patch.object(sc, "tui_capture", side_effect=capture):
+            if lane == "claude":
+                return sc._claude()
+            return sc._codex_probe({}, "/fake/codex", None, [])
+
+    def test_real_claude_composer_can_receive_usage(self):
+        self.assertTrue(self.real_boot("claude")["windows"])
+        self.assertEqual(self.keys(), b"/usage\r")
+
+    def test_real_codex_composer_can_receive_status(self):
+        # Minimal answer can fail parsing, but must nevertheless receive /status.
+        try:
+            self.real_boot("codex")
+        except (ValueError, RuntimeError) as exc:
+            self.assertNotIsInstance(exc, sc.ProbeNotReady)
+        self.assertIn(b"/status\r", self.keys())
+
+    def test_real_composer_followed_by_dialog_gets_no_command(self):
+        for lane in ("claude", "codex"):
+            with self.subTest(lane=lane), self.assertRaises(sc.ProbeNotReady):
+                self.real_boot(lane, dialog=True)
+            self.assertEqual(self.keys(), b"")
+
     def argv(self, pieces=("ok done",), late=0.0, banner="Fake", gap=0.0):
         script = self.tmp / "fake.py"
         script.write_text(FAKE)
