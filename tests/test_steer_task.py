@@ -30,7 +30,7 @@ STEER_FAKE = textwrap.dedent('''\
     #!{py}
     import json, os, subprocess, sys, time
     sys.path.insert(0, {fixture_dir!r})
-    from fake_output import atomic_output
+    from fake_output import atomic_output, publish_ready
     prompt = sys.stdin.read()
     argv = sys.argv[1:]
     cwd = os.getcwd()
@@ -55,8 +55,7 @@ STEER_FAKE = textwrap.dedent('''\
                            capture_output=True, text=True, timeout=60)
         with atomic_output(os.path.join(cwd, "self-steer.json")) as f:
             json.dump({{"stdout": p.stdout, "stderr": p.stderr[-2000:]}}, f)
-    with atomic_output(os.path.join(cwd, "fake-ready.json")) as f:
-        json.dump({{"pid": os.getpid()}}, f)
+    publish_ready()
     deadline = time.time() + 90
     while not os.path.exists(os.path.join(cwd, "go")) and time.time() < deadline:
         time.sleep(0.05)

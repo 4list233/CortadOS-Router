@@ -32,16 +32,17 @@ class FakePublicationTests(unittest.TestCase):
             wait_ready(path, exited)
 
     def test_child_argv_is_not_visible_during_serialization(self):
+        from tests.fixtures.fake_output import ready_path
         with tempfile.TemporaryDirectory() as root:
             path = os.path.join(root, "fake-argv.json")
             dump = json.dump
             def paused_dump(value, stream, *args, **kwargs):
                 # Deterministically observe the writer halfway through publication.
-                target = os.path.join(root, "fake-ready.json") if set(value) == {"pid"} else path
+                target = ready_path(root, "t-fake") if set(value) == {"pid"} else path
                 self.assertFalse(os.path.exists(target), "fake readiness published before serialization completed")
                 return dump(value, stream, *args, **kwargs)
             with mock.patch("os.getcwd", return_value=root), \
-                 mock.patch.dict(os.environ, {"FAKE_CLAUDE_MODE": "ok"}, clear=True), \
+                 mock.patch.dict(os.environ, {"FAKE_CLAUDE_MODE": "ok", "CORTADOS_TASK_ID": "t-fake"}, clear=True), \
                  mock.patch.object(sys, "stdin", io.StringIO("hello")), \
                  mock.patch.object(sys, "stdout", io.StringIO()), \
                  mock.patch.object(sys, "argv", ["fake"]), \
@@ -50,3 +51,4 @@ class FakePublicationTests(unittest.TestCase):
                 exec(compile(FAKE.format(py=sys.executable, fixture_dir=os.path.join(os.path.dirname(__file__), "fixtures")), "<fake>", "exec"), {})
             with open(path) as f:
                 self.assertEqual(json.load(f)["prompt"], "hello")
+            self.assertTrue(os.path.exists(ready_path(root, "t-fake")))

@@ -70,7 +70,7 @@ FAKE = textwrap.dedent('''\
     #!{py}
     import json, os, signal, subprocess, sys, time
     sys.path.insert(0, {fixture_dir!r})
-    from fake_output import atomic_output
+    from fake_output import atomic_output, publish_ready
     if os.environ.get("FAKE_START_GATE"):
         with open(os.environ["FAKE_START_GATE"]) as gate:
             gate.read()
@@ -90,8 +90,7 @@ FAKE = textwrap.dedent('''\
                            "CORTADOS_PROVIDER_TOKEN_FILE", "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_MODEL",
                            "ANTHROPIC_DEFAULT_OPUS_MODEL", "CLAUDE_CONFIG_DIR", "ANTHROPIC_BASE_URL",
                            "ANTHROPIC_AUTH_TOKEN", "HOME", "PATH", "ENABLE_TOOL_SEARCH")}}}}, f)
-    with atomic_output(os.path.join(os.getcwd(), "fake-ready.json")) as f:
-        json.dump({{"pid": os.getpid()}}, f)
+    publish_ready()
     if mode == "sleep":
         time.sleep(60)
     if mode == "stubborn":
@@ -479,7 +478,8 @@ class ChildTaskBase(unittest.TestCase):
         return out["task_id"]
 
     def wait_ready(self, tid, cwd=None):
-        self.wait_started(os.path.join(cwd or self.work, "fake-ready.json"), tid)
+        from tests.fixtures.fake_output import ready_path
+        self.wait_started(ready_path(cwd or self.work, tid), tid)
 
     def wait_started(self, path, tid):
         """Wait for a file task `tid`'s fake publishes during its startup."""

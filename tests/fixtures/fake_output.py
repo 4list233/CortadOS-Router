@@ -5,6 +5,7 @@ JSONL event streams and empty signal files are deliberately not snapshots.
 Startup readers use wait_ready; wall-clock budgets belong to post-ready behavior.
 """
 import contextlib
+import json
 import os
 import tempfile
 import time
@@ -29,6 +30,17 @@ def wait_ready(path, status):
                         output[key] = stream.read()
             raise AssertionError(f"fake exited before readiness: {record!r}; output={output!r}")
         time.sleep(0.05)
+
+
+def ready_path(directory, task_id):
+    """Task `task_id`'s own readiness file: children may share a directory, ids are never shared."""
+    return os.path.join(os.fspath(directory), f"fake-ready-{task_id}.json")
+
+
+def publish_ready():
+    """In the fake: its startup is done. The runner gives every child its task id in CORTADOS_TASK_ID."""
+    with atomic_output(ready_path(os.getcwd(), os.environ["CORTADOS_TASK_ID"])) as stream:
+        json.dump({"pid": os.getpid()}, stream)
 
 
 @contextlib.contextmanager
