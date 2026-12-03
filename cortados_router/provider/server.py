@@ -1546,6 +1546,9 @@ class Registry:
         """run_procs.track: `proc` belongs to `run_id`. Kept, with the helpers seen under it, until all of them are gone
         (_watch_processes), so a crashed CLI's helpers still end with the run."""
         entry = run_procs.Tracked(proc)
+        backend = run_procs.held_backend()
+        if backend is not None:
+            backend.trees.append(entry)  # admission and cleanup retain the SAME descendant observations
         with self._lock:
             ended = self._run_ended_locked(run_id)
             if not ended:

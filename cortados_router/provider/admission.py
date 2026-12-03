@@ -69,6 +69,7 @@ class Backend:
                  kind: str | None = None):
         self.conversation, self.opening, self.held, self.side, self.kind = conversation, opening, held, side, kind
         self.procs: list[Any] = []
+        self.trees: list[run_procs.Tracked] = []  # shared with the run watcher, including orphaned helpers
         self.replaced = False                           # an admission that waits for its exit stands for it meanwhile
         self.session: Any = None                        # a one-shot's session
 
@@ -79,7 +80,9 @@ class Backend:
             self.kind = kind if kind in WEIGHTS_MB else "claude"
 
     def running(self) -> bool:
-        return any(run_procs.running(p) for p in list(self.procs))
+        # The root exiting is not proof its resident helpers exited. Use the same
+        # identity-checked observations as run cleanup; never run ps under admission's lock.
+        return any(e.left() for e in list(self.trees)) or any(run_procs.running(p) for p in list(self.procs))
 
     def live(self) -> bool:
         return self.opening or self.held or self.running()
