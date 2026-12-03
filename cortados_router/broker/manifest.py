@@ -6,11 +6,15 @@ from urllib.parse import urlsplit
 from cortados_router import connectors
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
-_SECRET = re.compile(r"[A-Za-z0-9_-]+(?:/[A-Za-z0-9_.-]+)*\Z")
+_SECRET = re.compile(r"[a-z0-9][a-z0-9-]{0,63}/[a-z0-9][a-z0-9-]{0,63}\Z")     # 8.1: <profile>/<name>
 _ENV = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+KINDS = ("email", "slack", "google-drive", "calendar", "notes", "issue-tracker", "other")
+CONFIRM_KINDS = ("email", "slack", "google-drive")      # the owner is asked before any of these acts (5.5)
 # These env names can redirect the interpreter, loader or process credentials.
 _RESERVED_ENV = {"PATH", "HOME", "LANG", "TMPDIR", "PYTHONPATH", "PYTHONHOME",
                  "NODE_OPTIONS", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES"}
+# GitHub is read through the owner's existing gh login only (7.3): no server is given a GitHub credential.
+_GITHUB_ENV = re.compile(r"(?:GH|GITHUB)_", re.I)
 
 
 class ManifestError(ValueError):
@@ -32,8 +36,7 @@ def secret_name(reference):
     if type(reference) is not str or not reference.startswith("@secret:"):
         raise ManifestError("secret_reference_invalid")
     name = reference[8:]
-    if (len(name) > 200 or not _SECRET.fullmatch(name) or
-            any(part in (".", "..") for part in name.split("/"))):
+    if not _SECRET.match(name) or name.startswith("github/"):       # 8.2: there is no github profile
         raise ManifestError("secret_reference_invalid")
     return name
 
@@ -65,8 +68,8 @@ def validate_manifest(value):
         raise ManifestError("manifest_invalid")
     seen = set()
     for server in value["servers"]:
-        _fields(server, {"name", "adapter", "tools"}, {
-            "kind", "confirm", "content", "unattended_start", "url", "command", "args", "env", "files"})
+        _fields(server, {"name", "adapter", "kind", "tools"}, {
+            "confirm", "content", "unattended_start", "url", "command", "args", "env", "files"})
         _name(server["name"])
         if server["name"] in seen:
             raise ManifestError("manifest_invalid")
@@ -74,13 +77,13 @@ def validate_manifest(value):
         adapter = server["adapter"]
         if type(adapter) is not str or adapter not in ("mcp_http", "mcp_stdio", "github"):
             raise ManifestError("manifest_invalid")
-        if "kind" in server:
-            _name(server["kind"])
-        if "confirm" in server and server["confirm"] not in ("always", "outward"):
+        if type(server["kind"]) is not str or server["kind"] not in KINDS:
             raise ManifestError("manifest_invalid")
-        if server.get("kind") in ("email", "slack", "drive") and server.get("confirm") != "always":
-            raise ManifestError("manifest_confirm_required")
-        if "content" in server and server["content"] not in ("external", "trusted"):
+        if server["kind"] in CONFIRM_KINDS and server.get("confirm") != "always":
+            raise ManifestError("confirm_required:" + server["name"])
+        if server.get("confirm", "always") != "always":
+            raise ManifestError("manifest_invalid")
+        if "content" in server and server["content"] not in ("external", "owner"):
             raise ManifestError("manifest_invalid")
         if "unattended_start" in server and type(server["unattended_start"]) is not bool:
             raise ManifestError("manifest_invalid")
@@ -103,7 +106,8 @@ def validate_manifest(value):
                 for name, ref in values.items():
                     if field == "env":
                         if (type(name) is not str or not _ENV.fullmatch(name) or
-                                name in _RESERVED_ENV or name.startswith(("LD_", "DYLD_"))):
+                                name in _RESERVED_ENV or name.startswith(("LD_", "DYLD_")) or
+                                _GITHUB_ENV.match(name)):
                             raise ManifestError("manifest_invalid")
                     else:
                         _name(name)  # leaf files only, never paths or cwd escapes
@@ -116,16 +120,16 @@ def validate_manifest(value):
             raise ManifestError("manifest_invalid")
         tools = set()
         for tool in server["tools"]:
-            _fields(tool, {"name", "class"}, {"risk", "target_fields"})
+            _fields(tool, {"name", "class"}, {"risk", "targets"})
             _name(tool["name"])
             if tool["name"] in tools or tool["class"] not in ("read","write","outward"):
                 raise ManifestError("manifest_invalid")
             tools.add(tool["name"])
             if "risk" in tool and (tool["class"] != "outward" or tool["risk"] not in ("destructive","spend")):
                 raise ManifestError("manifest_invalid")
-            if "target_fields" in tool:
-                fields = tool["target_fields"]
-                if tool["class"] != "outward" or type(fields) is not list:
+            if "targets" in tool:       # 5.6: the arguments that say where a write or outward call lands
+                fields = tool["targets"]
+                if tool["class"] == "read" or type(fields) is not list:
                     raise ManifestError("manifest_invalid")
                 for field in fields:
                     _name(field)

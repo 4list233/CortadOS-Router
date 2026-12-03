@@ -4,6 +4,8 @@ Wire: one UTF-8 JSON object followed by LF, one response then close.
 secret_set alone has a second LF-delimited JSON string containing the value.
 No request/exception content is logged. Limits are §6/§7 budgets, not authority.
 """
+import fcntl
+import ipaddress
 import json
 import math
 import os
@@ -12,6 +14,8 @@ import stat
 import struct
 import threading
 import time
+
+from . import paths
 
 MAX_BYTES = 1024 * 1024  # §6 body budget; prevents unbounded client allocation.
 TIMEOUT_S = 10  # §6 queue wait budget, also bounds a silent control client.
@@ -97,36 +101,64 @@ def peer_uid(conn):
     raise SocketError("peer_uid_refused")
 
 
-def check_directory(path, owner_uid, group_gid, *, lstat=os.lstat):
-    """Verify exact 0750 leaf and safe ancestors, without following symlinks.
+_RUN = ("/var/run", "/private/var/run")
+
+
+def _safe_ancestor(path, item, owner_uid):
+    if not stat.S_ISDIR(item.st_mode) or item.st_uid not in (0, owner_uid):
+        return False
+    if path in _RUN and item.st_uid == 0 and item.st_gid in (0, 1):
+        return not item.st_mode & 0o002     # macOS ships it 0775 root:daemon; only root is in that group
+    return not item.st_mode & 0o022
+
+
+def check_directory(path, owner_uid, group_gid, *, entry=None, lstat=os.lstat, listdir=os.listdir):
+    """Exact 0750 leaf holding nothing but the socket `entry`, and safe ancestors; no symlink but macOS's own /var.
 
     Provisioning owns directories; this function never creates or chmods them.
-    Inject lstat for permission-aware filesystem tests.
+    Inject lstat and listdir for permission-aware filesystem tests.
     """
     try:
         if not os.path.isabs(path) or os.path.normpath(path) != path:
-            raise SocketError("socket_directory_invalid")
+            raise ValueError()
         leaf = lstat(path)
-        if (not stat.S_ISDIR(leaf.st_mode) or stat.S_ISLNK(leaf.st_mode)
-                or leaf.st_uid != owner_uid or leaf.st_gid != group_gid
+        if (not stat.S_ISDIR(leaf.st_mode) or leaf.st_uid != owner_uid or leaf.st_gid != group_gid
                 or stat.S_IMODE(leaf.st_mode) != 0o750):
-            raise SocketError("socket_directory_invalid")
+            raise ValueError()
+        if entry is not None and set(listdir(path)) - {entry}:
+            raise ValueError()
         parent = os.path.dirname(path)
         while True:
             item = lstat(parent)
-            if (not stat.S_ISDIR(item.st_mode) or stat.S_ISLNK(item.st_mode)
-                    or item.st_uid not in (0, owner_uid) or item.st_mode & 0o022):
-                raise SocketError("socket_directory_invalid")
+            if parent == "/var" and stat.S_ISLNK(item.st_mode) and item.st_uid == 0:
+                parent = "/private/var"
+                continue
+            if not _safe_ancestor(parent, item, owner_uid):
+                raise ValueError()
             if parent == "/":
                 break
             parent = os.path.dirname(parent)
     except (OSError, KeyError, ValueError):
-        raise SocketError("socket_directory_invalid") from None
+        raise SocketError("socket_dir_invalid:" + str(path)) from None
+
+
+_TAILNET = (ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48"))
+
+
+def tailnet_ip(value):
+    """`value` when it is exactly one canonical tailnet address literal (§6.4), else None. Nothing is resolved."""
+    try:
+        address = ipaddress.ip_address(value) if type(value) is str and "%" not in value else None
+    except ValueError:
+        return None
+    if address is None or str(address) != value or not any(address in net for net in _TAILNET):
+        return None
+    return value
 
 
 # Each entry is (required fields, optional fields). No caller-supplied schema.
 MINT_SCHEMA = {
-    "mint": ({"task_id", "tier", "servers", "expires_at", "origin"}, set()),
+    "mint": ({"task_id", "tier", "servers", "expires_at", "origin", "listener"}, {"peer_ip"}),
     "revoke": ({"task_id"}, set()), "summary": ({"task_id"}, set()),
     "health": (set(), set()),
 }
@@ -136,7 +168,7 @@ OWNER_SCHEMA = {
     "secret_list": (set(), set()), "secret_remove": ({"name"}, {"force"}),
     "login_start": ({"server"}, set()), "login_finish": (set(), set()),
     "start_approve": ({"task_id"}, set()), "start_deny": ({"task_id"}, set()),
-    "status": (set(), set()), "rule_accept": ({"rule_id"}, set()),
+    "status": (set(), set()), "audit_verify": (set(), set()), "rule_accept": ({"rule_id"}, set()),
     "rule_list": (set(), set()), "rule_remove": ({"rule_id"}, set()),
 }
 
@@ -157,10 +189,12 @@ def validate_request(request, kind):
         raise SocketError("request_invalid")
     op = request.get("op")
     if type(op) is not str or op not in schema:
-        raise SocketError("op_refused")
+        raise SocketError("unknown_op")
     required, optional = schema[op]
-    if required - request.keys() or request.keys() - required - optional - {"op"}:
-        raise SocketError("fields_refused")
+    if request.keys() - required - optional - {"op"}:
+        raise SocketError("unknown_field")
+    if required - request.keys():
+        raise SocketError("request_invalid")
     for key, value in request.items():
         if key == "servers":
             valid = (type(value) is list and bool(value) and
@@ -173,10 +207,18 @@ def validate_request(request, kind):
             valid = type(value) is bool
         elif key == "origin":
             valid = type(value) is str and bool(value)
+        elif key == "listener":
+            valid = value in ("relay", "tailnet")
+        elif key == "peer_ip":
+            continue    # below, with its own reason
         else:
             valid = type(value) is str and bool(value) and len(value) <= 1024
         if not valid:
-            raise SocketError("fields_refused")
+            raise SocketError("request_invalid")
+    if op == "mint":    # §4.2: a tailnet token is bound to one peer address, a relay token to none
+        peer = request.get("peer_ip")
+        if (tailnet_ip(peer) is None) if request["listener"] == "tailnet" else ("peer_ip" in request):
+            raise SocketError("peer_ip_invalid")
     return request
 
 
@@ -190,7 +232,7 @@ class SocketServer:
                  *, peer_uid_fn=peer_uid, timeout_s=TIMEOUT_S, max_bytes=MAX_BYTES,
                  directory_check=check_directory):
         if socket_kind not in ("mint", "owner", "gh_read"):
-            raise SocketError("op_refused")
+            raise SocketError("request_invalid")
         self.path, self.kind = path, socket_kind
         self.allowed_uid, self.owner_uid, self.group_gid = peer_uid, owner_uid, group_gid
         self.handlers = dict(handlers)
@@ -198,24 +240,45 @@ class SocketServer:
         self.directory_check = directory_check
         self.listener = None
         self._inode = None
+        self._dir_fd = None     # holds the directory's lock while this daemon serves
         self._stop = threading.Event()
         # §7.3 four executor slots; control sockets do not admit unbounded threads.
         self._slots = threading.BoundedSemaphore(4)
 
+    def _check_directory(self):
+        directory, entry = os.path.split(self.path)
+        self.directory_check(directory, self.owner_uid, self.group_gid, entry=entry)
+
     def bind(self):
-        self.directory_check(os.path.dirname(self.path), self.owner_uid, self.group_gid)
-        # Never unlink an existing path: it might belong to another live daemon.
+        paths.check(self.path)
+        self._check_directory()
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        dir_fd = None
         try:
+            # The kernel drops this lock when its holder dies, so a socket file found under it is a crashed daemon's
+            # and may be replaced; a live daemon's never is.
+            dir_fd = os.open(os.path.dirname(self.path), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            fcntl.flock(dir_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                stale = os.lstat(self.path)
+            except FileNotFoundError:
+                pass
+            else:
+                if not stat.S_ISSOCK(stale.st_mode) or stale.st_uid != self.owner_uid:
+                    raise OSError("not our socket")
+                os.unlink(self.path)
             listener.bind(self.path)
-            os.chown(self.path, self.owner_uid, self.group_gid)
+            made = os.lstat(self.path)
+            if (made.st_uid, made.st_gid) != (self.owner_uid, self.group_gid):  # BSD inherits the directory's group
+                os.chown(self.path, self.owner_uid, self.group_gid)
             os.chmod(self.path, 0o660)
-            self._inode = os.lstat(self.path).st_ino
             listener.listen(4)
             listener.settimeout(.2)
-            self.listener = listener
+            self.listener, self._dir_fd, self._inode = listener, dir_fd, made.st_ino
         except OSError:
             listener.close()
+            if dir_fd is not None:
+                os.close(dir_fd)
             raise SocketError("socket_bind_failed") from None
         return self
 
@@ -296,14 +359,26 @@ class SocketServer:
         if self.listener is None:
             self.bind()
         while not self._stop.is_set():
+            conn = None
             try:
                 conn, _ = self.listener.accept()
             except socket.timeout:
-                continue
+                pass
             except OSError:
                 if self._stop.is_set():
                     break
                 raise SocketError("socket_accept_failed") from None
+            try:
+                self._check_directory()     # §4.3: before anything a client sent is read
+            except SocketError:
+                if conn is not None:
+                    conn.close()
+                if self._stop.is_set():
+                    break
+                self.close()
+                raise
+            if conn is None:
+                continue
             if not self._slots.acquire(False):
                 conn.close()
                 continue
@@ -318,9 +393,13 @@ class SocketServer:
         self._stop.set()
         if self.listener:
             self.listener.close()
-        if self._inode is not None:
+        inode, self._inode = self._inode, None
+        if inode is not None:
             try:
-                if os.lstat(self.path).st_ino == self._inode:
+                if os.lstat(self.path).st_ino == inode:
                     os.unlink(self.path)
-            except FileNotFoundError:
+            except OSError:
                 pass
+        dir_fd, self._dir_fd = self._dir_fd, None       # last: the lock covers the unlink
+        if dir_fd is not None:
+            os.close(dir_fd)

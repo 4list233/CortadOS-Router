@@ -29,6 +29,7 @@ import datetime
 import errno
 import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -250,11 +251,11 @@ class Deadline:
 
 FIELDS = ("v", "history_id", "seq", "wall_time", "event", "epoch", "genesis_mode", "prev_terminal_checkpoint", "segment",
           "anchor_seq", "anchor_hash", "repair", "task_id", "token_id", "principal", "tier", "scope", "expires_at",
-          "server", "tool", "call_hash", "call_id", "approval_id", "decision", "reason", "approving_principal",
-          "approved_at", "secret_name", "operation_id", "prev_hash", "record_hash")
-CALLER_FIELDS = ("task_id", "token_id", "principal", "tier", "scope", "expires_at", "server", "tool", "call_hash",
-                 "call_id", "approval_id", "decision", "reason", "approving_principal", "approved_at", "secret_name",
-                 "operation_id")
+          "listener", "peer_ip", "server", "tool", "call_hash", "call_id", "approval_id", "rule_id", "decision", "reason",
+          "approving_principal", "approved_at", "secret_name", "operation_id", "prev_hash", "record_hash")
+CALLER_FIELDS = ("task_id", "token_id", "principal", "tier", "scope", "expires_at", "listener", "peer_ip", "server", "tool",
+                 "call_hash", "call_id", "approval_id", "rule_id", "decision", "reason", "approving_principal",
+                 "approved_at", "secret_name", "operation_id")
 _NAME_FIELDS = ("server", "tool", "secret_name")
 _COMMON = frozenset({"v", "history_id", "seq", "wall_time", "event", "epoch", "prev_hash", "record_hash"})
 
@@ -286,12 +287,23 @@ _POLICY_TEXT = {
     "outside-content taint: exact-call owner approval required": "ask_tainted",
     "outward or unknown tool: exact-call owner approval required": "ask_outward",
 }
-_CALL_REASONS = frozenset(_POLICY_TEXT.values()) | frozenset(
+# A request refused at a listener (6.4), possibly before any task, server or tool is known.
+_REQUEST_REFUSALS = frozenset(
+    "token_unknown token_expired token_revoked broker_restarted server_out_of_scope relay_stamp_mismatch peer_ip_mismatch "
+    "listener_kind_mismatch host_header_refused origin_refused http_route_refused".split())
+# Every fixed reason broker/adapters and gh_read_executor raise (tests/test_broker_contract.py).
+_UPSTREAM_REASONS = frozenset(
+    "busy task_revoked method_refused request_too_large credential_pattern_in_output oauth_refresh_failed "
+    "upstream_timeout upstream_error upstream_unavailable upstream_closed upstream_too_large upstream_cleanup_failed "
+    "upstream_invalid_json upstream_invalid_response upstream_invalid_session upstream_redirect_refused "
+    "upstream_url_invalid stdio_command_invalid stdio_start_failed peer_uid_refused gh_read_owner_uid_refused "
+    "gh_read_config_invalid gh_read_repo_not_allowed gh_read_not_found gh_read_rate_limited gh_read_too_large "
+    "gh_read_auth_unavailable gh_read_error gh_read_request_invalid gh_read_busy gh_read_timeout gh_read_invalid_json "
+    "gh_read_binary_invalid gh_read_socket_invalid gh_read_unavailable".split())
+_CALL_REASONS = frozenset(_POLICY_TEXT.values()) | _REQUEST_REFUSALS | _UPSTREAM_REASONS | frozenset(
     "policy_refused unknown_tool approval_mismatch approval_class_mismatch bot_no_connectors start_not_approved "
-    "start_approval_expired gh_read_config_invalid gh_read_repo_not_allowed gh_read_not_found gh_read_rate_limited "
-    "gh_read_too_large gh_read_auth_unavailable credential_pattern_in_output gh_read_error band_floor_unset band_unknown "
-    "too_many_pending upstream_timeout upstream_error result_truncated token_expired token_revoked relay_stamp_mismatch "
-    "broker_restarted clock_untrusted secret_state_unknown store_unset store_unavailable broker_unreachable busy".split())
+    "start_approval_expired band_floor_unset band_unknown too_many_pending result_truncated rule clock_untrusted "
+    "secret_state_unknown store_unset store_unavailable broker_unreachable".split())
 _NAMED_REASONS = ("unknown_server", "not-signed-in", "secret_missing")      # <code>:<validated name>
 _APPROVAL_END = frozenset({"expiry", "task_end", "restart"})
 REASONS = _CALL_REASONS | _REVOKE_REASONS | _APPROVAL_END | frozenset({"requested", "consumed"})
@@ -343,7 +355,17 @@ def _prev_terminal_ok(value) -> bool:
     return rest == (None, None, None) or (_matches(_HEX32)(rest[0]) and _is_int(rest[1]) and _matches(_HEX64)(rest[2]))
 
 
+def _ip_ok(value) -> bool:
+    """One canonical address literal, as getpeername() gives it: no port, name or scope id."""
+    try:
+        return isinstance(value, str) and "%" not in value and str(ipaddress.ip_address(value)) == value
+    except ValueError:
+        return False
+
+
 _VALID = {
+    "listener": lambda v: isinstance(v, str) and v in ("relay", "tailnet"), "peer_ip": _ip_ok,
+    "rule_id": _matches(_HEX32),
     "history_id": _matches(_HEX32), "seq": _is_int, "wall_time": _time_ok, "record_hash": _matches(_HEX64),
     "epoch": lambda v: (type(v) is int and v == 0) or _matches(_HEX32)(v),
     "prev_hash": lambda v: v is None or _matches(_HEX64)(v),
@@ -369,8 +391,15 @@ def _spec(required="", optional="", decisions=(), reasons=()):
 
 _ASK = "server tool call_hash call_id token_id principal"
 _BY = "approving_principal approved_at"
+_RULE = "rule_id server tool call_hash"         # 5.6: call_hash is the hash of the target values, never the values
+_CALL = frozenset("task_id server tool call_hash".split())
 _SPECS = {
-    "token_minted": _spec("task_id token_id principal tier scope expires_at"),
+    "token_minted": _spec("task_id token_id principal tier scope expires_at", "listener peer_ip"),
+    "rule_suggested": _spec(_RULE),
+    "rule_accepted": _spec(_RULE + " principal " + _BY),
+    "rule_used": _spec(_RULE + " task_id call_id"),
+    "rule_removed": _spec(_RULE, "principal"),
+    "rule_expired": _spec(_RULE),
     "token_revoked": _spec("task_id token_id principal reason", reasons=_REVOKE_REASONS),
     "token_expired": _spec("task_id token_id", "principal reason", reasons={"expiry"}),
     "approval_requested": _spec("task_id approval_id reason", _ASK, reasons={"requested", "unknown_tool"}),
@@ -378,8 +407,9 @@ _SPECS = {
     "approval_denied": _spec("task_id approval_id reason", _ASK + " " + _BY, reasons=_CALL_REASONS | {"owner"}),
     "approval_consumed": _spec("task_id approval_id call_hash reason " + _BY, _ASK, reasons={"consumed"}),
     "approval_expired": _spec("task_id approval_id reason", _ASK, reasons=_APPROVAL_END),
-    "call_decision": _spec("task_id server tool call_hash call_id decision",
-                           "token_id principal approval_id reason " + _BY, ("allowed", "ask", "denied"), _CALL_REASONS),
+    "call_decision": _spec("call_id decision",      # and _CALL, unless refused at the listener (_fields_ok)
+                           "task_id server tool call_hash token_id principal approval_id rule_id peer_ip reason " + _BY,
+                           ("allowed", "ask", "denied"), _CALL_REASONS),
     "call_outcome": _spec("task_id call_id decision", "token_id principal server tool call_hash approval_id reason",
                           ("succeeded", "failed", "unknown"), _CALL_REASONS),
     "secret_set": _spec("secret_name operation_id principal"),
@@ -426,8 +456,15 @@ def _fields_ok(event, values) -> bool:
             return False
     if ("approving_principal" in values) != ("approved_at" in values):
         return False
-    if event == "call_decision" and values["decision"] == "allowed" and "approval_id" in values:
-        return "approved_at" in values
+    if event == "token_minted":     # a tailnet token is bound to one peer address, a relay token to none (4.2)
+        return (values.get("listener") == "tailnet") == ("peer_ip" in values)
+    if event == "call_decision":
+        allowed, reason = values["decision"] == "allowed", values.get("reason")
+        if not _CALL <= set(values) and (values["decision"] != "denied" or reason not in _REQUEST_REFUSALS):
+            return False
+        if ("rule_id" in values) != (reason == "rule") or (reason == "rule" and not allowed):
+            return False
+        return not (allowed and "approval_id" in values) or "approved_at" in values
     if event == "audit_genesis":
         return (values["genesis_mode"] == "after_loss") == ("prev_terminal_checkpoint" in values)
     return True
@@ -727,6 +764,10 @@ def _invalid(label):
     return AuditError("audit_dir_invalid:" + label)
 
 
+class _Unreadable(AuditError):
+    """`audit_dir_invalid` for an actor that must be able to read; the offline verifier says `audit_unreadable`."""
+
+
 def _label(name) -> str:
     return name if re.match(r"[A-Za-z0-9._-]{1,64}\Z", name) else INVALID_NAME
 
@@ -764,7 +805,7 @@ def _checked_dir(env, name, dir_fd, uid, gid, mode, label):
     try:
         return _open_dir(env, name, dir_fd, uid, gid, mode, label)
     except PermissionError:
-        raise _invalid(label) from None
+        raise _Unreadable(_invalid(label).reason) from None
 
 
 def _lstat(env, name, dir_fd):
@@ -1031,7 +1072,8 @@ class _State:
 
 
 Recovery = namedtuple("Recovery", "revoked_tokens expired_approvals unknown_calls unknown_secrets blocked_secrets repairs")
-VerifyResult = namedtuple("VerifyResult", "exit_code condition reason")
+# `summary`: (history id, first seq, last seq, segment count) of a chain that verified, for the fixed output of 6.1.
+VerifyResult = namedtuple("VerifyResult", "exit_code condition reason summary", defaults=(None,))
 
 
 # ---------------------------------------------------------------- classification (read-only, shared by every actor)
@@ -1224,12 +1266,11 @@ def _classified_now(env, lock) -> _Classified:
         d.close()
 
 
-def _as_verify(result) -> VerifyResult:
-    if result == "clean":
-        return VerifyResult(0, None, None)
-    if result in RECOVERABLE:
-        return VerifyResult(3, result, None)
-    return VerifyResult(1, None, "audit_not_initialized" if result == "none" else result)
+def _as_verify(c) -> VerifyResult:
+    if c.result in OK_RESULTS:
+        summary = (c.cp["history_id"], c.cp["anchor"]["seq"], c.cp["seq"], len(c.cp["manifest"]) + 1)
+        return VerifyResult(*((0, None) if c.result == "clean" else (3, c.result)), None, summary)
+    return VerifyResult(1, None, "audit_not_initialized" if c.result == "none" else c.result)
 
 
 def verify_offline(env) -> VerifyResult:
@@ -1237,9 +1278,11 @@ def verify_offline(env) -> VerifyResult:
     try:
         lock = take_lock(env)
         try:
-            return _as_verify(_classified_now(env, lock).result)
+            return _as_verify(_classified_now(env, lock))
         finally:
             lock.release()
+    except _Unreadable:
+        return VerifyResult(1, None, "audit_unreadable")
     except AuditError as exc:
         return VerifyResult(1, None, exc.reason)
 
@@ -1697,7 +1740,7 @@ class AuditLog:
         with self._mu:
             self._require_open()
             try:
-                return _as_verify(_classified_now(self._env, self._lock).result)
+                return _as_verify(_classified_now(self._env, self._lock))
             except AuditError as exc:
                 return VerifyResult(1, None, exc.reason)
 
@@ -1787,12 +1830,35 @@ def main(argv=None, env=None, out=None) -> int:
             if os.geteuid() != 0:
                 raise AuditError("root_required")
         if command == "verify":
-            got = verify_offline(env)
-            print("audit verify: " + (got.reason or got.condition or "ok"), file=out)
-            return got.exit_code
+            return _print_verify(env, out)
         audit_init(env, after_loss=command == "after_loss")
         print("audit init: ok", file=out)
         return 0
+    except AuditError as exc:
+        reason = exc.reason
+    except Exception:   # noqa: BLE001 - a fixed word, never a traceback with paths or payloads
+        reason = "internal_error"
+    print("audit refused: " + reason, file=out)
+    return 1
+
+
+def _print_verify(env, out) -> int:
+    """6.1: the fixed result only (reason, history id, seq range, segment count), never a record."""
+    got = verify_offline(env)
+    text = "audit verify: " + (got.reason or got.condition or "ok")
+    if got.summary is not None:
+        text += " history=%s seq=%d-%d segments=%d" % got.summary
+    print(text, file=out)
+    return got.exit_code
+
+
+def verify_main(argv=None, env=None, out=None) -> int:
+    """`cortados-broker-verify` (6.1): root, read-only, no arguments, no shell variables. Stage 3 installs the program."""
+    out = sys.stdout if out is None else out
+    try:
+        if len(sys.argv if argv is None else argv) > 1:
+            raise AuditError("verify_args_refused")
+        return _print_verify(production_env() if env is None else env, out)
     except AuditError as exc:
         reason = exc.reason
     except Exception:   # noqa: BLE001 - a fixed word, never a traceback with paths or payloads

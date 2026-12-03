@@ -3,9 +3,10 @@ import json
 import socket
 import time
 
+from .. import paths
 from ..sockets import check_directory, decode_json
 from ..gh_read_executor import OP_FIELDS, validate_request, ExecutorError
-from . import AdapterError
+from . import AdapterError, refuse_credentials
 
 MAX_RESPONSE = 256 * 1024
 
@@ -21,7 +22,8 @@ class GitHubAdapter:
     def _request(self, path, request):
         import os
         import stat
-        check_directory(os.path.dirname(path), self.owner_uid, self.group_gid)
+        paths.check(path)
+        check_directory(os.path.dirname(path), self.owner_uid, self.group_gid, entry=os.path.basename(path))
         item = os.lstat(path)
         if (not stat.S_ISSOCK(item.st_mode) or item.st_uid != self.owner_uid
                 or item.st_gid != self.group_gid or stat.S_IMODE(item.st_mode) != 0o660):
@@ -64,12 +66,14 @@ class GitHubAdapter:
                 known = {"peer_uid_refused", "gh_read_not_found", "gh_read_auth_unavailable",
                          "gh_read_rate_limited", "gh_read_error", "gh_read_too_large",
                          "credential_pattern_in_output", "gh_read_config_invalid",
-                         "gh_read_repo_refused", "gh_read_request_invalid", "gh_read_busy",
+                         "gh_read_repo_not_allowed","gh_read_request_invalid", "gh_read_busy",
                          "gh_read_timeout", "gh_read_invalid_json", "gh_read_binary_invalid"}
                 raise AdapterError(reason if type(reason) is str and reason in known else "gh_read_error")
-            return response.get("result")
+            return refuse_credentials(response.get("result"))
         except AdapterError:
             raise
+        except ExecutorError as exc:        # our own check of the request: a fixed reason, nothing was sent
+            raise AdapterError(str(exc)) from None
         except Exception:
             raise AdapterError("gh_read_unavailable") from None
 

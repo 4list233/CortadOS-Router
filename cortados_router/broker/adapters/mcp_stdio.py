@@ -12,7 +12,7 @@ import time
 
 from ..manifest import validate_manifest, secret_name, ManifestError
 from ..sockets import decode_json, SocketError
-from . import AdapterError
+from . import AdapterError, GITHUB_TOKEN, refuse_credentials, secret_parts
 
 MAX_RESPONSE = 256 * 1024  # §6 result cap; bounds even a newline-free child.
 TIMEOUT_S = 120  # §6 whole request deadline.
@@ -54,24 +54,29 @@ class StdioAdapter:
         self.timeout_s, self.kill_grace_s = timeout_s, kill_grace_s
         self.process = None
         self.cwd = None
+        self._parts = frozenset()
+
+        def secret(reference):
+            value = secrets.get(secret_name(reference))
+            if type(value) is not str or GITHUB_TOKEN.search(value):    # 7.3: no server is given a GitHub token
+                raise ValueError()
+            self._parts |= secret_parts(value)
+            return value
         broker_uid = os.getuid() if broker_uid is None else broker_uid
         # Reuse manifest authority for env/file names, literals and argv.
         try:
-            entry = dict(config, name="stdio", adapter="mcp_stdio", tools=[])
+            entry = dict({"kind": "other"}, **dict(config, name="stdio", adapter="mcp_stdio", tools=[]))
             validate_manifest({"version":2, "servers":[entry]})
             check_command(config["command"], broker_uid)
             self.cwd = tempfile.mkdtemp(prefix="mcp-", dir=tmp_root)
             os.chmod(self.cwd, 0o700)
             env = {"PATH":"/usr/bin:/bin", "HOME":broker_home, "LANG":"C.UTF-8", "TMPDIR":self.cwd}
             for name, reference in config.get("env", {}).items():
-                value = secrets.get(secret_name(reference))
-                if type(value) is not str or "\x00" in value:
+                env[name] = secret(reference)
+                if "\x00" in env[name]:
                     raise ValueError()
-                env[name] = value
             for name, reference in config.get("files", {}).items():
-                value = secrets.get(secret_name(reference))
-                if type(value) is not str:
-                    raise ValueError()
+                value = secret(reference)
                 fd = os.open(os.path.join(self.cwd, name),
                              os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
                 with os.fdopen(fd, "wb") as stream:
@@ -167,13 +172,14 @@ class StdioAdapter:
             if self._closed:
                 raise AdapterError("task_revoked")
             try:
-                return self._exchange(message)
+                result = self._exchange(message)
             except Exception as exc:
                 reason = str(exc) if isinstance(exc, AdapterError) else "upstream_error"
                 self._closed = True
                 self._kill()
                 shutil.rmtree(self.cwd, ignore_errors=True)
                 raise AdapterError(reason) from None
+        return refuse_credentials(result, self._parts)
 
     def revoke(self):
         # Do not wait for the request lock: revoke must interrupt a hung child.

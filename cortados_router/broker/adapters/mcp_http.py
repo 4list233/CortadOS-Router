@@ -11,7 +11,7 @@ import time
 
 from ..manifest import validate_url, ManifestError
 from ..sockets import decode_json, SocketError
-from . import AdapterError
+from . import AdapterError, refuse_credentials, secret_parts
 
 MAX_RESPONSE = 256 * 1024  # §6. Response allocation cap; oversized JSON is refused.
 TIMEOUT_S = 120  # §6 upstream budget; bounds a hung upstream, not just connect.
@@ -36,7 +36,7 @@ class OAuthRefresh:
                 raise ValueError()
             return dict(value)
         except Exception:
-            raise AdapterError("not_signed_in") from None
+            raise AdapterError("not-signed-in:" + server) from None
 
     def access(self, server):
         with self._lock(server):
@@ -148,8 +148,8 @@ class HTTPAdapter:
                 access = self.oauth.renew(self.server, access)
                 status, result = self._once(message, access)
                 if status == 401:
-                    raise AdapterError("not_signed_in")
-            return result
+                    raise AdapterError("not-signed-in:" + self.server)
+            return refuse_credentials(result, secret_parts(access))
 
     def revoke(self):
         with self._lock:

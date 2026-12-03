@@ -46,7 +46,7 @@ def validate_request(request, allowed_repos):
     repo = request["repo"]
     if (type(repo) is not str or not REPO.fullmatch(repo) or
             repo.split("/")[1] in (".", "..") or repo not in allowed_repos):
-        raise ExecutorError("gh_read_repo_refused")
+        raise ExecutorError("gh_read_repo_not_allowed")
     base = "/repos/" + repo
     if "number" in request:
         if not _integer(request["number"], 1, 10**9):
@@ -268,7 +268,7 @@ class Executor:
                                    type(item.get("repository")) is not dict or
                                    item["repository"].get("full_name") != request["repo"]
                                    for item in result["items"])):
-                        raise ExecutorError("gh_read_repo_refused")
+                        raise ExecutorError("gh_read_repo_not_allowed")
                 return result
             except ExecutorError:
                 raise
