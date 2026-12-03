@@ -851,6 +851,12 @@ older checkout that does not confirm it adds a warning to the result; `docs/LOCA
 - Execution host (owner decision 2026-11-08, #89/#86; `cortados_router/exec_hosts.py`): `~/.config/cortados/exec-hosts.json`
   (`CORTADOS_EXEC_HOSTS_FILE`; copy `tables/exec-hosts.example.json`, which holds the pro, air and studio entries)
   names the hosts and the `default` new tasks run on; `host` picks another; `CORTADOS_EXEC_HOST` overrides the default.
+  **The Air is the default and session powerhouse, including nested workers** (owner 2026-12-02).
+  The Studio is reserved for S1 and models: explicit `host: "studio"` is for heavy local-model work only.
+  See [host concurrency admission](docs/HOST-TASK-ADMISSION.md) for configured caps (Studio 1, Pro 2, Air 8),
+  refusal semantics and the proposed live config change; no config is applied by this repository.
+  Every configured host should set a cap. The owner chose Air 8 for its 8 cores after the 2026-12-02
+  overload (15 tasks, 13 full suites, killed conversations); full-suite serialization remains #110.
   Without the file start_task refuses: a task never quietly runs on the requesting machine. An entry whose `hostnames`
   include this machine (or that has neither `ssh` nor `hostnames`) is local and the child is spawned as before; an
   entry with no `ssh` whose `hostnames` name another machine (the Pro, read on the Air) is refused; otherwise start_task runs
@@ -1182,7 +1188,7 @@ is 0, a child task is 1, a child of a sub-orchestrator (a *worker*) is 2; there 
   Unsetting `CORTADOS_CHILD_TASK`, an edited copy of the cortados-route server or its config change nothing; a process
   claiming to be in a child with no runner above it is refused; a failed `ps` is a refusal, not depth 0. Over ssh the
   requesting host sends the depth it computed and the host keeps the deeper of that and its own check.
-- Inside a sub-orchestrator: `parent_task_id` is its own id (set for it), `host` defaults to its own host (`here` is
+- Inside a sub-orchestrator: `parent_task_id` is its own id (set for it), `host` defaults to the configured default (the Air; `here` explicitly is
   its host), its workers carry the main session's origin (the live view and the Office nest them under it).
 - Waiting: a headless child may end when its turn ends, so a sub-orchestrator does not rely on background-command
   notifications. Its start_task result carries `wait_command` (`watch_command` + `--timeout 540`), which it runs in
