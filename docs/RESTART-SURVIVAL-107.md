@@ -1,7 +1,8 @@
 # #107 slice 1: the build contract (supersedes everything below for this build)
 
-Source: design review t20261202175749-a7f3a117 (REQUEST_CHANGES on the full design; this is its buildable slice, with
-the amendments marked A1-A3). Everything after this section is target architecture and is NOT approved to build.
+Source: design review t20261202175749-a7f3a117 (REQUEST_CHANGES on the full design; this is its buildable slice), with
+the seven replacements of contract review t20261202180517-015a7010 folded in (marked R1-R7; the owner's choices on
+them are the build brief's). Everything after this section is target architecture and is NOT approved to build.
 
 **Guarantee.** With `CORTADOS_PROVIDER_RESTART_SURVIVAL=on` (default off), a CLI or Codex conversation whose last reply
 was committed, and whose client holds that reply as its last anchor, continues after the provider restarts. A graceful
@@ -15,34 +16,76 @@ bearer trust as today; the flag's documentation says so), orphan-backend cleanup
   state change, synchronous=FULL; schema version; limits only from existing RECOVERABLE_MAX / recovery TTL / child run
   deadline. Corrupt, unknown-schema or unsafe store: logged by category, refused, never replaced by an empty store.
 - Record: schema version, conversation id, wire, client name, scope digest, current anchor + history length, previous
-  anchor (refusal only), allowlisted frozen binding (provider, lane, model, account id, config dir, Codex home, pool /
-  route / window / pick ids, pin and review exclusions, context limit), lineage id, budget used + pending, quota floor,
-  run id, run_since, route_logged, was_local, state, timestamps. No prompts, replies, tool arguments, credentials, URLs.
-- Commit points: (1) a later turn marks RUNNING_UNKNOWN before backend dispatch; (2) COMMITTED after `_remember_reply`
-  and `cur.history.append`, before any response byte (store failure fails the turn); (3) lineage budget reserved before
-  the backend starts in `Registry.rebuild`, used before `_publish`; pending left by a crash counts as used; (4) retire /
-  expire / fail recorded before the in-memory record goes.
-- After a restart: current anchor → rebuild; previous anchor → terminal 400 `lost_reply`; RUNNING_UNKNOWN → terminal 400
-  `inflight_unknown`; both with x-should-retry: false; never a fresh route.
-- **A1 (amends the review's commit point 1): no durable opening intent.** An opening request has no anchor, so it could
-  only be matched by its content, and two parallel subagents with identical openings would be refused wrongly. An
-  opening resent after a crash opens fresh, exactly as today. Its only exposure is a second billed inference.
-- **A2: a RUNNING turn that failed in this process** (not a crash) returns the record to its last COMMITTED state, so
-  today's in-process retry behaviour is unchanged.
-- **A3: flag off** writes nothing and takes no lock; existing records are still honoured (read only), as reviewed.
+  anchor **and the fingerprint of the input its successor reply answered** (both refusal only), allowlisted frozen
+  binding (provider, lane, model, account id, config dir, Codex home, pool / route / window / pick ids, pin and review
+  exclusions, context limit), lineage id, budget used + pending, quota floor, run id, run_since, route_logged,
+  was_local, state, timestamps. No prompts, replies, tool arguments, credentials, URLs.
+- **Dispatch (R1, R5).** Every turn of a conversation that already has a reply (the first turn of a recovered, rebuilt
+  or forked one included) records RUNNING_UNKNOWN before anything is sent to its backend.
+- **Commit and stream (R4).** COMMITTED is persisted after `_remember_reply` and the history append, before any reply
+  body block or tool call is exposed, to this client or to a concurrent retry's replay. Streaming headers, start events
+  and heartbeats may precede it. On a store failure the client gets an error event and no reply body, the backend is
+  closed, and the record stays terminal/unknown.
+- **Failure (A2, R1).** A turn that fails before backend dispatch restores COMMITTED. After dispatch, COMMITTED is
+  restored only if the backend is demonstrably healthy and produced no reply; otherwise the backend is closed and the
+  outcome durably marked terminal/unknown (FAILED_UNKNOWN). A reply whose COMMITTED write failed is never exposed. No
+  existing failure path leaves a demonstrably healthy backend after dispatch (`Registry.fail` closes it), so the second
+  clause has no caller in this slice.
+- **Rebuild budget (R5).** Reserved durably before `_new` (which starts the backend), marked used before `_publish`. A
+  reservation left by a crash is charged to used when the store is next opened. A failed in-process start releases it
+  only when no backend process started; otherwise it is used.
+- **Retire / expire / fail** are recorded before the in-memory record goes. A conversation that ends for a reason that
+  makes it unrecoverable today (dropped, exited, superseded) loses its record: its return is the terminal `no_writer`.
+- **Anchors after a restart (R3).** Live sessions and their normal exact / replay / branch rules come first; durable
+  records are consulted only when no live conversation answers. Then, among records of the request's scope, wire and
+  band window:
+  - the record's previous anchor **and** its last answered input both match → terminal 400 `lost_reply`;
+  - RUNNING_UNKNOWN / FAILED_UNKNOWN at the request's anchor → terminal 400 `inflight_unknown`;
+  - a corrupt record at either anchor → terminal 400 `recovery_corrupt`;
+  - exactly one COMMITTED record at the request's anchor → rebuild on its frozen route;
+  - more than one → terminal `ambiguous_writer`, never an arbitrary route;
+  - anything else, an earlier-anchor fork with no unambiguous live writer included → terminal `no_writer`.
+  All with x-should-retry: false; none routes afresh. (A request in ANOTHER band window keeps its existing Fork rule.)
+- **A1: no durable opening intent.** An opening request has no anchor, so it could only be matched by its content, and
+  two parallel subagents with identical openings would be refused wrongly. An opening resent after a crash opens fresh,
+  exactly as today. Its only exposure is a second billed inference.
+- **A3 (R2): flag off disables recovery entirely.** No lock, no read or write of recovery records, the existing
+  in-memory behaviour unchanged. Existing records stay untouched for a later flag-on start. A flag-on start locks the
+  store exclusively before listening, and refuses to start without it.
 
-**Slice 1b, drain.** SIGTERM: stop admission (503 overloaded_error, Retry-After: 1); let in-flight turns commit up to a
-bounded drain (an existing timeout where one fits, else [ESCALATE] with a recommendation); then close backends and
-release the lock last. Past the deadline the turn stays RUNNING_UNKNOWN. An opt-in test drives the installed CLI against
-a fake endpoint and records its retry behaviour (no paid calls).
+**Slice 1b, drain (R6).** On SIGTERM, flag on: refuse new requests 503 + Retry-After: 1. Admitted turns run to their
+EXISTING turn deadline (`timeouts.py` TURN_TIMEOUT_S; no new limit); the process keeps serving its admitted clients and
+its backends' bridge calls meanwhile. Then backends retire and the store lock is released last. A turn not committed by
+its deadline stays RUNNING_UNKNOWN. Flag off: current stop behaviour (no handler).
+- [ESCALATE, not built] A drain bound shorter than TURN_TIMEOUT_S (30 min by default) is the owner's decision.
+  Recommendation: keep the turn deadline, and before turning the flag on set the provider LaunchAgent's `ExitTimeOut` to
+  at least TURN_TIMEOUT_S, because launchd SIGKILLs after its own timeout (20 s by default), which turns the rest of the
+  drain into a mid-turn crash (terminal `inflight_unknown`).
 
-**Tests:** the review's 18 names, less the two opening-intent ones (A1), plus `test_identical_openings_are_not_refused`,
-`test_in_process_failure_keeps_committed_anchor`, `test_flag_off_writes_nothing`, `test_sigterm_drains_then_restart`.
-kill -9 E2E: a real provider subprocess with a fake backend; between turns the child finishes; mid-turn it is refused
-and no replacement backend starts.
+**Tests (R7)**, all in `tests/test_restart_survival.py`, fake backends only, no paid calls:
+- durable commit / restart: `test_committed_conversation_survives_restart_on_its_frozen_route`,
+  `test_codex_conversation_survives_restart`, `test_first_recovered_turn_is_running_before_dispatch`
+- anchors: `test_previous_anchor_with_same_input_is_lost_reply`, `test_previous_anchor_with_other_input_is_no_writer`,
+  `test_running_anchor_is_inflight_unknown`, `test_duplicate_durable_anchors_are_terminal`,
+  `test_wrong_scope_gets_generic_refusal`, `test_wrong_bearer_fails_before_lookup`
+- in process: `test_normal_continuation_and_retry_replay_with_flag_on`, `test_identical_openings_are_not_refused`,
+  `test_idle_expiry`
+- failure: `test_dispatch_intent_write_failure_sends_nothing_and_keeps_committed`, `test_failed_dispatch_is_terminal`,
+  `test_commit_write_failure_exposes_no_reply` (JSON, SSE), `test_uncommitted_reply_is_not_replayed`
+- budget: `test_rebuild_budget_survives_restart`, `test_crash_pending_budget_is_charged`,
+  `test_failed_start_releases_only_when_no_backend_started`, `test_two_recoverers_start_one_backend`
+- store: `test_second_provider_cannot_acquire_store`, `test_flag_off_writes_nothing`, `test_bad_flag_value_is_refused`,
+  `test_corrupt_store_is_refused_and_kept`, `test_unknown_schema_is_refused`, `test_missing_database_is_not_recreated`,
+  `test_unsafe_store_is_refused`, `test_corrupt_record_is_terminal`, `test_store_holds_no_request_or_reply_text`,
+  `test_record_count_is_bounded`
+- drain: `test_sigterm_drain_both_wires`, `test_sigterm_drain_deadline_leaves_running_unknown`
+- real subprocess, kill -9: `test_kill9_between_turns_child_finishes`, `test_kill9_mid_turn_is_refused`
+
+**Deferred, not in this slice:** the opt-in installed-CLI and installed-Codex drain / retry measurement (needs installed
+clients; no promise in this contract rests on it).
 
 **For the owner (none blocks slice 1):** E1 encrypted replay, E2 per-run capability, E3 promised outage, E4 buffering on
-streaming lanes, E5 new limits, the backend guardian, turning the flag on.
+streaming lanes, E5 new limits, the backend guardian, turning the flag on, a shorter drain bound.
 
 ---
 
