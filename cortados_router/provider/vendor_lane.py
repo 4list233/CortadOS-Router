@@ -16,6 +16,40 @@ MIN_RETRY_S = 30
 CLEANUP_TIMEOUT_S = 30
 
 
+def eligible_lanes(body):
+    """Pure automatic-turn capability gate; no CLI, credentials, or config reads.
+
+    Automatic lanes are tool-light (no declared tools or tool history). Pins keep
+    the full text-tool bridge. Use its renderer so selection and execution agree
+    about media, server tools, malformed content and uncarriable strings.
+    """
+    from cortados_router.provider import text_tools
+    from cortados_router.provider.cursor_lane import MAX_PROMPT_BYTES as cursor_limit
+    from cortados_router.provider.agy_lane import AgyAdapter
+    agy_limit = AgyAdapter.max_prompt_bytes
+    if body.get("tools"):
+        return frozenset()
+    choice = body.get("tool_choice")
+    if isinstance(choice, dict):
+        choice = choice.get("type")
+    if choice not in (None, "auto", "none"):
+        return frozenset()
+    for message in body.get("messages") or []:
+        if not isinstance(message, dict):
+            return frozenset()
+        content = message.get("content")
+        if isinstance(content, list) and any(
+                isinstance(block, dict) and block.get("type") in ("tool_use", "tool_result")
+                for block in content):
+            return frozenset()
+    try:
+        size = _prompt_bytes(text_tools.render_prompt(body))
+    except (LaneError, TypeError, ValueError, RecursionError):
+        return frozenset()
+    return frozenset(lane for lane, limit in (("cursor", cursor_limit), ("antigravity", agy_limit))
+                     if size <= limit)
+
+
 def adapter_for(lane, cfg):
     """Lazy imports let switches stay off without loading a vendor integration."""
     if lane == "cursor":

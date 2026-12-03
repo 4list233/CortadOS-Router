@@ -454,6 +454,14 @@ def build(cfg: dict[str, Any], *, run: Callable[..., Any] = subprocess.run,
         tb = tasks_block(cfg["host"], now, task_events, peek)
         if tb is not None:
             body["tasks"] = tb
+    # Host-owned read only: never SSH or probe vendor CLIs from the heartbeat.
+    from cortados_router import child_tasks, exec_hosts, task_admission
+    try:
+        target = exec_hosts.load().resolve(cfg["host"])
+        if target.is_local():
+            body["hosting"] = task_admission.clean(child_tasks.host_switch("status", target.name))
+    except (child_tasks.TaskError, exec_hosts.HostError, OSError, ValueError):
+        pass  # missing block is explicitly unknown in Live, never inferred on/available
     return body
 
 
@@ -494,7 +502,7 @@ def check_fit(body: dict[str, Any], now: float | None = None) -> tuple[dict[str,
 
 def legacy(body: dict[str, Any]) -> dict[str, Any]:
     """The same heartbeat for a provider that predates the hardware/s1 blocks: both folded into job summaries."""
-    out = {k: v for k, v in body.items() if k not in ("hardware", "s1", "orchestrator", "tasks")}
+    out = {k: v for k, v in body.items() if k not in ("hardware", "s1", "orchestrator", "tasks", "hosting")}
     jobs = list(out.get("jobs") or [])
     hw = body.get("hardware")
     if hw:

@@ -52,11 +52,12 @@ and the full suite (`python3 -B -m unittest discover -s tests -t .`), both OK.
   `delegate: true` with `chrome: true` is refused at any depth (a login-mode sub-orchestrator would hold the host's
   Chrome lock while it waits on its workers).
 - Inside a sub-orchestrator: `parent_task_id` is set to the sub-orchestrator's id (a different value is refused);
-  `host` defaults to `here`, the sub-orchestrator's own host (`here` from a child always means the child's host, as the
-  cortados-route server runs there); the origin (Office/live attribution) is the parent's, so workers stay in the main
-  session's tree (also when sent to another host: the parent's origin is sent along).
-- No cap on the number of workers beyond what exists (owner: no caps): routed children are bounded by the router's
-  quota gates, the machine-load guards are unchanged.
+  `host` uses the configured default, the Air session powerhouse (owner 2026-12-02); explicit `here` from a child
+  means the child's host, as the cortados-route server runs there. The origin (Office/live attribution) is the parent's,
+  so workers stay in the main session's tree (also when sent to another host: the parent's origin is sent along).
+- Workers consume the execution host's optional `max_concurrent_tasks` allowance, as does their sub-orchestrator.
+  [Host admission](HOST-TASK-ADMISSION.md) sets the owner policy to Studio 1, Pro 2 and Air 8 (8 cores; 2026-12-02 overload); at capacity
+  start_task refuses with an Air suggestion, never queues or redirects. Router quota gates remain independent.
 - Workspaces: unchanged. A worker with `repo` gets its own worktree; naming the branch the sub-orchestrator holds is
   refused as today. The directive tells the sub-orchestrator to give each worker no `branch` (it gets `task/<id>`) or a
   new branch of its own, then fetch and merge them into its own branch itself and run the tests.
@@ -221,9 +222,10 @@ not see that child's runner as the caller of every in-process start. Not an env 
 - **Steering** (docs/STEER-TASK.md): the main session may steer any running task it knows, a sub-orchestrator only its
   own workers (`steer_task`, the same ancestry rule as start_task); workers and plain children are refused.
 - **Review workers** (#95, README "Review tasks"): a sub-orchestrator that starts a reviewer for a worker's change
-  passes `review_of: <the builder worker's id>`. Its workers run on its own host by default, so the builder's record is
-  there and the host resolves its builder models; the reviewer's requests then avoid them where another route clears
-  the band. A builder on another host is refused with that host named (pass `exclude_models` instead).
+  passes `review_of: <the builder worker's id>` and selects the builder's execution host explicitly if it is not the
+  default Air. The builder's record must be on the reviewer's execution host, which resolves its builder models;
+  the reviewer's requests then avoid them where another route clears the band. A builder on another host is refused
+  with that host named (pass `exclude_models` instead).
 
 ### Waiting (the reliable blocking wait)
 

@@ -837,6 +837,11 @@ function renderHosts(box, s, s1) {
     add(top, el("span", "hn", h.name), pill(h.heartbeat_state));
     add(c, top);
     add(c, el("div", "sub", (h.roles || []).length ? h.roles.join(" · ") : "no role known here"));
+    const hosting = h.hosting;
+    add(c, el("div", "sub", hosting ? "Session hosting " + hosting.switch + " · " + hosting.running +
+      " running / " + (hosting.max_concurrent_tasks == null ? "uncapped" : hosting.max_concurrent_tasks) +
+      " · " + (hosting.available ? "room available" : "not accepting") + " (owner: host_switch)" :
+      "Session hosting unknown (no fresh hosting heartbeat)"));
     const hb = h.heartbeat;
     if (hb) {
       add(c, el("div", "sub", "heartbeat " + age(hb.age_s) + " ago" + (hb.stale ? " (older than its " + age(hb.ttl_s) + " freshness)" : "")));

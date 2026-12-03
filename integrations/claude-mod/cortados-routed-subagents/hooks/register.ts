@@ -266,10 +266,10 @@ export const ORCHESTRATOR_DIRECTIVE =
   'shell, the owner\'s connectors and MCP tools, and Chrome on request — so use it for anything that edits, runs, ' +
   'builds, searches, browses or touches a service, and run independent tasks in parallel; mcp__cortados-route__route_task ' +
   'returns a self-contained TEXT answer (an analysis, a draft, a focused question) with no tools. ' +
-  'Where a child runs: start_task\'s default host is the always-on Air; pass host "here" when the task needs THIS ' +
+  'Where a child runs: start_task\'s default host is the always-on Air, the session powerhouse (nested workers too); pass host "here" when the task needs THIS ' +
   'machine\'s signed-in browser (e.g. Duo/SSO sites like Quercus), local files or local apps (with cwd set to that ' +
   'folder, e.g. this session\'s project root), and host "studio" for ' +
-  'heavy local-model/GPU work once the Studio is set up. Chrome serves one client at a time per machine: while a ' +
+  'heavy local-model/GPU work only, capped at 1 child to protect S1. A full host refuses with an Air suggestion; never silently redirects. Chrome serves one client at a time per machine: while a ' +
   '"here" chrome task runs, do not use Chrome yourself. S1 scores each task ' +
   'and runs it on the cheapest capable model, so delegating keeps this expensive model free. Before the first ' +
   'delegation load the mcp__cortados-route__* tools (they may be deferred: use ToolSearch). This session PLANS, ' +
