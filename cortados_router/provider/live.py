@@ -30,6 +30,8 @@ It composes views that already exist rather than re-deriving them:
   - work_split     orchestrator tokens (the main sessions' own, from the heartbeats' `orchestrator` blocks) against
                    routed tokens (router.db, via tasks.collect's token_totals), overall and per main session
                    (provider/work_split.py has the definitions).
+  - admission      the provider's resident backends against its cap (Registry.admission_view, docs/BACKEND-ADMISSION.md):
+                   counts and MB by kind, side lane, refusals, memory state. Not in the session view.
 
 Every section carries its own `as_of`, a `status` (ok / partial / error, s1: up / down / unknown) and `errors`
 [{source, error}] naming what failed: a failed or absent source is never shown as an empty success. Metadata only:
@@ -1847,6 +1849,37 @@ def api_credit_section(st: dict[str, Any] | None, now: float, errors: list | Non
                     expiring_soon=bool(st.get("expiring_soon")), prefer_within_days=st.get("prefer_within_days"))
 
 
+_ADMISSION_KINDS = ("claude", "codex", "search", "vendor", "opening")
+_ADMISSION_REASONS = ("capacity", "memory", "overlap", "side_lane")
+
+
+def admission_section(st: dict[str, Any] | None, now: float, errors: list | None = None) -> dict[str, Any]:
+    """The provider's resident backends against its cap (Registry.admission_view, docs/BACKEND-ADMISSION.md): counts,
+    megabytes and the memory floor's fixed state words. Anything else is dropped."""
+    errs = list(errors or [])
+    ok = isinstance(st, dict)
+    if not ok and not errs:
+        errs = [_err("admission", "unavailable")]
+    st = st if ok else {}
+
+    def n(d: Any, k: str) -> int | None:
+        v = d.get(k) if isinstance(d, dict) else None
+        return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+    resident = st.get("resident") if isinstance(st.get("resident"), dict) else {}
+    mem = st.get("memory") if isinstance(st.get("memory"), dict) else {}
+    since = st.get("refused_since")
+    return _section(now, "ok" if ok else "error", errs,
+                    **{k: n(st, k) for k in ("cap", "limit_mb", "conversations", "mb", "tool_waiting", "opening",
+                                             "closing", "overlaps")},
+                    resident={k: {"count": n(resident[k], "count"), "mb": n(resident[k], "mb")}
+                              for k in _ADMISSION_KINDS if k in resident},
+                    side_lane={k: n(st.get("side_lane"), k) for k in ("in_use", "slots")},
+                    refused={k: n(st.get("refused"), k) for k in _ADMISSION_REASONS},
+                    refused_since=_r(since, 3) if _num(since) else None,
+                    memory={"state": mem.get("state") if mem.get("state") in ("off", "ok", "low", "unknown") else None,
+                            "floor_mb": n(mem, "floor_mb"), "available_mb": n(mem, "available_mb")})
+
+
 def _lane_skip(sk: Any) -> dict[str, Any] | None:
     """The usage view's `skip` ({reason, since}, already allowlisted there) carried as is; anything else is None."""
     if not isinstance(sk, dict) or not isinstance(sk.get("reason"), str) or not _num(sk.get("since")):
@@ -2122,7 +2155,8 @@ def collect(*, now: float, child_events: Callable[[], list[dict[str, Any]]],
             api_credit: Callable[[], dict[str, Any]] | None = None,
             session: str | None = None, peek_foreign: bool = True,
             untagged_machine: str | None = None,
-            machine_stubs: Callable[[str], list] | None = None) -> dict[str, Any]:
+            machine_stubs: Callable[[str], list] | None = None,
+            admission: Callable[[], dict[str, Any]] | None = None) -> dict[str, Any]:
     """The snapshot. Each input is a callable, run under its own guard: one that raises turns ITS section into
     status "error" with the exception's type (never its text: an OSError carries a path), the rest stand.
     `session` (already valid, valid_session): the ?session= view (for_session), its tasks filtered before the caps.
@@ -2329,6 +2363,9 @@ def collect(*, now: float, child_events: Callable[[], list[dict[str, Any]]],
             "hosts": hosts, "work_split": ws}
     if ac is not None:
         snap["api_credit"] = ac
+    if admission is not None:                       # the fleet's, as api_credit: not in the session view
+        ad_errs: list = []
+        snap["admission"] = admission_section(guard("admission", admission, ad_errs), now, ad_errs)
     return for_session(snap, session) if session is not None else snap
 
 

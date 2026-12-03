@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from cortados_router.codex_cli_version import check as check_cli_version
+from cortados_router.provider import run_procs
 from cortados_router.provider.anthropic_wire import log_ids, log_safe, log_text, shown_id, shown_name
 from cortados_router.provider.bridge import SCRATCH_NOTE, SCRATCH_REFUSED, BridgeError, names_scratch, write_line
 from cortados_router.provider.codex_isolation import (BENIGN_MCP_TOOLS, DEFAULT_EXEC_YIELD_MS, LEAKED_ITEMS,
@@ -230,6 +231,7 @@ class CodexSession:
             if isinstance(exc, BridgeError):
                 raise
             raise BridgeError(f"cannot start {prefix[0]!r} as codex app-server: {exc}") from exc
+        run_procs.track(self.proc, "codex")             # ended with its run, the handshake included (docs/RUN-ENDED.md)
         threading.Thread(target=self._read_stdout, daemon=True, name=f"cortados-codex-{self.id[:8]}").start()
         try:
             self._handshake(system, tools, model)

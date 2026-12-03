@@ -65,9 +65,9 @@ from cortados_router import http_body
 from cortados_router.compat import getenv
 from cortados_router.safe_text import install_log_sanitizer
 from cortados_router.compaction import prune as compaction_prune, store as compaction_store
-from cortados_router.provider import (anthropic_wire, clients, dashboard_auth, effect_boundary, live, local_lane,
-                                      local_switch, office, responses_wire, route_options, routing, search_lane,
-                                      sensitive_notice, work_split)
+from cortados_router.provider import (admission, anthropic_wire, clients, dashboard_auth, effect_boundary, live,
+                                      local_lane, local_switch, office, responses_wire, route_options, routing, run_procs,
+                                      search_lane, sensitive_notice, work_split)
 from cortados_router.provider.bridge import BridgeError, BridgeSession, ToolWaitExpired, claude_env
 from cortados_router.provider.codex_bridge import CodexSession
 from cortados_router.provider import transcripts
@@ -78,10 +78,11 @@ DEFAULT_PORT = 8432                                     # next to S1's 8431
 # Resolved centrally through compat.getenv; the shim gets the same budgets explicitly.
 # Tool-wait sessions use at least TOOL_WAIT_S (default 3 h), not the ordinary idle TTL.
 # Bound held CLI processes and replay memory even if many clients abandon long-running tools. Refuse new
-# conversations at capacity rather than evicting a client still inside its promised tool-result window.
-MAX_SESSIONS = int(getenv("CORTADOS_PROVIDER_MAX_SESSIONS") or 128)
-if MAX_SESSIONS < 1:
-    raise ValueError("CORTADOS_PROVIDER_MAX_SESSIONS must be positive")
+# conversations at capacity rather than evicting a client still inside its promised tool-result window (one exception,
+# a child run's opening: Registry._retire_for_room_locked). N conversations, and N x admission.SLOT_MB of every
+# resident backend (docs/BACKEND-ADMISSION.md); below admission.MIN_CAP the provider refuses to start.
+MAX_SESSIONS = admission.parse_cap(getenv("CORTADOS_PROVIDER_MAX_SESSIONS"))
+MIN_FREE_MB = admission.parse_floor(getenv("CORTADOS_PROVIDER_MIN_FREE_MB"))   # 0: the memory floor is off
 # A conversation dropped because its backend FAILED leaves a tombstone, so the client's retry of the failed request,
 # or its next message on the same history, is told why instead of a misleading 409. A tombstone is keyed by the
 # conversation itself (Registry.failure_key: the wire, the calling client, the conversation identity the client sends
@@ -145,6 +146,15 @@ def _cap_s(var: str, default: int) -> float:
 
 
 CHILD_RUN_MAX_S = max(_cap_s("CORTADOS_CHILD_MAX_S", 3 * 3600), _cap_s("CORTADOS_SUB_ORCHESTRATOR_MAX_S", 6 * 3600))
+# A run reported ended (docs/RUN-ENDED.md). 4096 ids at ~150 bytes is ~600 KB and several days of child tasks; each is
+# remembered for CHILD_RUN_MAX_S, the longest a run can last and so the longest a client of it could keep asking.
+ENDED_RUNS_MAX = 4096
+REAP_TICK_S = 20.0              # a lost signal of a local run converges within 60 s: one tick plus the kill graces
+RUN_ENDED_MAX_BODY = 1024       # one run id of at most 64 characters
+RUN_ENDED_BODY_DEADLINE_S = 5.0
+RUN_ENDED_TURN_WAIT_S = 10.0    # how long a closing waits for the interrupted turn to end by itself
+RUN_ENDED_MESSAGE = "this request's run has ended; start a new task"
+RUN_ENDED_REASON = "the request's run has ended (terminal)"
 
 
 def recover_ttl_s() -> float:
@@ -438,6 +448,11 @@ class UnservedProvider(BridgeError):
     """The route names a provider this endpoint has no backend for; the server answers 503, never a guess."""
 
 
+class AdmissionRefused(UnservedProvider):
+    """No room for one more resident backend now (docs/BACKEND-ADMISSION.md): HTTP 503 with Retry-After, nothing
+    reserved, started or changed. Never terminal."""
+
+
 def _base_provider(p: str) -> str:
     """The backend a per-account provider maps to: `claude-cli#b` -> `claude-cli`."""
     return (p or "").split("#", 1)[0]
@@ -558,6 +573,7 @@ def _local_header(headers) -> tuple[str | None, bool]:
 RUN_ID_HEADER = "x-cortados-run-id"
 _RUN_ID_RE = re.compile(r"[A-Za-z0-9_-]{8,64}")
 _RUN_ID_BAD = "cortados: x-cortados-run-id is not a run id"
+RUN_ENDED_PATH = clients.RUN_ENDED_PATH   # POST, docs/RUN-ENDED.md
 RUNS_PATH = "/v1/cortados/runs/"
 # The Office view (provider/office.py): GET is open to the owner token and to a client token with the office:read scope
 # (provider/clients.py); the heartbeat POST, which writes, needs the owner token (the mod already holds it to route).
@@ -597,6 +613,8 @@ def endpoint_id(path: str | None) -> str:
         return "count_tokens"
     if p == "/v1/responses":
         return "responses"
+    if p == RUN_ENDED_PATH:
+        return "run_ended"
     if p.startswith(RUNS_PATH):
         return "runs"
     if p == clients.OFFICE_PATH:
@@ -1031,6 +1049,20 @@ class Registry:
         # ended_runs() -> the run ids (x-cortados-run-id) whose child task this host's child-task log says ended. A
         # conversation of any other run keeps the tool-wait idle limit (reap, #132 item 6 (b)). Tests swap in a fake.
         self.ended_runs: Callable[[], set] = _ended_runs_from_log
+        # docs/RUN-ENDED.md, all under self._lock: run id -> when it ended (oldest first); run id -> its live backend
+        # processes (run_procs.track); the teardowns not finished yet, which the reaper tick retries.
+        self._ended: "OrderedDict[str, float]" = OrderedDict()
+        self._run_procs: dict[str, list[run_procs.Tracked]] = {}
+        self._watching = False
+        self._releases: list[RunRelease] = []
+        # docs/BACKEND-ADMISSION.md, under self._lock: every backend not confirmed gone, the rebuilds over the cap (each a
+        # list of the records that may be its excess process; _overlaps_locked), refusals by reason since this registry
+        # started. The reaper thread samples `memory`.
+        self._backends: list[admission.Backend] = []
+        self._overlap_charges: list[list] = []
+        self._refused = dict.fromkeys(admission.REASONS, 0)
+        self._refused_since = time.time()
+        self.memory = admission.MemoryFloor(MIN_FREE_MB)
 
     def claude_config_dir(self, account: str | None) -> str | None:
         """The CLAUDE_CONFIG_DIR for a routed Claude account id, from tables/accounts.json; None (the default login)
@@ -1047,15 +1079,17 @@ class Registry:
 
     def new(self, turn: anthropic_wire.ClientTurn, *, keep: bool, route: dict | None = None,
             scope: str | None = None, wire_path: str | None = None, admitted: bool = False,
-            client: str | None = None, seed: list | None = None):
-        """A new conversation for `turn`. `seed` (a fork: Fork, a request in another band window): the inherited history's transcript
+            client: str | None = None, seed: list | None = None, backend: "admission.Backend | None" = None):
+        """A new conversation for `turn`. `backend`: a one-shot's reserve_transient.
+        `seed` (a fork: Fork, a request in another band window): the inherited history's transcript
         (anthropic_wire.rebuild_transcript). The conversation then starts from the request's history as a rebuild
         does (its replies, so its continuations match it exactly in find; the seed sent with its first turn, work()),
         but on its OWN route and its own rebuild budget: it is a new conversation, not the parent's lineage."""
         if keep and not admitted:
-            self.reserve_opening()
+            self.reserve_opening(memory=seed is None)
         try:
-            s = self._new(turn, keep=keep, route=route, scope=scope, wire_path=wire_path, client=client)
+            with self._starting(keep, backend):
+                s = self._new(turn, keep=keep, route=route, scope=scope, wire_path=wire_path, client=client)
         except BaseException:
             if keep:
                 self.release_opening()
@@ -1072,8 +1106,22 @@ class Registry:
         critical section. Everything find() and a turn read (history, rebuild_seed, the rebuild budget) must be set
         before this call: from here on any request can find it and take its turn lock."""
         with self._lock:
-            self.sessions[s.id] = s
             self._opening -= 1
+            b = getattr(s, "admitted", None)
+            if isinstance(b, admission.Backend):
+                b.opening = False
+                # a vendor binding holds no process between turns: its opening becomes its first turn's transient
+                b.held = isinstance(s, VendorSession)
+                b.conversation = not b.held
+            ended = self._run_ended_locked(getattr(s, "run_id", None))
+            if not ended:
+                self.sessions[s.id] = s
+        if ended:                                       # its run ended while it started: it never becomes findable
+            s.run_ended = True
+            if isinstance(b, admission.Backend):
+                b.held = False
+            self._release([s], [])
+            raise RunEnded(RUN_ENDED_MESSAGE)
         if hasattr(s, "set_exit_handler"):
             s.set_exit_handler(self._backend_exited)
 
@@ -1106,40 +1154,181 @@ class Registry:
                 return
             self.office.turn_end(key, tags, **kw)
 
-    def reserve_opening(self) -> None:
-        """Reserve conversation capacity before routing can reserve any quota. At the cap, the longest-idle recoverable
-        conversations are retired to make room (_retire_for_room_locked); only when none can be is it a 503."""
+    # --- admission (docs/BACKEND-ADMISSION.md): the one owner of what may be resident
+    @contextlib.contextmanager
+    def _starting(self, keep: bool, backend: "admission.Backend | None" = None):
+        """What starts inside is one backend: a conversation's (its reservation counts it until _publish) or `backend`,
+        a transient's. A process a failed start leaves behind stays counted until it exits."""
+        b = backend or admission.Backend(conversation=keep, opening=keep, held=not keep)
+        with self._lock:
+            if backend is None:
+                self._backends.append(b)
+        try:
+            with run_procs.holding(b):
+                yield b
+        except BaseException:
+            b.opening = False
+            raise
+        finally:
+            if backend is None:                         # a one-shot nobody reserved: counted while its process runs
+                b.held = False
+
+    def _totals_locked(self, skip: Any = ()) -> "admission.Totals":
+        """Under self._lock: everything resident or reserved; `skip`: sessions the caller is closing itself."""
+        t = admission.Totals()
+        seen = {id(s.admitted) for s in skip if isinstance(getattr(s, "admitted", None), admission.Backend)}
+        for s in self.sessions.values():
+            b = getattr(s, "admitted", None)
+            b = b if isinstance(b, admission.Backend) else None
+            if isinstance(s, LocalSession) or any(s is x for x in skip):   # a binding has no process of its own
+                continue
+            kind = b.kind if b is not None and b.kind else admission.kind_of((getattr(s, "route", None) or {}).get("provider"))
+            seen.add(id(b))
+            t.conversations += 1
+            t.add(kind, admission.WEIGHTS_MB[kind])
+            t.tool_waiting += bool(getattr(s, "awaiting_tool_result", False))
+        self._backends = [b for b in self._backends if b.live()]
+        for b in self._backends:
+            if id(b) in seen or b.opening or b.replaced or not b.live():
+                continue
+            t.add(b.kind or "opening", b.mb(), side=b.side)
+            if b.held:
+                t.opening += not b.procs
+            else:
+                t.closing += 1
+                t.conversations += b.conversation
+        for _ in range(self._opening):
+            t.add("opening", admission.SLOT_MB)
+        t.conversations += self._opening
+        t.opening += self._opening
+        return t
+
+    def _overlaps_locked(self) -> int:
+        """Under self._lock: the rebuilds still over the cap. One that is done stays charged until none of its backends
+        that are not a held conversation's runs (a replaced one that outlives close(), one a failed start left) or is
+        held (a rebuilt vendor binding's first turn). An entry whose rebuild is in flight starts with None."""
+        held = {id(getattr(s, "admitted", None)) for s in self.sessions.values() if not isinstance(s, VendorSession)}
+        self._overlap_charges = [c for c in self._overlap_charges if any(
+            b is None or (id(b) not in held and (b.held or b.running())) for b in c)]
+        return len(self._overlap_charges)
+
+    def _fits_locked(self, conversation: bool, skip: Any = ()) -> bool:
+        t = self._totals_locked(skip)
+        return ((not conversation or t.conversations < MAX_SESSIONS)
+                and t.mb + admission.SLOT_MB <= MAX_SESSIONS * admission.SLOT_MB)
+
+    def _refuse(self, reason: str) -> AdmissionRefused:
+        with self._lock:
+            self._refused[reason] += 1
+        logger.warning("admission: a new backend was refused (%s)", reason)
+        return AdmissionRefused({
+            "memory": "the provider host is low on memory; retry shortly",
+            "overlap": "held conversation capacity reached and other rebuilds are running over it; retry shortly",
+            "side_lane": "the side-query lane and the held conversation capacity are full; retry shortly",
+        }.get(reason, "held conversation capacity reached; retry after idle conversations expire"))
+
+    def _admit(self, conversation: bool, memory: bool, take: Callable[[], Any], undo: Callable[[], Any]) -> None:
+        """take() (under self._lock) when one more backend fits, after retiring what may be retired; the retired ones are
+        closed before this returns, and one that will not die undoes the admission: nothing new starts beside it."""
+        if memory and self.memory.low():
+            raise self._refuse("memory")
         retired: list = []
         try:
             with self._lock:
-                if len(self.sessions) + self._opening >= MAX_SESSIONS:
-                    retired = self._retire_for_room_locked(time.time())
-                if len(self.sessions) + self._opening >= MAX_SESSIONS:
-                    raise UnservedProvider("held conversation capacity reached; retry after idle conversations expire")
-                self._opening += 1
+                if not self._fits_locked(conversation):
+                    retired = self._retire_for_room_locked(time.time(), conversation)
+                ok = self._fits_locked(conversation, retired)
+                going = [b for b in (getattr(s, "admitted", None) for s in retired) if isinstance(b, admission.Backend)]
+                if ok:
+                    take()
+                    for b in going:
+                        b.replaced = True               # not resident beside what replaces it: that starts after its exit
         finally:
             self._finish_retired(retired)
+            with self._lock:
+                for s in retired:
+                    if isinstance(getattr(s, "admitted", None), admission.Backend):
+                        s.admitted.replaced = False
+        if ok and any(b.running() for b in going):
+            undo()
+            ok = False
+        if not ok:
+            raise self._refuse("capacity")
 
-    def _retire_for_room_locked(self, now: float) -> list:
+    def reserve_opening(self, *, memory: bool = True) -> None:
+        """Reserve conversation capacity before routing can reserve any quota. At the cap, the longest-idle recoverable
+        conversations are retired to make room (_retire_for_room_locked); only when none can be is it a 503.
+        `memory`: the memory floor applies (a new conversation, never one that continues)."""
+        def take():
+            self._opening += 1
+        self._admit(True, memory, take, self.release_opening)
+
+    def reserve_transient(self, kind: str | None = None, *, side: bool = False,
+                          memory: bool = True) -> "admission.Backend":
+        """Reserve one transient backend (a one-shot, a search, a vendor turn), by weight; release_transient gives it
+        back. `side`: a tool-less side query of a child run, which has the reserved lane and no memory floor. The caller
+        vouches for that (Handler._side_lane)."""
+        b = admission.Backend(conversation=False, held=True, kind=kind)
+        if not side:
+            self._admit(False, memory, lambda: self._backends.append(b), lambda: self.release_transient(b))
+            return b
+        end = time.monotonic() + admission.SIDE_WAIT_S
+        while True:
+            with self._lock:
+                b.side = self._totals_locked().side < admission.SIDE_LANE_SLOTS
+                if b.side or self._fits_locked(False):
+                    self._backends.append(b)
+                    return b
+            if time.monotonic() >= end:
+                raise self._refuse("side_lane")
+            time.sleep(admission.SIDE_POLL_S)
+
+    def release_transient(self, b: "admission.Backend") -> None:
+        """Idempotent. A process of it that still runs stays counted until it exits."""
+        with self._lock:
+            b.held = False
+
+    def admission_view(self) -> dict[str, Any]:
+        """The live view's admission numbers (live.admission_section): counts and fixed words only."""
+        with self._lock:
+            t = self._totals_locked()
+            return {"cap": MAX_SESSIONS, "limit_mb": MAX_SESSIONS * admission.SLOT_MB, "conversations": t.conversations,
+                    "mb": t.mb, "resident": t.resident, "tool_waiting": t.tool_waiting, "opening": t.opening,
+                    "closing": t.closing, "overlaps": self._overlaps_locked(),
+                    "side_lane": {"in_use": t.side, "slots": admission.SIDE_LANE_SLOTS},
+                    "refused": dict(self._refused), "refused_since": self._refused_since, "memory": self.memory.view()}
+
+    def _retire_for_room_locked(self, now: float, conversation: bool = True) -> list:
         """Under self._lock, at the cap: retire conversations, longest idle first, until one more fits. A candidate is
         recoverable (ReapedConversation.eligible: its client can come back and get it rebuilt, and _recovery_left_locked:
         its lineage still has a rebuild to recover with, or its return would be a terminal RebuildLimit), idle at least
         PRESSURE_MIN_IDLE_S, not waiting on a tool result, and its turn lock is free (taken here without blocking, so
         no turn is in flight and none can start: a continuation that loses the race finds the recovery record).
-        Returns the retired sessions with their turn locks still held, for _finish_retired outside the lock."""
+        Returns the retired sessions with their turn locks still held, for _finish_retired outside the lock.
+        Last, and only for a child run's conversation: ones waiting on a tool result as long, or idle as long with no
+        rebuild left, so that parents waiting on workers cannot fill the cap against them (docs/BACKEND-ADMISSION.md).
+        Their record is `free`: recovering costs no rebuild and needs none left."""
+        def idle(s):
+            return (ReapedConversation.eligible(s) and not isinstance(s, LocalSession)
+                    and now - getattr(s, "last_used", now) >= PRESSURE_MIN_IDLE_S)
+        def waits(s):
+            return bool(getattr(s, "awaiting_tool_result", False))
+        last = [] if not (conversation and REBUILD_MAX > 0 and run_procs.current(self)) else sorted(
+            (s for s in self.sessions.values() if idle(s) and (waits(s) or not self._recovery_left_locked(s))),
+            key=lambda s: getattr(s, "last_used", now))
         cands = sorted((s for s in self.sessions.values()
-                        if ReapedConversation.eligible(s) and self._recovery_left_locked(s)
-                        and not getattr(s, "awaiting_tool_result", False)
-                        and now - getattr(s, "last_used", now) >= PRESSURE_MIN_IDLE_S),
+                        if idle(s) and self._recovery_left_locked(s) and not waits(s)),
                        key=lambda s: getattr(s, "last_used", now))
         retired = []
-        for s in cands:
-            if len(self.sessions) + self._opening < MAX_SESSIONS:
+        if not self._fits_locked(conversation, cands + last):
+            return retired                              # not even all of them would make room: retire none for nothing
+        for s, free in [(s, False) for s in cands] + [(s, True) for s in last]:
+            if self._fits_locked(conversation, retired):
                 break
             lock = getattr(s, "lock", None)
             if lock is None or not lock.acquire(blocking=False):
                 continue                                # a turn is running on it
-            if getattr(s, "awaiting_tool_result", False) or not self._retire_locked(s, now):
+            if (waits(s) and not free) or not idle(s) or not self._retire_locked(s, now, free=free):
                 lock.release()                          # changed while its lock was free; leave it
                 continue
             retired.append(s)
@@ -1161,6 +1350,8 @@ class Registry:
                 compaction_prune.shadow_decide_async(str(s.id))   # background thread; no-op unless the store is on
                 logger.warning("closing idle conversation %s under capacity pressure (cap %d; idle %ds; recoverable)",
                                str(s.id)[:8], MAX_SESSIONS, int(time.time() - getattr(s, "last_used", time.time())))
+                if hasattr(s, "expire_transport"):
+                    s.expire_transport()                # a bridged tool call it may wait on ends at once
                 s.close()                               # teardown must not hold the registry lock
             except Exception as exc:
                 logger.warning("closing a retired conversation failed: %s", type(exc).__name__)
@@ -1184,7 +1375,11 @@ class Registry:
         new.rebuild_budget = getattr(old, "rebuild_budget", new.rebuild_budget)   # the same lineage
         if getattr(old, "office_worker", None):
             new.office_worker = old.office_worker
+        if getattr(old, "run_id", None):                # the same run's clock, as for a rebuild
+            new.run_id, new.run_since = old.run_id, getattr(old, "run_since", None)
         with self._lock:
+            if self._run_ended_locked(getattr(new, "run_id", None)):
+                raise RunEnded(RUN_ENDED_MESSAGE)       # the run's release took (or takes) the old session
             if self.sessions.get(old.id) is old:
                 del self.sessions[old.id]
             self.sessions[new.id] = new
@@ -1194,9 +1389,10 @@ class Registry:
             logger.warning("refusal fallback: closing the refused backend failed: %s", type(exc).__name__)
         return new
 
-    def route_new(self, body: dict, client: str, **kwargs) -> dict:
-        """Reserve a held-session slot before routing can reserve a quota-floor turn."""
-        self.reserve_opening()
+    def route_new(self, body: dict, client: str, *, continuation: bool = False, **kwargs) -> dict:
+        """Reserve a held-session slot before routing can reserve a quota-floor turn. `continuation`: a conversation
+        that already runs is opened again (a fork, a move off a lane): the memory floor does not apply."""
+        self.reserve_opening(memory=not continuation)
         try:
             route = self.router(body, client, **kwargs)
         except BaseException:
@@ -1208,6 +1404,9 @@ class Registry:
 
     def _new(self, turn: anthropic_wire.ClientTurn, *, keep: bool, route: dict | None,
              scope: str | None, wire_path: str | None, client: str | None = None):
+        run_id = run_procs.current(self)                # the request's run: on the session from its construction
+        if run_id and self.run_is_ended(run_id):
+            raise RunEnded(RUN_ENDED_MESSAGE)
         provider = route["provider"] if route else "claude-cli"
         factory = self._factories.get(provider) or self._factories.get(_base_provider(provider))
         if factory is None and route and route.get("local") and provider.startswith(local_lane.LANE_PREFIX):
@@ -1249,7 +1448,150 @@ class Registry:
         s.tools_note = None                         # TOOLS_ADDED_NOTE, sent with the next turn once
         s.awaiting_tool_result = False
         s.opened_at = time.time()                   # the live view's elapsed (live_conversations)
+        b = run_procs.held_backend()                # its admission record (_starting), None outside one
+        if b is not None:
+            s.admitted = b
+            if not b.conversation:
+                b.session = s                       # a one-shot: its request closes it (Handler._messages)
+            if not isinstance(s, LocalSession):
+                if getattr(s, "proc", None) is not None:
+                    b.attach(s.proc, admission.kind_of(provider))
+                b.kind = b.kind or admission.kind_of(provider)
+            elif isinstance(s, VendorSession):
+                b.kind = "vendor"
+            else:
+                b.held = False                      # a local or API one-shot: no process follows
+        if run_id:
+            s.run_id = run_id                       # run_since (the idle limit's clock) is set at its first turn
         return s
+
+    # --- a run ended (docs/RUN-ENDED.md)
+    def _run_ended_locked(self, run_id: str | None) -> bool:
+        at = self._ended.get(run_id) if run_id else None
+        return at is not None and time.time() - at <= CHILD_RUN_MAX_S
+
+    def run_is_ended(self, run_id: str | None) -> bool:
+        with self._lock:
+            return self._run_ended_locked(run_id)
+
+    def track_process(self, run_id: str, proc: Any) -> None:
+        """run_procs.track: `proc` belongs to `run_id`. Kept, with the helpers seen under it, until all of them are gone
+        (_watch_processes), so a crashed CLI's helpers still end with the run."""
+        entry = run_procs.Tracked(proc)
+        with self._lock:
+            ended = self._run_ended_locked(run_id)
+            if not ended:
+                self._run_procs.setdefault(run_id, []).append(entry)
+            start = not ended and not self._watching
+            if start:
+                self._watching = True
+        if ended:
+            self._release([], [entry])
+        if start:
+            try:
+                threading.Thread(target=self._watch_processes, daemon=True, name="cortados-run-procs").start()
+            except RuntimeError as exc:                 # the next tracked process starts it
+                logger.warning("run processes: no thread to watch them (%s)", exc)
+                with self._lock:
+                    self._watching = False
+
+    def _watch_processes(self) -> None:
+        """Look under the tracked backends (one ps for all) while there are any, and forget what is wholly gone."""
+        while True:
+            with self._lock:
+                entries = [e for es in self._run_procs.values() for e in es]
+            try:
+                run_procs.observe(entries)
+            except Exception as exc:
+                logger.warning("run processes: a look failed: %s", type(exc).__name__)
+            with self._lock:
+                for rid in list(self._run_procs):
+                    self._run_procs[rid] = [e for e in self._run_procs[rid] if e.left()]
+                    if not self._run_procs[rid]:
+                        del self._run_procs[rid]
+                if not self._run_procs:
+                    self._watching = False
+                    return
+            time.sleep(run_procs.watch_delay(entries))
+
+    def tracked_helpers(self, run_id: str) -> set[int]:
+        with self._lock:
+            return {pid for e in self._run_procs.get(run_id, []) for pid in e.helpers()}
+
+    def release_run(self, run_id: str) -> dict[str, Any]:
+        """The run ended: remember it and take everything of it out of the registry in one critical section, then end it
+        on daemon threads (RunRelease). Idempotent. Returns counts only."""
+        with self._lock:
+            now = time.time()
+            while self._ended and now - next(iter(self._ended.values())) > CHILD_RUN_MAX_S:
+                self._ended.popitem(last=False)
+            repeat = run_id in self._ended
+            self._ended.setdefault(run_id, now)
+            while len(self._ended) > ENDED_RUNS_MAX:
+                self._ended.popitem(last=False)
+            sessions = [s for s in self.sessions.values() if getattr(s, "run_id", None) == run_id]
+            for s in sessions:
+                del self.sessions[s.id]
+                s.run_ended = True                      # fail() and drop() leave its accounting to this release
+            gone = [k for k, r in self.recoverable.items() if r.run_id == run_id]
+            for k in gone:
+                del self.recoverable[k]
+            procs = [e for e in self._run_procs.pop(run_id, []) if e.left()]
+        for s in sessions:
+            self._account_run_ended(s)
+        out = {"ok": True, "repeat": repeat, "closed": len(sessions), "processes": len(procs), "recoverable": len(gone)}
+        if sessions or procs:
+            logger.info("run ended: closing %d conversations and %d processes of it", len(sessions), len(procs))
+            self._release(sessions, procs)
+        return out
+
+    def _account_run_ended(self, s) -> None:
+        """Once per released session: the closed record and, unless a turn runs on it (its own request then ends it on
+        the board), its Office worker."""
+        try:
+            self.note_closed(s, "run_ended")
+            worker = getattr(s, "office_worker", None)
+            if worker and s.lock.acquire(blocking=False):
+                try:
+                    with self._office_exit_lock:
+                        s.office_ended = True
+                        self.office.turn_end(worker[0], worker[1], status="idle")
+                finally:
+                    s.lock.release()
+        except Exception as exc:
+            logger.warning("run ended: bookkeeping failed: %s", type(exc).__name__)
+
+    def _release(self, sessions: list, procs: list) -> None:
+        rel = RunRelease(sessions, procs)
+        with self._lock:
+            self._releases.append(rel)
+        rel.advance()
+
+    def releasing(self) -> list:
+        """The teardowns not finished yet (finished ones are dropped here)."""
+        with self._lock:
+            self._releases = [r for r in self._releases if not r.done()]
+            return list(self._releases)
+
+    def _release_ended(self) -> set:
+        """The reaper's part: retry what is not gone, and release the runs remembered as ended or ended by this host's own
+        child-task log, whatever their conversations are doing. Returns the log's ended runs (empty when unreadable)."""
+        for rel in self.releasing():
+            logger.warning("run ended: still closing %d backends (%d processes left)", *rel.left())
+            rel.advance()
+        with self._lock:
+            held = {r for r in (getattr(s, "run_id", None) for s in self.sessions.values()) if r}
+            held |= set(self._run_procs) | {r.run_id for r in self.recoverable.values() if r.run_id}
+            known = {r for r in held if self._run_ended_locked(r)}
+        logged: set = set()
+        if held:
+            try:
+                logged = set(self.ended_runs())
+            except Exception as exc:                    # unreadable log: the run counts as running (bounded at 3 h)
+                logger.warning("reap: child-task log unreadable (%s); runs count as running", type(exc).__name__)
+        for run_id in known | (held & logged):
+            self.release_run(run_id)
+        return logged
 
     @staticmethod
     def failure_key(turn: anthropic_wire.ClientTurn, *, wire_path: str, client: str,
@@ -1444,7 +1786,7 @@ class Registry:
                 "that: start a new conversation")
         if code is None:
             s = cands[0]
-            if self._budget(s).used >= REBUILD_MAX:
+            if not getattr(s, "free", False) and self._budget(s).used >= REBUILD_MAX:
                 # A cheap early refusal on COMMITTED rebuilds only; rebuild() reserves atomically and is the one that
                 # counts (a pending reservation there is a retryable busy, never this terminal).
                 logger.warning("rebuild refused: conversation %s reached REBUILD_MAX (%d); terminal",
@@ -1585,6 +1927,7 @@ class Registry:
         backend counts as a new conversation against MAX_SESSIONS, and the record is consumed once it is published."""
         recovered = isinstance(old, ReapedConversation)
         budget = self._budget(old)
+        charge = 0 if getattr(old, "free", False) else 1   # retired while waiting on a tool: the provider's doing
         with self._lock:
             if recovered and (self.recoverable.get(old.id) is not old
                               or time.time() - old.closed_at > recover_ttl_s()):
@@ -1592,13 +1935,14 @@ class Registry:
                 # retry gets the terminal no_writer): either way this request cannot use the record now.
                 raise ConversationBusy("cortados: conversation busy: this conversation was recovered or expired while "
                                        "this request was looked up; retry")
-            if budget.used >= REBUILD_MAX:
+            if charge and budget.used >= REBUILD_MAX:
                 raise RebuildLimit(rebuild_limit_message())
-            if budget.used + budget.pending >= REBUILD_MAX:
+            if charge and budget.used + budget.pending >= REBUILD_MAX:
                 raise ConversationBusy("cortados: conversation busy: another rebuild of this conversation is starting "
                                        "and holds its last rebuild; retry once it has finished")
-            budget.pending += 1                         # pending; committed below with publication, else given back
+            budget.pending += charge                    # pending; committed below with publication, else given back
         committed = held = False
+        overlap: list | None = None
         try:
             if superseded and not recovered:
                 held = old.lock.acquire(blocking=False)
@@ -1617,12 +1961,27 @@ class Registry:
             if route and getattr(old, "codex_login", None):
                 route = {**route, "codex_home": old.codex_login}   # the login the conversation already runs on
             if superseded and not recovered:
+                # One-for-one replacement: both backends are resident (and counted) until the old one is gone. At a full
+                # cap at most OVERLAP_MAX are over it, until their excess processes exit; one more is refused, `old`
+                # untouched.
                 with self._lock:
-                    self._opening += 1          # one-for-one replacement: the cap is not re-checked for it
+                    over = not ((isinstance(old, LocalSession) and not isinstance(old, VendorSession))
+                                or self._fits_locked(True))
+                    full = over and self._overlaps_locked() >= admission.OVERLAP_MAX
+                    if not full:
+                        self._opening += 1
+                        if over:
+                            overlap = [None, getattr(old, "admitted", None)]
+                            self._overlap_charges.append(overlap)
+                if full:
+                    raise self._refuse("overlap")
             else:
-                self.reserve_opening()          # a branch or a recovery is one more conversation: UnservedProvider
+                self.reserve_opening(memory=False)   # a branch or a recovery is one more conversation: UnservedProvider
             try:
-                new = self._new(turn, keep=True, route=route, scope=scope, wire_path=wire_path, client=client)
+                with self._starting(True) as b:
+                    if overlap is not None:
+                        overlap.append(b)
+                    new = self._new(turn, keep=True, route=route, scope=scope, wire_path=wire_path, client=client)
             except BaseException:
                 self.release_opening()
                 raise
@@ -1638,8 +1997,8 @@ class Registry:
                 # the same run's clock (CHILD_RUN_MAX_S): a rebuild or a recovery never restarts it
                 new.run_id, new.run_since = old.run_id, getattr(old, "run_since", None)
             with self._lock:
-                budget.pending -= 1
-                budget.used += 1
+                budget.pending -= charge
+                budget.used += charge
                 new.rebuilds = number = budget.used
                 committed = True
             self._publish(new)                  # only now findable: every field above is set
@@ -1670,9 +2029,12 @@ class Registry:
         finally:
             if held:
                 old.lock.release()
+            if overlap is not None:
+                with self._lock:                        # done; charged on while an excess process lives
+                    overlap[:] = [b for b in overlap if isinstance(b, admission.Backend)]
             if not committed:
                 with self._lock:
-                    budget.pending -= 1         # the backend never ran: the slot is the lineage's again
+                    budget.pending -= charge         # the backend never ran: the slot is the lineage's again
 
     def _replays(self, turn: anthropic_wire.ClientTurn, scope: str | None = None,
                  wire_path: str | None = None, window: Any = ANY_WINDOW) -> list:
@@ -1818,10 +2180,12 @@ class Registry:
             _unkeyed_logged = True
             logger.info("failed conversation left no tombstone (%s); its retries get the ordinary 409. "
                         "Logged once per process.", unkeyed_reason)
-        self.note_closed(s, "failed")
+        released = getattr(s, "run_ended", False)       # release_run already accounted for it; not a failure
+        if not released:
+            self.note_closed(s, "failed")
         with self._lock:
             self.sessions.pop(s.id, None)
-            if key:
+            if key and not released:
                 self.tombstones.pop(key, None)
                 self.tombstones[key] = (diagnostic, time.time(), str(s.id)[:8])
                 while len(self.tombstones) > TOMBSTONE_MAX:
@@ -1895,7 +2259,8 @@ class Registry:
             "tokens": dict(tok) if isinstance(tok, dict) else None}
 
     def drop(self, s, reason: str = "dropped") -> None:
-        self.note_closed(s, reason)
+        if not getattr(s, "run_ended", False):          # release_run already accounted for it
+            self.note_closed(s, reason)
         with self._lock:
             self.sessions.pop(s.id, None)
         s.close()
@@ -1904,11 +2269,12 @@ class Registry:
         """Close conversations idle past their limit: idle_s, or the tool-wait limit (effective_tool_wait) for one
         that waits on the client's tool results or belongs to a child task still running (#132 item 6 (b): its child may
         sit out a long background job between turns). A reaped conversation with an identity is kept as a
-        ReapedConversation for recover_ttl_s(), so its client's return is rebuilt rather than refused (item 6 (a))."""
+        ReapedConversation for recover_ttl_s(), so its client's return is rebuilt rather than refused (item 6 (a)).
+        Conversations of a run that ended are closed first, awaiting or in a turn alike (_release_ended)."""
+        ended = self._release_ended()                   # reads the child-task log, at most once per pass
         with self._lock:
             candidates = list(self.sessions.values())
             self._prune_recoverable_locked(time.time())
-        ended = None                                    # the child-task log, read at most once per pass
         for s in candidates:
             # Own the turn lock through the decision and close: a continuation must not race a stale snapshot.
             if not s.lock.acquire(blocking=False):
@@ -1918,13 +2284,6 @@ class Registry:
                 run_id = getattr(s, "run_id", None)
                 child = False
                 if run_id and not awaiting and time.time() - s.last_used > idle_s:
-                    if ended is None:
-                        try:
-                            ended = set(self.ended_runs())
-                        except Exception as exc:        # unreadable log: the run counts as running (bounded at 3 h)
-                            logger.warning("reap: child-task log unreadable (%s); runs count as running",
-                                           type(exc).__name__)
-                            ended = set()
                     # A run the log does not show ended keeps the long limit only within a child's own maximum run
                     # time since this conversation's first request of it (review round 1: a finished remote task, or
                     # any valid header, must not hold a conversation for hours).
@@ -1946,7 +2305,7 @@ class Registry:
             finally:
                 s.lock.release()
 
-    def _retire_locked(self, s, now: float) -> bool:
+    def _retire_locked(self, s, now: float, free: bool = False) -> bool:
         """Under self._lock, with s's turn lock held: take an idle conversation out of the registry and keep its
         recovery record (ReapedConversation, bounded by RECOVERABLE_MAX, oldest first). The caller closes the backend
         outside the lock. False when s is no longer the registered session of its id (nothing done)."""
@@ -1959,9 +2318,12 @@ class Registry:
         self._note_ended_locked(s, "reaped")
         if ReapedConversation.eligible(s):
             self.recoverable.pop(str(s.id), None)
-            self.recoverable[str(s.id)] = ReapedConversation(s, now)
+            rec = self.recoverable[str(s.id)] = ReapedConversation(s, now)
+            rec.free = free
             while len(self.recoverable) > RECOVERABLE_MAX:
-                self.recoverable.popitem(last=False)
+                # oldest first, the free ones (a client still waiting on its tools) last
+                del self.recoverable[next((k for k, r in self.recoverable.items() if not r.free),
+                                          next(iter(self.recoverable)))]
         return True
 
     def _prune_recoverable_locked(self, now: float) -> None:
@@ -2058,6 +2420,94 @@ class LostSession(LookupError):
     pass
 
 
+class RunEnded(BridgeError):
+    """The request's run was reported ended (docs/RUN-ENDED.md): answered terminally, before routing or on an opening
+    that the end overtook. A BridgeError, so a turn it interrupts ends as any failed turn does."""
+
+
+class RunRelease:
+    """The teardown of what one release took out of the registry. advance() starts (or restarts) it on daemon threads:
+    one ends all process trees (run_procs.stop_trees), then every session is closed on its own thread, so a hung close
+    stalls no other. done() once every process is gone and every close returned; until then the reaper tick advances it."""
+
+    def __init__(self, sessions: list, procs: list):
+        self._lock = threading.Lock()
+        self._sessions = {id(s): s for s in sessions}
+        known = {id(e.proc) for e in procs}
+        self._procs = [*procs, *(run_procs.Tracked(s.proc) for s in sessions
+                                 if getattr(s, "proc", None) is not None and id(s.proc) not in known)]
+        self._survivors = 0
+        self._stopped = False
+        self._threads: dict[int, threading.Thread] = {}
+
+    def done(self) -> bool:
+        with self._lock:
+            return self._stopped and not self._sessions and not self._survivors
+
+    def left(self) -> tuple[int, int]:
+        with self._lock:
+            return len(self._sessions), self._survivors
+
+    def _start(self, key: int, target, *args) -> None:
+        """One thread per key at a time; a thread that cannot start is tried again by the next tick."""
+        with self._lock:
+            t = self._threads.get(key)
+            if t is not None and t.is_alive():
+                return
+            t = self._threads[key] = threading.Thread(target=target, args=args, daemon=True, name="cortados-run-ended")
+            try:
+                t.start()
+            except RuntimeError as exc:
+                del self._threads[key]
+                logger.warning("run ended: no thread for a teardown (%s); retried", exc)
+
+    def advance(self) -> None:
+        self._start(0, self._run)
+
+    def _run(self) -> None:
+        left = 1
+        try:
+            left = run_procs.stop_trees(self._procs)
+        except Exception as exc:
+            logger.warning("run ended: ending the processes failed: %s", type(exc).__name__)
+        with self._lock:
+            self._survivors, self._stopped = left, True
+            todo = list(self._sessions.items())
+        for key, s in todo:
+            self._start(key, self._close, key, s)
+
+    def _close(self, key: int, s) -> None:
+        try:
+            if hasattr(s, "expire_transport"):
+                s.expire_transport()                    # whoever waits on a bridged tool call is let go
+            # Its processes are gone: a turn on it ends by itself and closes it under its lock. Bounded, so a turn that
+            # does not end cannot keep the close from happening.
+            lock = getattr(s, "lock", None)
+            held = lock is not None and lock.acquire(timeout=RUN_ENDED_TURN_WAIT_S)
+            try:
+                s.close()
+            finally:
+                if held:
+                    lock.release()
+        except Exception as exc:
+            logger.warning("run ended: closing a conversation failed (%s); retried", type(exc).__name__)
+            return
+        with self._lock:
+            self._sessions.pop(key, None)
+
+
+def reap_loop(registry, stop: threading.Event, tick_s: float) -> None:
+    """The reaper thread: one pass per tick; a failing pass is logged and never ends the thread."""
+    while not stop.wait(tick_s):
+        memory = getattr(registry, "memory", None)
+        if memory is not None:
+            memory.sample()                             # the memory floor's only reader; never raises, off: nothing
+        try:
+            registry.reap(IDLE_S)
+        except Exception:
+            logger.exception("reap: the pass failed; the next one runs in %gs", tick_s)
+
+
 class ReapedConversation:
     """What Registry.reap keeps of a conversation it closed for idleness (#132 item 6), so the client's return is
     rebuilt (Registry.rebuild) instead of refused: the rebuild source for _rebuild_or_refuse when no live conversation
@@ -2069,7 +2519,7 @@ class ReapedConversation:
     `id` is the closed session's id, so log lines can name it."""
 
     __slots__ = ("id", "scope", "wire_path", "client", "route", "codex_login", "anchor", "length", "rebuild_budget",
-                 "route_logged", "min_left_pct", "was_local", "run_id", "run_since", "closed_at")
+                 "route_logged", "min_left_pct", "was_local", "run_id", "run_since", "closed_at", "free")
 
     def __init__(self, s, closed_at: float):
         self.id = str(s.id)
@@ -2085,6 +2535,7 @@ class ReapedConversation:
         self.run_id = getattr(s, "run_id", None)
         self.run_since = getattr(s, "run_since", None)
         self.closed_at = closed_at
+        self.free = False           # retired under pressure while it waited on a tool: its recovery is not charged
 
     @staticmethod
     def eligible(s) -> bool:
@@ -2866,6 +3317,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == live.HEARTBEAT_PATH:
             return self._live_heartbeat()
+        if path == RUN_ENDED_PATH:
+            return self._run_ended_post()
         if path == LOGIN_PATH:
             return self._dashboard_login()
         if path == LOGOUT_PATH:
@@ -2901,9 +3354,17 @@ class Handler(BaseHTTPRequestHandler):
                 self._office_origin = self.server.registry.office.read_origin(self.headers)
             except Exception as exc:
                 logger.warning("office: tag read failed: %s", type(exc).__name__)
-            if w is ANTHROPIC and self._run_id()[0] and routing.side_query_model(body):
-                return self._child_side_query(body, w)
-            return self._messages(body, w)
+            run_id = self._run_id()[0]
+            if run_id and self.server.registry.run_is_ended(run_id):
+                return self._run_ended_refusal(w)       # before any routing or spend
+            with run_procs.scope(self.server.registry, run_id):
+                if w is ANTHROPIC and run_id and routing.side_query_model(body):
+                    self._child_side = True             # this request only: a connection serves many
+                    try:
+                        return self._child_side_query(body, w)
+                    finally:
+                        self._child_side = False
+                return self._messages(body, w)
         if path == OFFICE_HEARTBEAT_PATH:
             hb, bad = office.validate_heartbeat(body)
             if hb is None:
@@ -2935,6 +3396,27 @@ class Handler(BaseHTTPRequestHandler):
             logger.error("boundary check failed: %s", type(exc).__name__)
             return self._error(500, "api_error", "cortados: boundary check failed (see provider log)")
         return self._json(200, answer, headers={"cache-control": "no-store"})
+
+    def _run_ended_post(self) -> None:
+        """POST /v1/cortados/runs/ended {"run_id"} (docs/RUN-ENDED.md): the owner token or a run:ended client token. The
+        teardown runs on its own threads; the answer is counts only."""
+        if self._scoped is None and not self._authorized():
+            self.close_connection = True                # its body stays unread
+            return self._error(401, "authentication_error", "bad or missing token")
+        body = self._control_body(RUN_ENDED_MAX_BODY, RUN_ENDED_BODY_DEADLINE_S)
+        if body is None:
+            return
+        run_id = body.get("run_id")
+        if set(body) != {"run_id"} or not isinstance(run_id, str) or not _RUN_ID_RE.fullmatch(run_id):
+            return self._error(400, "invalid_request_error",
+                               'cortados: the body must be {"run_id": "<8-64 of [A-Za-z0-9_-]>"}',
+                               reason="the run-ended body is malformed")
+        return self._json(200, self.server.registry.release_run(run_id))
+
+    def _run_ended_refusal(self, w: Wire) -> None:
+        """A request of a run that ended: terminal, and not a failed conversation (its own fixed reason)."""
+        self._error(TERMINAL_STATUS, TERMINAL_ERROR, f"cortados: {RUN_ENDED_MESSAGE}", w, reason=RUN_ENDED_REASON,
+                    headers={"x-should-retry": "false"})
 
     def _live_heartbeat(self) -> None:
         """POST /v1/cortados/live/heartbeat (provider/live.py): a host's job states. The owner token or a live:heartbeat
@@ -3117,12 +3599,25 @@ class Handler(BaseHTTPRequestHandler):
                     logger.warning("vendor lane: admission unavailable")
                 if ok is not True:
                     why = "unsupported"
+            # This turn's process: the opening's (or one-shot's) reservation, or a later turn's own. A later turn is
+            # no new conversation, so the memory floor does not apply; at the cap it is refused and the binding kept.
+            backend = getattr(session, "admitted", None)
+            if not isinstance(backend, admission.Backend) or not backend.held:
+                try:
+                    backend = self._reserve_transient("vendor", memory=False)
+                except AdmissionRefused as exc:
+                    self._admission_refused(exc, wire)
+                    return None
             office_key = self._office_turn_start(session, one_shot=one_shot)   # R2 finding 9, as the local relay
             try:
                 if why:
                     raise LaneError(why)
-                adapter = vendor_lane.adapter_for(lane, cfg)
-                message = vendor_lane.complete(body, adapter, session.model, timeout_s=cfg["timeout_s"])
+                try:
+                    with run_procs.holding(backend):
+                        adapter = vendor_lane.adapter_for(lane, cfg)
+                        message = vendor_lane.complete(body, adapter, session.model, timeout_s=cfg["timeout_s"])
+                finally:
+                    reg.release_transient(backend)
             except Exception as exc:
                 # R2 finding 5: ANY failure of the relay is a lane failure (an unexpected exception is vendor-error,
                 # its type logged only); nothing was written, so an automatic turn re-routes, a pin errors.
@@ -3415,7 +3910,12 @@ class Handler(BaseHTTPRequestHandler):
         `also_exclude`: a model to keep the route off on top of the client's x-cortados-exclude-model (a local model
         whose node cannot hold the request: the caller's re-route)."""
         reg = self.server.registry
-        route = None
+        route = backend = None
+        if one_shot:                                    # before routing, as a conversation's: no quota reserved yet
+            try:
+                backend = self._reserve_transient(side=self._side_lane(body), memory=seed is None)
+            except AdmissionRefused as exc:
+                return self._admission_refused(exc, wire)
         if floor is not None and not reg.router:
             # A fixed-model endpoint has no router to choose and reserve an account: a floor cannot be honoured, so
             # the opening turn fails closed, as its continuations do.
@@ -3450,7 +3950,10 @@ class Handler(BaseHTTPRequestHandler):
                                  **({"workload": workload} if workload else {}),
                                  **({"band_window": pick.window} if pick is not None and pick.window else {}),
                                  **({"route_pick": pick} if pick is not None and pick.restricts else {}),
-                                 **({"min_left_pct": floor} if floor is not None else {}))
+                                 **({"min_left_pct": floor} if floor is not None else {}),
+                                 **({"continuation": True} if seed is not None and not one_shot else {}))
+            except AdmissionRefused as exc:
+                return self._admission_refused(exc, wire)
             except Exception as exc:                # scorer, tables or route log failed: a dependency, not the client
                 logger.exception("routing failed")
                 return self._error(503, "overloaded_error", f"cortados: routing failed: {type(exc).__name__}: {exc}", wire,
@@ -3489,11 +3992,16 @@ class Handler(BaseHTTPRequestHandler):
                 route[ASKED_PICK_KEY] = routing.pick_request_key(
                     self.headers.get(routing.PICK_HEADER), self.headers.get(routing.BAND_HEADER), body.get("model"))
         try:
-            return reg.new(turn, keep=not one_shot, route=route, scope=scope,
-                           wire_path=self.path.split("?")[0], admitted=bool(reg.router and not one_shot),
-                           client=self._client(), **({"seed": seed} if seed is not None else {}))
+            return self._own_first_turn(reg.new(
+                turn, keep=not one_shot, route=route, scope=scope, wire_path=self.path.split("?")[0],
+                admitted=bool(reg.router and not one_shot), client=self._client(),
+                **({"seed": seed} if seed is not None else {}), **({"backend": backend} if backend is not None else {})))
+        except AdmissionRefused as exc:
+            return self._admission_refused(exc, wire)
         except UnservedProvider as exc:
             return self._error(503, "overloaded_error", f"cortados: {exc}", wire)
+        except RunEnded:
+            return self._run_ended_refusal(wire)
         except BridgeError as exc:                  # the backend refused to start (version pin, isolation, login)
             logger.warning("backend start failed: %s", exc)
             return self._error(502, "api_error", str(exc), wire, reason=failure_diagnostic(exc))
@@ -3979,7 +4487,7 @@ class Handler(BaseHTTPRequestHandler):
             query = search_lane.extract_query(body)
             search_lane.check_query(query)
             allowed, blocked = search_lane.domain_filters(body)   # parsed before reserving: nothing between it and launch
-            with search_lane.capacity():
+            with search_lane.capacity(), self._transient("search"):
                 who = search_lane.login()               # the login and its ledger lane, resolved together before launch
                 if floor is not None:
                     # The client's quota floor on the account the search will execute on, checked and reserved through
@@ -4003,6 +4511,8 @@ class Handler(BaseHTTPRequestHandler):
                     reserved = rid
                 result = search_lane.run(getattr(reg, "search_bin", None) or reg.claude_bin,
                                          query, who.config_dir, allowed=allowed, blocked=blocked, slot_held=True)
+        except AdmissionRefused as exc:
+            return self._admission_refused(exc, wire)
         except search_lane.SearchFailed as exc:
             logger.warning("web search lane failed (%s): %s", exc.kind, anthropic_wire.log_text(exc.detail, 200))
             if exc.kind == "start_failed" and reserved:
@@ -4122,8 +4632,51 @@ class Handler(BaseHTTPRequestHandler):
         """One client request on `wire`: find or start its session, run one turn, answer in the wire's shape.
         `fork_hold` holds a Fork's join gate (Registry.fork_gate) from the gated lookup until the conversation is
         opened; it is released there, and on every other way out of the request here."""
-        with contextlib.ExitStack() as fork_hold:
-            return self._messages_held(body, wire, fork_hold)
+        self._transients = []
+        try:
+            with contextlib.ExitStack() as fork_hold:
+                return self._messages_held(body, wire, fork_hold)
+        finally:
+            for b in self._transients:                  # every way out of the request, a handler bug included
+                s = b.session
+                if s is not None and b.running():
+                    try:
+                        s.close()
+                    except Exception as exc:
+                        logger.warning("closing a one-shot failed: %s", type(exc).__name__)
+                self.server.registry.release_transient(b)
+
+    def _reserve_transient(self, kind: str | None = None, **kw) -> "admission.Backend":
+        """Registry.reserve_transient for this request, released when the request ends at the latest (_messages)."""
+        b = self.server.registry.reserve_transient(kind, **kw)
+        self._transients.append(b)
+        return b
+
+    @contextlib.contextmanager
+    def _transient(self, kind: str):
+        """One reserved transient around the block that runs its process, released at the block's end."""
+        b = self._reserve_transient(kind)
+        try:
+            with run_procs.holding(b):
+                yield
+        finally:
+            self.server.registry.release_transient(b)
+
+    def _own_first_turn(self, session):
+        """A published vendor binding carries its first turn's reservation (Registry._publish): released with this
+        request if that turn never starts. Returns the session."""
+        b = getattr(session, "admitted", None)
+        if isinstance(session, VendorSession) and isinstance(b, admission.Backend) and b.held:
+            self._transients.append(b)
+        return session
+
+    def _side_lane(self, body: dict[str, Any]) -> bool:
+        """Whether this request may use the reserved side-query lane: the child side-query path, and no tool of any kind."""
+        return bool(getattr(self, "_child_side", False)) and not body.get("tools")
+
+    def _admission_refused(self, exc: AdmissionRefused, wire: Wire) -> None:
+        self._error(503, "overloaded_error", f"cortados: {exc}", wire, reason="the provider's backend capacity is reached",
+                    headers={"Retry-After": str(admission.RETRY_AFTER_S)})
 
     def _messages_held(self, body: dict[str, Any], wire: Wire, fork_hold: contextlib.ExitStack) -> None:
         reg = self.server.registry
@@ -4488,7 +5041,8 @@ class Handler(BaseHTTPRequestHandler):
             # The run (x-cortados-run-id, validated in do_POST) this conversation serves: a running child task's
             # conversation gets the tool-wait idle limit (Registry.reap, #132 item 6 (b)). Bookkeeping only.
             run_id, valid = self._run_id()
-            if run_id and valid and not one_shot and getattr(session, "run_id", None) != run_id:
+            if run_id and valid and not one_shot and (getattr(session, "run_id", None) != run_id
+                                                      or getattr(session, "run_since", None) is None):
                 session.run_id, session.run_since = run_id, time.time()   # bounded by CHILD_RUN_MAX_S from here
         except Exception:
             logger.debug("run id not kept on the conversation", exc_info=True)
@@ -4855,8 +5409,9 @@ class Handler(BaseHTTPRequestHandler):
             self._terminal(turn, wire, replay_overflow_message(*over), reason=REBUILD_TOO_LARGE_REASON)
             return None
         try:
-            return reg.rebuild(rb.session, turn, superseded=rb.superseded, transcript=transcript, scope=scope,
-                               wire_path=self.path.split("?")[0], client=self._client())
+            return self._own_first_turn(reg.rebuild(
+                rb.session, turn, superseded=rb.superseded, transcript=transcript, scope=scope,
+                wire_path=self.path.split("?")[0], client=self._client()))
         except Refused as exc:                          # the limit, committed by a concurrent rebuild
             self._terminal(turn, wire, str(exc), reason=REFUSED_REASONS.get(exc.code, REBUILD_LIMIT_REASON))
         except Replay as rp:                            # an identical request rebuilt it and was answered first
@@ -4865,8 +5420,12 @@ class Handler(BaseHTTPRequestHandler):
             self._error(409, "invalid_request_error", str(exc), wire)
         except ConversationBusy as exc:
             self._error(BUSY_STATUS, "overloaded_error", str(exc), wire)
+        except AdmissionRefused as exc:
+            self._admission_refused(exc, wire)
         except UnservedProvider as exc:
             self._error(503, "overloaded_error", f"cortados: {exc}", wire)
+        except RunEnded:
+            self._run_ended_refusal(wire)
         except BridgeError as exc:                      # the rebuilt backend refused to start; the old one is untouched
             logger.warning("rebuilt backend start failed: %s", exc)
             self._error(502, "api_error", str(exc), wire, reason=failure_diagnostic(exc))
@@ -5224,7 +5783,8 @@ class ProviderServer(ThreadingHTTPServer):
             stubs_by_id=child_tasks.remote_stubs_by_id, binding_errors=registry.live.errors,
             api_credit=None if session_view else (lambda: api_credits.state(now)),
             session=session, peek_foreign=not session_view, untagged_machine=machine if session_view else None,
-            machine_stubs=child_tasks.remote_stubs_for_machine)
+            machine_stubs=child_tasks.remote_stubs_for_machine,
+            admission=None if session_view else registry.admission_view)
 
     def live_usage_view(self, registry: Registry, now: float) -> dict[str, Any]:
         """Lanes, S1 and hardware for the live view (usage.collect_live): the same sources usage_view reads."""
@@ -5305,12 +5865,8 @@ def serve(host: str, port: int, token: str, *, claude_bin: str, codex_bin: str, 
         registry.route_note = core.log_route_note
     httpd = ProviderServer((host, port), registry)
 
-    def reaper():
-        while True:
-            time.sleep(60)
-            registry.reap(IDLE_S)
-
-    threading.Thread(target=reaper, daemon=True, name="cortados-provider-reaper").start()
+    threading.Thread(target=reap_loop, args=(registry, threading.Event(), REAP_TICK_S), daemon=True,
+                     name="cortados-provider-reaper").start()
     if not fixed_model:
         from cortados_router import scarcity_poll
         scarcity_poll.start_default()

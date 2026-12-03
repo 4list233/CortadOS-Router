@@ -51,6 +51,7 @@ OFFICE_SERVERS_PATH = "/v1/cortados/office/servers"   # provider/live.py OFFICE_
 LIVE_PATH = "/v1/cortados/live"                       # provider/live.py LIVE_PATH (a test keeps the two equal)
 LIVE_HEARTBEAT_PATH = "/v1/cortados/live/heartbeat"   # provider/live.py HEARTBEAT_PATH
 LIVE_SESSION_PATH = "/v1/cortados/live/session"       # provider/live.py SESSION_PATH
+RUN_ENDED_PATH = "/v1/cortados/runs/ended"            # provider/server.py RUN_ENDED_PATH (docs/RUN-ENDED.md)
 # Scope -> the (method, path) pairs it opens. Exact paths only (no prefixes): a prefix would open whatever is added
 # under it later. A new reader gets a new scope here, reviewed, never a wildcard.
 SCOPES: dict[str, frozenset[tuple[str, str]]] = {
@@ -65,6 +66,9 @@ SCOPES: dict[str, frozenset[tuple[str, str]]] = {
     "live:session": frozenset({("GET", LIVE_SESSION_PATH)}),
     # write-only: a host posting its job states (the Studio's S1 jobs) without holding the owner token, which routes
     "live:heartbeat": frozenset({("POST", LIVE_HEARTBEAT_PATH)}),
+    # write-only: a host saying one of its child runs ended, so that run's backends are closed (docs/RUN-ENDED.md).
+    # It opens nothing else; usually a second scope of the host's live:heartbeat client.
+    "run:ended": frozenset({("POST", RUN_ENDED_PATH)}),
 }
 # A client name lands in log lines: short and plain, so it can never carry a token or a path.
 _NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
