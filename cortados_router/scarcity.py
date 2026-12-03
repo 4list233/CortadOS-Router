@@ -51,7 +51,7 @@ CACHE = STATE / "scarcity.json"
 HISTORY = STATE / "scarcity-history.jsonl"   # one line per sample: the series the unit-cost learner and the crons read
 PROBE_DIR = STATE / "usage-probe"            # empty folder the interactive CLIs are opened in
 MIN_INTERVAL = {"claude": 900, "codex": 900, "cursor": 1800, "antigravity": 1800, "local": 60, "anthropic-api": 300}
-POLL_DEFAULTS = {"claude": 960, "codex": 960, "cursor": 2100, "antigravity": 2100, "local": 60, "anthropic-api": 300}
+POLL_DEFAULTS = {"claude": 1200, "codex": 1200, "cursor": 2100, "antigravity": 2100, "local": 60, "anthropic-api": 300}
 POLL_OFFSET = {"claude": 0, "codex": 300, "claude#b": 600, "cursor": 900, "antigravity": 1500}
 HOLD_MAX_AGE_FACTOR = 3
 # Outer watchdogs include the PTY's boot, read and retry budgets. A timed-out
@@ -1809,13 +1809,21 @@ def _cursor() -> dict[str, Any]:
         # ready: the composer's arrow line, not the banner, which is painted before the CLI reads input
         text = tui_capture(["cursor-agent"], "/usage", done, env, boot_s=15, ready=r"→ +\S",
                            wait_input=True, dialog=r"press the key shown", retype=False, deadline=deadline)
-        wins = parse_cursor_usage(text)
+        try:
+            wins = parse_cursor_usage(text)
+        except ValueError as exc:
+            # A reset date can still be half-painted; use the same bounded retry as missing fields.
+            raise _incomplete(ProbePartialReading("cursor /usage has an invalid reset date")) from exc
         if not wins:
             if rate_limited(text):
                 raise ProbeRateLimited("cursor /usage reports a rate limit")
             raise _incomplete(RuntimeError("no '% used' lines on the /usage screen: " + re.sub(r"\s+", " ", text)[-200:]))
-        if not re.search(done, text) and not any(w["pool"] == "cursor-models" for w in wins):
-            raise _incomplete(ProbePartialReading("cursor /usage read only in part: no Cursor-models window"))
+        # A single parsed bar is not a completed panel: publishing it would replace the last good reading.
+        if (not re.search(done, text)
+                or {w["pool"] for w in wins} != {"info", "cursor-models", "other-models"}
+                or any(w["reset_epoch"] is None or not 0 <= w["used_pct"] <= 100 for w in wins)):
+            raise _incomplete(ProbePartialReading(
+                "cursor /usage read only in part: requires closing marker, all pools and valid reset/percentages"))
         return {"source": "cursor-agent /usage (pty)", "windows": wins}
     return _with_retry("cursor", once)
 

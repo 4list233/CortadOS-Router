@@ -3,7 +3,7 @@
  "lanes": {
   "claude": {
    "_doc": "Polling: owner rule #170, 2026-12-01; docs/SCARCITY-V2-EQUAL-PACE-PLAN.md Polling table. Owner-tunable; values below MIN_INTERVAL raise at load.",
-   "poll_interval_s": 960,
+   "poll_interval_s": 1200,
    "plan": "Claude Max 20x",
    "windows": [
     "5h",
@@ -14,7 +14,7 @@
   },
   "codex": {
    "_doc": "Polling: owner rule #170, 2026-12-01; docs/SCARCITY-V2-EQUAL-PACE-PLAN.md Polling table. Owner-tunable; values below MIN_INTERVAL raise at load.",
-   "poll_interval_s": 960,
+   "poll_interval_s": 1200,
    "plan": "ChatGPT 20x",
    "windows": [
     "5h",
