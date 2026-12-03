@@ -54,6 +54,7 @@ LANE_TIMEOUT_S = float(os.environ.get("CORTADOS_TEST_CONCURRENT_TIMEOUT_S") or 1
 DECOY_ARGV = ("-B", "-m", "unittest", "discover", "-s", "tests", "-t", ".")
 LANE_ENV_MARK = "CORTADOS_TEST_CONCURRENT_LANE"
 EXPECTED_SIGNAL = "SIGUSR1"
+RUNNER_ENV = "CORTADOS_TEST_CONCURRENT_RUNNER"        # pid of the process that started the lane (start_lane)
 SLOW_ENV_MARK = "CORTADOS_TEST_CONCURRENT_SLOW"      # set only inside LaneCleanup's lanes (SlowLaneModule)
 
 
@@ -64,7 +65,7 @@ def modules_under_test() -> list[str]:
 
 # --- canary ---------------------------------------------------------------------------------------------------------
 
-def canary_main(log_path: str) -> None:
+def canary_main(log_path: str, leader: int) -> None:
     """Record every catchable signal to log_path, one name per line; exit 0 on SIGUSR1 (the lane's own 'finished')."""
     def note(sig, _frame):
         name = signal.Signals(sig).name
@@ -81,13 +82,14 @@ def canary_main(log_path: str) -> None:
         except (OSError, ValueError, RuntimeError):
             pass
     Path(log_path + ".ready").write_text(str(os.getpid()))
-    parent = os.getppid()
-    while os.getppid() == parent:             # backstop: a canary never outlives its lane leader
+    # A canary never outlives its lane leader. The leader's pid is passed in: read here, it would be 1 for ever when the
+    # leader died before this line.
+    while os.getppid() == leader:
         time.sleep(1)
 
 
 def canary_argv(log_path: str, leader: object) -> list[str]:
-    return [sys.executable, str(THIS_FILE), "--canary", log_path, *DECOY_ARGV]
+    return [sys.executable, str(THIS_FILE), "--canary", log_path, str(leader), *DECOY_ARGV]
 
 
 # --- lane (group leader) --------------------------------------------------------------------------------------------
@@ -95,6 +97,7 @@ def canary_argv(log_path: str, leader: object) -> list[str]:
 def lane_main(lane_dir: str, modules: list[str]) -> int:
     """Lead one lane: start the canary in this group, run the modules to the end, end the canary with SIGUSR1, and
     write result.json. Exit 0 whatever the modules did; the test reads result.json."""
+    runner = int(os.environ.get(RUNNER_ENV) or os.getppid())
     lane = Path(lane_dir)
     canary_log = str(lane / "canary.log")
     canary = subprocess.Popen(canary_argv(canary_log, os.getpid()), cwd=str(lane))
@@ -103,8 +106,16 @@ def lane_main(lane_dir: str, modules: list[str]) -> int:
         time.sleep(0.05)
     started = time.monotonic()
     with open(lane / "unittest.log", "ab") as log:
-        rc = subprocess.call([sys.executable, "-B", "-m", "unittest", *modules], cwd=str(REPO_ROOT),
-                             stdout=log, stderr=subprocess.STDOUT)
+        suite = subprocess.Popen([sys.executable, "-B", "-m", "unittest", *modules], cwd=str(REPO_ROOT),
+                                 stdout=log, stderr=subprocess.STDOUT)
+        while True:
+            try:
+                rc = suite.wait(timeout=0.5)
+                break
+            except subprocess.TimeoutExpired:
+                # A killed runner cannot run its own clean-up, and the lane is in a session of its own: end the lane here.
+                if os.getppid() != runner and os.getpgrp() == os.getpid():
+                    os.killpg(os.getpid(), signal.SIGKILL)
     elapsed = time.monotonic() - started
     canary_rc: object = None
     try:
@@ -142,7 +153,7 @@ def start_lane(lane: Path, modules: list[str]) -> subprocess.Popen:
     lane.mkdir(parents=True, exist_ok=True)
     with open(lane / "lane.log", "ab") as log:
         return subprocess.Popen([sys.executable, "-B", str(THIS_FILE), "--lane", str(lane), *modules],
-                                cwd=str(REPO_ROOT), env=lane_env(lane), start_new_session=True,
+                                cwd=str(REPO_ROOT), env=dict(lane_env(lane), **{RUNNER_ENV: str(os.getpid())}), start_new_session=True,
                                 stdout=log, stderr=subprocess.STDOUT)
 
 
@@ -395,7 +406,7 @@ class SlowLaneModule(unittest.TestCase):
 
 def _main(argv: list[str]) -> int:
     if argv[:1] == ["--canary"]:
-        canary_main(argv[1])
+        canary_main(argv[1], int(argv[2]))
         return 0
     if argv[:1] == ["--lane"]:
         return lane_main(argv[1], argv[2:])
