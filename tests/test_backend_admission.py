@@ -101,7 +101,8 @@ class RegistryBase(unittest.TestCase):
 
 
 class CountingTests(RegistryBase):
-    def test_orphaned_tracked_helper_keeps_backend_charged(self):
+    @mock.patch.object(run_procs, "same_process", return_value=True, create=True)
+    def test_orphaned_tracked_helper_keeps_backend_charged(self, _same):
         # The watcher recorded a helper before its root exited. Its reparenting must
         # not free admission; only a later observation proving its exit can do that.
         with mock.patch.object(threading.Thread, "start"):
@@ -175,6 +176,57 @@ class CountingTests(RegistryBase):
         entry = run_procs.Tracked(Proc())
         entry.observe({1: (0, "launchd"), 50: (1, "x")})
         self.assertEqual(entry.helpers(), {})
+
+    def observed_tree(self):
+        """(backend, root, helper): a released transient whose real tree was looked at once and never again."""
+        root, helper = self.real_tree()
+        b = self.reg.reserve_transient()
+        with mock.patch.object(threading.Thread, "start"), run_procs.holding(b):
+            run_procs.track(root, "claude")             # no watcher: the observation below stays the last one
+        run_procs.observe(b.trees)
+        self.assertIn(helper, b.trees[0].helpers())
+        self.reg.release_transient(b)
+        return b, root, helper
+
+    def test_a_helper_that_exited_since_the_last_look_does_not_count(self):
+        b, root, helper = self.observed_tree()
+        root.kill()
+        root.wait()
+        self.assertEqual(self.view()["mb"], CLAUDE)     # the live orphan counts, by the same check
+        os.kill(helper, 9)
+        self.assertTrue(until(lambda: self.view()["mb"] == 0))
+        self.assertIn(helper, b.trees[0].helpers())     # by a fresh look at the pid, not by a new observation
+
+    def test_a_reused_helper_pid_does_not_count(self):
+        b, root, helper = self.observed_tree()
+        root.kill()
+        root.wait()
+        with b.trees[0].lock:
+            b.trees[0].seen[helper] = "Thu Jan  1 00:00:00 1970"        # the pid is another process's since
+        self.assertEqual(self.view()["mb"], 0)
+
+    def test_a_helper_whose_start_time_cannot_be_read_counts(self):
+        b, root, helper = self.observed_tree()
+        root.kill()
+        root.wait()
+        with mock.patch.object(run_procs, "_start_time", return_value=None):
+            self.assertEqual(self.view()["mb"], CLAUDE)
+
+    def test_an_exited_unreaped_process_is_gone(self):
+        p = subprocess.Popen(["/bin/sleep", "0"])
+        self.addCleanup(p.wait)
+        start = run_procs._start_time(p.pid)
+        self.assertTrue(until(lambda: not run_procs.same_process(p.pid, start or "x")))
+
+    def test_the_start_time_read_here_is_the_one_the_table_has(self):
+        p = subprocess.Popen(["/bin/sleep", "60"])
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        start = run_procs._table()[p.pid][1]
+        if sys.platform == "darwin":
+            self.assertEqual(run_procs._start_time(p.pid), start)
+        self.assertTrue(run_procs.same_process(p.pid, start))
+        with mock.patch.dict(os.environ, {"TZ": "Asia/Tokyo"}):         # whatever zone the provider runs in
+            self.assertEqual(run_procs._table()[p.pid][1], start)
 
     def test_kinds_and_weights(self):
         self.open()
@@ -315,6 +367,33 @@ class RetirementTests(RegistryBase):
             old = [self.open(conv=f"c{i}", idle=600 - i) for i in range(4)]
             self.open(conv="new")
             self.assertEqual((old[0].closes, old[0].proc.rc, self.view()["conversations"]), (1, 0, 4))
+
+    def test_a_retired_backends_helper_gets_a_moment_to_exit(self):
+        # A CLI's MCP shim ends on its root's exit, moments later: not a reason to refuse the opening.
+        with cap(4):
+            old = [self.open(conv=f"c{i}", idle=600 - i) for i in range(4)]
+            entry, gone = run_procs.Tracked(old[0].proc), []
+            entry.seen = {12345: "helper"}
+            old[0].admitted.trees.append(entry)
+
+            def same(pid, start):
+                if old[0].proc.rc is not None:
+                    gone.append(pid)
+                return len(gone) < 4
+            with mock.patch.object(run_procs, "same_process", side_effect=same):
+                self.open(conv="new")
+            self.assertEqual(self.reg._opening, 0)
+
+    def test_an_opening_is_refused_when_a_retired_helper_stays(self):
+        with cap(4), mock.patch.object(admission, "HELPER_EXIT_S", 0.1):
+            old = [self.open(conv=f"c{i}", idle=600 - i) for i in range(4)]
+            entry = run_procs.Tracked(old[0].proc)
+            entry.seen = {12345: "helper"}
+            old[0].admitted.trees.append(entry)
+            with mock.patch.object(run_procs, "same_process", return_value=True):
+                with self.refused():
+                    self.open(conv="new")
+            self.assertEqual(self.reg._opening, 0)
 
     def test_an_opening_is_refused_when_the_retired_backend_will_not_die(self):
         with cap(4):
