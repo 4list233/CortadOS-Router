@@ -5,6 +5,7 @@ is the configured scoring deadline: do not queue another wave during one timeout
 No request text is retained. Restarting a process resets this advisory state.
 """
 import logging
+import os
 import threading
 import time
 from collections import deque
@@ -12,7 +13,7 @@ from collections import deque
 logger = logging.getLogger("cortados.s1")
 WINDOW_S = 300
 MIN_CALLS = 3
-WARN_PCT = 20
+WARN_PCT = float(os.environ.get("CORTADOS_S1_DEGRADED_WARN_PCT", "20"))
 TIMEOUTS = MIN_CALLS
 SKIPPED = "S1 skipped (breaker open)"
 STATES = ("closed", "open", "half-open")
