@@ -757,6 +757,135 @@ class TrickleTimeoutTests(Home):
             self.assertIn("did not answer within 0.3s", str(cm.exception))
 
 
+class NodeBackoffTests(unittest.TestCase):
+    """#187: an unreachable node is not asked again on every poll. On 2026-12-02 the Air's provider logged `node pc
+    unreachable: TimeoutError` 3,607 times in three hours (each a 6 s gate timeout on a request thread) because every
+    pulse pane, dashboard tab and route-options read asked the PC's gate afresh. The view now backs off per node
+    (30 s, doubling to 2 min), says so in the row, and a POST (the owner acting) always asks."""
+
+    NODE = {"node": "pc", "label": "PC", "models": [], "auto_route": None, "token": "t",
+            "base_url": "http://127.0.0.1:9", "connect_timeout_s": 1}
+    DOWN = "local node pc unreachable (TimeoutError): it may be asleep or offline, or its local gate is not running"
+
+    def setUp(self):
+        self.clock = [1000.0]
+        self.calls = []
+        self.backoff = local_switch.NodeBackoff(clock=lambda: self.clock[0], wall=lambda: self.clock[0])
+
+    def down(self, node, method, body=None):
+        self.calls.append(method)
+        raise local_switch.SwitchError(503, self.DOWN)
+
+    def up(self, node, method, body=None):
+        self.calls.append(method)
+        return local_switch._clean({"switch": "on", "allowed": True, "power": "ac"})
+
+    def status(self, call):
+        return local_switch.node_status(self.NODE, call, backoff=self.backoff)
+
+    def test_an_unreachable_node_is_asked_once_per_backoff_not_once_per_poll(self):
+        row = self.status(self.down)
+        self.assertEqual((row["reachable"], row["switch"], row["backoff"]["failures"]), (False, "unknown", 1))
+        self.assertEqual(row["backoff"]["retry_in_s"], local_switch.NODE_BACKOFF_S)
+        self.assertEqual(local_switch.NODE_BACKOFF_S, 30.0)
+        self.assertIn("TimeoutError", row["error"])
+        for _ in range(5):                                      # five polls in the next 25 s: no probe, a visible hold
+            self.clock[0] += 5
+            held = self.status(self.down)
+        self.assertEqual(self.calls, ["GET"])
+        self.assertFalse(held["reachable"])
+        self.assertIn("TimeoutError", held["error"])            # the last probe's reason is kept
+        self.assertIn("not asked again for 5 s", held["error"])
+        self.assertIn("1 failed probe in a row, last 25 s ago", held["error"])
+        self.assertEqual(held["backoff"], {"failures": 1, "retry_in_s": 5.0, "last_failed_at": 1000.0})
+        self.clock[0] += 5                                      # the 30 s are up: one probe, then a longer hold
+        row = self.status(self.down)
+        self.assertEqual(self.calls, ["GET", "GET"])
+        self.assertEqual((row["backoff"]["failures"], row["backoff"]["retry_in_s"]), (2, 60.0))
+        waits = []
+        for _ in range(3):
+            self.clock[0] += 1000
+            waits.append(self.status(self.down)["backoff"]["retry_in_s"])
+        self.assertEqual(waits, [120.0, 120.0, 120.0])          # doubling, capped at NODE_BACKOFF_MAX_S
+        self.assertEqual(local_switch.NODE_BACKOFF_MAX_S, 120.0)
+        self.assertEqual(len(self.calls), 5)
+
+    def test_recovery_is_prompt_and_resets_the_backoff(self):
+        self.status(self.down)
+        self.clock[0] += local_switch.NODE_BACKOFF_S
+        with self.assertLogs(local_switch.logger, "INFO") as cm:
+            row = self.status(self.up)
+        self.assertEqual((row["reachable"], row["switch"], row["error"]), (True, "on", None))
+        self.assertNotIn("backoff", row)
+        self.assertIn("node pc reachable again after 1 failed probe", "\n".join(cm.output))
+        row = self.status(self.down)                            # a new outage starts the ladder over
+        self.assertEqual((row["backoff"]["failures"], row["backoff"]["retry_in_s"]), (1, 30.0))
+
+    def test_only_a_node_that_did_not_answer_backs_off(self):
+        # a gate that answered (token mismatch, old gate, an HTTP error: 502) or no gate at all (409) is cheap to ask
+        # and should show its fix at once; the costly case is the 6 s wait for a node that is asleep (503)
+        for code in (502, 409):
+            calls = []
+
+            def quick(node, method, body=None, code=code):
+                calls.append(method)
+                raise local_switch.SwitchError(code, f"status {code}")
+            for _ in range(3):
+                row = local_switch.node_status(self.NODE, quick, backoff=self.backoff)
+            self.assertEqual(len(calls), 3, code)
+            self.assertNotIn("backoff", row)
+
+    def test_a_poll_during_the_probe_is_held_not_doubled(self):
+        self.status(self.down)
+        self.clock[0] += local_switch.NODE_BACKOFF_S
+        inner = []
+
+        def probing(node, method, body=None):                   # while one poller's probe is in flight ...
+            self.calls.append(method)
+            inner.append(self.status(self.down))                 # ... another poll of the same node waits it out
+            raise local_switch.SwitchError(503, self.DOWN)
+        self.status(probing)
+        self.assertEqual(self.calls, ["GET", "GET"])            # the nested poll sent nothing
+        self.assertFalse(inner[0]["reachable"])
+        self.assertIn("not asked again for", inner[0]["error"])
+
+    def test_the_key_is_the_node_and_its_address(self):
+        self.status(self.down)
+        moved = {**self.NODE, "base_url": "http://127.0.0.1:10"}
+        row = local_switch.node_status(moved, self.down, backoff=self.backoff)   # a reconfigured node is asked
+        self.assertEqual((len(self.calls), row["backoff"]["failures"]), (2, 1))
+
+    def test_a_switch_post_always_asks_and_resets_on_success(self):
+        scratch = tempfile.mkdtemp()
+        cfg = write_config(scratch, "http://127.0.0.1:9", token_file=token_file(scratch))
+        self.addCleanup(os.environ.pop, "TEST_LOCAL_PRO_URL", None)
+        node = local_lane.nodes(cfg)[0]
+        local_switch.node_status(node, self.down, backoff=self.backoff)
+        self.clock[0] += 1
+        with self.assertRaises(local_switch.SwitchError):       # the owner's POST goes to the node regardless
+            local_switch.switch("pro", True, cfg, call=self.down, backoff=self.backoff)
+        self.assertEqual(self.calls, ["GET", "POST"])
+        row = local_switch.node_status(node, self.down, backoff=self.backoff)
+        self.assertEqual(self.calls, ["GET", "POST"])           # the failed POST counted: still held
+        self.assertEqual(row["backoff"]["failures"], 2)
+        out = local_switch.switch("pro", True, cfg, call=self.up, backoff=self.backoff)
+        self.assertEqual((out["reachable"], out["switch"]), (True, "on"))
+        self.assertEqual(self.calls, ["GET", "POST", "POST"])
+        row = local_switch.node_status(node, self.up, backoff=self.backoff)   # the success cleared the hold
+        self.assertEqual((row["reachable"], len(self.calls)), (True, 4))
+
+    def test_view_shares_one_backoff_across_polls(self):
+        scratch = tempfile.mkdtemp()
+        cfg = write_config(scratch, "http://127.0.0.1:9", token_file=token_file(scratch))
+        self.addCleanup(os.environ.pop, "TEST_LOCAL_PRO_URL", None)
+        self.assertIsInstance(local_switch.BACKOFF, local_switch.NodeBackoff)
+        with patch.object(local_switch, "BACKOFF", self.backoff):
+            for _ in range(3):
+                view = local_switch.view(cfg, call=self.down)
+        self.assertEqual(self.calls, ["GET"])
+        self.assertEqual(view["nodes"][0]["backoff"]["failures"], 1)
+
+
 class McpLocalSwitchTests(unittest.TestCase):
     URL, TOK = "http://provider.test:8432", "owner-token-123456"
 
