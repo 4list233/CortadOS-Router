@@ -66,7 +66,7 @@ from cortados_router.compat import getenv
 from cortados_router.safe_text import install_log_sanitizer
 from cortados_router.compaction import prune as compaction_prune, store as compaction_store
 from cortados_router.provider import (anthropic_wire, clients, dashboard_auth, effect_boundary, live, local_lane,
-                                      local_switch, office, responses_wire, route_options, routing, search_lane,
+                                      local_switch, office, recovery, responses_wire, route_options, routing, search_lane,
                                       sensitive_notice, work_split)
 from cortados_router.provider.bridge import BridgeError, BridgeSession, ToolWaitExpired, claude_env
 from cortados_router.provider.codex_bridge import CodexSession
@@ -1031,6 +1031,129 @@ class Registry:
         # ended_runs() -> the run ids (x-cortados-run-id) whose child task this host's child-task log says ended. A
         # conversation of any other run keeps the tool-wait idle limit (reap, #132 item 6 (b)). Tests swap in a fake.
         self.ended_runs: Callable[[], set] = _ended_runs_from_log
+        # Restart survival (#107, recovery.py; attach_recovery): the durable store, None with the flag off (then nothing
+        # below does anything), and the previous process's records that are only ever refused, never rebuilt from.
+        self.recovery: "recovery.Store | None" = None
+        self.survivors: "list[SurvivingRecord]" = []
+        self.draining = False                       # a stop has begun (ProviderServer.drain)
+
+    # ------------------------------------------------------------------ restart survival (#107, flag on only)
+    def attach_recovery(self, store: "recovery.Store | None") -> None:
+        """Use `store` (open_recovery) from now on and take over what the previous process left in it, before the
+        endpoint listens: a committed conversation becomes a recoverable one (ReapedConversation: the same lookup and
+        rebuild as after an idle reap), every record also a SurvivingRecord for the refusals (_survivor_refusal)."""
+        if store is None:
+            return
+        budgets: dict[str, RebuildBudget] = {}
+        with self._lock:
+            self.recovery = store
+            for row, corrupt, base in store.survivors:
+                rec = SurvivingRecord(row, corrupt, base)
+                self.survivors.append(rec)
+                if corrupt or row["state"] != recovery.COMMITTED:
+                    continue
+                budget = budgets.get(row["lineage"])
+                if budget is None:
+                    budget = budgets[row["lineage"]] = RebuildBudget()
+                    budget.used, budget.lineage = store.budgets.get(row["lineage"], 0), row["lineage"]
+                try:
+                    rec.route = recovery.route_of(row["binding"], self.model if self.router is None else None)
+                except recovery.RecoveryError as exc:
+                    logger.error("recovery: conversation %s cannot be recovered: %s", row["id"][:8], exc.code)
+                    rec.unusable = exc.code
+                    continue
+                rec.unusable = _binding_gone(rec.route, row["codex_login"])
+                if rec.unusable:
+                    logger.error("recovery: conversation %s cannot be recovered: its login is gone", row["id"][:8])
+                    continue
+                self.recoverable[row["id"]] = ReapedConversation.survived(row, rec.route, budget, base)
+        logger.info("recovery store open: %d record(s), %d recoverable", len(self.survivors), len(self.recoverable))
+
+    def _recordable(self, s) -> bool:
+        """Whether `s` has a durable record: a conversation a rebuild can be matched to (its scope and wire; its first
+        reply makes the record) on a Claude CLI or Codex backend. Local, API credit and vendor bindings do not."""
+        if self.recovery is None or isinstance(s, LocalSession):
+            return False
+        route = getattr(s, "route", None) or {}
+        return (bool(getattr(s, "scope", None) and getattr(s, "wire_path", None)) and not route.get("local")
+                and _base_provider(route.get("provider") or "claude-cli") in ("claude-cli", "codex-cli"))
+
+    def _record(self, s, state: str, *, closed_at: float | None = None, prev: tuple | None = None) -> dict[str, Any]:
+        """The durable record of `s` as it is now. `prev`: (previous anchor, the input its reply answered)."""
+        prev = prev if prev is not None else getattr(s, "answered", None) or (None, None)
+        budget = getattr(s, "rebuild_budget", None)     # not _budget: some callers hold self._lock, which is not reentrant
+        if budget is None:
+            budget = s.rebuild_budget = RebuildBudget()
+        floor = getattr(s, "min_left_pct", None)
+        return {"id": str(s.id), "wire": s.wire_path, "client": getattr(s, "client", None), "scope": s.scope,
+                "anchor": s.history[-1], "length": len(s.history), "prev_anchor": prev[0], "prev_input": prev[1],
+                "binding": recovery.binding_of(getattr(s, "route", None), self.model),
+                "codex_login": getattr(s, "codex_login", None), "min_left_pct": None if floor is None else float(floor),
+                "lineage": self._lineage(budget), "run_id": getattr(s, "run_id", None),
+                "run_since": getattr(s, "run_since", None), "route_logged": int(bool(getattr(s, "route_logged", False))),
+                "was_local": 0, "state": state, "created_at": float(getattr(s, "opened_at", None) or time.time()),
+                "updated_at": time.time(), "closed_at": closed_at}
+
+    @staticmethod
+    def _lineage(budget: "RebuildBudget") -> str:
+        if budget.lineage is None:
+            budget.lineage = uuid.uuid4().hex
+        return budget.lineage
+
+    def record_dispatch(self, s) -> None:
+        """Before a later turn of `s` is sent to its backend (its turn lock held): RUNNING_UNKNOWN. RecoveryError: the
+        turn must not be sent; the record is owed back as COMMITTED, since the failed write may have landed. A first
+        turn (no reply yet) has no anchor and no record (A1)."""
+        if not s.history or not self._recordable(s):
+            return
+        rec = self._record(s, recovery.RUNNING_UNKNOWN)
+        try:
+            self.recovery.put(rec)
+        except recovery.RecoveryError:
+            self.recovery.put_later({**rec, "state": recovery.COMMITTED})
+            raise
+
+    def record_commit(self, s, turn) -> None:
+        """After the turn's reply joined `s.history`, before any of it is exposed: COMMITTED. RecoveryError: the reply
+        must not be exposed and the conversation must be failed."""
+        if not self._recordable(s):
+            return
+        prev = (s.history[-2] if len(s.history) > 1 else None, anthropic_wire.turn_fingerprint(turn))
+        self.recovery.put(self._record(s, recovery.COMMITTED, prev=prev))
+        s.answered = prev
+
+    def _record_end(self, s, *, failed: bool = False) -> None:
+        """`s` is about to leave the registry for good (Store.end). Not while the process is stopping: its conversations
+        are exactly what the next start recovers."""
+        if self.recovery is not None and not self.draining:
+            self.recovery.end(str(s.id), failed=failed)
+
+    def _survivor_refusal(self, turn, scope: str, wire_path: str, window: Any) -> str | None:
+        """Under self._lock, for a continuation no live conversation answers: the terminal code the previous process's
+        records give it, or None (docs/RESTART-SURVIVAL-107.md, "Anchors after a restart")."""
+        anchor, fp, now, code = turn.history[-1], None, time.time(), None
+        ttl = recover_ttl_s()
+        for r in self.survivors:
+            if r.scope != scope or r.wire_path != wire_path or now - r.closed_at > ttl:
+                continue
+            at, before = r.anchor == anchor, r.prev_anchor == anchor
+            if not at and not before:
+                continue
+            if r.corrupt:
+                # Its window cannot be trusted either, so it is refused in every window; a corrupt record is never
+                # overruled by a healthy one at the same anchor (which of them the client holds cannot be told).
+                return "recovery_corrupt"
+            if not _in_window(r, window):
+                continue
+            if before and r.prev_input:
+                fp = fp or anthropic_wire.turn_fingerprint(turn)
+                if fp == r.prev_input:
+                    return "lost_reply"
+            if at and r.state != recovery.COMMITTED:
+                code = "inflight_unknown"
+            elif at and r.unusable and code is None and r.id not in self.recoverable:
+                code = "recovery_corrupt" if r.unusable == "record_corrupt" else "binding_unavailable"
+        return code
 
     def claude_config_dir(self, account: str | None) -> str | None:
         """The CLAUDE_CONFIG_DIR for a routed Claude account id, from tables/accounts.json; None (the default login)
@@ -1083,6 +1206,7 @@ class Registry:
         with self._lock:
             if self.sessions.get(s.id) is not s:
                 return
+            self._record_end(s)
             del self.sessions[s.id]
         logger.warning("conversation %s: backend exited; removed", str(s.id)[:8])
         self.note_closed(s, "exited")
@@ -1314,6 +1438,10 @@ class Registry:
                 # A client in a retry loop touches nothing else, so the replay itself must count as use: otherwise the
                 # idle reaper closes the conversation the client is still trying to recover.
                 replays[0][0].last_used = time.time()
+            if any(getattr(s, "uncommitted", False) for s, _ in replays):
+                # #107: its reply is not durable yet (record_commit); it is never exposed before it is, nor answered
+                # again beside it. A moment later it is a replay, or the conversation has failed.
+                raise ConversationBusy("cortados: conversation busy: its last reply is being recorded; retry")
             inflight = self._rebuild_in_flight(scope, wire_path)
             moving = len(matches) > 1 and self._move_in_flight(matches, scope, wire_path)
         if scope is None:
@@ -1416,7 +1544,10 @@ class Registry:
             if not cands:
                 cands = [r for r in recoverable if _in_window(r, window)]
                 reaped = bool(cands)
-            other = [] if cands else [s for s in writers + recoverable if not _in_window(s, window)]
+            # The previous process's records (#107), only once no live conversation answers.
+            survivor = (None if scope is None or wire_path is None or (cands and not reaped) else
+                        self._survivor_refusal(turn, scope, wire_path, window))
+            other = [] if cands or survivor else [s for s in writers + recoverable if not _in_window(s, window)]
             inflight = self._rebuild_in_flight(scope, wire_path)
         if other:
             raise Fork(other[0])
@@ -1429,6 +1560,8 @@ class Registry:
         code = why = None
         if scope is None:
             code, why = "no_identity", _NO_IDENTITY_MESSAGE
+        elif survivor:
+            code, why = survivor, _SURVIVOR_MESSAGES[survivor]
         elif not cands:
             code, why = "no_writer", (
                 "cortados: a conversation this endpoint no longer holds as sent (its history does not match a live "
@@ -1451,12 +1584,17 @@ class Registry:
                                str(s.id)[:8], REBUILD_MAX)
                 raise RebuildLimit(rebuild_limit_message())
             if reaped:
-                logger.info("conversation %s: the client returned %ds after the idle reaper closed it; recovering "
-                            "it through a rebuild", s.id[:8], int(time.time() - s.closed_at))
+                logger.info("conversation %s: the client returned %ds after %s; recovering it through a rebuild",
+                            s.id[:8], int(time.time() - s.closed_at), self._gone_how(s))
                 raise Rebuild(s, superseded=True)
             raise Rebuild(s, superseded=s.history[-1] == anchor)
         logger.warning("refused lost conversation: %s rebuild=refused:%s; terminal", self._lost_diagnostic(turn), code)
         raise Refused(why, code=code)
+
+    def _gone_how(self, rec: "ReapedConversation") -> str:
+        """For the log: why a recoverable conversation is not live. After a restart the seconds count from its last
+        recorded write."""
+        return "a restart, last recorded" if any(r.id == rec.id for r in self.survivors) else "its idle reap"
 
     def _budget(self, s) -> "RebuildBudget":
         """The rebuild budget of `s`'s lineage, created on first use for a session _new did not give one (a test's
@@ -1528,6 +1666,8 @@ class Registry:
                             str(joined[0].id)[:8])
                 return joined[0]
             if advanced:
+                if getattr(advanced[0], "uncommitted", False):     # #107, as in find
+                    raise ConversationBusy("cortados: conversation busy: its last reply is being recorded; retry")
                 if last and last[0] == n + 1 and last[1] == fp:
                     logger.info("conversation %s: an identical request rebuilt it and was answered first; "
                                 "replaying that answer, not rebuilding again", str(advanced[0].id)[:8])
@@ -1584,6 +1724,7 @@ class Registry:
         `old` may be a ReapedConversation (#132 item 6): there is no live session to take over or close, so the new
         backend counts as a new conversation against MAX_SESSIONS, and the record is consumed once it is published."""
         recovered = isinstance(old, ReapedConversation)
+        new = None
         budget = self._budget(old)
         with self._lock:
             if recovered and (self.recoverable.get(old.id) is not old
@@ -1597,8 +1738,11 @@ class Registry:
             if budget.used + budget.pending >= REBUILD_MAX:
                 raise ConversationBusy("cortados: conversation busy: another rebuild of this conversation is starting "
                                        "and holds its last rebuild; retry once it has finished")
+            durable = self.recovery is not None
+            if durable:                                 # reserved on disk before the backend can start
+                self._write_budget(budget, budget.used, budget.pending + 1)
             budget.pending += 1                         # pending; committed below with publication, else given back
-        committed = held = False
+        committed = held = started = False
         try:
             if superseded and not recovered:
                 held = old.lock.acquire(blocking=False)
@@ -1622,8 +1766,12 @@ class Registry:
             else:
                 self.reserve_opening()          # a branch or a recovery is one more conversation: UnservedProvider
             try:
+                started = True
                 new = self._new(turn, keep=True, route=route, scope=scope, wire_path=wire_path, client=client)
-            except BaseException:
+            except BaseException as exc:
+                # No process exists when the binding was refused before the factory or the CLI could not be executed
+                # (both bridges' "cannot start"); after any other failure one did, and its lineage has spent a rebuild.
+                started = not (isinstance(exc, UnservedProvider) or str(exc).startswith("cannot start"))
                 self.release_opening()
                 raise
             new.history = list(turn.history)
@@ -1638,6 +1786,16 @@ class Registry:
                 # the same run's clock (CHILD_RUN_MAX_S): a rebuild or a recovery never restarts it
                 new.run_id, new.run_since = old.run_id, getattr(old, "run_since", None)
             with self._lock:
+                if durable:
+                    try:
+                        if self._recordable(new):
+                            self.recovery.publish(self._record(new, recovery.COMMITTED), budget.used + 1,
+                                                  budget.pending - 1, str(old.id) if superseded or recovered else None)
+                        else:
+                            self._write_budget(budget, budget.used + 1, budget.pending - 1)
+                    except recovery.RecoveryError:
+                        self._opening -= 1              # never published: its admission goes, its backend is closed
+                        raise
                 budget.pending -= 1
                 budget.used += 1
                 new.rebuilds = number = budget.used
@@ -1647,8 +1805,8 @@ class Registry:
                 with self._lock:
                     if self.recoverable.get(old.id) is old:
                         del self.recoverable[old.id]    # consumed: the conversation is live again
-                logger.warning("conversation %s recovered as %s after its idle reap %ds ago (rebuild %d of %d; "
-                               "request_len=%d candidate_len=%d)", old.id[:8], str(new.id)[:8],
+                logger.warning("conversation %s recovered as %s after %s %ds ago (rebuild %d of %d; "
+                               "request_len=%d candidate_len=%d)", old.id[:8], str(new.id)[:8], self._gone_how(old),
                                int(time.time() - old.closed_at), number, REBUILD_MAX, len(turn.history), old.length)
                 return new
             logger.warning("conversation %s rebuilt as %s from the client's rewritten history (%s; rebuild %d of %d; "
@@ -1667,12 +1825,32 @@ class Registry:
                     old.expire_transport()
                 old.close()
             return new
+        except recovery.RecoveryError:
+            if new is not None:
+                new.close()                     # it could not be recorded, so it never serves
+            raise
         finally:
             if held:
                 old.lock.release()
             if not committed:
                 with self._lock:
                     budget.pending -= 1         # the backend never ran: the slot is the lineage's again
+                    if durable:
+                        budget.used += int(started)     # ...unless a process did start
+                        self._settle_budget(budget)
+
+    def _write_budget(self, budget: "RebuildBudget", used: int, pending: int) -> None:
+        self.recovery.budget(self._lineage(budget), used, pending)
+
+    def _settle_budget(self, budget: "RebuildBudget") -> None:
+        """Under self._lock: the lineage's budget as memory has it, owed when it cannot be written now (until then the
+        disk still holds the reservation, which a crash charges)."""
+        try:
+            self._write_budget(budget, budget.used, budget.pending)
+        except recovery.RecoveryError as exc:
+            if exc.code != "store_closed":
+                logger.error("recovery: a rebuild budget was not written (%s); owed", exc.code)
+                self.recovery.budget_later(self._lineage(budget), budget.used, budget.pending)
 
     def _replays(self, turn: anthropic_wire.ClientTurn, scope: str | None = None,
                  wire_path: str | None = None, window: Any = ANY_WINDOW) -> list:
@@ -1819,6 +1997,7 @@ class Registry:
             logger.info("failed conversation left no tombstone (%s); its retries get the ordinary 409. "
                         "Logged once per process.", unkeyed_reason)
         self.note_closed(s, "failed")
+        self._record_end(s, failed=True)
         with self._lock:
             self.sessions.pop(s.id, None)
             if key:
@@ -1896,6 +2075,7 @@ class Registry:
 
     def drop(self, s, reason: str = "dropped") -> None:
         self.note_closed(s, reason)
+        self._record_end(s)
         with self._lock:
             self.sessions.pop(s.id, None)
         s.close()
@@ -1908,6 +2088,7 @@ class Registry:
         with self._lock:
             candidates = list(self.sessions.values())
             self._prune_recoverable_locked(time.time())
+        self._prune_recovery()
         ended = None                                    # the child-task log, read at most once per pass
         for s in candidates:
             # Own the turn lock through the decision and close: a continuation must not race a stale snapshot.
@@ -1952,6 +2133,13 @@ class Registry:
         outside the lock. False when s is no longer the registered session of its id (nothing done)."""
         if self.sessions.get(s.id) is not s:
             return False
+        if getattr(s, "history", None) and self._recordable(s):
+            try:                                        # recorded first; unrecorded, the conversation stays open
+                self.recovery.put(self._record(s, recovery.COMMITTED, closed_at=now))
+            except recovery.RecoveryError as exc:
+                logger.error("conversation %s not closed for idleness: its record could not be written (%s)",
+                             str(s.id)[:8], exc.code)
+                return False
         del self.sessions[s.id]
         hist = getattr(s, "history", None)
         if hist:
@@ -1963,6 +2151,19 @@ class Registry:
             while len(self.recoverable) > RECOVERABLE_MAX:
                 self.recoverable.popitem(last=False)
         return True
+
+    def _prune_recovery(self) -> None:
+        """One reaper pass over the durable records and over what the previous process left (flag on only)."""
+        if self.recovery is None:
+            return
+        with self._lock:
+            now, ttl = time.time(), recover_ttl_s()
+            self.survivors = [r for r in self.survivors if now - r.closed_at <= ttl]
+            live_ids = {str(k) for k in self.sessions}
+        try:
+            self.recovery.prune(live_ids)
+        except recovery.RecoveryError as exc:           # nothing is lost: the next pass prunes
+            logger.error("recovery: prune failed: %s", exc.code)
 
     def _prune_recoverable_locked(self, now: float) -> None:
         """Under self._lock: drop reaped-conversation records older than recover_ttl_s() (oldest first)."""
@@ -2071,6 +2272,18 @@ class ReapedConversation:
     __slots__ = ("id", "scope", "wire_path", "client", "route", "codex_login", "anchor", "length", "rebuild_budget",
                  "route_logged", "min_left_pct", "was_local", "run_id", "run_since", "closed_at")
 
+    @classmethod
+    def survived(cls, row: dict[str, Any], route: dict | None, budget: "RebuildBudget",
+                 closed_at: float) -> "ReapedConversation":
+        """The same record of a conversation the previous process committed and left (Registry.attach_recovery, #107)."""
+        r = cls.__new__(cls)
+        r.id, r.scope, r.wire_path, r.client = row["id"], row["scope"], row["wire"], row["client"]
+        r.route, r.codex_login, r.anchor, r.length = route, row["codex_login"], row["anchor"], row["length"]
+        r.rebuild_budget, r.route_logged = budget, bool(row["route_logged"])
+        r.min_left_pct, r.was_local = row["min_left_pct"], bool(row["was_local"])
+        r.run_id, r.run_since, r.closed_at = row["run_id"], row["run_since"], closed_at
+        return r
+
     def __init__(self, s, closed_at: float):
         self.id = str(s.id)
         self.scope, self.wire_path = getattr(s, "scope", None), getattr(s, "wire_path", None)
@@ -2091,6 +2304,43 @@ class ReapedConversation:
         """Only a conversation a rebuild could ever be matched to: one with a conversation identity (scope), a wire and
         at least one reply. An identity-less one is never rebuilt (no_identity), so nothing is kept for it."""
         return bool(getattr(s, "scope", None) and getattr(s, "wire_path", None) and getattr(s, "history", None))
+
+
+class SurvivingRecord:
+    """A previous process's record as the refusals see it (Registry._survivor_refusal, #107): its anchors, the input its
+    last reply answered, its state. `unusable`: why a committed one cannot be rebuilt (a fixed category)."""
+
+    __slots__ = ("id", "scope", "wire_path", "route", "anchor", "prev_anchor", "prev_input", "state", "corrupt",
+                 "unusable", "closed_at")
+
+    def __init__(self, row: dict[str, Any], corrupt: bool, base: float):
+        self.id, self.scope, self.wire_path = row["id"], row["scope"], row["wire"]
+        self.anchor, self.prev_anchor, self.prev_input = row["anchor"], row["prev_anchor"], row["prev_input"]
+        self.state, self.corrupt, self.unusable, self.closed_at = row["state"], corrupt, None, base
+        self.route = None
+        if not corrupt:                                 # for _in_window; attach_recovery says why a bad one is unusable
+            with contextlib.suppress(ValueError, AttributeError):
+                b = json.loads(row["binding"])
+                self.route = {"pinned": b.get("pinned"), ASKED_WINDOW_KEY: b.get(ASKED_WINDOW_KEY)}
+
+
+def _binding_gone(route: dict | None, codex_login: str | None) -> str | None:
+    """`binding_unavailable` when the login a surviving conversation is frozen on is no longer there: a missing config
+    directory, or a Codex home that is gone or now resolves elsewhere. Never replaced by the default login."""
+    cfg = (route or {}).get("config_dir")
+    if cfg and not os.path.isdir(os.path.expanduser(cfg)):
+        return "binding_unavailable"
+    if codex_login and not (os.path.isdir(codex_login) and os.path.realpath(codex_login) == codex_login):
+        return "binding_unavailable"
+    return None
+
+
+def open_recovery() -> "recovery.Store | None":
+    """The durable store of restart survival (#107), locked for this process; None with the flag off. RecoveryError when
+    the flag is on and the store cannot be used: the endpoint then does not start."""
+    if not recovery.enabled():
+        return None
+    return recovery.Store.open(ttl_s=recover_ttl_s(), max_records=RECOVERABLE_MAX, run_max_s=CHILD_RUN_MAX_S)
 
 
 class Replay(Exception):
@@ -2135,6 +2385,7 @@ class RebuildBudget:
     def __init__(self):
         self.used = 0
         self.pending = 0
+        self.lineage: str | None = None             # its id in the durable store (Registry._lineage, #107)
 
 
 def rebuild_limit_message() -> str:
@@ -2171,6 +2422,21 @@ _NO_IDENTITY_MESSAGE = (
     "conversation")
 
 
+# Refused(<code>) of a conversation the previous process recorded (Registry._survivor_refusal, #107).
+_SURVIVOR_MESSAGES = {
+    "lost_reply": ("cortados: this request was already answered, but the endpoint restarted before the client had the "
+                   "reply, and it is not kept; answering it again could repeat a tool call. Retrying cannot help: start "
+                   "a new conversation"),
+    "inflight_unknown": ("cortados: a turn of this conversation was interrupted by a restart of the endpoint, or failed, "
+                         "and may already have run; it is not run again. Retrying cannot help: start a new conversation"),
+    "recovery_corrupt": ("cortados: the endpoint restarted and its record of this conversation is corrupt, so it cannot "
+                         "be continued; retrying cannot help: start a new conversation"),
+    "binding_unavailable": ("cortados: the endpoint restarted and the login or model this conversation runs on is no "
+                            "longer available; it is never moved to another. Retrying cannot help: start a new "
+                            "conversation"),
+}
+
+
 class ConversationBusy(Exception):
     """A rebuild could not take over its old session right now (a turn runs on it, or it was just replaced): the
     answer is the retryable BUSY_STATUS, and the retry finds the conversation's current state."""
@@ -2185,6 +2451,7 @@ class FailedSession(LostSession):
 
 REBUILD_LIMIT_REASON = "the conversation reached its rebuild limit (terminal)"
 REBUILD_TOO_LARGE_REASON = "the rebuilt history does not fit the conversation's model (terminal)"
+RECOVERY_WRITE_REASON = "the conversation's recovery record could not be written"
 MODEL_CHANGE_REASON = "the continuation asks for another model than its conversation runs (terminal)"
 # The route pick a conversation was opened with (routing.Pick.label: a window-only pick is the band window's own label,
 # `R2`; or None), kept in its route: it is part of the conversation's identity, so only requests with the same pick match
@@ -2203,6 +2470,10 @@ REFUSED_REASONS = {
     "ambiguous": "more than one live conversation has the request's exact history (terminal)",
     "ambiguous_writer": "more than one live conversation wrote the request's last reply (terminal)",
     "limit": REBUILD_LIMIT_REASON,
+    "lost_reply": "the reply was committed before a restart and cannot be sent again (terminal)",
+    "inflight_unknown": "the conversation's last turn was interrupted by a restart or failed (terminal)",
+    "recovery_corrupt": "the conversation's recovery record is corrupt (terminal)",
+    "binding_unavailable": "the conversation's login or model is no longer available (terminal)",
 }
 
 
@@ -4521,6 +4792,7 @@ class Handler(BaseHTTPRequestHandler):
                 outcome["busy"] = (f"cortados: conversation busy: another request on this conversation has held it "
                                    f"for over {TURN_TIMEOUT_S:.0f}s; retry once that request has finished")
                 return
+            cur, dispatched = session, False
             try:
                 if (not created or findable) and reg.get(session.id) is not session:
                     # Registry.find ran before the lock, and the conversation was closed while this request waited:
@@ -4550,10 +4822,17 @@ class Handler(BaseHTTPRequestHandler):
                     logger.warning("conversation %s: first turn after a rebuild ≈%dk tokens exceeds its route's "
                                    "context %dk; terminal", session.id[:8], over[0] // 1000, over[1] // 1000)
                     return
+                first = None if seed is None else anthropic_wire.rebuild_content(seed, turn)
+                try:
+                    reg.record_dispatch(session)        # #107: RUNNING_UNKNOWN before anything is sent (flag on only)
+                except recovery.RecoveryError as exc:
+                    outcome["unrecorded"] = str(exc)    # nothing was sent: the conversation stands as it was
+                    return
+                dispatched = True
                 if seed is not None:
                     # A rebuilt backend's first turn (Registry.rebuild): the client's history as a transcript, then
                     # this turn, tool results as text. Cleared once sent: the backend holds the history from now on.
-                    session.send_user(anthropic_wire.rebuild_content(seed, turn), timeout=deadline - time.time())
+                    session.send_user(first, timeout=deadline - time.time())
                     session.rebuild_seed = None
                 elif turn.tool_results:
                     session.deliver(with_tools_note(turn.tool_results, getattr(session, "tools_note", None)),
@@ -4588,6 +4867,7 @@ class Handler(BaseHTTPRequestHandler):
                 shown_blocks = sensitive_notice.prepend(sensitive_notice.prepend(outcome["turn"][0],
                                                                                  outcome.get("notice")),
                                                         outcome.get("pick_notice"))
+                cur.uncommitted = reg.recovery is not None       # no replay of this reply before it is durable (find)
                 _remember_reply(cur, turn, msg_id, model, (shown_blocks, *outcome["turn"][1:]))
                 # Compaction content store (shadow, off unless CORTADOS_COMPACTION_STORE=1): the one point where the
                 # turn's new user content / tool results and the backend's reply are both known. It only reads them
@@ -4631,12 +4911,34 @@ class Handler(BaseHTTPRequestHandler):
                                 except Exception:
                                     logger.exception("outcome log for route %s failed", route.get("route_id"))
                             threading.Thread(target=_log_outcome, name="cortados-outcome-log", daemon=True).start()
+                if not one_shot:
+                    reg.record_commit(cur, turn)        # #107: COMMITTED, before any of the reply is exposed
+                cur.uncommitted = False
+            except recovery.RecoveryError as exc:
+                # #107: the reply exists but its record does not: it is never exposed. The conversation ends here, its
+                # record stays terminal.
+                logger.error("conversation %s: its reply could not be recorded (%s); closed unsent",
+                             str(cur.id)[:8], exc.code)
+                outcome.pop("turn", None)
+                outcome["error"] = BridgeError(f"cortados: the reply could not be recorded ({exc.code}); it was not sent")
+                reg.fail(cur, outcome["error"], fail_key, unkeyed_reason=unkeyed)
             except BridgeError as exc:
                 outcome["error"] = exc
                 if not one_shot:
                     # Still under the session lock: a request waiting for it finds the conversation gone (above), never
                     # a backend that just failed. The key is this request's own, computed before the turn ran.
                     reg.fail(session, exc, fail_key, unkeyed_reason=unkeyed)
+            except Exception as exc:
+                # #107: past dispatch, an error of the endpoint's own leaves a backend whose state nobody knows behind a
+                # RUNNING_UNKNOWN record: it is closed and the record stays terminal. Before dispatch, with the flag off
+                # and for a one-shot, as before: the thread dies and the conversation stands.
+                if reg.recovery is None or one_shot or not dispatched:
+                    raise
+                logger.exception("conversation %s: the turn failed inside the endpoint", str(session.id)[:8])
+                outcome.pop("turn", None)
+                outcome["error"] = BridgeError("cortados: the turn failed inside the endpoint")
+                reg.fail(session if outcome.get("moved") is None else outcome["moved"], outcome["error"], fail_key,
+                         unkeyed_reason=unkeyed)
             finally:
                 session.lock.release()
                 if one_shot:
@@ -4706,6 +5008,15 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 return self._json(TERMINAL_STATUS, wire.error_json(TERMINAL_ERROR, outcome["terminal"]),
                                   headers={"x-should-retry": "false"})
+            if "unrecorded" in outcome:
+                self._note_refusal(503, "overloaded_error", reason=RECOVERY_WRITE_REASON)
+                if client_gone:
+                    return
+                message = f"cortados: {outcome['unrecorded']}; the turn was not sent, retry"
+                if turn.stream:                         # api_error / server_error: both wires retry it
+                    self.wfile.write(wire.stream_error(msg_id, model, message))
+                    return
+                return self._json(503, wire.error_json("overloaded_error", message))
             if "busy" in outcome:
                 logger.warning("conversation %s: %s", session.id[:8], outcome["busy"])
                 self._note_refusal(BUSY_STATUS, "overloaded_error")
@@ -4847,6 +5158,8 @@ class Handler(BaseHTTPRequestHandler):
             self._error(409, "invalid_request_error", str(exc), wire)
         except ConversationBusy as exc:
             self._error(BUSY_STATUS, "overloaded_error", str(exc), wire)
+        except recovery.RecoveryError as exc:           # #107: an unrecorded rebuild is not served; nothing was sent
+            self._error(503, "overloaded_error", f"cortados: {exc}", wire, reason=RECOVERY_WRITE_REASON)
         except UnservedProvider as exc:
             self._error(503, "overloaded_error", f"cortados: {exc}", wire)
         except BridgeError as exc:                      # the rebuilt backend refused to start; the old one is untouched
@@ -5272,9 +5585,11 @@ def serve(host: str, port: int, token: str, *, claude_bin: str, codex_bin: str, 
         def log_turn_outcome(route, response_chars, turn_ms):
             core.log_outcome(route["route_id"], response_chars, turn_ms)
 
+    store = open_recovery()                             # #107: locked before listening; None with the flag off
     registry = Registry(gateway_url=f"http://{host}:{port}", token=token, claude_bin=claude_bin, codex_bin=codex_bin,
                         codex_home=codex_home, model=fixed_model, router=router, executed=executed,
                         log_outcome=log_turn_outcome)
+    registry.attach_recovery(store)
     if not fixed_model:
         registry.floor_turn = lambda route, floor: routing.floor_turn(core, route, floor, codex_home)
         registry.floor_search = lambda cand, floor, rid: _floor_search(core, cand, floor, rid)
@@ -5302,9 +5617,14 @@ def serve(host: str, port: int, token: str, *, claude_bin: str, codex_bin: str, 
     try:
         httpd.serve_forever()
     finally:
+        if store is not None:                           # what is recorded now is what the next start recovers
+            registry.draining = True
+            store.freeze()
         for s in list(registry.sessions.values()):
             registry.drop(s)                                # each drop enqueues that conversation's shadow decisions
         compaction_store.STORE.shutdown()                   # then drain them (bounded) and count what did not run
+        if store is not None:
+            store.close()                                   # the singleton lock, last: no backend of ours is left
 
 
 def raise_nofile_limit() -> None:

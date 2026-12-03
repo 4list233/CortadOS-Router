@@ -701,8 +701,9 @@ class Process:
         self.start()
 
     def start(self):
-        self.p = subprocess.Popen([sys.executable, "-B", str(FIXTURE), str(self.port), str(self.work)], env=self.env,
-                                  stdout=subprocess.DEVNULL, stderr=open(self.work / "log", "a"))
+        with open(self.work / "log", "a") as log:
+            self.p = subprocess.Popen([sys.executable, "-B", str(FIXTURE), str(self.port), str(self.work)], env=self.env,
+                                      stdout=subprocess.DEVNULL, stderr=log)
         end = time.time() + 30
         while time.time() < end:
             try:
@@ -753,23 +754,23 @@ class Process:
 class Kill9Tests(unittest.TestCase):
     def test_kill9_between_turns_child_finishes(self):
         prov = Process(self)
-        history, effects = [u("please use tool")], 0
+        history, effects = [u("please use tool")], []
         r = prov.post("messages", history)
-        for _ in range(2):                                                   # two tools, a SIGKILL before each answer
+        while r["content"][0]["type"] == "tool_use":                         # the child's own loop
             use = r["content"][0]
-            effects += 1                                                     # the child runs its tool exactly once
+            effects.append(use["id"])                                        # it runs its tool, then the provider dies
             prov.p.kill()
             prov.p.wait(10)
             prov.start()
+            more = [{"type": "text", "text": "now use tool"}] if len(effects) == 1 else [{"type": "text", "text": "done?"}]
             history += [{"role": "assistant", "content": r["content"]},
                         {"role": "user", "content": [{"type": "tool_result", "tool_use_id": use["id"], "content": "ok"}]
-                         + ([{"type": "text", "text": "use tool"}] if effects == 1 else [])}]
+                         + more}]
             r = prov.post("messages", history)
-            if effects == 1 and r["content"][0]["type"] != "tool_use":
-                break
-        self.assertIn(r["content"][0]["type"], ("text", "tool_use"))
-        self.assertEqual(set(prov.lines("backends")), {"fake-model"})
-        self.assertEqual(len(prov.lines("backends")), 1 + effects)
+        self.assertTrue(r["content"][0]["text"].startswith("echo:"), r)      # the child finished
+        self.assertEqual((len(effects), len(set(effects))), (2, 2))          # each call issued once
+        self.assertEqual(prov.lines("backends"), ["fake-model"] * 3)         # the original and one per restart
+        self.assertEqual(len(prov.lines("dispatched")), 3)
 
     def test_kill9_mid_turn_is_refused(self):
         prov = Process(self)
