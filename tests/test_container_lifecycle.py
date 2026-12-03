@@ -28,7 +28,7 @@ class ContainerLifecycleTests(unittest.TestCase):
 
     def test_mcp_exposes_isolation(self):
         from cortados_router import subagent_mcp
-        tool = next(t for t in subagent_mcp.TOOLS if t["name"] == "start_task")
+        tool = next(t for t in subagent_mcp.CHILD_TOOLS if t["name"] == "start_task")
         self.assertEqual(tool["inputSchema"]["properties"]["isolation"]["enum"], ["host", "container"])
 
     def test_recovery_terminates_by_name_before_release(self):

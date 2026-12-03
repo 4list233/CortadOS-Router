@@ -162,6 +162,8 @@ CHILD_TOOLS = [
                      "this conversation."),
      "inputSchema": {"type": "object", "properties": {
          "task": {"type": "string", "description": "The complete, self-contained task prompt."},
+         "isolation": {"type": "string", "enum": ["host", "container"],
+                       "description": "Optional: execution host default (host while disabled). Explicit container fails closed; never host fallback."},
          "repo": {"type": "string", "description": "Optional: a clone URL (https://github.com/owner/name.git, "
                   "git@github.com:owner/name.git, or GitHub's owner/name), or the name of a repository already cloned "
                   "on the host. The host "
@@ -504,7 +506,8 @@ def call_child_tool(name: str, a: dict, cfg: dict) -> dict:
                            profile=a.get("profile"), playbook=a.get("playbook"), role=a.get("role"),
                            overlay=a.get("overlay"), exclude_models=a.get("exclude_models"),
                            review_of=a.get("review_of"), acceptance=a.get("acceptance"),
-                           owned_paths=a.get("owned_paths"), acceptance_paths=a.get("acceptance_paths"))
+                           owned_paths=a.get("owned_paths"), acceptance_paths=a.get("acceptance_paths"),
+                           isolation=a.get("isolation"))
             if isinstance(out, dict) and out.get("origin_session") is None and cfg.get("client") != \
                     ct.BOT_ORIGIN and "origin_note" not in out:
                 # a nested task may have inherited its parent's origin (then origin_session is set): only a task that

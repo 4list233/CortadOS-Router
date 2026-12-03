@@ -127,7 +127,12 @@ def main(argv):
         containers[name] = {"State": {"Running": True, "ExitCode": 0, "OOMKilled": False, "Status": "running"},
                             "Created": "2026-12-01T00:00:00.000000000Z", "Labels": {}}
         save(path, st)
-        return 0
+        if "run_wait_s" in st:
+            import time
+            time.sleep(st["run_wait_s"])
+        if st.get("run_result"):
+            print(json.dumps({"type": "result", "is_error": False, "result": st["run_result"]}))
+        return st.get("run_exit_code", 0)
     print(f"fake-docker: unsupported command {argv!r}", file=sys.stderr)
     return 2
 

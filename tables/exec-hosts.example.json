@@ -3,6 +3,8 @@
   "default": "air",
   "hosts": {
     "pro": {
+      "hosting_enabled": true,
+      "max_concurrent_tasks": 2,
       "hostnames": ["Forests-MacBook-Pro"],
       "root": "/Users/5425855/CortadOS",
       "router": "/Users/5425855/Ai/CortadOS-Router",
@@ -23,6 +25,8 @@
       "isolation_default": "host"
     },
     "air": {
+      "hosting_enabled": true,
+      "max_concurrent_tasks": 8,
       "ssh": "air",
       "hostnames": ["Forests-MacBook-Air"],
       "root": "/Users/4list/CortadOS",
@@ -49,6 +53,8 @@
       "isolation_default": "host"
     },
     "studio": {
+      "hosting_enabled": true,
+      "max_concurrent_tasks": 1,
       "ssh": "studio",
       "hostnames": ["Forests-Mac-Studio"],
       "root": "/Users/velox/cortados-tasks",
