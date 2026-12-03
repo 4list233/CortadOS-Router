@@ -2,6 +2,7 @@
 
 Readers use existence as readiness. Publish only after serialization and close;
 JSONL event streams and empty signal files are deliberately not snapshots.
+Startup readers use wait_ready; wall-clock budgets belong to post-ready behavior.
 """
 import contextlib
 import os

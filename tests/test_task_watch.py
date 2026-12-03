@@ -49,7 +49,7 @@ class WatchTests(ChildTaskBase):
             if ticks["n"] == 2:
                 writer = threading.Thread(target=lambda: open(gate, "w").close(), daemon=True)
                 writer.start()
-                self.addCleanup(writer.join, 10)
+                self.addCleanup(writer.join)
             real_sleep(0.05)
 
         tid = self.start()

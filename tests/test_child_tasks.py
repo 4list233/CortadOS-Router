@@ -3011,6 +3011,7 @@ class ChildTaskTests(ChildTaskBase):
     def test_crash_then_token_rotation_withholds_logs(self):
         os.environ["FAKE_CLAUDE_MODE"] = "echo-sleep"
         tid = self.start()
+        self.wait_ready(tid)
         self.assertTrue(_wait_file(os.path.join(self.work, "echoed")))
         self._kill_runner(tid)
         with open(self.cfg["token_file"], "w") as f:              # rotated after the crash
@@ -3030,6 +3031,7 @@ class ChildTaskTests(ChildTaskBase):
     def test_crash_with_same_credentials_releases_redacted_logs(self):
         os.environ["FAKE_CLAUDE_MODE"] = "echo-sleep"
         tid = self.start()
+        self.wait_ready(tid)
         self.assertTrue(_wait_file(os.path.join(self.work, "echoed")))
         self._kill_runner(tid)
         r, st = self.call("task_status", task_id=tid)
@@ -3314,6 +3316,7 @@ class ChildTaskTests(ChildTaskBase):
         os.environ["FAKE_CLAUDE_MODE"] = "stubborn"
         with mock.patch.object(ct, "KILL_GRACE_S", 30):
             tid = self.start()
+            self.wait_ready(tid)
             self.assertTrue(_wait_file(os.path.join(self.work, "grandchild.pid")))
             time.sleep(0.3)
             self._kill_runner(tid)
