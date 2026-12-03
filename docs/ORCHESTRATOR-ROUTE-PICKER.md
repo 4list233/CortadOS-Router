@@ -1,4 +1,4 @@
-# Orchestrator route picker (design; steps 0–6 and 8 built)
+# Orchestrator route picker (design; steps 0–8 built)
 
 **Owner amendment 2026-12-02 (#170): no model pins unless the owner names the model.** Model picks below are
 owner controls, not permission for a sub-orchestrator to pin workers. Depth ≥ 1 cannot set `start_task.orchestrator`
@@ -16,7 +16,10 @@ Steps 4–6 (branch `route-picker-launcher`) are built: the options view `provid
 the launcher's menu and flags in `session.py` (`tests/test_session_route.py`); what was built where it differs from
 the text below is in §7 "Built on 2026-11-25". Step 8 (branch `local-orchestrator`, on `route-picker-launcher`) is built:
 the local orchestrator (§5 "Built", `routing.choose_local_pick`, the `orchestrator` profiles in `effect_boundary`, the
-client hook on every marked call; tests in `tests/test_local_orchestrator.py`). Steps 7 and 9 are not built. Sections below that say
+client hook on every marked call; tests in `tests/test_local_orchestrator.py`). Step 7 (2026-12-03, branch
+`wip-150-route-command`, #150) is built: the mod's read-only `/route` (`runRouteCommand` in the routed-subagents
+`register.ts`, tests in its `route.test.ts` and `route-real.test.ts`); not tried in a live desktop session
+(`docs/ROUTE-COMMAND-HANDBACK.md`), and the launcher-session mini mod was not built. Step 9 is not built. Sections below that say
 "recommended" or "[ESCALATE]" were written before §8.1; where they differ, §8.1 and §4.3–4.4 hold.
 
 Owner request, 2026-11-24 (condensed): whenever a new Claude Code session starts, let me pick the route of the
@@ -757,7 +760,7 @@ starts the provider.
 | 4 | **Options view.** `GET /v1/cortados/route-options` (owner token). | Tests: no vendor CLI opened (fake scarcity asserts `refresh=False`); Cursor-only models absent and counted; face-floor rows flagged; per-account state; local section from a fake gate; misconfigured local config shown as such; response is metadata only. |
 | 5 | **Logging and views.** `route_pick` column, rules, Tasks labels, Live/Office fields, dashboard. | Tests: column migrates on an old db; labels only from table ids; Live session view shows the pick; Office badge; nothing request-derived. |
 | 6 | **Launcher.** `--route`, `--route last`, `--no-route-prompt`, interactive prompt on a TTY, `route-pick.json`. | Tests: no prompt without a TTY, under `--print-env`, or for child tasks; `--route R3:opus+sol` → `--model cortados@R3:claude-opus-5-5+gpt-6.1-sol`; conflicts with `--orchestrator-band` refused; pick file 0600 under the settings directory rules; provider unreachable → offline menu. |
-| 7 | **`/route` helper** (per step 0's findings): desktop mod command and, if wanted, a launcher-session mini mod. | Mod tests with the existing harness (`hooks/*.test.ts`): command registered at session start; text only; never claims to have switched unless the host API did. |
+| 7 | **`/route` helper** (per step 0's findings): desktop mod command and, if wanted, a launcher-session mini mod. | Mod tests with the existing harness (`hooks/*.test.ts`): command registered at session start; text only; never claims to have switched unless the host API did. **Desktop command built 2026-12-03** (read-only, E9); no launcher-session mini mod. |
 | 8 | **Local picks** (only after E8): `orchestrator` boundary profile, local pick selection, banner. | Tests: profile allowlist exact; client hook denies edits/Bash; pick picks the first available local model; node down → 503 with the node state, no cloud fallback. **Built 2026-11-25** (§5 "Built"): `tests/test_local_orchestrator.py`. |
 | 9 | **Codex header docs** and the README / ROUTER-DESIGN §13 update. | Docs reviewed; README test count refreshed. |
 
