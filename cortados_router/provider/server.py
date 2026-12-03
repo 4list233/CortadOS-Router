@@ -1054,10 +1054,11 @@ class Registry:
         self._ended: "OrderedDict[str, float]" = OrderedDict()
         self._run_procs: dict[str, list[Any]] = {}
         self._releases: list[RunRelease] = []
-        # docs/BACKEND-ADMISSION.md, under self._lock: every backend not confirmed gone, rebuilds running over the cap,
-        # refusals by reason since this registry started. The reaper thread samples `memory`.
+        # docs/BACKEND-ADMISSION.md, under self._lock: every backend not confirmed gone, the rebuilds over the cap (each a
+        # list of the records that may be its excess process; _overlaps_locked), refusals by reason since this registry
+        # started. The reaper thread samples `memory`.
         self._backends: list[admission.Backend] = []
-        self._overlaps = 0
+        self._overlap_charges: list[list] = []
         self._refused = dict.fromkeys(admission.REASONS, 0)
         self._refused_since = time.time()
         self.memory = admission.MemoryFloor(MIN_FREE_MB)
@@ -1163,7 +1164,7 @@ class Registry:
                 self._backends.append(b)
         try:
             with run_procs.holding(b):
-                yield
+                yield b
         except BaseException:
             b.opening = False
             raise
@@ -1200,6 +1201,15 @@ class Registry:
         t.conversations += self._opening
         t.opening += self._opening
         return t
+
+    def _overlaps_locked(self) -> int:
+        """Under self._lock: the rebuilds still over the cap. One that is done stays charged until none of its backends
+        that are not a held conversation's runs (a replaced one that outlives close(), one a failed start left) or is
+        held (a rebuilt vendor binding's first turn). An entry whose rebuild is in flight starts with None."""
+        held = {id(getattr(s, "admitted", None)) for s in self.sessions.values() if not isinstance(s, VendorSession)}
+        self._overlap_charges = [c for c in self._overlap_charges if any(
+            b is None or (id(b) not in held and (b.held or b.running())) for b in c)]
+        return len(self._overlap_charges)
 
     def _fits_locked(self, conversation: bool, skip: Any = ()) -> bool:
         t = self._totals_locked(skip)
@@ -1283,7 +1293,7 @@ class Registry:
             t = self._totals_locked()
             return {"cap": MAX_SESSIONS, "limit_mb": MAX_SESSIONS * admission.SLOT_MB, "conversations": t.conversations,
                     "mb": t.mb, "resident": t.resident, "tool_waiting": t.tool_waiting, "opening": t.opening,
-                    "closing": t.closing, "overlaps": self._overlaps,
+                    "closing": t.closing, "overlaps": self._overlaps_locked(),
                     "side_lane": {"in_use": t.side, "slots": admission.SIDE_LANE_SLOTS},
                     "refused": dict(self._refused), "refused_since": self._refused_since, "memory": self.memory.view()}
 
@@ -1899,7 +1909,8 @@ class Registry:
                 raise ConversationBusy("cortados: conversation busy: another rebuild of this conversation is starting "
                                        "and holds its last rebuild; retry once it has finished")
             budget.pending += charge                    # pending; committed below with publication, else given back
-        committed = held = overlap = False
+        committed = held = False
+        overlap: list | None = None
         try:
             if superseded and not recovered:
                 held = old.lock.acquire(blocking=False)
@@ -1918,22 +1929,26 @@ class Registry:
             if route and getattr(old, "codex_login", None):
                 route = {**route, "codex_home": old.codex_login}   # the login the conversation already runs on
             if superseded and not recovered:
-                # One-for-one replacement: both backends are resident (and counted) until the old one is closed below.
-                # At a full cap at most OVERLAP_MAX run over it at once; one more is refused, `old` untouched.
+                # One-for-one replacement: both backends are resident (and counted) until the old one is gone. At a full
+                # cap at most OVERLAP_MAX are over it, until their excess processes exit; one more is refused, `old`
+                # untouched.
                 with self._lock:
-                    overlap = not (isinstance(old, LocalSession) or self._fits_locked(True))
-                    if overlap and self._overlaps >= admission.OVERLAP_MAX:
-                        overlap, full = False, True
-                    else:
-                        full = False
-                        self._overlaps += overlap
+                    over = not ((isinstance(old, LocalSession) and not isinstance(old, VendorSession))
+                                or self._fits_locked(True))
+                    full = over and self._overlaps_locked() >= admission.OVERLAP_MAX
+                    if not full:
                         self._opening += 1
+                        if over:
+                            overlap = [None, getattr(old, "admitted", None)]
+                            self._overlap_charges.append(overlap)
                 if full:
                     raise self._refuse("overlap")
             else:
                 self.reserve_opening(memory=False)   # a branch or a recovery is one more conversation: UnservedProvider
             try:
-                with self._starting(True):
+                with self._starting(True) as b:
+                    if overlap is not None:
+                        overlap.append(b)
                     new = self._new(turn, keep=True, route=route, scope=scope, wire_path=wire_path, client=client)
             except BaseException:
                 self.release_opening()
@@ -1982,9 +1997,9 @@ class Registry:
         finally:
             if held:
                 old.lock.release()
-            if overlap:
-                with self._lock:
-                    self._overlaps -= 1
+            if overlap is not None:
+                with self._lock:                        # done; charged on while an excess process lives
+                    overlap[:] = [b for b in overlap if isinstance(b, admission.Backend)]
             if not committed:
                 with self._lock:
                     budget.pending -= charge         # the backend never ran: the slot is the lineage's again

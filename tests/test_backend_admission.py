@@ -241,7 +241,7 @@ class RetirementTests(RegistryBase):
         with cap(4):
             old = [self.open(conv=f"c{i}", idle=600 - i) for i in range(4)]
             old[0].dies = False
-            made, ss[0].run_id = len(self.made), RUN
+            made = len(self.made)
             with self.refused():
                 self.open(conv="new")
             self.assertEqual((len(self.made), self.reg._opening), (made, 0))

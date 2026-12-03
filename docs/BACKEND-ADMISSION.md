@@ -33,6 +33,10 @@ Measured in the post-mortem, section 4: Claude 244 + shim 11, Codex 103 (RSS, so
 
 ## The cap: what 128 means
 
+In one sentence: **both, from one number, whichever is reached first**: weight, which is the resident budget and covers
+every backend, and the old count of conversations, kept so that an existing value never means more conversations than it
+did. While only conversations are resident the count is the one that binds, because the weight budget is N of the heaviest.
+
 `CORTADOS_PROVIDER_MAX_SESSIONS = N` (default 128, unchanged) is read two ways from the one number:
 
 1. **Conversations** held, opening or closing: at most N. This is the variable's existing meaning.
@@ -83,9 +87,12 @@ and refused clients retry. While it holds its slot, a parent's continuation need
 
 A rebuild that replaces a live conversation starts the new backend before closing the old (a failed start must leave the old one
 untouched, so close-before-open is not safe). At a full cap at most `OVERLAP_MAX` (2) such rebuilds run over the cap;
-one more gets the retryable refusal and its conversation stays as it is. The overlap holder waits on no other admission
-and holds the overlap for one start and one close, so it cannot deadlock. Branches and recoveries are one more
-conversation, as before.
+one more gets the retryable refusal (no rebuild is charged for it) and its conversation stays as it is. The charge is
+returned when the excess process is **gone**, not when the rebuild returns: the replaced backend that outlives `close()`, or
+the one a failed start left behind, keeps it until it exits; so does a rebuilt vendor binding's first turn. So the
+conversations' side of the cap is never passed by more than 2. A rebuild waits on no other admission while it holds the
+charge, so it cannot deadlock; two processes that never die keep rebuilds at a full cap refused (retryably) until
+something else frees a slot. Branches and recoveries are one more conversation, as before.
 
 ### Side-query lane
 
@@ -119,6 +126,11 @@ fixed words only. Not in the session view or the Office views.
     CORTADOS_PROVIDER_MAX_SESSIONS=40
     CORTADOS_PROVIDER_MIN_FREE_MB=1536
 
+- What 40 means: at most 40 conversations **and** at most 40 x 255 = 10,200 MB of resident backends (side lane and
+  overlaps beside it). The value follows from the count reading: the goal of 20 Claude + 20 Codex is 40 conversations,
+  7,160 MB by weight, 70 % of its budget; the other 3,040 MB are what one-shots, searches and vendor turns can use. By
+  weight alone that 7,160 MB would be N = 28 (28 x 255 = 7,140), which the count reading would turn into 28
+  conversations of any kind: too few for the mix. A weight-only unit is ESCALATE 1.
 - 40 conversations = the post-mortem's start of 20 Claude + 20 Codex: 20 x 255 + 20 x 103 = 7,160 MB by the weights
   (it says 6.9 GB without shims). The container PRD's section 4.1 saw 28 Claude bridges (5.3 GiB) + 13 Codex (1.1 GiB)
   = 41 on 2026-12-01, so an ordinary busy day fits after retiring one idle conversation.
