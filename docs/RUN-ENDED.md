@@ -24,7 +24,10 @@ added to a host's existing `live:heartbeat` client or be a client of its own (no
   it ends every backend anyway.
 - **Closes everything of that run**: idle, tool-waiting and in-turn conversations, openings in flight, one-shots, side
   queries, search and vendor processes, local and API bindings, and the `ReapedConversation` records (never rebuilt).
-  Each backend's whole process tree (Codex app-server, MCP shim, helpers) gets SIGTERM, then SIGKILL after 2 s. The work
+  Each backend's whole process tree (Codex app-server, MCP shim, helpers) gets SIGTERM, then SIGKILL after 2 s. The
+  provider remembers the descendants it saw under each backend (pid and start time; every 0.5 s while it is young, then
+  every 5 s), so helpers of a CLI that crashed earlier end too; a remembered pid is signalled only while it is still that
+  process. A helper started and orphaned between two looks is not found. The work
   runs on daemon threads, outside the registry lock and the HTTP handler; each session has its own closing thread, so a
   hung close holds up nothing else. A close that fails is retried on every reaper tick (20 s) and logged until it is gone.
   A turn being relayed to a local node or the API has no process here: its binding goes, the relay ends at its timeout.
@@ -46,10 +49,12 @@ signal goes after the runner's final attempt. A new attempt after that is a new 
 
 - Sent only when the child's recorded process group is confirmed gone; otherwise `still_running` is kept and retried.
 - Durable: `run-ended.json` in the task dir, written atomically and fsynced as `owed` before the first post, by the runner
-  or by `_recover`. Posts have a 3 s timeout, follow no redirect and use no proxy.
+  or by `_recover`. If that write fails, `run_ended: owed` in `result.json` still makes it owed; a result from before this
+  feature has no such field and is never signalled. Posts have a 3 s timeout, follow no redirect and use no proxy.
 - Retried by the runner after it published the result (2, 5, 10 s apart, then every 15 s, up to 60 s in all), by the
   host's 60 s heartbeat job, and by `status`, `wait`, `list` and the daily pass. The runner's own retry is the simplest
-  path that meets 60 s; the heartbeat covers a dead runner. Given up after 6 h (`expired`).
+  path that meets 60 s. The heartbeat job covers a dead runner: it runs the ordinary recovery (`_recover`) of any
+  task whose lock is free, which first stops a surviving child group, and then signals. Given up after 6 h (`expired`).
 - Token: the host's `heartbeat.json` `token_file`, posted only to that config's `provider_url`. Read by the sender when it
   posts; never in the child's env, argv, logs or records. **There is no owner-token fallback.**
 - Reported as `run_ended` in `result.json` (the first attempt) and in `task_status` (the latest), one of: `sent`, `owed`,

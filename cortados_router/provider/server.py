@@ -1046,7 +1046,8 @@ class Registry:
         # docs/RUN-ENDED.md, all under self._lock: run id -> when it ended (oldest first); run id -> its live backend
         # processes (run_procs.track); the teardowns not finished yet, which the reaper tick retries.
         self._ended: "OrderedDict[str, float]" = OrderedDict()
-        self._run_procs: dict[str, list[Any]] = {}
+        self._run_procs: dict[str, list[run_procs.Tracked]] = {}
+        self._watching = False
         self._releases: list[RunRelease] = []
 
     def claude_config_dir(self, account: str | None) -> str | None:
@@ -1095,7 +1096,7 @@ class Registry:
                 self.sessions[s.id] = s
         if ended:                                       # its run ended while it started: it never becomes findable
             s.run_ended = True
-            self._release(s.run_id, [s], [])
+            self._release([s], [])
             raise RunEnded(RUN_ENDED_MESSAGE)
         if hasattr(s, "set_exit_handler"):
             s.set_exit_handler(self._backend_exited)
@@ -1293,17 +1294,48 @@ class Registry:
             return self._run_ended_locked(run_id)
 
     def track_process(self, run_id: str, proc: Any) -> None:
-        """run_procs.track: `proc` belongs to `run_id`. Finished ones are dropped here, so the table holds what runs."""
+        """run_procs.track: `proc` belongs to `run_id`. Kept, with the helpers seen under it, until all of them are gone
+        (_watch_processes), so a crashed CLI's helpers still end with the run."""
+        entry = run_procs.Tracked(proc)
         with self._lock:
-            for rid in list(self._run_procs):
-                self._run_procs[rid] = [p for p in self._run_procs[rid] if run_procs.running(p)]
-                if not self._run_procs[rid]:
-                    del self._run_procs[rid]
             ended = self._run_ended_locked(run_id)
             if not ended:
-                self._run_procs.setdefault(run_id, []).append(proc)
+                self._run_procs.setdefault(run_id, []).append(entry)
+            start = not ended and not self._watching
+            if start:
+                self._watching = True
         if ended:
-            self._release(run_id, [], [proc])
+            self._release([], [entry])
+        if start:
+            try:
+                threading.Thread(target=self._watch_processes, daemon=True, name="cortados-run-procs").start()
+            except RuntimeError as exc:                 # the next tracked process starts it
+                logger.warning("run processes: no thread to watch them (%s)", exc)
+                with self._lock:
+                    self._watching = False
+
+    def _watch_processes(self) -> None:
+        """Look under the tracked backends (one ps for all) while there are any, and forget what is wholly gone."""
+        while True:
+            with self._lock:
+                entries = [e for es in self._run_procs.values() for e in es]
+            try:
+                run_procs.observe(entries)
+            except Exception as exc:
+                logger.warning("run processes: a look failed: %s", type(exc).__name__)
+            with self._lock:
+                for rid in list(self._run_procs):
+                    self._run_procs[rid] = [e for e in self._run_procs[rid] if e.left()]
+                    if not self._run_procs[rid]:
+                        del self._run_procs[rid]
+                if not self._run_procs:
+                    self._watching = False
+                    return
+            time.sleep(run_procs.watch_delay(entries))
+
+    def tracked_helpers(self, run_id: str) -> set[int]:
+        with self._lock:
+            return {pid for e in self._run_procs.get(run_id, []) for pid in e.helpers()}
 
     def release_run(self, run_id: str) -> dict[str, Any]:
         """The run ended: remember it and take everything of it out of the registry in one critical section, then end it
@@ -1323,13 +1355,13 @@ class Registry:
             gone = [k for k, r in self.recoverable.items() if r.run_id == run_id]
             for k in gone:
                 del self.recoverable[k]
-            procs = [p for p in self._run_procs.pop(run_id, []) if run_procs.running(p)]
+            procs = [e for e in self._run_procs.pop(run_id, []) if e.left()]
         for s in sessions:
             self._account_run_ended(s)
         out = {"ok": True, "repeat": repeat, "closed": len(sessions), "processes": len(procs), "recoverable": len(gone)}
         if sessions or procs:
             logger.info("run ended: closing %d conversations and %d processes of it", len(sessions), len(procs))
-            self._release(run_id, sessions, procs)
+            self._release(sessions, procs)
         return out
 
     def _account_run_ended(self, s) -> None:
@@ -1348,7 +1380,7 @@ class Registry:
         except Exception as exc:
             logger.warning("run ended: bookkeeping failed: %s", type(exc).__name__)
 
-    def _release(self, run_id: str, sessions: list, procs: list) -> None:
+    def _release(self, sessions: list, procs: list) -> None:
         rel = RunRelease(sessions, procs)
         with self._lock:
             self._releases.append(rel)
@@ -2197,7 +2229,9 @@ class RunRelease:
     def __init__(self, sessions: list, procs: list):
         self._lock = threading.Lock()
         self._sessions = {id(s): s for s in sessions}
-        self._procs = {id(p): p for p in [*procs, *(getattr(s, "proc", None) for s in sessions)] if p is not None}
+        known = {id(e.proc) for e in procs}
+        self._procs = [*procs, *(run_procs.Tracked(s.proc) for s in sessions
+                                 if getattr(s, "proc", None) is not None and id(s.proc) not in known)]
         self._survivors = 0
         self._stopped = False
         self._threads: dict[int, threading.Thread] = {}
@@ -2229,7 +2263,7 @@ class RunRelease:
     def _run(self) -> None:
         left = 1
         try:
-            left = run_procs.stop_trees(list(self._procs.values()))
+            left = run_procs.stop_trees(self._procs)
         except Exception as exc:
             logger.warning("run ended: ending the processes failed: %s", type(exc).__name__)
         with self._lock:

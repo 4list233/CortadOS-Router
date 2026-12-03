@@ -95,44 +95,84 @@ def descendants(root: int) -> list[int]:
     return sorted(_below([root], _table() or {}))
 
 
-def _signal(procs: list, below: dict[int, str], table: dict[int, tuple[int, str]] | None, sig: int) -> None:
-    """Roots through their Popen (never a reaped, reused pid); descendants only while the pid is still the process seen."""
-    for p in procs:
-        with contextlib.suppress(Exception):
-            p.send_signal(sig)
-    for pid, start in below.items():
-        if table is not None and pid in table and table[pid][1] == start:
-            with contextlib.suppress(OSError):
-                os.kill(pid, sig)
+class Tracked:
+    """One backend process and every descendant ever seen under it (pid -> start time). Remembered while the root lives,
+    so a helper that left the root's session is still found, and only as that very process, after the root crashed."""
+
+    def __init__(self, proc: Any):
+        self.proc = proc
+        self.born = time.monotonic()
+        self.lock = threading.Lock()
+        self.seen: dict[int, str] = {}
+
+    def observe(self, table: dict[int, tuple[int, str]]) -> None:
+        """Take in a _table() taken AFTER this entry existed. The root counts only if it still runs now, after the table:
+        it was not reaped before the table then, so its pid in it is its own."""
+        root = [self.proc.pid] if running(self.proc) else []
+        with self.lock:
+            self.seen = {pid: st for pid, st in self.seen.items() if pid in table and table[pid][1] == st}
+            self.seen.update(_below(root + list(self.seen), table))
+
+    def left(self) -> int:
+        """Processes still there, by the last observation."""
+        with self.lock:
+            n = len(self.seen)
+        return n + (1 if running(self.proc) else 0)
+
+    def helpers(self) -> dict[int, str]:
+        with self.lock:
+            return dict(self.seen)
 
 
-def stop_trees(procs: list, term_grace_s: float | None = None, kill_grace_s: float | None = None) -> int:
-    """End every process tree under `procs`: SIGTERM, then SIGKILL for what is left. Returns how many processes are still
-    there at the end (0: all gone). One ps per look for all trees together, so many backends cost what one does."""
-    live = [p for p in procs if running(p)]
-    if not live:
-        return 0
+def observe(entries: list) -> None:
+    """One ps look for all `entries`; a failed one changes nothing (what was remembered stays remembered)."""
     table = _table()
-    below = _below([p.pid for p in live], table) if table is not None else {}
-    if table is None:
-        logger.warning("run ended: ps failed; only the backend processes themselves are ended")
-    _signal(live, below, table, signal.SIGTERM)
-    left = len(live)
+    if table is not None:
+        for e in entries:
+            e.observe(table)
+
+
+def _signal(entries: list, sig: int) -> None:
+    """Roots through their Popen (never a reaped, reused pid). Helpers only as the process remembered: looked up again
+    right here, and none when that look fails (retried by the next advance)."""
+    table = _table()
+    for e in entries:
+        with contextlib.suppress(Exception):
+            e.proc.send_signal(sig)
+        for pid, start in e.helpers().items():
+            if table is not None and pid in table and table[pid][1] == start:
+                with contextlib.suppress(OSError):
+                    os.kill(pid, sig)
+
+
+def stop_trees(entries: list, term_grace_s: float | None = None, kill_grace_s: float | None = None) -> int:
+    """End every process tree of `entries` (Tracked): SIGTERM, then SIGKILL for what is left. Returns how many processes
+    are still there at the end (0: all gone). One ps per look for all trees together, so many cost what one does."""
+    if not any(e.left() for e in entries):
+        return 0
+    observe(entries)
+    _signal(entries, signal.SIGTERM)
     for sig, grace in ((signal.SIGKILL, TERM_GRACE_S if term_grace_s is None else term_grace_s),
                        (None, KILL_GRACE_S if kill_grace_s is None else kill_grace_s)):
         end = time.monotonic() + grace
         while True:
-            roots = [p for p in live if running(p)]
-            table = _table()
-            if table is not None:
-                below.update(_below([p.pid for p in roots], table))        # a helper started meanwhile
-                below = {pid: st for pid, st in below.items() if pid in table and table[pid][1] == st}
-            left = len(roots) + (len(below) if table is not None else 0)
+            observe(entries)                                # helpers started meanwhile included
+            left = sum(e.left() for e in entries)
             if not left:
                 return 0
             if time.monotonic() >= end:
                 break
             time.sleep(_POLL_S)
         if sig is not None:
-            _signal(roots, below, table, sig)
+            _signal(entries, sig)
     return left
+
+
+# How often a registry looks under its tracked backends: often while one is young (CLIs start their helpers first), then
+# rarely. A helper started and orphaned between two looks is the one case not found.
+WATCH_YOUNG_S, WATCH_FAST_S, WATCH_SLOW_S = 15.0, 0.5, 5.0
+
+
+def watch_delay(entries: list) -> float:
+    now = time.monotonic()
+    return WATCH_FAST_S if any(now - e.born < WATCH_YOUNG_S for e in entries) else WATCH_SLOW_S

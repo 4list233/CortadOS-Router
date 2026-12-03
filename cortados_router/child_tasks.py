@@ -3006,16 +3006,40 @@ def _run_ended_begin(d: str) -> str:
     """docs/RUN-ENDED.md: the run of `d` is over; its signal is owed from here. Never raises into a task's ending."""
     try:
         meta = _read_json(os.path.join(d, "meta.json")) or {}
-        return run_ended.begin(d, lane=meta.get("lane"), alive=lambda: _child_group_alive(d))
+        return run_ended.begin(d, lane=meta.get("lane"), alive=lambda: _run_ended_alive(d))
     except Exception as exc:
         _stderr(f"run ended: not recorded: {type(exc).__name__}")
         return "owed"
 
 
-def _run_ended_retry(d: str):
-    """Deliver the signal of a finished task if it is still owed. Bounded (run_ended.POST_TIMEOUT_S, its backoff)."""
+def _run_ended_alive(d: str):
+    """_child_group_alive, except that a group whose leader is provably another process (its start time differs from the
+    recorded one) is gone: the id is not reissued while the child's own group exists."""
+    alive = _child_group_alive(d)
+    if alive is True:
+        rec = _read_json(os.path.join(d, "child.json"))
+        start = rec.get("start")
+        now_start = _proc_start(rec["pgid"])
+        if isinstance(start, str) and isinstance(now_start, str) and now_start != start:
+            return False
+    return alive
+
+
+# After a recovery killed the group: how long its members may take to disappear before the signal waits for a retry.
+RUN_ENDED_GONE_WAIT_S = 3.0
+
+
+def _run_ended_gone_wait(d: str) -> None:
+    end = time.monotonic() + RUN_ENDED_GONE_WAIT_S
+    while time.monotonic() < end and _run_ended_alive(d) is True:
+        time.sleep(0.05)
+
+
+def _run_ended_retry(d: str, res: dict | None = None):
+    """Deliver the signal of a finished task (result record `res`) if it is still owed. Bounded
+    (run_ended.POST_TIMEOUT_S, its backoff)."""
     try:
-        return run_ended.retry(d, alive=lambda: _child_group_alive(d))
+        return run_ended.retry(d, alive=lambda: _run_ended_alive(d), fallback=res)
     except Exception:
         return None
 
@@ -3027,9 +3051,10 @@ RUN_ENDED_FLUSH_S = 15.0        # the heartbeat job runs every 60 s: a slow prov
 
 
 def flush_run_ended() -> dict:
-    """The 60 s path (live_heartbeat.main) and the daily pass: deliver what this host's recent tasks still owe, and what a
-    runner that died unrecorded never recorded (its lock is free, its child's group gone). It only signals: recovering
-    the task's record stays with _recover. Returns {state: n} of what it touched. Never raises, creates nothing."""
+    """The 60 s path (live_heartbeat.main) and the daily pass: deliver what this host's recent tasks still owe. A task
+    without a result goes through _state (so _recover: a dead runner's surviving group is stopped, the result recorded
+    and the signal made owed; a live runner holds the task lock and is left alone). Returns {state: n} of what it
+    touched. Never raises, creates no directory."""
     out: dict[str, int] = {}
     try:
         root = tasks_dir()
@@ -3047,35 +3072,22 @@ def flush_run_ended() -> dict:
                 break                                   # newest first
             if not os.path.exists(os.path.join(d, "child.json")):
                 continue                                # a remote stub, or nothing ever ran here
-            if not os.path.exists(os.path.join(d, "result.json")) and run_ended.state(d) is None \
-                    and not _runner_gone_unrecorded(d):
+            if os.path.exists(os.path.join(d, "result.json")):
+                res = None
+                if run_ended.state(d) is None:          # no record: its write failed, or a task from before the feature
+                    res = _read_json(os.path.join(d, "result.json"))
+            else:
+                res = _state(d)[2]
+                if res is None:
+                    continue                            # running
+            if run_ended.pending(d, res) is None:
                 continue
-            if run_ended.state(d) not in run_ended.PENDING:
-                continue
-            got = _run_ended_retry(d)
+            got = _run_ended_retry(d, res)
             if got:
                 out[got] = out.get(got, 0) + 1
-        except (OSError, ValueError, OverflowError):
-            continue
+        except Exception as exc:                        # one odd task must not keep the others' signals
+            _stderr(f"run ended: {name} skipped: {type(exc).__name__}")
     return out
-
-
-def _runner_gone_unrecorded(d: str) -> bool:
-    """A task with a child but no result and no run-ended record: True, with the signal now owed, when its runner is dead
-    (the task lock is free) and the child's group is gone. A live runner holds the lock for its whole life."""
-    try:
-        fd = os.open(os.path.join(d, "runner.lock"), os.O_RDWR)
-    except OSError:
-        return False
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if os.path.exists(os.path.join(d, "result.json")) or _child_group_alive(d) is not False:
-            return False
-        return _run_ended_begin(d) in run_ended.PENDING
-    except OSError:                                     # held (BlockingIOError): the runner or a recoverer has it
-        return False
-    finally:
-        os.close(fd)
 
 
 def _recover(d: str, meta: dict):
@@ -3115,6 +3127,7 @@ def _recover(d: str, meta: dict):
         res["child_cleanup"] = child
         if meta.get("delegate"):
             _children_report(d, res)            # a failed sub-orchestrator: its workers are cancelled (owner default)
+        _run_ended_gone_wait(d)
         res["run_ended"] = _run_ended_begin(d)  # posted by status()/list/the flush, outside this lock
         res["logs_unredacted"] = True           # the runner never redacted them; see status()
         res["workspace"] = _settle_workspace(d)  # the child is stopped: its folder is archived or held, never left behind
@@ -3226,7 +3239,7 @@ def status(task_id, red=None, provider_url="", token="", deadline=None) -> dict:
         out["host"] = stub["host"]
         return out
     state, meta, res = _state(d)
-    ended_signal = _run_ended_retry(d) if res is not None else None
+    ended_signal = _run_ended_retry(d, res) if res is not None else None
     withheld = bool(res and res.get("logs_unredacted")) and not _release_recovered_logs(d, meta, res, red)
     started = meta.get("started_at") or os.path.getmtime(d)
     ended = (res or {}).get("ended_at")
@@ -3893,7 +3906,7 @@ def list_recent(n=20, ids=None) -> list:
             rows.append({"task_id": tid, "host": meta["host"], "state": "unknown"})   # filled in from the host below
             continue
         if res is not None:
-            _run_ended_retry(os.path.join(root, tid))
+            _run_ended_retry(os.path.join(root, tid), res)
         rows.append({"task_id": tid, "state": state, "cwd": meta.get("cwd"), "orchestrator": meta.get("orchestrator"),
                      **({"tombstone": True} if (res or {}).get("tombstone") is True else {}),
                      "task_preview": meta.get("task_preview"), "host": meta.get("host"),
@@ -6014,7 +6027,7 @@ def _run(d: str, lock_fd=None) -> int:
     except RecordError:
         meta = {}
     router_run = _runner_router_run(meta, os.path.basename(d))
-    result["run_ended"] = run_ended.retry(d, alive=lambda: _child_group_alive(d)) or result["run_ended"]
+    result["run_ended"] = _run_ended_retry(d, {**result, "ended_at": time.time()}) or result["run_ended"]
     builders = _run_builders(router_run)
     if builders is not None:
         # #95: kept with the result (the provider forgets runs on restart), so a later start_task(review_of=<this id>)
@@ -6064,7 +6077,7 @@ def _run(d: str, lock_fd=None) -> int:
     except OSError:
         pass                                    # the export line stands; prune finds it by id and marks it then
     os.close(lock_fd)                           # release only after result.json exists
-    run_ended.linger(d, alive=lambda: _child_group_alive(d))
+    run_ended.linger(d, alive=lambda: _run_ended_alive(d), fallback=result)
     return 0
 
 
