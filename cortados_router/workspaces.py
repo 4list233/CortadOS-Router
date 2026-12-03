@@ -6,14 +6,15 @@
                            for the next task; deleted by cleanup_archive() after ARCHIVE_AGE_S
   <root>/held/<task_id>    finished with unpushed work (any file not proven published, regenerable caches aside; see
                            CACHE_DIR_NAMES): keeps its branch checked out (a new task on that branch is refused);
-                           never deleted automatically, listed for the owner; `held_paths` names what held it
+                           never deleted from; `held_paths` names what held it. A cleanup run moves one to archive/
+                           once the whole settle proof holds for it and nothing uses it (_release_held, #100)
   <root>/index.jsonl       one line per task (rewritten in place under index.lock, never appended twice for a task)
 
 Only archive/ is ever deleted from, only entries named like a task id, only regular directories directly inside it
 (never a symlink, never through one), only with an index record saying `archived` long enough ago. A worktree is
 deleted from a quarantine: renamed first to archive/.deleting-<task_id>-<nonce>, re-assessed there in full, and only
 then deleted (_cleanup_entry; a leftover from a crash is re-assessed the same way, never deleted by its name alone). held/, repos/,
-services/ and everything else are never touched: cleanup_archive() refuses them by construction, not by convention.
+services/ and everything else are never deleted from: cleanup_archive() refuses them by construction, not by convention.
 
 "Published" covers what deleting a worktree would lose and nothing else: its files, its HEAD, and its worktree-private
 refs (refs/worktree/*, refs/bisect/*, refs/rewritten/*, and a stopped operation's MERGE_HEAD etc. in its own git dir:
@@ -2293,11 +2294,15 @@ def _hold_reappeared(root: str, archive_fd: int, tid: str, rec: dict, now: float
         out["errors"].append(f"{tid}: deleted, but a new archive/{tid} appeared and could not be held ({exc})")
 
 
-def cleanup_archive(root: str, now=None, max_deletions=CLEANUP_MAX_DELETIONS, max_seconds=CLEANUP_MAX_SECONDS) -> dict:
+def cleanup_archive(root: str, now=None, max_deletions=CLEANUP_MAX_DELETIONS, max_seconds=CLEANUP_MAX_SECONDS,
+                    in_use=None) -> dict:
     """Serialize reassessment through deletion so a concurrent cleanup cannot move an entry being deleted, and so a
-    settle or a start releasing a legacy archived worktree (both take the same lock) cannot move one in between."""
+    settle or a start releasing a legacy archived worktree (both take the same lock) cannot move one in between.
+    `in_use` (child_tasks.held_in_use): path -> False when nothing uses that held folder; without it no held worktree
+    is released (_release_held)."""
     with _cleanup_lock(root):
-        return _cleanup_archive_locked(root, now=now, max_deletions=max_deletions, max_seconds=max_seconds)
+        return _cleanup_archive_locked(root, now=now, max_deletions=max_deletions, max_seconds=max_seconds,
+                                       in_use=in_use)
 
 
 def _protect_clones(root: str, out: dict) -> set:
@@ -2394,8 +2399,73 @@ def _settle_deferred(root: str, out: dict, deadline, unprotected: set) -> None:
                 out["errors"].append(f"{tid}: {done[key]}")
 
 
+def _free_to_release(in_use, path: str) -> bool:
+    """True only when the caller's probe says nothing uses `path`; unknown (None) or a failing probe is in use."""
+    try:
+        return in_use(path) is False
+    except Exception:                                   # a broken probe is not proof that nobody works there
+        return False
+
+
+def _release_held(root: str, out: dict, deadline, unprotected: set, in_use) -> None:
+    """Move each held repository worktree that is provably published NOW to archive/ and free its branch (#100: a
+    transient file held it at settle and is gone, or its work was pushed later). Runs under cleanup.lock, last, so it
+    never starves the archive pass. The proof is settle()'s own, nothing weaker: two clean assessments bracketed by
+    identical snapshots, recovery refs written, the move, the snapshot again, the commit re-checked on the remote, the
+    detach (_quiet_assess, _move_settled). `in_use(path)` must answer False before the assessment and again right
+    before the move: a held folder may be a running task's cwd, a person's shell, or still written by its own task.
+    Without a probe nothing is released. Anything short of the proof leaves the folder, its branch and its record as
+    they are. Archived, it is deleted only ARCHIVE_AGE_S later, after a full reassessment.
+    Oldest-checked first (`held_checked_at`), so a run that uses up its budget continues where it stopped.
+
+    Known limit: a process that enters the folder between the second probe and the rename (the two are adjacent) keeps
+    working in archive/ under its open cwd; its writes are seen by the reassessment before any deletion."""
+    if in_use is None:
+        return
+    rows = [(rec.get("held_checked_at") if isinstance(rec.get("held_checked_at"), (int, float)) else 0, tid, rec)
+            for tid, rec in read_index(root).items()
+            if isinstance(rec, dict) and rec.get("state") == "held" and rec.get("kind") == "repo"]
+    for _, tid, rec in sorted(rows, key=lambda r: r[:2]):
+        if deadline is not None and time.monotonic() >= deadline:
+            return
+        path = rec.get("path")
+        here = os.path.join(root, "held", tid)
+        if not TASK_ID_RE.fullmatch(tid) or not isinstance(path, str) or _settled_under(path, root) != "held" \
+                or os.path.islink(path) or not os.path.isdir(path) or not _same_dir(path, here) \
+                or os.path.islink(here) or rec.get("registry_conflict") or rec.get("repair_error"):
+            continue
+        repo_dir = rec.get("repo_dir")
+        if not isinstance(repo_dir, str) or not os.path.isdir(repo_dir) or _in_dirs(repo_dir, unprotected):
+            continue
+        if not _free_to_release(in_use, path):
+            continue
+        try:
+            if _leftovers(path, deadline):              # local and cheap: real work needs no fetch to stay held
+                update_index(root, {**rec, "held_checked_at": time.time()})
+                continue
+        except WorkspaceError:                          # unreadable (or out of time): unknown, so it stays held
+            continue
+        ok, _, _, _, snap = _quiet_assess(path, (CLEANUP_QUIESCE_S,), deadline=deadline)
+        if not ok:
+            if ok is False:
+                update_index(root, {**rec, "held_checked_at": time.time()})
+            continue
+        if not _free_to_release(in_use, path) or not _same_snapshot(path, snap, deadline):
+            continue
+        fresh = {k: v for k, v in rec.items() if k not in ("held_paths", "held_checked_at", "settle_rechecks")}
+        done = _move_settled(fresh, root, True, _Reason("pushed", "pushed"), snapshot=snap)
+        if done.get("state") == "held" and done.get("error"):
+            continue                                    # nothing moved (its destination held/<id> is where it is)
+        update_index(root, {**done, "settled_from": "cleanup-held"})
+        if done.get("state") == "archived":
+            out["released"].append(tid)
+        for key in ("repair_error", "registry_conflict", "detach_error"):
+            if done.get(key):
+                out["errors"].append(f"{tid}: {done[key]}")
+
+
 def _cleanup_archive_locked(root: str, now=None, max_deletions=CLEANUP_MAX_DELETIONS,
-                            max_seconds=CLEANUP_MAX_SECONDS) -> dict:
+                            max_seconds=CLEANUP_MAX_SECONDS, in_use=None) -> dict:
     """Delete old recorded archive entries through no-follow directory descriptors.
 
     First, for every clone: gc.worktreePruneExpire=never; then deferred settles are completed, then the registry is
@@ -2404,7 +2474,8 @@ def _cleanup_archive_locked(root: str, now=None, max_deletions=CLEANUP_MAX_DELET
     reassessed immediately before deletion. Any change, stale remote, or assessment failure moves the workspace to
     held/. An assessment that does not finish in time (a hung fetch, or no budget left) is not a failure but an
     unknown: the entry is left exactly as it is, counted in `kept` and named in `timed_out`, and tried again by a
-    later run. held/, repos/, services/, and a replacement archive ancestor are never traversed. A deleted worktree's
+    later run. repos/, services/, and a replacement archive ancestor are never
+    traversed, and held/ only by _release_held, which deletes nothing. A deleted worktree's
     admin dir is removed alone (_AdminDir), after its files; no other registry entry is ever touched.
 
     `max_seconds` is a whole-run deadline: checked between entries, and given to every git call an entry makes as
@@ -2417,7 +2488,7 @@ def _cleanup_archive_locked(root: str, now=None, max_deletions=CLEANUP_MAX_DELET
     deadline = None if max_seconds is None else started + max_seconds
     now = time.time() if now is None else now
     archive = os.path.join(root, "archive")
-    out = {"deleted": [], "kept": 0, "refused": [], "errors": [], "timed_out": [], "repaired": [], "settled": [],
+    out = {"deleted": [], "kept": 0, "refused": [], "errors": [], "timed_out": [], "repaired": [], "settled": [], "released": [],
            "recovery_refs_expired": 0, "recovery_refs_dated": 0}
     unprotected = _protect_clones(root, out)
     # Deferred settles first (#93 round 3): a run whose registry repairs are slow must not starve them. Each move
@@ -2484,6 +2555,7 @@ def _cleanup_archive_locked(root: str, now=None, max_deletions=CLEANUP_MAX_DELET
                 out["kept"] += 1
     finally:
         os.close(archive_fd)
+    _release_held(root, out, deadline, unprotected, in_use)
     return out
 
 

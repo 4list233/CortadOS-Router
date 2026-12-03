@@ -6,7 +6,7 @@
 - Branch: task/t20261202174910-ddf92e68.
 - Base: 5603669dc5bc72b5a5de896b55c13c8687abbdc8. Both origin/main and
   `git ls-remote origin refs/heads/main` named that commit during this audit.
-- Candidate implementation: a8b829a (plus this audit artifact).
+- Candidate implementation of the FIRST pass: a8b829a (stale; see "Third pass").
 - Stack: 0.2.0; digest
   105621741f548d5871ebdb494f6624e16cd802bfca3689c7a77b5249c5da8ea9.
 - Self-reported status: bounded fixes implemented; remaining acceptance BLOCKED / NOT RUN.
@@ -21,6 +21,45 @@ No excluded issue or Cursor/Studio capacity lane was modified. No merge, close, 
 deployment, restart, live configuration change, token rotation or live cache deletion was done.
 Full suite deliberately NOT RUN: the parent requested serialization after independent review.
 The full-suite stop gate and verify-router evidence remain pending, not waived.
+
+## Third pass — t20261203004832-ec612056 (supersedes the per-issue conclusions below)
+
+The independent review failed the earlier candidate; the brief authorized the missing non-live implementations.
+The earlier "Candidate implementation: a8b829a" line is stale. Red tests: 7fdcd32; the implementation is the commit
+after it (`git log` on this branch). The sections below are kept as the record of the earlier passes.
+
+| Issue | State now | Where | Not done |
+|---|---|---|---|
+| #100 | A cleanup run archives a held worktree that passes settle's whole proof and that nothing uses, and frees its branch | `workspaces._release_held`, `child_tasks.held_in_use`; `tests/test_held_release.py` | Not run on the live host. Owner's 2026-11-28 note (recovery refs alone should count as kept) not adopted: see [ESCALATE] |
+| #102 | `start_task` `files`: an overlap with a running task's reservation on that host is refused before anything starts, naming the holder. A resumed session's cortados-route server tells it (MCP `instructions`) to call `list_tasks` `mine: true`, which returns every unfinished task and one `watch_command` | `child_tasks._reserving`, `session_tasks`, `subagent_mcp.recovery_note`; `tests/test_file_reservations.py` | Live resume in a real session. A task that declares no `files`, and a direct editor, are not covered |
+| #50 | `isolation: "worktree"` is routed in its own git worktree, foreground and background; other isolation is refused before a child runs | `register.ts` `WT_SETUP_SH` / `WT_FINISH_SH`; `register.test.ts`, `tests/test_mod_worktree.py` | Live routed isolated call, live run past 10 min |
+| #72 | Hook and limits named; the refusal says whether the parent cancelled or the timer fired | `register.ts` `runChild` catch; mod README | Why the parent cancelled at ~220 s on 2026-11-08; the live > 220 s run |
+| #101 | Unchanged: compose-time reminder | `register.ts` `prompt.compose` | Live first-try check |
+
+### #72 root cause investigation
+Read from the installed Claude Code 2.1.335 binary (read-only; offsets 334084200, 319356197, 319288765, 319290848):
+- `$.process.run` throws `aborted: still running after <n>ms` when its own timer fires (cap 600000 ms) and a bare
+  `aborted` only when the calling dispatch's signal aborts. A child that exits by itself throws neither.
+- The `tool.call` event's operations may be held for `opHoldMs` 1200000. No 220 s limit was found on this path.
+- The recorded error, `HooksError: $.process.run(claude) aborted`, is the bare form: the parent session cancelled the
+  `tool.call(Agent)` dispatch; the child did not end it and no timer did.
+Limits of this: the 2026-11-08 CLI was another version, no longer installed here; its transcripts are not on this
+host (only later quotations of the message are). What cancelled six dispatches near 220 s (a cancelled turn, a closed
+session, a mod reload) is therefore still unknown.
+
+### Choices
+- [BOUNDED] #100: the proof is settle's own; a release needs `lsof` and the task records to say the folder is unused,
+  twice. Unknown keeps it held. Nothing in held/ is deleted; archive's three days start at the release.
+- [BOUNDED] #102: refusal, not a warning (the issue allows either); explicit paths only, the prompt is never parsed;
+  no lease, a reservation ends when the task and its process group are gone; a worker may take its sub-orchestrator's.
+- [BOUNDED] #50: Claude Code's own worktree layout; removed only when exactly as made and the child ended by itself.
+- [BOUNDED] `files` is forwarded by the bot gateway (dropping it would let a bot's task overwrite a held file).
+- [ESCALATE] #100, owner's comment of 2026-11-28: count commits kept only by recovery refs as publishable. They expire
+  after 30 days, so archiving on them would delete unpublished work later; the retention decision is the owner's.
+
+### Live acceptance not run (no live change was allowed)
+#50 routed isolated call and a run past 10 min; #72 a routed Agent call past 220 s; #101 first-try delegation; #102 a
+real resumed session; #100 the daily job on a host with a releasable folder.
 
 ## Resume evidence — t20261202230911-aefcde4f
 

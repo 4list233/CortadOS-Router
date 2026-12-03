@@ -321,9 +321,13 @@ These pass through to a normal in-process subagent on your direct model:
 - **background subagents, only when `routeBackground` is off** (it is on by default).
 - **when no provider token is available** — better a working native subagent than a failed call.
 
-**Isolated routed Agent calls are refused**, rather than silently passed to the native model or run without
-isolation. Use `mcp__cortados-route__start_task` with `repo` (and optionally `branch`) for a routed worktree.
-Native isolated Agent routing itself is not implemented. Explicit native paths (fork, a routed child with this mod
+**Worktree-isolated Agent calls are routed** (#50): the mod makes a git worktree at `HEAD` under
+`<repo>/.claude/worktrees/routed-<name>` on branch `worktree-routed-<name>` and runs the routed child in it, foreground
+or background. When the child ends by itself and left it exactly as it was made, the worktree and branch are removed;
+otherwise (any change, a commit, an ignored file, a timeout, an abort) it stays and the result names it. Uncommitted
+changes of the session's own checkout are not in it. Any other isolation (`remote`), or a worktree that cannot be
+made (not a git repository), is refused before a child runs, never passed to the native model or run unisolated: use
+`mcp__cortados-route__start_task` with `repo`. Explicit native paths (fork, a routed child with this mod
 disabled, or `routeBackground: false` for background calls) remain native.
 
 Once a routed subagent has been launched it has already acted, so if it does not finish cleanly (nonzero exit, a
@@ -385,10 +389,14 @@ parent can see how far it got instead of losing all the work. The whole refusal 
 child's prompt also ends with: "If a tool returns nothing useful twice in a row, stop and report what you have and
 what failed."
 
-An exception before the configured foreground deadline also names `tool.call(Agent)`, `$.process.run`, that
-deadline, and the detached `start_task` alternative. It explicitly leaves the cause unconfirmed: the 2026-11-08
-~220 s abort is not evidence of a 220 s timer in this repository. The known foreground host cap is 600 s; parent
-hook cancellation and child failure cannot be distinguished from the historical error string alone.
+**Who ended it (#72).** In Claude Code 2.1.335 (read from the installed binary, 2026-12-03) `$.process.run` throws
+`aborted: still running after <n>ms` when its own timer fires (at most 600000 ms), and a bare `aborted` only when the
+signal of the hook dispatch that called it aborts: the parent cancelled the turn or tool call, closed, or unloaded the
+mod. A child that exits by itself returns its exit code and throws neither. A tool call's hook may hold its operations
+for 1200000 ms; no 220 s limit exists on this path. The refusal therefore says which of the two it was. The six
+2026-11-08 aborts carry the bare form, so on this reading the parent cancelled `tool.call(Agent)`; what made the parent
+cancel at about 220 s is not recorded, and the CLI of that day was another version. The detached alternatives
+(`run_in_background`, `start_task`) do not depend on the dispatch's signal.
 
 ## Pinning one subagent's model
 

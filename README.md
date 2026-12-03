@@ -928,7 +928,8 @@ older checkout that does not confirm it adds a warning to the result; `docs/LOCA
 - Archive cleanup: `python3 cortados_router/child_tasks.py --cleanup-archive [--root <dir>]` deletes `archive/<task_id>`
   entries whose index record says archived more than 3 days ago, and nothing else: not a name that is not a task id,
   not a symlink (never followed), not a non-directory, not an entry resolving outside `archive/`, not one without an
-  archive record, never anything in `held/`, `repos/`, `services/`. It has per-run deletion and elapsed-time limits;
+  archive record, never anything in `held/`, `repos/`, `services/`. Last, it moves a `held/` worktree that now passes
+  the whole settle proof, and that no live task or process uses, to `archive/` and frees its branch (#100; `released`). It has per-run deletion and elapsed-time limits;
   reassessed work moved to `held/` and errors consume the same time budget, and the time left in the budget is every
   git call's subprocess timeout, so one hung fetch cannot hold `cleanup.lock` past it (#93). An entry whose
   reassessment times out is left exactly as it is (reported under `timed_out`, counted as kept, retried by the next

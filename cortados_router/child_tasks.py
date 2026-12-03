@@ -62,6 +62,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -359,6 +360,9 @@ STACK_PUSH_CAPABILITY = "stack-push"
 # own task record and sends them as x-cortados-avoid-model on the child's requests. Required only of a start that names
 # either: an older host would ignore both and route the review freely.
 REVIEW_CAPABILITY = "review_of"
+# files (#102): the host reserves a start's `files`. Required only of a start that names them: an older host would drop
+# them and let two tasks write one file.
+FILES_CAPABILITY = "files"
 # The requester's cache of hosts that confirmed REMOTE_CAPABILITIES, in its tasks root: one handshake per host per
 # CAPABILITY_CACHE_S, so a plain start does not pay a second ssh round trip each time. Only a confirmation is cached
 # (a refused host is asked again next time: an updated checkout is picked up at once); an entry is keyed by the host's
@@ -1996,7 +2000,7 @@ def _start(progress, task, cwd=None, orchestrator="cortados", permission_mode=No
            title=None, session_tag=None, repo=None, branch=None, host=None, parent_task_id=None, local=None,
            origin=None, delegate=False, depth=None, task_id=None, profile=None, playbook=None, role=None,
            overlay=None, exclude_models=None, review_of=None, acceptance=None, owned_paths=None,
-           acceptance_paths=None) -> dict:
+           acceptance_paths=None, files=None) -> dict:
     """Nesting (docs/NESTED-TASKS.md), then _start_task. `exclude_models` (model ids) / `review_of` (a task id whose
     builder models the host resolves, review_builders): the child's requests carry x-cortados-avoid-model (#95).
     `profile` / `playbook` / `role` [+ `overlay`, and the task file's `acceptance` / `owned_paths` / `acceptance_paths`,
@@ -2009,6 +2013,7 @@ def _start(progress, task, cwd=None, orchestrator="cortados", permission_mode=No
         stack_req = stack.request(profile, playbook, role, overlay, acceptance, owned_paths, acceptance_paths)
     except stack.StackError as exc:
         raise TaskError(f"start_task refused: {exc}") from None
+    files = check_files(files)
     review = {"exclude_models": model_ids(exclude_models)}
     if review_of not in (None, ""):
         if not (isinstance(review_of, str) and TASK_ID_RE.fullmatch(review_of)):
@@ -2031,7 +2036,8 @@ def _start(progress, task, cwd=None, orchestrator="cortados", permission_mode=No
         try:
             out = _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tools, provider_url,
                               token_file, chrome, red, connectors, client, title, session_tag, repo, branch, host,
-                              parent_task_id, local, origin, delegate, new_depth, caller, task_id, stack_req, review)
+                              parent_task_id, local, origin, delegate, new_depth, caller, task_id, stack_req, review,
+                              files)
         except BaseException:
             tid = progress.get("recorded")
             if tid and _parent_cancelled(caller):
@@ -2039,6 +2045,157 @@ def _start(progress, task, cwd=None, orchestrator="cortados", permission_mode=No
             raise
     if _parent_cancelled(caller):
         _cancel_late_child(caller, out["task_id"])
+    return out
+
+
+# ---- file reservations (#102): two writers on one local file ---------------------------------------------------------
+#
+# start_task's `files` names the files or folders the task will change, as absolute paths ON THE EXECUTION HOST. The
+# host records them (<task dir>/FILES_RECORD) under one lock, after checking them against every live task's record
+# there: an overlap (the same file by path, symlink, hard link or letter case, or one inside the other) refuses the
+# start before anything is created, naming the holder. A reservation has no lease: it ends when its task is over AND
+# the child's process group is gone, so a late writer still holds it, and a crashed start (no runner) frees it.
+# Not covered, on purpose: a task that declares nothing, and a session that edits directly without start_task (the
+# orchestrator gate's job); the prompt text is never parsed for paths (a mention is not a write).
+FILES_RECORD = "files.json"
+FILES_LOCK = "files.lock"
+FILES_MAX = 64                      # as Stack's owned_paths: more than this is a folder, which can be named instead
+
+
+def check_files(files) -> list:
+    """start_task's `files` as a list of absolute paths, or TaskError."""
+    if files in (None, []):
+        return []
+    if not isinstance(files, list) or len(files) > FILES_MAX:
+        raise TaskError(f"files must be a list of at most {FILES_MAX} absolute paths on the execution host")
+    for f in files:
+        if not isinstance(f, str) or not os.path.isabs(f) or any(ord(c) < 32 for c in f):
+            raise TaskError("files must hold absolute paths on the execution host (no control characters)")
+    return list(dict.fromkeys(files))
+
+
+def _file_key(path: str) -> str:
+    # macOS's usual file system folds letter case and Unicode form; folding on every host only refuses more
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", os.path.realpath(path)).casefold())
+
+
+def _files_overlap(a: str, b: str) -> bool:
+    ka, kb = _file_key(a), _file_key(b)
+    if _inside(ka, kb) or _inside(kb, ka):
+        return True
+    try:
+        return os.path.samefile(a, b)           # a hard link: another name of the same file
+    except OSError:                             # one does not exist yet: no second name to find
+        return False
+
+
+def _reservation_group_alive(d: str):
+    """_child_group_alive, and False for a group id that another process has taken since (its leader started at another
+    time than the recorded child): a reservation must not outlive its task on a reused pid."""
+    try:
+        alive = _child_group_alive(d)
+        if alive is not True:
+            return alive
+        rec = _read_json(os.path.join(d, "child.json"))
+    except RecordError:
+        return None
+    start = _proc_start(rec["pgid"])
+    if isinstance(start, str) and isinstance(rec.get("start"), str) and start != rec["start"]:
+        return False
+    return True
+
+
+def _check_reservations(root: str, files: list, exempt=None) -> None:
+    """TaskError when one of `files` overlaps a live task's reservation in `root`. `exempt`: the sub-orchestrator this
+    worker belongs to (it split its own files among its workers)."""
+    for tid in sorted(os.listdir(root)):
+        if tid == exempt or not TASK_ID_RE.fullmatch(tid):
+            continue
+        d = os.path.join(root, tid)
+        rec_path = os.path.join(d, FILES_RECORD)
+        if not os.path.lexists(rec_path) or not _task_live(d) and _reservation_group_alive(d) is False:
+            continue
+        try:
+            held = _read_json(rec_path)
+        except RecordError:
+            held = None
+        held = held.get("files") if isinstance(held, dict) else None
+        if not isinstance(held, list) or not all(isinstance(h, str) for h in held):
+            if not os.path.isdir(d):
+                continue                        # rolled back or pruned since the listing
+            raise TaskError(f"start_task refused: running task {tid} has a file reservation that cannot be read, so an "
+                            "overlap cannot be ruled out; wait for it or cancel it")
+        for f in files:
+            for h in held:
+                if _files_overlap(f, h):
+                    raise TaskError(f"start_task refused: {quoted(f)} is being changed by running task {tid} (it reserved "
+                                    f"{quoted(h)}); wait for that task, cancel it, or leave this file out")
+
+
+@contextlib.contextmanager
+def _reserving(root: str, files: list, exempt):
+    """Held from the overlap check until the new task's own record is written, so of two racing starts one sees the
+    other. Nothing to do without files."""
+    if not files:
+        yield
+        return
+    fd = os.open(os.path.join(root, FILES_LOCK), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)          # held for local reads and one mkdir only
+        _check_reservations(root, files, exempt)
+        yield
+    finally:
+        os.close(fd)
+
+
+def session_tasks(origin: str) -> list:
+    """Every task the main session `origin` (its Office tag) started from this machine that is not known to have ended,
+    with its state (#102: a resumed session re-attaches its watchers). Exhaustive, unlike list_recent: local task dirs
+    by their recorded origin, remote ones by the origin index. A host that does not answer leaves its tasks `unknown`:
+    listed, never dropped. A worker a sub-orchestrator started is its sub-orchestrator's to watch."""
+    ids = session_candidates(origin)
+    rows = []
+    end = time.monotonic() + 2 * LIST_HOSTS_DEADLINE_S      # under the MCP client's 60 s with the last batch's 20 s
+    for i in range(0, len(ids), CHILDREN_LIST_BATCH):
+        batch = ids[i:i + CHILDREN_LIST_BATCH]
+        if i and time.monotonic() >= end:
+            rows += [{"task_id": t, "state": "unknown", "error": "not asked: this listing ran out of time"} for t in batch]
+            continue
+        rows += list_recent(CHILDREN_LIST_BATCH, batch)
+    return [r for r in rows if r.get("state") not in TERMINAL_STATES]
+
+
+def session_candidates(origin: str) -> list:
+    """The ids session_tasks asks about, newest first: no ssh, nothing recovered or reaped."""
+    if not isinstance(origin, str) or not ORIGIN_SESSION_RE.fullmatch(origin):
+        return []
+    root = tasks_dir()
+    try:
+        names = sorted((n for n in os.listdir(root) if TASK_ID_RE.fullmatch(n)), reverse=True)
+    except FileNotFoundError:
+        return []
+    try:
+        indexed = set(os.listdir(os.path.join(root, ORIGIN_INDEX, origin)))
+    except (FileNotFoundError, NotADirectoryError):
+        indexed = set()
+    out = []
+    for tid in names:
+        d = os.path.join(root, tid)
+        try:
+            if tid in indexed:
+                stub = _stub(d)
+                if stub and not stub.get(START_FAILED) and clean_origin_meta(stub.get("origin")).get(
+                        "origin_session") == origin and not stub.get("parent_task_id"):
+                    out.append(tid)
+                continue
+            if not _task_live(d):
+                continue
+            meta = _read_json(os.path.join(d, "meta.json"))
+        except (RecordError, OSError):
+            continue                            # no readable origin: not attributable to this session
+        if isinstance(meta, dict) and clean_origin_meta(meta.get("origin")).get("origin_session") == origin \
+                and meta.get("depth") in (None, 1):
+            out.append(tid)
     return out
 
 
@@ -2094,7 +2251,7 @@ def _cwd_hint(msg: str, cwd, target) -> str:
 
 def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tools, provider_url, token_file, chrome,
                 red, connectors, client, title, session_tag, repo, branch, host, parent_task_id, local, origin,
-                delegate, depth, caller, requested_id=None, stack_req=None, review=None) -> dict:
+                delegate, depth, caller, requested_id=None, stack_req=None, review=None, files=()) -> dict:
     """`client` (optional, e.g. "grokbot" from the bot gateway) is recorded in meta.json and every event line, so usage
     can be attributed to the caller. `red` carries the launch credentials (env token and token file's token as they are now). `permission_mode`
     None picks auto where the model supports it (resolve_permission_mode). `title` (<= 80 chars) and `session_tag`
@@ -2106,7 +2263,9 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
     child carry x-cortados-local (the provider's sensitive-request routing); login mode (chrome) is not routed, so the
     two are refused together. `origin` ({session, project, device}, subagent_mcp.task_origin) names the main session
     that started it: meta.json's `origin` and every event's origin_* fields (clean_origin). `review` (_start's
-    {exclude_models, review_of?}, #95): resolved on the host that runs the child (review_builders), sent there as is."""
+    {exclude_models, review_of?}, #95): resolved on the host that runs the child (review_builders), sent there as is.
+    `files` (#102): reserved on that host too."""
+    files = list(files)
     review = review or {"exclude_models": []}
     tools = _validate(task, cwd, orchestrator, permission_mode, allowed_tools)
     parent_id, parent_note = resolve_parent(parent_task_id)
@@ -2156,7 +2315,8 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
         # round 3, P1): what the task runs with is refused, labels and the prompt are redacted before they leave.
         start_red = _start_redactor(red)
         _refuse_credentials(start_red, {"cwd": cwd, "repo": repo, "branch": branch, "orchestrator": orchestrator,
-                                        "allowed_tools": tools, "session": session_tag, **_stack_fields(stack_req)})
+                                        "allowed_tools": tools, "session": session_tag, "files": files,
+                                        **_stack_fields(stack_req)})
         if caller is not None:
             # the host does not know the parent: send it the parent's origin, so the task joins the main session's tree
             origin = _origin_arg(parent_origin(root, parent_id))
@@ -2167,7 +2327,7 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
                                                                                stack.TASK_FIELDS) else ())
                               + ((STACK_PUSH_CAPABILITY,) if stack_req and repo
                                  and stack_req.get("role") in stack.PUSH_ROLES else ())
-                              + ((REVIEW_CAPABILITY,) if reviewing else ()))
+                              + ((REVIEW_CAPABILITY,) if reviewing else ()) + ((FILES_CAPABILITY,) if files else ()))
         # The remote-start INTENT (review r1, P1): the id is chosen here and the stub (flagged start_unconfirmed) and
         # the parent's child record are written BEFORE the request is sent. The host starts the task under exactly
         # this id (idempotent: a second start with it launches nothing), so a lost or timed-out reply leaves a record
@@ -2184,6 +2344,7 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
                 # #95: the HOST resolves review_of from its own task record (the builder ran there)
                 **({"exclude_models": review["exclude_models"]} if review["exclude_models"] else {}),
                 **({"review_of": review["review_of"]} if review.get("review_of") else {}),
+                **({"files": files} if files else {}),
                 # the HOST resolves these with its own stack.json and pinned checkout (#133); never this machine's
                 **({k: stack_req[k] for k in STACK_ARGS if stack_req.get(k) is not None} if stack_req else {})}
         stub_origin = clean_origin(origin)
@@ -2271,7 +2432,7 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
     # Caller text is checked against every known credential before anything about the task exists: a credential in
     # what the task runs with is refused, one in a label (the title) is redacted (#91 review round 2, P1).
     caller_fields = {"cwd": cwd, "repo": repo, "branch": branch, "orchestrator": orchestrator, "allowed_tools": tools,
-                     "session": session_tag, **_stack_fields(stack_req)}
+                     "session": session_tag, "files": files, **_stack_fields(stack_req)}
     start_red = _start_redactor(red)
     _refuse_credentials(start_red, caller_fields)
     office = {k: start_red.text(v) for k, v in office.items()}
@@ -2333,7 +2494,15 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
     launch_warning = CONNECTORS_NO_GUI_WARNING if (selected and not target.gui) else None
     d = os.path.join(root, task_id)
     try:
-        os.mkdir(d, 0o700)
+        # A depth-2 worker's parent is a fact of the host's own process tree (or of the requester's), never a claim.
+        with _reserving(root, files, parent_id if depth >= MAX_DEPTH else None):
+            os.mkdir(d, 0o700)
+            if files:
+                try:
+                    _write_json(os.path.join(d, FILES_RECORD), {"files": [os.path.realpath(f) for f in files]})
+                except BaseException:
+                    shutil.rmtree(d, ignore_errors=True)    # made by the mkdir above
+                    raise
     except FileExistsError:
         if requested_id is None:
             raise
@@ -2507,6 +2676,8 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
                                if ws_spec["kind"] == "repo" else {})}
     else:
         out["cwd"] = cwd
+    if files:
+        out["files"] = files
     if login:
         out.update(lane=LOGIN_LANE, model=login, chrome_queue="chrome tasks run one at a time on this host; this one "
                    "waits for the Chrome lock while another browser task runs (task_status shows phase 'queued')")
@@ -3180,6 +3351,9 @@ def status(task_id, red=None, provider_url="", token="", deadline=None) -> dict:
         out["parent_task_id"] = meta["parent_task_id"]
     if isinstance(meta.get("stack"), dict):
         out["stack"] = meta["stack"]                    # the CortadOS Stack bundle it runs under (#133)
+    files = _read_json(os.path.join(d, FILES_RECORD))
+    if isinstance(files, dict) and isinstance(files.get("files"), list):
+        out["files"] = files["files"]                   # what it reserved (#102)
     if isinstance(meta.get("exclude_models"), list):
         out["exclude_models"] = meta["exclude_models"]  # what its requests avoid (#95)
     if meta.get("review_of"):
@@ -4362,7 +4536,8 @@ def _workspace_record(d: str, task_id: str):
     still active) and the host's index.jsonl says the cleanup has settled it since (#93 round 3): then the index
     record, which names the real state and path. Read-only; the runner's own retry rewrites workspace.json."""
     ws = _read_json(os.path.join(d, WORKSPACE_FILE))
-    if not (isinstance(ws, dict) and ws.get("state") == "active" and ws.get("settle_deferred")):
+    deferred = isinstance(ws, dict) and ws.get("state") == "active" and ws.get("settle_deferred")
+    if not (deferred or isinstance(ws, dict) and ws.get("state") == "held"):     # held: the cleanup may release it (#100)
         return ws
     root = (_read_json(os.path.join(d, "cmd.json")) or {}).get("workspace_root")
     if not isinstance(root, str):
@@ -4387,6 +4562,75 @@ def _child_group_alive(d: str):
     if not isinstance(rec, dict) or not isinstance(rec.get("pgid"), int) or rec["pgid"] <= 1:
         return None
     return _probe_group(rec["pgid"]) == "alive"
+
+
+LSOF = "/usr/sbin/lsof"     # absolute, as PS
+LSOF_TIMEOUT_S = 30         # one listing of the user's working directories; past it the answer is unknown
+
+
+def _process_cwds():
+    """The current directories of this user's processes (lsof), or None when they cannot be listed."""
+    try:
+        r = subprocess.run([LSOF, "-w", "-a", "-d", "cwd", "-u", str(os.getuid()), "-Fn"], capture_output=True,
+                           text=True, errors="surrogateescape", timeout=LSOF_TIMEOUT_S)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    # lsof exits 1 when any one process could not be read; its own cwd is always in a listing that worked
+    found = {line[1:] for line in r.stdout.splitlines() if line.startswith("n/")}
+    return found or None
+
+
+def _inside(path: str, folder: str) -> bool:
+    return path == folder or path.startswith(folder.rstrip("/") + "/")
+
+
+def _task_live(d: str) -> bool:
+    """Whether the local task in `d` may still be running or launching. Passive: _state() would reap and recover."""
+    if os.path.exists(os.path.join(d, REMOTE_STUB)):
+        return False                            # it runs on another host, whose own record decides there
+    if _lock_held(d):
+        return True
+    if os.path.exists(os.path.join(d, "result.json")):
+        return False
+    try:
+        young = time.time() - os.path.getmtime(d) < META_GRACE_S
+    except FileNotFoundError:
+        return False
+    return young                                # a start (or a launchd runner) that has not taken its lock yet
+
+
+def held_in_use(path: str):
+    """For workspaces.cleanup_archive (#100): False when nothing on this host uses the held folder `path`; True when a
+    live task's cwd or any process's current directory is in it, or its own task may still write; None when that
+    cannot be established (an unreadable live record, no process list)."""
+    real = os.path.realpath(path)
+    root = tasks_dir()
+    own = os.path.join(root, os.path.basename(real))
+    if os.path.isdir(own) and (_task_live(own) or _reservation_group_alive(own) is not False):
+        return True
+    try:
+        names = os.listdir(root)
+    except FileNotFoundError:
+        names = []
+    for tid in names:
+        d = os.path.join(root, tid)
+        if not TASK_ID_RE.fullmatch(tid) or not _task_live(d) and _reservation_group_alive(d) is False:
+            continue
+        try:
+            meta = _read_json(os.path.join(d, "meta.json"))
+        except RecordError:
+            return None
+        if meta is None:
+            return None                         # a start that has not written its record yet
+        cwd = meta.get("cwd") if isinstance(meta, dict) else None
+        if isinstance(cwd, str) and cwd:
+            cwd = os.path.realpath(cwd)
+            if _inside(cwd, real):
+                return True
+    cwds = _process_cwds()
+    if cwds is None:
+        return None
+    return any(_inside(os.path.realpath(c), real) for c in cwds)
 
 
 def _stack_push(d: str, ws: dict, push_url=None):
@@ -6065,10 +6309,10 @@ def serve_remote(stdin=None, stdout=None) -> int:
                         playbook=args.get("playbook"), role=args.get("role"), overlay=args.get("overlay"),
                         exclude_models=args.get("exclude_models"), review_of=args.get("review_of"),
                         acceptance=args.get("acceptance"), owned_paths=args.get("owned_paths"),
-                        acceptance_paths=args.get("acceptance_paths"))
+                        acceptance_paths=args.get("acceptance_paths"), files=args.get("files"))
         elif op == "capabilities":
             out = {"capabilities": list(REMOTE_CAPABILITIES) + [STACK_CAPABILITY, STACK_TASK_CAPABILITY,
-                                                                STACK_PUSH_CAPABILITY, REVIEW_CAPABILITY]}
+                                                                STACK_PUSH_CAPABILITY, REVIEW_CAPABILITY, FILES_CAPABILITY]}
         elif op == "steer" and _absent_here(args):
             tid = args["task_id"]
             return reply(False, f"no such task {tid}", {"absent": True, "task_id": tid})
@@ -6140,7 +6384,7 @@ def cleanup_main(argv: list) -> int:
             print(f"no entry in {exec_hosts.config_path()} names this machine with a workspace root; pass --root", file=sys.stderr)
             return 2
         root = me.root
-    report = workspaces.cleanup_archive(root)
+    report = workspaces.cleanup_archive(root, in_use=held_in_use)
     try:
         report["unconfirmed_starts"] = reconcile_unconfirmed()
     except TaskError as exc:                    # the tasks dir itself is unusable: reported, the archive pass stands

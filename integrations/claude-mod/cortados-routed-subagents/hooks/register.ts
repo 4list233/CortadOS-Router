@@ -19,7 +19,9 @@
  *
  * Passes through to the native in-process subagent when the work cannot or should not be routed:
  *   - fork: inherits the parent's context and model; it cannot run on another provider.
- * Isolated calls are refused with a start_task alternative: passing through would silently bypass routing, while
+ * A call with worktree isolation is routed like any other, in a git worktree of its own that this mod makes
+ * (WT_SETUP_SH) and removes again when the child left it unchanged (WT_FINISH_SH). Any other isolation, or a worktree
+ * that cannot be made, is refused with a start_task alternative: passing through would silently bypass routing, while
  * routing in the current folder would drop isolation and let parallel isolated agents clobber one another.
  *   - a named agent: the parent registers it for SendMessage; a subprocess cannot join that registry.
  *   - no provider token available: better a working native subagent than a failed call.
@@ -1308,6 +1310,72 @@ D="$d" S="$secs" nohup sh -c ${shQuote(BG_SUPERVISE_SH)} sh "$@" > /dev/null 2>&
 printf '%s\\n' "$d"`
 
 
+// ---- Worktree isolation (#50) -----------------------------------------------------------------------------------
+// Claude Code's own layout (<repo>/.claude/worktrees/<name>), at HEAD on a new branch, so the caller finds the work
+// where a native isolated agent leaves it. Hooks are off (a checkout hook could write files that then read as the
+// child's), inherited GIT_* variables are dropped (they would redirect git to another repository), and a symlinked
+// .claude or worktrees folder is refused (the worktree would land elsewhere). Run by sh, $1 = a 16-hex name.
+/** Prints the worktree's path, branch and base commit, one per line. */
+export const WT_SETUP_SH = String.raw`
+case "$1" in *[!0-9a-f]*|'') exit 1;; esac
+[ "$(printf %s "$1" | wc -c | tr -d ' ')" = 16 ] || exit 1
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_NAMESPACE GIT_PREFIX
+top=$(git rev-parse --show-toplevel) && [ -n "$top" ] || exit 1
+base=$(git -C "$top" rev-parse --verify 'HEAD^{commit}') || exit 1
+[ ! -L "$top/.claude" ] && [ ! -L "$top/.claude/worktrees" ] || exit 1
+dir="$top/.claude/worktrees/routed-$1"
+[ ! -e "$dir" ] && [ ! -L "$dir" ] || exit 1
+mkdir -p "$top/.claude/worktrees" || exit 1
+git -C "$top" -c core.hooksPath=/dev/null worktree add -q -b "worktree-routed-$1" -- "$dir" "$base" >&2 || exit 1
+printf '%s
+%s
+%s
+' "$dir" "worktree-routed-$1" "$base"`
+
+/** $1 path, $2 branch, $3 base. Prints "removed" only when the worktree is exactly as it was made: still on its branch
+ * at its base commit, with no changed, untracked or ignored file (removed without --force, so git refuses any doubt);
+ * else "kept". */
+export const WT_FINISH_SH = String.raw`
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_NAMESPACE GIT_PREFIX
+kept() { echo kept; exit 0; }
+[ "$(git -C "$1" symbolic-ref -q HEAD)" = "refs/heads/$2" ] || kept
+[ "$(git -C "$1" rev-parse --verify 'HEAD^{commit}')" = "$3" ] || kept
+left=$(git -C "$1" status --porcelain --untracked-files=all --ignored=matching) || kept
+[ -z "$left" ] || kept
+common=$(git -C "$1" rev-parse --path-format=absolute --git-common-dir) || kept
+git --git-dir="$common" worktree remove -- "$1" >&2 || kept
+git --git-dir="$common" update-ref -d "refs/heads/$2" "$3" >&2
+echo removed`
+
+export type Worktree = { path: string; branch: string; base: string }
+
+export function isolationRefusal(why: string): string {
+  return `routed-subagents: this isolated Agent call was not run (${why}); refusing instead of silently using the ` +
+    'native model or dropping isolation. Use mcp__cortados-route__start_task with repo (and branch if needed) for a ' +
+    'routed worktree on an execution host.'
+}
+
+async function makeWorktree($: any): Promise<Worktree> {
+  const bytes = new Uint8Array(8)
+  ;(globalThis as any).crypto.getRandomValues(bytes)
+  const name = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+  // 120 s: a checkout of a large repository; the default 30 s would cut one off half made.
+  const r = await $.process.run(['sh', '-c', WT_SETUP_SH, 'sh', name], { timeoutMs: 120_000 })
+  const [path, branch, base] = String(r?.stdout ?? '').split('\n')
+  if (r?.exitCode !== 0 || !path?.startsWith('/') || !path.endsWith(`/routed-${name}`) || !branch || !base) {
+    throw new Error('no git worktree could be made for it here')
+  }
+  return { path, branch, base }
+}
+
+/** True when the worktree was unchanged and is gone; false keeps it (and is the answer to every doubt). */
+async function finishWorktree($: any, wt: Worktree): Promise<boolean> {
+  try {
+    const r = await $.process.run(['sh', '-c', WT_FINISH_SH, 'sh', wt.path, wt.branch, wt.base], { timeoutMs: 120_000 })
+    return r?.exitCode === 0 && String(r.stdout).trim() === 'removed'
+  } catch { return false }
+}
+
 // Five minutes bounds ordinary detached-orphan lifetime while this session is alive.
 export const BG_SWEEP_MS = 300_000
 /** Same-user, finished runs only. Never emit process commands/environments (they may contain credentials).
@@ -2593,9 +2661,7 @@ export const register: Register = (on, options) => {
     // through call keeps its prompt as written: a model directive in it is the native runner's to ignore.
     if (subagentType === 'fork' || !rawPrompt.trim()) return next(e)
     if (background && !cfg.routeBackground) return next(e)
-    if (e.isolation) return { deny: 'routed-subagents: Agent isolation cannot be routed by this hook; refusing ' +
-      'instead of silently using the native model or dropping isolation. Use mcp__cortados-route__start_task ' +
-      'with repo (and branch if needed) for a routed worktree on an execution host.' }
+    if (e.isolation && e.isolation !== 'worktree') return { deny: isolationRefusal('only isolation "worktree" can be routed') }
     if (e.name) return next(e) // a named agent stays addressable by SendMessage only if the parent spawns it
 
     // The prompt's own model directive (`[cortados: model=<name>]` on a line of its own, see MODEL_DIRECTIVE_RE)
@@ -2678,6 +2744,18 @@ export const register: Register = (on, options) => {
     const maxTurns = resolveMaxTurns(cfg.maxTurns)
     if (maxTurns !== null) args.push('--max-turns', String(maxTurns))
 
+    // The last step before a launch: from here on the hook answers, it never passes the call on.
+    let wt: Worktree | null = null
+    if (e.isolation) {
+      try { wt = await makeWorktree($) }
+      catch (err) { return { deny: isolationRefusal(scrubToken(String((err as any)?.message ?? err), token)) } }
+    }
+    const inWorktree = wt ? { cwd: wt.path } : {}
+    /** What became of the child's worktree, for the result ('' when it had none or it was removed). Only a child that
+     * ended by itself may have its worktree removed: after a timeout or an abort it may still be writing. */
+    const settleWorktree = async (ended: boolean): Promise<string> =>
+      wt && !(ended && await finishWorktree($, wt)) ? `\n\n[worktree kept: ${wt.path}, branch ${wt.branch}]` : ''
+
     type RunRes = { exitCode: number; stdout: string; stderr: string; isStdoutTruncated: boolean }
     const startedAt = Date.now()
     // Each run (the retry too) carries a fresh x-cortados-run-id, so its provider record can be fetched afterwards.
@@ -2726,7 +2804,7 @@ export const register: Register = (on, options) => {
     const runChild = (headers: string, timeoutMs: number): Promise<RunRes> => {
       runId = newRunId()
       sessionId = newSessionId()
-      return $.process.run([String(cfg.claudeBin), ...args, '--session-id', sessionId], { env: childEnv(headers), timeoutMs })
+      return $.process.run([String(cfg.claudeBin), ...args, '--session-id', sessionId], { env: childEnv(headers), timeoutMs, ...inWorktree })
     }
     /** The provider's record of the last run, or null; tracks a non-review run's models. Never throws. */
     const recordLastRun = async (): Promise<RunRecord | null> => {
@@ -2766,7 +2844,7 @@ export const register: Register = (on, options) => {
         runId = newRunId()
         sessionId = newSessionId()
         const argv = ['sh', '-c', BG_LAUNCH_SH, 'sh', String(Math.max(1, Math.ceil(timeoutMs / 1000))), String(cfg.claudeBin), ...args, '--session-id', sessionId]
-        const r = await $.process.run(argv, { env: childEnv(headers) })
+        const r = await $.process.run(argv, { env: childEnv(headers), ...inWorktree })
         const dir = String(r?.stdout ?? '').split('\n')[0].trim()
         if (r?.exitCode !== 0 || !isBgDir(dir)) throw new Error(`background launcher failed (exit ${r?.exitCode})`)
         return dir
@@ -2816,7 +2894,7 @@ export const register: Register = (on, options) => {
         firstDir = await launchDetached(customHeaders, backgroundTimeoutMs)
       } catch (err) {
         // The launcher may have started the child before failing: refuse, never re-dispatch natively.
-        return { deny: scrubToken(`routed background subagent failed to launch: ${err}`, token) }
+        return { deny: scrubToken(`routed background subagent failed to launch: ${err}${await settleWorktree(false)}`, token) }
       }
       const outputFile = `${firstDir}/output.md`
       const agentId = `routed-bg-${sessionId}`
@@ -2835,6 +2913,7 @@ export const register: Register = (on, options) => {
       const finish = async (): Promise<void> => {
         let body: string
         let ok = false
+        let ended = false // the child's supervisor reported its own exit
         try {
           let res = await waitDetached(firstDir, backgroundTimeoutMs)
           let p = parseResult(res.stdout)
@@ -2853,6 +2932,7 @@ export const register: Register = (on, options) => {
               p = parseResult(res.stdout)
             }
           }
+          ended = res.exitCode !== -1 && !res.timedOut && !res.overflow && !res.supervisorFailed
           const record = await recordLastRun()
           if (res.timedOut || !cleanCompletion(res.exitCode, res.isStdoutTruncated, p)) {
             const why = `exit ${res.exitCode}${res.supervisorFailed ? ', supervisor failure (teardown not guaranteed)' : ''}${p.isError ? ', error' : ''}${res.isStdoutTruncated ? ', truncated' : ''}${res.overflow ? `, capture overflow (limit ${BG_CAPTURE_BYTES} bytes per stream)` : ''}${res.timedOut ? `, timeout ${fmtSecs(backgroundTimeoutMs)}` : ''}`
@@ -2867,7 +2947,7 @@ export const register: Register = (on, options) => {
         } catch (err) {
           body = `routed background subagent failed: ${err}\n${await partialNote()}`
         }
-        body = scrubToken(body, token)
+        body = scrubToken(body + await settleWorktree(ended), token)
         const report = { status: ok ? 'completed' : 'FAILED', description, agentId, result: body }
         const saved = await writeOutput(scrubToken(backgroundData(report, token), token) + '\n')
         // If persistence failed, send the WHOLE bounded result rather than cut it with an invalid/stale file pointer.
@@ -2949,7 +3029,7 @@ export const register: Register = (on, options) => {
         // exact-match scrubber. They remain in the child's on-disk logs for debugging.
         const detail = typeof p.text === 'string' && p.text ? scrubToken(p.text, token).slice(-500) : '(no parseable output)'
         // The WHOLE refusal is scrubbed: the transcript path, session id and partial note are model-visible too.
-        return { deny: scrubToken(`${note}routed subagent did not complete cleanly (${why}): ${detail}\n${await partialNote()}`, token) }
+        return { deny: scrubToken(`${note}routed subagent did not complete cleanly (${why}): ${detail}\n${await partialNote()}${await settleWorktree(true)}`, token) }
       }
       // A completed review has checked the work of the models it was kept off: forget exactly those entries (as of
       // dispatch), keeping workers that finished while it ran — even on the same model. A failed review keeps the
@@ -2961,7 +3041,7 @@ export const register: Register = (on, options) => {
       // Match the Agent tool's "completed" result shape so core accepts it in place of a native subagent.
       return {
         result: {
-          content: [{ type: 'text', text: scrubToken(header + (p.text as string), token) }],
+          content: [{ type: 'text', text: scrubToken(header + (p.text as string) + await settleWorktree(true), token) }],
           agentId: scrubToken(p.sessionId || `routed-${(routedSeq += 1)}`, token),
           status: 'completed',
           prompt,
@@ -2977,11 +3057,16 @@ export const register: Register = (on, options) => {
       // Launch/runtime failure (a timeout lands here: $.process.run rejects and the output is lost): the child may
       // have started, so refuse cleanly instead of re-dispatching natively — but hand back what it left behind.
       // The host's own message words its timeout oddly ("still running after 60000s" for 600000 ms), so state it.
-      const timedOut = Date.now() - startedAt >= subagentTimeoutMs - 1_000
-      const limit = timedOut ? ` (timeout ${fmtSecs(subagentTimeoutMs)})` :
+      const timedOut = /aborted: still running after \d+ ?ms/.test(String(err)) || Date.now() - startedAt >= subagentTimeoutMs - 1_000
+      const cancelled = !timedOut && /\baborted\b(?!:)/.test(String(err))
+      const limit = timedOut ? ` (timeout ${fmtSecs(subagentTimeoutMs)})` : cancelled ?
+        // Claude Code 2.1.335's $.process.run throws a bare "aborted" only when the hook dispatch's own signal aborts
+        // (a cancelled turn or tool call, a closing session, a reloaded mod); its timer adds ": still running after".
+        ` (tool.call(Agent): the parent session cancelled $.process.run before configured deadline ${fmtSecs(subagentTimeoutMs)}; ` +
+        'not a timeout and not a child exit; use mcp__cortados-route__start_task for a whole task that outlives this session)' :
         ` (tool.call(Agent): $.process.run ended before configured deadline ${fmtSecs(subagentTimeoutMs)}; ` +
         'cause unconfirmed, not a confirmed timeout; use mcp__cortados-route__start_task for a detached whole task)'
-      return { deny: scrubToken(`routed subagent failed${limit}: ${err}\n${await partialNote()}`, token) }
+      return { deny: scrubToken(`routed subagent failed${limit}: ${err}\n${await partialNote()}${await settleWorktree(false)}`, token) }
     } finally {
       // Guarded: a throw here would escape to the outer .catch and trigger a native re-dispatch (replay). Never
       // let clearing the status line do that.
@@ -3272,7 +3357,7 @@ export const register: Register = (on, options) => {
         sections.push({ id: 'cortados-routed-subagents:delegate-first', scope: 'session', text:
           'Before drafting an edit: this main loop plans and delegates. Do not compose Edit, Write or MultiEdit ' +
           'calls for project files; send the goal straight to mcp__cortados-route__start_task, host "here" and cwd ' +
-          'for files on this machine. Your own session memory and active plan file remain allowed. ' +
+          'for files on this machine (name them in `files`, so no other task writes them too). Your own session memory and active plan file remain allowed. ' +
           'If delegation fails, report that failure before using the documented fallback.' })
       }
     }
