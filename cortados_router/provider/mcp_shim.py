@@ -303,7 +303,10 @@ def _forward(gateway, session, token, params):
                                  headers={"content-type": "application/json", "x-cortados-token": token})
     info, started = {}, _clock()
     try:
-        return _post(req, CALL_TIMEOUT_S, info)["result"]
+        reply = _post(req, CALL_TIMEOUT_S, info)
+        if not isinstance(reply, dict):
+            raise ValueError("bridge reply must be a JSON object")
+        return reply["result"]
     except (urllib.error.URLError, OSError, KeyError, ValueError) as exc:
         _failure(exc, info, started)
         # Before the abort: a confirmed abort closes the CLI first, and its death can end this shim before the reply.
