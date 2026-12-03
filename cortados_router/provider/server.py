@@ -3789,6 +3789,53 @@ class Handler(BaseHTTPRequestHandler):
             "sub/<model>."), headers={"x-should-retry": "false"})
         return True
 
+    def _quota_fallback(self, session, turn, body, wire, error, *, pick, floor, one_shot, timeout):
+        """Retry a full manual-reset pool once through normal policy, with history."""
+        from cortados_router.provider import quota_move
+        reg = self.server.registry
+        def choose():
+            if reg.router is None:
+                return {"error": "no router"}
+            exclude, _ = _exclude_model_header(self.headers)
+            avoid, _ = _exclude_model_header(self.headers, AVOID_MODEL_HEADER)
+            local, _ = _local_header(self.headers)
+            opts = {}
+            if exclude:
+                opts["exclude_model"] = exclude
+            if avoid:
+                opts["avoid_model"] = avoid
+            if local:
+                opts["local"] = local
+            workload = routing.workload_hint(self.headers.get(routing.WORKLOAD_HEADER))
+            if workload:
+                opts["workload"] = workload
+            kept = getattr(session, "min_left_pct", None)
+            if kept is None:
+                kept = (session.route or {}).get("min_left_pct")
+            floors = [v for v in (kept, floor) if v is not None]
+            if floors:
+                opts["min_left_pct"] = max(floors)
+            run_id, run_valid = self._run_id()
+            if run_id and run_valid and routing.side_query_model(dict(wire.routing_body(body), tools=[])):
+                opts["run_id"] = run_id
+            if getattr(self, "_side_query_fallback", False):
+                opts["side_query_fallback"] = True
+            if pick is not None and pick.window:
+                opts["band_window"] = pick.window
+            if pick is not None and pick.restricts:
+                opts["route_pick"] = pick
+            # This retry uses a bridge; explicit local/API picks still fail their
+            # normal policy rather than being widened to a cloud subscription.
+            retry_body = dict(wire.routing_body(body), **{routing.NO_LOCAL_KEY: True,
+                routing.NO_API_LANE_KEY: True, "_no_vendor_lanes": True})
+            route = reg.router(retry_body, self._client(), **opts)
+            for key in (ASKED_WINDOW_KEY, ASKED_PICK_KEY):
+                if key in (session.route or {}):
+                    route = {**route, key: session.route[key]}
+            return route
+        return quota_move.move(reg, session, turn, body, wire, error, choose=choose,
+                               timeout=timeout, one_shot=one_shot)
+
     def _refusal_fallback(self, session, turn, body: dict[str, Any], result, *, created: bool, one_shot: bool,
                           wire: Wire, why_out: list[str] | None = None):
         """The refusal fallback (docs/LOCAL-RESOURCES.md "Sensitive requests"): when the cloud backend refused this
@@ -4564,10 +4611,20 @@ class Handler(BaseHTTPRequestHandler):
                                       timeout=deadline - time.time())
                 session.tools_note = None               # said once; a rebuilt backend starts with the current tools
                 _turn_t0 = time.time()
-                result = session.run_turn(deadline - time.time())
+                quota_moved = None
+                try:
+                    result = session.run_turn(deadline - time.time())
+                except BridgeError as exc:
+                    quota_moved = self._quota_fallback(session, turn, body, wire, exc, pick=pick,
+                                                       floor=floor, one_shot=one_shot,
+                                                       timeout=deadline - time.time())
+                    if quota_moved is None:
+                        raise
+                    outcome["quota_lock"] = quota_moved[0]
+                    result = quota_moved[1]
                 cur = session                           # the session this turn's answer belongs to
                 refusal_why: list[str] = []
-                moved = self._refusal_fallback(session, turn, body, result, created=created, one_shot=one_shot,
+                moved = quota_moved or self._refusal_fallback(session, turn, body, result, created=created, one_shot=one_shot,
                                                wire=wire, why_out=refusal_why)
                 if not moved:
                     # #124: a request a detector marked, answered in the cloud: the notice leads the reply.
@@ -4577,10 +4634,15 @@ class Handler(BaseHTTPRequestHandler):
                     outcome["pick_notice"] = self._pick_escalation_notice(session, created=created)
                 if moved:
                     try:
-                        _ledger_turn(session, result[2])   # the refused cloud turn was spent all the same
+                        if not quota_moved:
+                            _ledger_turn(session, result[2])   # the refused cloud turn was spent all the same
                     except Exception as exc:
                         _log_ledger_hook_failure(exc)
-                    self._log_turn_tokens(session, result[2])   # and its tokens are on the cloud route's row
+                    if not quota_moved:
+                        self._log_turn_tokens(session, result[2])   # and its tokens are on the cloud route\'s row
+                    else:
+                        self._log_turn_tokens(moved[0], moved[1][2])
+                        _ledger_turn(moved[0], moved[1][2])
                     cur, result = moved
                     outcome["moved"] = cur
                 outcome["turn"] = result
@@ -4632,12 +4694,18 @@ class Handler(BaseHTTPRequestHandler):
                                     logger.exception("outcome log for route %s failed", route.get("route_id"))
                             threading.Thread(target=_log_outcome, name="cortados-outcome-log", daemon=True).start()
             except BridgeError as exc:
+                from cortados_router.provider.quota_move import QuotaUnavailable
+                if isinstance(exc, QuotaUnavailable):
+                    outcome["busy"] = str(exc)
+                    return
                 outcome["error"] = exc
                 if not one_shot:
                     # Still under the session lock: a request waiting for it finds the conversation gone (above), never
                     # a backend that just failed. The key is this request's own, computed before the turn ran.
                     reg.fail(session, exc, fail_key, unkeyed_reason=unkeyed)
             finally:
+                if outcome.get("quota_lock") is not None:
+                    outcome["quota_lock"].lock.release()
                 session.lock.release()
                 if one_shot:
                     # The throwaway CLI's work is done; the worker closes it here because this thread never touches
@@ -4673,6 +4741,11 @@ class Handler(BaseHTTPRequestHandler):
                         client_gone = True
                         logger.info("conversation %s: client gone mid-turn (%s); waiting for the turn to end",
                                     session.id[:8], exc)
+            if outcome.get("moved") is not None:
+                session = outcome["moved"]
+                routed = session.route
+                if revealed:
+                    model = self._reveal(session) or model
             if "stale" in outcome:
                 stale = outcome["stale"]
                 logger.warning("conversation %s: stale continuation refused: %s", session.id[:8], stale)

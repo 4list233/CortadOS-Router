@@ -119,6 +119,8 @@ def block(core, cand: dict[str, Any], model: str, floor: float, readings: dict |
     fetched = reading.get("fetched_at")
     if not isinstance(fetched, (int, float)) or not 0 <= now - fetched < MAX_READING_AGE_S:
         return f"usage reading older than {MAX_READING_AGE_S // 60} min; held under {tag}", []
+    from cortados_router.manual_resets import project
+    reading = project(lane, reading, now)
     weekly = [w for w in reading.get("windows") or [] if str(w.get("window") or "").startswith("week")]
     pools = sorted({w.get("pool") for w in weekly if w.get("pool") not in (None, "all")})
     # pool_for names a model's pool even when no window of it is observed this read (Fable's panel rate-limited), so
@@ -130,23 +132,27 @@ def block(core, cand: dict[str, Any], model: str, floor: float, readings: dict |
         return f"no current weekly window to check {tag}", []
     for w in relevant:
         left = _left(w)
+        credit = w.get("manual_resets_remaining", 0) > 0
+        if credit and (left is None or left <= 0 or reading.get("vendor_exhausted")):
+            return f"{w.get('window')}: reset available: owner action", []
+        effective_floor = 0 if credit else floor
         if w.get("stale"):
             # A carried-forward reading is still a known figure: known low, or no figure at all, holds (Codex review
             # r3); only a pool with no reading whatever is bounded by the general windows alone.
-            if left is None or left < floor:
+            if left is None or left < effective_floor:
                 return f"{w.get('window')}: carried-forward reading {'has no figure' if left is None else f'{left:.0f}% left'}; held under {tag}", []
             continue
         if left is None:
             return f"{w.get('window')}: no usage figure to check {tag}", []
         per_call = assumed_pct_per_call(lane) * POOL_CAP_SCALE.get(w.get("pool") or "all", 1.0)
         n = reserved.get(_key(lane, w), 0)
-        if left - (n + extra) * per_call < floor:
+        if not credit and left - (n + extra) * per_call < floor:
             return (f"{w.get('window')}: {left:.0f}% left, {n} run(s) outstanding; one more ({per_call:g}%) would pass "
                     f"the client's floor {tag}"), []
         reset = w.get("reset_epoch")
         if not isinstance(reset, (int, float)):
             return f"{w.get('window')}: reset time unknown; held under {tag}", []
-        if reset - now < STOP_HOURS_BEFORE_RESET * 3600:
+        if not credit and reset - now < STOP_HOURS_BEFORE_RESET * 3600:
             return f"{w.get('window')}: resets within {STOP_HOURS_BEFORE_RESET:g} h; held under {tag}", []
     keys = {_key(lane, w) for w in current}
     if pool:

@@ -11,9 +11,9 @@ import json
 import math
 from typing import Any
 
-# Owner requires a full meter before action. "Near zero" is <=10%; larger
-# drops are not evidence of a reset. Missing the full reading never spends credit.
-LIMIT = 95.0
+# Owner requires a full (100%) meter before action. "Near zero" is <=10%;
+# larger drops are not proof. A real vendor quota refusal also proves fullness.
+LIMIT = 100.0
 NEAR_ZERO = 10.0
 STATUS = "reset available: owner action"
 
@@ -52,8 +52,8 @@ def policy(lane: str, w: dict, now: float, cfg: dict) -> tuple[int, float] | Non
         return None
     count, until = row.get("manual_resets"), expiry(row.get("manual_resets_until"))
     reset = number(w.get("reset_epoch"))
-    # Only a known long window ending no later than the credit expiry. Five-hour
-    # gates never acquire capacity, nor does an unrelated future weekly window.
+    # Only a known long window owns/consumes a grant. Short windows borrow the
+    # matching long grant in project; an unrelated future week gets no credit.
     if (type(count) is not int or count < 0 or until is None or now >= until
             or reset is None or reset <= now or reset > until + 60
             or str(w.get("window", "")).lower().startswith("5-hour")):
@@ -119,6 +119,7 @@ def observe(lane: str, new: dict, previous: dict, now: float) -> dict:
                 and pw.get("reset_epoch") == w.get("reset_epoch")
                 and (number(pw.get("used_pct")) or 0) >= LIMIT
                 for pw in previous.get("windows") or []))
+        armed = armed or bool(previous.get("vendor_exhausted"))
         if armed and remaining and w["used_pct"] <= NEAR_ZERO:
             consumed += 1
             armed = False
@@ -137,6 +138,10 @@ def project(lane: str, rec: dict, now: float) -> dict:
     changed = False
     for w in rec.get("windows") or []:
         found = record(lane, w, rec, now, cfg)
+        if found is None and str(w.get("window", "")).lower().startswith("5-hour"):
+            grants = [record(lane, long, rec, now, cfg) for long in rec.get("windows") or []
+                      if long.get("pool", "all") == w.get("pool", "all")]
+            found = next((grant for grant in grants if grant is not None), None)
         if found is None:
             windows.append(w)
             continue
@@ -153,20 +158,30 @@ def project(lane: str, rec: dict, now: float) -> dict:
         fetched = number(rec.get("fetched_at")) or now
         span = (reset - fetched) / max(.000001, 1 - elapsed / 100)
         paced = window_view(w["window"], effective, reset, span, fetched)
-        waiting = used >= LIMIT and remaining > 0
+        blocked = used >= stop_pct({"manual_resets_remaining": remaining}, 99) or bool(rec.get("vendor_exhausted"))
+        waiting = blocked and remaining > 0
         windows.append({**w, "pacing_used_pct": effective, "capacity_factor": factor,
                         "manual_resets_remaining": remaining,
                         "manual_reset_status": STATUS if waiting else None,
-                        "manual_reset_blocked": used >= LIMIT,
+                        "manual_reset_blocked": blocked,
                         **{k: paced[k] for k in ("scarcity", "projected_pct_at_reset",
                                                  "allowance_pct_per_h", "expiring_pct")},
-                        "scarcity": 1.0 if used >= LIMIT else paced["scarcity"]})
+                        "scarcity": 1.0 if blocked else paced["scarcity"]})
         changed = True
     return {**rec, "windows": windows} if changed else rec
 
 
+def stop_pct(window: dict, default: float) -> float:
+    """Owner 2026-12-02: held reset credit overrides near-full stops to 100%."""
+    return 100.0 if window.get("manual_resets_remaining", 0) > 0 else default
+
+
+def spent(window: dict) -> bool:
+    return bool(window.get("manual_reset_blocked")) or window.get("used_pct", 0) >= stop_pct(window, 99)
+
+
 def factor(lane: str, rec: dict, pool: str, now: float) -> float:
-    """Capacity multiplier of the pool's long window (short gates remain raw)."""
+    """Effective capacity multiplier; vendor percentages remain raw."""
     view = project(lane, rec, now)
     return min((w.get("capacity_factor", 1) for w in view.get("windows") or []
                 if w.get("pool", "all") == pool and "capacity_factor" in w), default=1)

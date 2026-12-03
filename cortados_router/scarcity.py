@@ -1717,9 +1717,10 @@ def agy_pool(model: str) -> str:
 
 
 def _roll(wins: list[dict[str, Any]]) -> dict[str, Any]:
+    from cortados_router.manual_resets import spent
     tight = select_binding(wins)      # the binding window (reading_state.select_binding: the one rule the hold binds with too, #170 round 3)
     return {"scarcity": tight["scarcity"] if tight else None, "tightest": tight, "expiring_pct": min([w.get("expiring_pct", 0) for w in wins if not w["window"].startswith("5-hour")], default=0),   # only if EVERY long window it draws on has spare
-            "spent": any(w["used_pct"] >= 99 or w.get("manual_reset_blocked") for w in wins)}
+            "spent": any(spent(w) for w in wins)}
 
 
 def _pool_windows(wins: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
@@ -1772,9 +1773,10 @@ def _held_pools(lane: str, wins: list[dict[str, Any]], now: float) -> dict[str, 
         elif binding is not None and any(binding is w for w in live):
             pools[p] = {**_spent_is_one(_roll(live)), "expiring_pct": 0}
         else:
-            spent = [w for w in live if w["used_pct"] >= 99]
-            if spent:
-                pools[p] = {"scarcity": None, "tightest": spent[0], "expiring_pct": 0, "spent": True}
+            from cortados_router.manual_resets import spent
+            full = [w for w in live if spent(w)]
+            if full:
+                pools[p] = {"scarcity": None, "tightest": full[0], "expiring_pct": 0, "spent": True}
     return _overflow(lane, pools)
 
 
@@ -1847,7 +1849,8 @@ def sample(force: bool = False, only: list[str] | None = None, *, serial: bool =
 _write_lock = threading.Lock()
 
 
-def _write_cache(update: dict[str, Any], stamp: float | None, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+def _write_cache(update: dict[str, Any], stamp: float | None, extra: dict[str, Any] | None = None,
+                 *, exhausted: tuple[str, float] | None = None) -> dict[str, Any]:
     """Merge the lanes this run sampled onto whatever is on disk NOW and write atomically. Two samplers can run at once
     (the managed local refresh never waits for the vendor probes), so neither may write back the lanes it read at its
     start. `stamp` sets the top-level fetched_at; None keeps the one on disk."""
@@ -1858,6 +1861,11 @@ def _write_cache(update: dict[str, Any], stamp: float | None, extra: dict[str, A
             disk = json.loads(CACHE.read_text())
         except Exception:
             disk = {"fetched_at": 0, "lanes": {}}
+        if exhausted is not None:
+            lane, fetched = exhausted
+            latest = (disk.get("lanes") or {}).get(lane) or {}
+            if latest.get("fetched_at") == fetched:
+                update = {**update, lane: {**latest, "vendor_exhausted": True}}
         from cortados_router.manual_resets import observe
         update = {lane: observe(lane, rec, (disk.get("lanes") or {}).get(lane, {}), time.time())
                   for lane, rec in update.items()}

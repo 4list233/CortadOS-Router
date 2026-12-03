@@ -52,6 +52,7 @@ def held_max_age_s(lane: str) -> float:
     """The display-stale budget follows the lane's poll cadence, including account lanes (#170 round 2: this no
     longer bounds `held` itself, which instead runs until the binding window's own reset_epoch)."""
     from cortados_router import scarcity
+    from cortados_router.manual_resets import stop_pct
     intervals = scarcity.POLL_INTERVAL
     interval = intervals.get(lane, intervals.get(lane.split("#", 1)[0], 900))
     return float(interval * scarcity.HOLD_MAX_AGE_FACTOR)
@@ -68,6 +69,7 @@ def reading_state(lane: str, v: dict, max_age_s: float, now: float) -> dict:
     Spent windows retain their refusal only until their own known reset (`spent_hold`, unchanged by this revision).
     """
     from cortados_router import scarcity
+    from cortados_router.manual_resets import stop_pct
     fetched = _epoch(v.get("fetched_at"))
     age = now - fetched if fetched is not None else None
     valid = age is not None and 0 <= age < max_age_s
@@ -105,7 +107,7 @@ def reading_state(lane: str, v: dict, max_age_s: float, now: float) -> dict:
             used = _epoch(w.get("used_pct"))
             scarcity_value = _epoch(w.get("scarcity"))
             if reset is not None and reset > now and (
-                    (used is not None and used >= 99) or
+                    (used is not None and used >= stop_pct(w, 99)) or
                     (scarcity_value is not None and scarcity_value >= 1.0)):
                 spent = True
                 break

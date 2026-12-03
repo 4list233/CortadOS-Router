@@ -257,7 +257,7 @@ def pools_from_reading(reading: dict[str, Any], now: float, *, unit_costs: dict[
         v = lanes[lane]
         if not isinstance(v, dict) or lane == "local":
             continue
-        from cortados_router.manual_resets import project
+        from cortados_router.manual_resets import project, stop_pct
         v = project(lane, v, now)
         wins = [w for w in (v.get("windows") or []) if isinstance(w, dict)]
         if base_lane(lane) in MAIN_INFO_LANES:
@@ -303,7 +303,7 @@ def pools_from_reading(reading: dict[str, Any], now: float, *, unit_costs: dict[
                                    "fetched_at": fetched_at, "held": held}
             if gate is not None:
                 rec["gate"] = {"window": gate.get("window"), "used_pct": float(gate["used_pct"]),
-                               "gated": float(gate["used_pct"]) >= FIVE_HOUR_GATE_PCT,
+                               "gated": float(gate["used_pct"]) >= stop_pct(gate, FIVE_HOUR_GATE_PCT),
                                "reset_epoch": (float(gate["reset_epoch"]) if gate.get("reset_epoch") is not None
                                                else None)}
             if bw is None:

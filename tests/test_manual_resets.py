@@ -33,14 +33,14 @@ class ManualResetTests(unittest.TestCase):
     def test_limit_still_refuses_and_requests_owner(self):
         from cortados_router import manual_resets as mr
         with patch.object(mr, "load_config", return_value=CFG):
-            view = scarcity.finish("claude", mr.project("claude", reading(95), NOW))
+            view = scarcity.finish("claude", mr.project("claude", reading(100), NOW))
         self.assertTrue(view["refusing"])
         self.assertEqual(view["windows"][0]["manual_reset_status"], "reset available: owner action")
 
     def test_observed_reset_consumed_once_and_survives_replay(self):
         from cortados_router import manual_resets as mr
         with patch.object(mr, "load_config", return_value=CFG):
-            high = mr.observe("claude", reading(96), {}, NOW)
+            high = mr.observe("claude", reading(100), {}, NOW)
             low = mr.observe("claude", reading(2, NOW + 10), high, NOW + 10)
             again = mr.observe("claude", reading(2, NOW + 10), low, NOW + 10)
             view = mr.project("claude", again, NOW + 10)
@@ -50,7 +50,7 @@ class ManualResetTests(unittest.TestCase):
     def test_failed_stale_and_natural_reset_do_not_consume(self):
         from cortados_router import manual_resets as mr
         with patch.object(mr, "load_config", return_value=CFG):
-            high = mr.observe("claude", reading(96), {}, NOW)
+            high = mr.observe("claude", reading(100), {}, NOW)
             for change in ("error", "stale", "natural"):
                 low = reading(2, NOW + 10)
                 if change == "error":
@@ -86,7 +86,7 @@ class ManualResetTests(unittest.TestCase):
         cfg = {"codex:all": {"manual_resets": 2, "manual_resets_until": END}}
         old = {}
         with patch.object(mr, "load_config", return_value=cfg):
-            for index, used in enumerate((96, 2, 96, 1)):
+            for index, used in enumerate((100, 2, 100, 1)):
                 old = mr.observe("codex", reading(used, NOW + index), old, NOW + index)
                 projected = mr.project("codex", old, NOW + index)
                 self.assertEqual(projected["windows"][0]["manual_resets_remaining"],
@@ -95,9 +95,9 @@ class ManualResetTests(unittest.TestCase):
     def test_config_installed_at_full_reading_and_identity_change(self):
         from cortados_router import manual_resets as mr
         with patch.object(mr, "load_config", return_value=CFG):
-            low = mr.observe("claude", reading(2, NOW + 10), reading(96), NOW + 10)
+            low = mr.observe("claude", reading(2, NOW + 10), reading(100), NOW + 10)
             self.assertEqual(mr.project("claude", low, NOW + 10)["windows"][0]["manual_resets_remaining"], 0)
-            high = mr.observe("claude", {**reading(96), "config_dir": "/a"}, {}, NOW)
+            high = mr.observe("claude", {**reading(100), "config_dir": "/a"}, {}, NOW)
             low = mr.observe("claude", {**reading(2, NOW + 10), "config_dir": "/b"}, high, NOW + 10)
             self.assertEqual(mr.project("claude", low, NOW + 10)["windows"][0]["manual_resets_remaining"], 1)
 
@@ -109,8 +109,8 @@ class ManualResetTests(unittest.TestCase):
             {**reading(80)["windows"][0], "pool": "fable"}])
         with patch.object(mr, "load_config", return_value=CFG):
             out = scarcity.finish("claude", mr.project("claude", raw, NOW))
-        self.assertTrue(out["refusing"])
-        self.assertNotIn("pacing_used_pct", out["windows"][1])
+        self.assertFalse(out["refusing"])
+        self.assertEqual(out["windows"][1]["manual_resets_remaining"], 1)
         self.assertNotIn("pacing_used_pct", out["windows"][2])
 
     def test_persisted_consumption_cache_only_decisions_do_not_consume(self):
@@ -119,7 +119,7 @@ class ManualResetTests(unittest.TestCase):
             state = Path(tmp)
             with patch.object(scarcity, "STATE", state), patch.object(scarcity, "CACHE", state / "scarcity.json"), \
                     patch.object(mr, "load_config", return_value=CFG), patch.object(scarcity.time, "time", return_value=NOW + 2):
-                scarcity._write_cache({"claude": reading(96)}, NOW)
+                scarcity._write_cache({"claude": reading(100)}, NOW)
                 scarcity._write_cache({"claude": reading(2, NOW + 1)}, NOW + 1)
                 on_disk = (state / "scarcity.json").read_bytes()
                 health = scarcity.lane_scarcity(refresh=False, hold=True)
@@ -141,7 +141,7 @@ class ManualResetTests(unittest.TestCase):
         from cortados_router import manual_resets as mr
         from cortados_router.provider import usage, live
         with patch.object(mr, "load_config", return_value=CFG):
-            row = usage._one_lane("claude", reading(95), NOW, None)
+            row = usage._one_lane("claude", reading(100), NOW, None)
         published = usage._pub(usage._LANE, row, "scarcity", [])
         status = published["windows"][0]["manual_reset_status"]
         self.assertEqual(status, mr.STATUS)
@@ -162,7 +162,7 @@ class ManualResetTests(unittest.TestCase):
     def test_v2_excludes_vendor_limit_despite_credit_capacity(self):
         from cortados_router import manual_resets as mr, scarcity_v2
         with patch.object(mr, "load_config", return_value=CFG):
-            pools = standard_usage.pools_from_reading({"lanes": {"claude": reading(95)}}, NOW,
+            pools = standard_usage.pools_from_reading({"lanes": {"claude": reading(100)}}, NOW,
                 unit_costs={"claude:all": {"tokens_per_pct": 100000}})
         self.assertEqual(pools[0]["excluded"], mr.STATUS)
         self.assertFalse(scarcity_v2.eligible(pools[0]))

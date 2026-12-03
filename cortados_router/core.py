@@ -1072,10 +1072,15 @@ def subscription_readings() -> dict[str, dict[str, Any]]:
         if not isinstance(v, dict):
             continue
         _, failed = sc.reading_freshness(lane, v)
+        from cortados_router.manual_resets import project
+        v = project(lane, v, time.time())
         out[lane] = {"fetched_at": v.get("fetched_at"), "failed": failed,
+                     "manual_reset_state": v.get("manual_reset_state", {}),
+                     "vendor_exhausted": bool(v.get("vendor_exhausted")),
                      # #144: the known cause in words ("not installed", "not logged in", "not configured"), else None
                      "state": sc.lane_state(v),
-                     "windows": [{k: w.get(k) for k in ("window", "pool", "used_pct", "headroom_pct", "reset_epoch", "stale")}
+                     "windows": [{k: w.get(k) for k in ("window", "pool", "used_pct", "headroom_pct", "reset_epoch", "stale",
+                                                                      "manual_resets_remaining", "manual_reset_status")}
                                  for w in (v.get("windows") or []) if isinstance(w, dict)]}
         if "config_dir" in v:
             # The login the reading was sampled from (scarcity stamps Claude readings): provider/floor.py requires it to

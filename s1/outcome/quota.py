@@ -123,6 +123,8 @@ def _windows(sc, lane: str, model: str | None):
     """(applicable windows, None) or (None, why). Refuses unless the full expected inventory for the call is present:
     every general window ever seen, and (for a model call) its own pool — observed this reading, not carried forward."""
     raw = (sc.current().get("lanes") or {}).get(lane) or {}
+    from cortados_router.manual_resets import project
+    raw = project(lane, raw, time.time())
     view = sc.lane_scarcity(max_reading_age_s=MAX_READING_AGE_S).get(lane) or {}
     if not raw or view.get("scarcity") is None:
         return None, "usage reading is missing or stale"
@@ -196,6 +198,11 @@ def verdict(windows: list[dict], reserved: dict | None = None, now: float | None
         used, elapsed, reset = w.get("used_pct"), w.get("elapsed_pct"), w.get("reset_epoch")
         if not all(isinstance(x, (int, float)) for x in (used, elapsed, reset, w.get("projected_pct_at_reset"))):
             return False, f"window {w.get('window')} reading is incomplete"
+        if w.get("manual_resets_remaining", 0) > 0:
+            if used >= 100 or reset <= now:
+                return False, "reset available: owner action" if used >= 100 else "usage window expired"
+            notes.append(f"{w.get('window')}: manual reset held; burn to vendor limit")
+            continue
         # Scale the canonical lane cost to THIS window's budget: Fable has half the weekly cap.
         # Missing lane identity retains the conservative unmeasured default, never a cheap family guess.
         per_call = assumed_pct_per_call(w.get("lane", "")) * w.get("cap_scale", 1.0)

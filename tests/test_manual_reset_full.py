@@ -35,6 +35,18 @@ class FullMeterTests(unittest.TestCase):
             why, _ = floor.block(core, cand, "opus", 5, {"claude": raw}, now=NOW)
         self.assertIsNone(why)
 
+    def test_outcome_door_does_not_stop_on_projection_or_reservations(self):
+        import sys
+        from pathlib import Path
+        with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1] / "s1")] + sys.path):
+            from outcome import quota
+        w = {**reading(99.9)["windows"][0], "manual_resets_remaining": 1}
+        ok, _ = quota.verdict([w], {"unused": 100}, NOW)
+        self.assertTrue(ok)
+        ok, why = quota.verdict([{**w, "used_pct": 100}], {}, NOW)
+        self.assertFalse(ok)
+        self.assertIn("owner action", why)
+
     def test_95_to_zero_is_not_a_full_meter_observation(self):
         with patch.object(mr, "load_config", return_value=CFG):
             old = mr.observe("claude", reading(95), {}, NOW)
