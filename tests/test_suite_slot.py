@@ -304,6 +304,116 @@ class SlotExclusion(SlotBase):
         b.wait(DEADLINE_S)
 
 
+# suite_slot with a process listing that answers argv[2] from the moment argv[3] exists until argv[4] does (bounded), so
+# that a group can look unkillable or unlistable. argv: scripts folder, answer, from, until, suite_slot arguments.
+UNCONFIRMED = ("import json,os,sys,time\nsys.path.insert(0,sys.argv[1])\nimport suite_slot\n"
+               "real,answer,end=suite_slot.live_members,json.loads(sys.argv[2]),time.monotonic()+60\n"
+               "def listing(pgid):\n"
+               "  stuck=os.path.exists(sys.argv[3]) and not os.path.exists(sys.argv[4]) and time.monotonic()<end\n"
+               "  return answer if stuck else real(pgid)\n"
+               "suite_slot.live_members=listing\nsuite_slot.KILL_WAIT_S=0.3\n"
+               "sys.exit(suite_slot.main(sys.argv[5:]))\n")
+
+
+class FailClosed(SlotBase):
+    """The slot is held until the group is confirmed empty; an unknown answer is not "empty"."""
+
+    def start_unconfirmed(self, answer, command):
+        argv = self.py(UNCONFIRMED, str(SCRIPT.parent), json.dumps(answer), str(self.root / "a.up"),
+                       str(self.root / "confirm"), "run", "--grace", "0.3", "--", *command)
+        with open(self.root / "err", "w") as err:
+            p = subprocess.Popen(argv, env=self.env(), cwd=str(self.root), stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=err)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        return p
+
+    def stays_held_until_confirmed(self, text):
+        try:
+            self.await_(lambda: (self.root / "err").read_text().count(text) >= 2, "two progress lines")
+            end = time.monotonic() + 1.5
+            while time.monotonic() < end:
+                self.assertEqual(self.status()["state"], "held")
+            self.assertEqual(self.run_slot("true", options=("--max-wait", "0.2")).returncode, 75)
+        finally:
+            (self.root / "confirm").touch()
+            self.await_(lambda: self.status()["state"] == "free", "the slot to be free")
+
+    def holder(self):
+        return self.py("import os,sys,time\nopen(sys.argv[1],'w').write('%d' % os.getppid())\ntime.sleep(60)",
+                       self.root / "a.up")
+
+    def test_after_the_guards_death(self):
+        for answer, text in (([424242], "424242"), (None, "listing failed")):
+            with self.subTest(answer):
+                for f in ("a.up", "confirm"):
+                    if (self.root / f).exists():
+                        (self.root / f).unlink()
+                p = self.start_unconfirmed(answer, self.holder())
+                os.kill(self.up("a"), signal.SIGKILL)
+                self.stays_held_until_confirmed(text)
+                self.assertEqual(p.wait(DEADLINE_S), 137)
+
+    def test_after_the_wrappers_death(self):
+        for answer, text in (([424242], "424242"), (None, "listing failed")):
+            with self.subTest(answer):
+                for f in ("a.up", "confirm"):
+                    if (self.root / f).exists():
+                        (self.root / f).unlink()
+                p = self.start_unconfirmed(answer, self.holder())
+                self.up("a")
+                p.kill()
+                p.wait(DEADLINE_S)
+                self.stays_held_until_confirmed(text)
+
+    def test_after_a_term_and_then_a_kill_of_the_wrapper(self):
+        """A gate's TERM, grace, KILL: the wrapper's own escalation must not have removed the guard."""
+        p = self.start_unconfirmed([424242], self.holder())
+        self.up("a")
+        p.send_signal(signal.SIGTERM)
+        time.sleep(1.5)
+        p.kill()
+        p.wait(DEADLINE_S)
+        self.stays_held_until_confirmed("424242")
+
+    def test_after_an_ordinary_end_keeps_the_commands_status(self):
+        p = self.start_unconfirmed([424242], self.py("import sys;open(sys.argv[1],'w').write('1');sys.exit(7)",
+                                                     self.root / "a.up"))
+        self.stays_held_until_confirmed("424242")
+        self.assertEqual(p.wait(DEADLINE_S), 7)
+
+    def test_a_stopped_group_still_ends_after_a_term(self):
+        p = self.start(*self.py("import os,signal,sys,time\nopen(sys.argv[1],'w').write('%d' % os.getpid())\n"
+                                "os.killpg(0,signal.SIGSTOP)\ntime.sleep(60)", self.root / "a.up"))
+        pid = self.up("a")
+        self.await_(lambda: subprocess.run(["/bin/ps", "-o", "stat=", "-p", str(pid)], capture_output=True,
+                                           text=True).stdout.startswith("T"), "the group to stop")
+        p.send_signal(signal.SIGTERM)
+        self.assertIn(p.wait(DEADLINE_S), (137, 143))
+        self.assertFalse(alive(pid))
+        self.assertEqual(self.status()["state"], "free")
+
+
+class Terminal(SlotBase):
+    def test_a_command_reading_a_terminals_stdin_is_not_stopped(self):
+        """In its own group it would be a background reader: SIGTTIN, stopped for ever, the slot held."""
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        attach = ("import fcntl,os,sys,termios\nfcntl.ioctl(0,termios.TIOCSCTTY,0)\n"
+                  "assert os.tcgetpgrp(0)==os.getpgrp()\nos.execv(sys.argv[1],sys.argv[1:])\n")
+        p = subprocess.Popen(self.py(attach, *self.argv(*self.py("import sys;print(repr(sys.stdin.read()))"))),
+                             env=self.env(), cwd=str(self.root), stdin=slave, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, start_new_session=True)
+        os.close(slave)
+        try:
+            out, err = p.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            p.terminate()
+            p.communicate(timeout=DEADLINE_S)
+            self.fail("the command was stopped and the slot stayed held")
+        self.assertEqual((p.returncode, out), (0, "''\n"), err)
+
+
 class Nested(SlotBase):
     def nested(self, code="print('inner')"):
         return (sys.executable, "-B", str(SCRIPT), "run", "--max-wait", "5", "--", *self.py(code))
@@ -319,6 +429,19 @@ class Nested(SlotBase):
                                    *self.nested("import os;print(os.getpgrp())")))
         a, b = r.stdout.split()
         self.assertEqual(a, b)
+
+    def test_a_process_that_left_the_group_waits_although_it_has_the_token(self):
+        """The holder's clean-up cannot reach it, so it must not run beside the holder (or beside the next one)."""
+        inner = [sys.executable, "-B", str(SCRIPT), "run", "--max-wait", "0.5", "--", *self.py("print('inner')")]
+        for how in ("start_new_session=True", "preexec_fn=os.setpgrp"):
+            r = self.run_slot(*self.py("import os,subprocess,sys\nprint('rc',subprocess.call(sys.argv[1:],%s))" % how,
+                                       *inner))
+            self.assertEqual((r.returncode, r.stdout), (0, "rc 75\n"), (how, r.stderr))
+
+    def test_the_record_names_the_group_of_the_running_command(self):
+        self.hold("a")
+        pid = self.up("a")
+        self.assertEqual(self.status()["owner"].get("group"), os.getpgid(pid))
 
     def test_a_wrong_or_old_token_waits(self):
         self.run_slot(*self.py("import os,sys;open(sys.argv[1],'w').write(os.environ['CORTADOS_SUITE_SLOT_TOKEN'])",
