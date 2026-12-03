@@ -65,7 +65,9 @@ docker image inspect --format 'id={{.Id}} digests={{json .RepoDigests}}' cortado
 docker network create --internal --label cortados.spike=1 --label "$run_label" "$network"
 # This sentinel must NOT be visible: its parent is deliberately not mounted.
 printf 'host-only\n' > "$scratch/not-mounted"
-start="$(python3 -c 'import time; print(time.monotonic())')"
+# Wall clock: Python 3.9 on macOS starts its monotonic clock per process, so that cannot
+# be compared across processes. A negative reading fails.
+start="$(python3 -c 'import time; print(time.time())')"
 docker run -d --name "$name" --label cortados.spike=1 --label "$run_label" \
   --network "$network" --read-only --cap-drop ALL --security-opt no-new-privileges \
   --pids-limit 128 --memory 768m --cpus 1 --user 1000:1000 --tmpfs /tmp:rw,nosuid,nodev \
@@ -79,25 +81,37 @@ docker run -d --name "$name" --label cortados.spike=1 --label "$run_label" \
     test -d "$TASK" && test -d "$WORKSPACE" && test ! -e "$HIDDEN"
     test ! -e /Users/4list/.ssh && test ! -e /var/run/docker.sock
     printf "mount-check=PASS\n"
-    if curl -m 5 --connect-timeout 5 https://example.com; then
-      printf "network-check=FAIL\n"; exit 1
-    fi
+    id
+    grep " /tmp " /proc/mounts
+    # network-check begin
+    # By name and by address, so a DNS failure alone proves nothing. Only 6 (resolve),
+    # 7 (connect) and 28 (timeout) mean blocked; e.g. a missing curl (127) fails.
+    for url in https://example.com https://1.1.1.1; do
+      rc=0
+      curl -sS -o /dev/null -m 5 --connect-timeout 5 "$url" || rc=$?
+      printf "network %s curl-exit=%s\n" "$url" "$rc"
+      case "$rc" in
+        6|7|28) ;;
+        *) printf "network-check=FAIL\n"; exit 1 ;;
+      esac
+    done
     printf "network-check=PASS\n"
+    # network-check end
     setsid env -i nohup sleep 100000 >/tmp/orphan.log 2>&1 &
     printf "%s\n" "$!" > "$TASK/orphan.pid"
     printf "orphan-started\n"
     touch "$TASK/ready"
     exec sleep 100001
   '
-python3 -c 'import sys,time; elapsed=time.monotonic()-float(sys.argv[1]); print("boot_seconds="+str(elapsed)); assert elapsed < 5, "boot exceeds PRD 5-second budget"' "$start"
-# Readiness bounded at 10 seconds; boot budget is separately <5 seconds.
-for ((i=0; i<100; i++)); do
+python3 -c 'import sys,time; elapsed=time.time()-float(sys.argv[1]); print("boot_seconds="+str(elapsed)); assert 0 < elapsed < 5, "boot time invalid or over the PRD 5-second budget"' "$start"
+# Readiness bounded at 15 seconds; boot budget is separately <5 seconds.
+for ((i=0; i<150; i++)); do
   [[ ! -f "$task/ready" ]] || break
   sleep 0.1
 done
 docker logs "$name" | tee "$scratch/stdout.txt"
 [[ -f "$task/ready" ]]
-python3 -c 'import sys,time; elapsed=time.monotonic()-float(sys.argv[1]); print("ready_seconds="+str(elapsed)); print("Includes network timeout (up to 5s); boot measured separately from StartedAt below.")' "$start"
+python3 -c 'import sys,time; elapsed=time.time()-float(sys.argv[1]); print("ready_seconds="+str(elapsed)); print("Includes both network checks (up to 5s each); boot measured separately from StartedAt below.")' "$start"
 docker inspect --format 'created={{.Created}} started={{.State.StartedAt}}' "$name"
 docker inspect --format '{{json .Mounts}}' "$name" | tee "$scratch/mounts.json"
 python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); assert {x["Source"] for x in m if x["Type"]=="bind"}==set(sys.argv[2:]); print("named-bind-mounts=PASS")' "$scratch/mounts.json" "$task" "$workspace"
@@ -108,6 +122,12 @@ docker exec "$name" sh -c 'cat /sys/fs/cgroup/memory.peak'
 docker exec "$name" python3 -c 'import pathlib,sys; pid=pathlib.Path(sys.argv[1]).read_text().strip(); command=(pathlib.Path("/proc")/pid/"cmdline").read_bytes().replace(bytes([0]), b" ").strip(); assert command == b"sleep 100000", "orphan was not running"; print("detached-orphan-alive=PASS")' "$task/orphan.pid"
 docker network inspect --format '{{.Internal}}' "$network" | python3 -c 'import sys; assert sys.stdin.read().strip()=="true"; print("internal-network=PASS")'
 docker kill "$name"
+# macOS ps cannot see processes inside the VM: the stopped container (pid 0, SIGKILL)
+# is the evidence that its pid namespace, orphan included, is gone.
+state="$(docker inspect --format '{{.State.Running}} {{.State.Pid}} {{.State.ExitCode}}' "$name")"
+printf 'state after kill (running pid exit): %s\n' "$state"
+[[ "$state" == "false 0 137" ]]
+printf 'killed-state=PASS\n'
 docker rm "$name"
 printf 'Host ORPHAN scan (must be empty):\n'
 ps -ax -o pid=,command= > "$scratch/host-ps.txt"
