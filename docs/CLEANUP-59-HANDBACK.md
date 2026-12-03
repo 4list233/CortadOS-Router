@@ -50,6 +50,7 @@ Those paths were disposable test fixtures, not reusable acceptance environments.
 - New red-test commit: `7813099`. Both replacement-history and graft-history cases failed with
   `AssertionError: CleanupError not raised` before the repair (2 tests, 2 failures).
 - After repair: the focused cleanup module ran 34 tests in 12.333 s, OK, no skips.
+- Combined focused run: `CORTADOS_HOME=/tmp/cleanup-home.yiHwba CORTADOS_TASKS_DIR=/tmp/cleanup-tasks.CiCTlB CORTADOS_SCARCITY_REFRESH=off python3 -B -m unittest tests.test_cleanup_worktrees tests.test_workspaces`: 193 tests in 198.945 s, OK, no skips, exit 0.
 - `git diff --check`: exit 0.
 - Session-start `python3 -B scripts/tracker_check.py`: exit 0, clean; no #184 exception needed.
 - Full regression, independent verifier and independent reviewer: **NOT RUN / pending**.
@@ -77,5 +78,4 @@ Those paths were disposable test fixtures, not reusable acceptance environments.
   Use apply only after confirming nobody uses the exact tree; do not automate it.
 - #59 actual removals and scratch disposition remain unperformed; implementation is not issue closure.
 - Full-suite/verify-router evidence must be added only after the owner grants the suite token.
-- Push is authorized by the owner but remains subject to the installed Stack gate; a blocked push
-  must be handed to the parent, never bypassed.
+- Push attempt at implementation HEAD `982e88844b7efe57bb71db2c007225d20e2ca474` was blocked by Stack Safety Net: `Workers do not push; hand back to the integrator.` No push occurred; no retry or workaround was attempted. This was a role restriction, not tracker drift #184. Parent/integrator must push the final branch HEAD, including this evidence update.
