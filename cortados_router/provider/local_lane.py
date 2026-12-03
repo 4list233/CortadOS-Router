@@ -1162,7 +1162,8 @@ def _serve(handler, body: dict[str, Any], node: dict[str, Any], model: dict[str,
     came back before anything was written moves: a stream that breaks after its first byte stays "incomplete".
 
     `release` gives the node's in-flight count back (serve): called once the node has nothing more to do for this turn
-    and before the write that ends the answer, whatever that answer is (#182)."""
+    (it sent message_stop, or it answered or was given up on and is disconnected: `over`) and before the write that
+    ends the answer, whatever that answer is (#182)."""
     reply = [] if reply is None else reply
     # Every automatic move, and every turn of a local route pick (the orchestrator profiles, E8): effect_boundary.fenced.
     fence = (effect_boundary.Boundary.for_turn(bind_reason, body, hook=hook, conversation=conversation)
@@ -1178,11 +1179,23 @@ def _serve(handler, body: dict[str, Any], node: dict[str, Any], model: dict[str,
     # way. A pinned model (the person's choice) and a client that asked for thinking get the reply as the node sent it.
     guard = auto_routed and (not client_asked_thinking(body) or bool(model.get("thinking_forced_off")))
     conn = _connection(node["base_url"], node["connect_timeout_s"])
+    resp = None
+
+    def over() -> None:
+        """The relay reads nothing more of this turn: disconnect from the node, then give its count back. In that
+        order, because a node the relay gave up on (a stall, a blocked call) runs the turn until its client is gone.
+        The response is closed too: http.client hands it the socket of a `connection: close` answer, which conn.close()
+        then leaves open."""
+        if resp is not None:
+            resp.close()
+        conn.close()
+        release()
+
     try:
         try:
             conn.connect()
         except (OSError, http.client.HTTPException) as exc:
-            release()
+            over()
             _refused(handler, 503, "overloaded_error", "the local node is unreachable")
             _send_json(handler, 503, _error("overloaded_error", auto_routed_unavailable(
                        node, model, f"unreachable ({type(exc).__name__}: {exc}); it may be asleep or busy")
@@ -1197,7 +1210,7 @@ def _serve(handler, body: dict[str, Any], node: dict[str, Any], model: dict[str,
                                   **_auth(node)})
             resp = conn.getresponse()
         except (OSError, http.client.HTTPException) as exc:
-            release()
+            over()
             # Connected, so the node is awake: it (or its gate) refused or dropped the request.
             _refused(handler, 503, "overloaded_error", "the local node refused or dropped the request")
             _send_json(handler, 503, _error("overloaded_error", auto_routed_unavailable(
@@ -1208,7 +1221,7 @@ def _serve(handler, body: dict[str, Any], node: dict[str, Any], model: dict[str,
             return "unreachable"
         if resp.status == 401:                                   # the gate's refusal is the provider's problem,
             _bounded_read(resp)                                  # not the client's: a 503 that says so
-            release()
+            over()
             _refused(handler, 503, "overloaded_error", "the local gate refused the provider's token")
             _send_json(handler, 503, _error("overloaded_error", auto_routed_unavailable(
                        node, model, "refusing the provider's token (401: the provider's token file does not match the "
@@ -1217,7 +1230,7 @@ def _serve(handler, body: dict[str, Any], node: dict[str, Any], model: dict[str,
             return "unreachable"
         if resp.status != 200:
             raw = _bounded_read(resp)
-            release()
+            over()
             busy_answer = _gate_busy_answer(raw) if resp.status == 529 else None
             if busy_answer is not None:                          # the gate's admission limit: retryable, nothing ran
                 _note_gate(node, busy_answer.get(GATE_KEY))
@@ -1298,7 +1311,7 @@ def _serve(handler, body: dict[str, Any], node: dict[str, Any], model: dict[str,
                 try:
                     raw = resp.read()
                 finally:
-                    release()
+                    over()
                 msg = json.loads(raw)
             except (OSError, http.client.HTTPException, ValueError) as exc:
                 # A read timeout lands here too (the node stalled past read_timeout_s on a non-streaming answer).
@@ -1416,7 +1429,7 @@ def _serve(handler, body: dict[str, Any], node: dict[str, Any], model: dict[str,
                     held.extend(pending)
         except (OSError, http.client.HTTPException):
             pass                                                 # the node stalled past read_timeout_s or dropped
-        release()                                                # nothing more is read; the writes below end the answer
+        over()                                                   # nothing more is read; the writes below end the answer
         if blocked:
             return _blocked(handler, blocked, stream_started=started, profile=getattr(fence, "profile", None))
         if boundary:
@@ -1438,4 +1451,4 @@ def _serve(handler, body: dict[str, Any], node: dict[str, Any], model: dict[str,
             return "incomplete"                                  # the end of the answer never reached the client
         return "completed" if done else "incomplete"
     finally:
-        conn.close()
+        over()

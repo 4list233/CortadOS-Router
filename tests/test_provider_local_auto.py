@@ -212,6 +212,9 @@ class FakeResponse:
     def read(self, amt=None):
         return self._raw[:amt]
 
+    def close(self):
+        pass
+
 
 class FakeConnection:
     def __init__(self, status, raw):
