@@ -4533,10 +4533,11 @@ def _stack_push(d: str, ws: dict, push_url=None):
         return workspaces.push_result("failed:error", f"{type(exc).__name__}: {exc}")
 
 
-def _settle_workspace(d: str, push_url=None):
+def _settle_workspace(d: str, push_url=None, unreaped: bool = False):
     """Move the task's workspace out of active/ (workspaces.settle) once the child is over, and record it in the
     host's index.jsonl. `push_url`: the Stack push's URL as this runner decided it at start (_prepare_run); a settle
-    without it (recovery by another process) pushes nothing (`skipped:url_unverified`) and holds the work. Idempotent: a folder already settled (or a task with none) is left alone. Returns the
+    without it (recovery by another process) pushes nothing (`skipped:url_unverified`) and holds the work. `unreaped`: the runner saw its child unreaped (its
+    marker may not have been written). Idempotent: a folder already settled (or a task with none) is left alone. Returns the
     workspace record, or None when the task has no managed workspace. Never raises: the task's result stands."""
     ws = _read_json(os.path.join(d, WORKSPACE_FILE))
     spec = _read_json(os.path.join(d, "cmd.json")) or {}
@@ -4546,7 +4547,7 @@ def _settle_workspace(d: str, push_url=None):
     if ws.get("state") != "active":
         return ws
     try:
-        unreaped = os.path.exists(os.path.join(d, "unreaped.json"))
+        unreaped = unreaped or os.path.exists(os.path.join(d, "unreaped.json"))
         # An unreaped incident is never auto-pushed/archived, even after supervision
         # finally reaps it: retain the workspace for inspection.
         push = None if unreaped else _stack_push(d, ws, push_url)
@@ -5454,6 +5455,35 @@ def _stop_group(proc, pgid: int, grace: float) -> bool:
     return True
 
 
+STOP_RETRY_S = 1.0          # between stop attempts that failed outright: a raising attempt has no wait of its own
+
+
+def _try_stop_group(proc, pgid: int, grace: float, d: str, result: dict) -> bool:
+    """_stop_group for a runner that must not end while its child runs: an attempt that raises (logged once, kept in the
+    result) has only reaped the child when the Popen says so."""
+    try:
+        return _stop_group(proc, pgid, grace)
+    except Exception as exc:
+        if "stop_error" not in result:
+            result["stop_error"] = f"stopping the child failed: {type(exc).__name__}: {exc}"
+            log_event("task_stop_failed", task_id=os.path.basename(d), error=type(exc).__name__)
+        time.sleep(STOP_RETRY_S)
+        return proc.returncode is not None
+
+
+def _mark_unreaped(d: str, pid: int, result: dict) -> bool:
+    """Write unreaped.json (status's phase; the hold a later process reads). False when it could not be written: logged
+    once and kept in the result."""
+    try:
+        _write_json(os.path.join(d, "unreaped.json"), {"reason": "unreaped", "pid": pid})
+        return True
+    except OSError as exc:
+        if "unreaped_marker_error" not in result:
+            result["unreaped_marker_error"] = f"could not write unreaped.json: {type(exc).__name__}: {exc}"
+            log_event("task_unreaped_marker_failed", task_id=os.path.basename(d), error=type(exc).__name__)
+        return False
+
+
 LAUNCH_TOKEN_KEYS = ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "CORTADOS_PROVIDER_TOKEN")
 
 
@@ -5981,17 +6011,19 @@ def _run(d: str, lock_fd=None) -> int:
             except BaseException as exc:
                 # Anything failing after the spawn (even writing child.pid) must not orphan claude: stop its group first.
                 result["error"] = f"runner error after the child started: {type(exc).__name__}: {exc}"
-                reaped = _stop_group(proc, pgid, grace)
+                reaped = _try_stop_group(proc, pgid, grace, d, result)
             if not reaped:
                 note = f"the child (pid {proc.pid}) was still not reaped {KILL_REAP_S} s after SIGKILL; it may still run"
                 result["error"] = "; ".join(x for x in (result.get("error"), note) if x)
                 result["unreaped"] = True
-                _write_json(os.path.join(d, "unreaped.json"), {"reason": "unreaped", "pid": proc.pid})
                 # A timed-out wait is not an exit. Keep the runner lock and workspace
                 # in place, with credentials/logs untouched, until our Popen is reaped.
-                # Each stop attempt is bounded; supervision itself must outlive the child.
+                # Each stop attempt is bounded; supervision itself must outlive the child. Nothing in this loop may
+                # raise: the marker is only what others read, so a failed write is recorded and tried again.
+                marked = False
                 while not reaped:
-                    reaped = _stop_group(proc, pgid, grace)
+                    marked = marked or _mark_unreaped(d, proc.pid, result)
+                    reaped = _try_stop_group(proc, pgid, grace, d, result)
             result["exit_code"] = proc.returncode
             result["cancelled"] = flag["term"]
             _log_deliveries(d, steer_seen)     # a note the child took in its last moments
@@ -6089,7 +6121,7 @@ def _run(d: str, lock_fd=None) -> int:
         _children_report(d, result)
     # The child is over: its workspace leaves active/ (archive/ when pushed or no repository, else held/) before the
     # result is published, so a caller that sees the final state also sees where the folder went.
-    ws = _settle_workspace(d, push_url)
+    ws = _settle_workspace(d, push_url, unreaped=bool(result.get("unreaped")))
     if ws is not None:
         result["workspace"] = ws
     # Free text of the result redacted on disk with the launch credentials too: a late export only knows the

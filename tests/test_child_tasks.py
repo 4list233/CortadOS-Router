@@ -3411,7 +3411,7 @@ class ChildTaskTests(ChildTaskBase):
         self.assertIs(settle.call_args.kwargs["unreaped"], True)        # held without the marker too
         with open(str(ct.paths.state_dir() / ct.EVENT_LOG)) as f:
             logged = [json.loads(line) for line in f]
-        self.assertEqual([e["task_id"] for e in logged if e["event"] == "unreaped_marker_failed"], [tid])
+        self.assertEqual([e["task_id"] for e in logged if e["event"] == "task_unreaped_marker_failed"], [tid])
 
     def test_a_marker_write_that_recovers_is_kept(self):
         tid, d = self._manual_task("ok")
