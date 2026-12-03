@@ -19,18 +19,39 @@ workspace="$scratch/workspace"
 mkdir "$task" "$workspace"
 # Synthetic mounts only: permit image uid 1000 even when macOS owner uid is 501.
 chmod 0777 "$task" "$workspace"
-name="cortados-spike-$$"
+# Unique per invocation (mktemp suffix + pid): cleanup removes only what carries it.
+run_id="${scratch##*.}-$$"
+run_label="cortados.spike.run=$run_id"
+name="cortados-spike-$run_id"
 network="$name"
 cleanup() {
   status=$?
   trap - EXIT
+  fail() { printf 'cleanup: %s\n' "$1" >&2; [[ "$status" -ne 0 ]] || status=1; }
+  # A failed process substitution is invisible to set -e: capture status explicitly.
+  if ! ids="$(docker ps -aq --filter "label=$run_label")"; then
+    ids=""; fail "container enumeration failed"
+  fi
   while IFS= read -r id; do
     [[ -n "$id" ]] || continue
-    docker rm -f "$id" >/dev/null 2>&1 || true
-  done < <(docker ps -aq --filter label=cortados.spike=1)
-  docker network rm "$network" >/dev/null 2>&1 || true
-  printf '\ncleanup remaining spike containers:\n'
-  docker ps -a --filter label=cortados.spike=1
+    docker rm -f "$id" >/dev/null 2>&1 || fail "container removal failed: $id"
+  done <<< "$ids"
+  if ! ids="$(docker network ls -q --filter "label=$run_label")"; then
+    ids=""; fail "network enumeration failed"
+  fi
+  while IFS= read -r id; do
+    [[ -n "$id" ]] || continue
+    docker network rm "$id" >/dev/null 2>&1 || fail "network removal failed: $id"
+  done <<< "$ids"
+  # Any spike container still here (this run's or another's) is reported and fails
+  # the spike. Another run's container is never removed.
+  printf '\ncleanup remaining spike containers (any run; must be empty):\n'
+  docker ps -a --filter label=cortados.spike=1 || fail "final listing failed"
+  if ! ids="$(docker ps -aq --filter label=cortados.spike=1)"; then
+    fail "could not confirm zero remaining spike containers"
+  elif [[ -n "$ids" ]]; then
+    fail "spike containers remain (left in place)"
+  fi
   printf 'spike_exit=%s; synthetic artifacts retained at %s\n' "$status" "$scratch"
   exit "$status"
 }
@@ -41,11 +62,11 @@ printf 'Container stage 1 spike — %s\n' "$(date -u)"
 docker version
 "$ROOT/scripts/container_image.sh" verify cortados-task
 docker image inspect --format 'id={{.Id}} digests={{json .RepoDigests}}' cortados-task
-docker network create --internal --label cortados.spike=1 "$network"
+docker network create --internal --label cortados.spike=1 --label "$run_label" "$network"
 # This sentinel must NOT be visible: its parent is deliberately not mounted.
 printf 'host-only\n' > "$scratch/not-mounted"
 start="$(python3 -c 'import time; print(time.monotonic())')"
-docker run -d --name "$name" --label cortados.spike=1 \
+docker run -d --name "$name" --label cortados.spike=1 --label "$run_label" \
   --network "$network" --read-only --cap-drop ALL --security-opt no-new-privileges \
   --pids-limit 128 --memory 768m --cpus 1 --user 1000:1000 --tmpfs /tmp:rw,nosuid,nodev \
   --mount "type=bind,src=$task,dst=$task" \
@@ -93,6 +114,7 @@ ps -ax -o pid=,command= > "$scratch/host-ps.txt"
 python3 -c 'import re,sys; s=open(sys.argv[1]).read(); matches=[x for x in s.splitlines() if re.search(r"(?:^|[ /])sleep 100000\s*$",x)]; print("\n".join(matches)); assert not matches, "orphan sleep found on host"' "$scratch/host-ps.txt"
 printf 'All remaining containers (empty required on dedicated spike host):\n'
 docker ps -a
-[[ -z "$(docker ps -aq)" ]]
+remaining="$(docker ps -aq)"
+[[ -z "$remaining" ]]
 printf 'ORPHAN=PASS\n'
 printf 'Results file: %s\n' "$report"

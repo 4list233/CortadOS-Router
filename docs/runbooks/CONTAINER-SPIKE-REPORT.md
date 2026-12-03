@@ -20,8 +20,12 @@ scripts/container_spike.sh /tmp/cortados-container-spike-20261201.txt
 
 Use a new report filename on each attempt. Run on a dedicated/quiet Docker host:
 the spike requires `docker ps -a` empty after removal; it never removes unrelated containers.
-All spike containers/networks have `cortados.spike=1`; EXIT/INT/TERM cleanup targets
-every spike-labelled container (including leftovers), plus this invocation's named network. Synthetic mount artifacts remain under
+All spike containers/networks have `cortados.spike=1` and this invocation's unique
+`cortados.spike.run=<id>`. EXIT/INT/TERM cleanup removes **only** containers and the network
+carrying this run's label. Spike containers left by other runs are listed, never removed,
+and make the spike fail if present at the end.
+Cleanup enumeration/removal failures also make the spike fail;
+a successful body cannot mask failed cleanup. Synthetic mount artifacts remain under
 `~/CortadOS/active/container-spike.*` for ownership inspection.
 No token is passed and no home/repository mount is used.
 No proxy/learn mode or five-minute real prompt here: those are deferred to stage 3.
@@ -82,8 +86,9 @@ RSS counts shared pages more than once; inaccessible cwd readings reduce classif
 
 Sample taken local 2026-12-01 (2026-12-02 UTC above). The current proposal is
 **7 GiB reserve / 9 GiB VM**, versus D5's owner-approved
-**8 GiB reserve / 8 GiB VM / 7 vCPU**. This is a newer point sample, **not authority to
-change D5**. The setup runbook uses D5: 8 GiB reserve, 8 GiB VM, 7 vCPU.
+8 GiB reserve / 8 GiB VM. This is a newer point sample, **not authority to
+change D5**. The setup runbook uses 8 GiB reserve, 8 GiB VM and **8 vCPU**
+(owner decision 2026-12-03: all 8 cores, replacing the 7 vCPU plan).
 Owner should remeasure after reducing the bridge pool before allocating
 more VM memory. Memory-only slot counts above are not safe admission recommendations;
 the Pro remains default 1 (range 1–2), Studio 2 after trial.
@@ -203,3 +208,130 @@ Separate reviewer/verification remains required; the builder does not approve.
 - [BOUNDED] No new policy decisions or dependencies. Cleanup intentionally removes
   spike-labelled leftovers, never unrelated containers. Live Docker evidence remains NOT RUN.
   No separate decisions ledger written outside owned paths.
+
+## Recovery handback — t20261202231042-351d333e (2026-12-02)
+
+Role: worker; profile built-to-last / feature; cstack 0.2.0,
+bundle `105621741f548d5871ebdb494f6624e16cd802bfca3689c7a77b5249c5da8ea9`.
+Recovered branch `wip-138-stage1`, base
+`94de6a5ef3f6b3fb54f25f69c953679dcbd69cd5`.
+**BLOCKED at commit/push:** committed HEAD is red-test commit
+`4f1cd383930a98a2722081bfbc28c964eac8c8e4`. The green fix and this handback
+remain **uncommitted** in the four paths listed by `git status`; the focused
+green evidence below is for that dirty candidate, not for HEAD alone.
+**Resolved 2026-12-03:** the orchestrator decided on invocation-only cleanup; task
+t20261203173519-d2f8724e implements it. The rest of this section is the historical record.
+The commit command was denied by the permission classifier because the existing
+spike contract sweeps labelled leftovers from prior invocations. No workaround,
+retry or push was attempted. The owner/orchestrator must resolve authorization
+for that specific cleanup contract before committing and pushing; do not silently
+weaken it to invocation-only removal. This is not an integrated or published fix.
+
+### Offline evidence and scope
+
+- Read saved stage-one commits, both handbacks, prior review `96d8fec`,
+  AGENTS/CLAUDE, standards 00/01 from
+  `~/CortadOS/repos/Ai-Coding-std-workflow/standards/` (the documented
+  `~/code/` checkout is absent), and the configured Stack pack's
+  `cstack/LIFECYCLE.md` / handback template.
+- Adopted the existing pin owner, Dockerfile and scripts; no competing image or
+  capacity implementation. Prior fixes remain: Python excluded from reserve;
+  all spike-labelled containers swept; exact Claude apt revision separated from
+  CLI version; orphan cmdline NUL bytes normalized.
+- Fixed an additional offline defect: the cleanup trap previously ignored
+  enumeration/removal failures and could exit 0 despite failed cleanup.
+  Capture Docker command status, attempt the remaining cleanup, verify zero
+  labelled containers, and retain a pre-existing nonzero exit.
+  Track whether this invocation created its network so an earlier failure does
+  not attempt removal of an uncreated network.
+- Red commit `4f1cd38`: focused command ran **8 tests, 4 failing subtests**
+  (enumeration, container removal, network removal, leftovers). All Docker calls
+  in this regression are a shell function, not the Docker executable.
+- Green: `CORTADOS_HOME=<throwaway> CORTADOS_TASKS_DIR=<throwaway>
+  CORTADOS_SCARCITY_REFRESH=off python3 -B -m unittest
+  tests.test_container_images tests.test_host_capacity_measure`:
+  **8 collected / 8 executed / 8 passed / 0 skipped**, including shell syntax,
+  embedded Python compilation, schema/hash and reserve fixtures.
+  `git diff --check`: exit 0. Isolated `core.py table`: **table v 25 ok**.
+- Tracker at the recovery base above: **exit 0, clean**, 77 open issues,
+  Live status 2026-12-02. No tracker edits; #184 drift, if reported later,
+  belongs to the orchestrator rather than this worker.
+- **Full suite NOT RUN by explicit preparation instruction**; a separate task
+  must serialize it on the final head. Earlier failing runs above are historical,
+  not evidence for this candidate. Static type check N/A (none configured).
+  Router verification skill NOT RUN: its full-suite prerequisite is unmet.
+- **Independent verification/review PENDING.** Prior reviewer
+  `t20261202183848-5239e287` died; there is no approval from that task.
+  Not approved for integration. No merges, installs, runtime startup, licence
+  acceptance, Docker execution, provider calls, issue comments or #60 edits.
+- [BOUNDED] Extended the existing trap and offline tests only; no dependency,
+  routing policy, pin update or host allocation change. No separate decisions
+  ledger outside the assigned artifact scope. No live build/containment claim.
+
+### Owner recommendation: Docker Desktop versus Colima
+
+**Keep the approved choice: Desktop on the interactive Air for the first pilot;
+Colima on the headless Studio only after a separate approval.** Desktop gives
+the owner a supported macOS/Windows UI and documented WSL2 integration. Colima
+avoids the Desktop subscription/app layer and is a better operational fit for
+a headless Mac, but its VM, startup service, CLI/context and file-sharing settings
+need their own installation and acceptance; it is not a drop-in verified host.
+
+- [Docker Desktop licensing](https://docs.docker.com/subscription/desktop-license/)
+  permits free personal, educational and qualifying noncommercial open-source use;
+  small-business use requires **both fewer than 250 employees and less than
+  US$10 million annual revenue**. Larger-enterprise professional use and government
+  use require a paid subscription. The recorded personal-use posture is eligible,
+  not a blanket entitlement for future commercial work.
+  The owner must review the current
+  [subscription agreement](https://www.docker.com/legal/docker-subscription-service-agreement/)
+  and accept applicable terms themselves; no agent has done so.
+- [Colima's official project](https://github.com/abiosoft/colima) supports Intel
+  and Apple-silicon macOS and Linux, with Docker among its runtime choices.
+  Its [MIT licence](https://github.com/abiosoft/colima/blob/main/LICENSE) has no
+  Desktop-style subscription requirement. This covers Colima itself, **not**
+  a waiver of licences/terms for its dependencies, images or Claude.
+  Choosing Colima does not require Docker Desktop; installing Desktop alongside
+  it still subjects Desktop use to Desktop's terms.
+- On Windows RTX3060 use **Linux amd64 containers with the WSL2 backend**, not a
+  Windows-container variant of this image. Colima is not the Windows recommendation.
+  See [official WSL2 integration](https://docs.docker.com/desktop/features/wsl/).
+  The RTX3060 is irrelevant to this CPU-only task-image spike: no GPU flag or model
+  server is needed. Future GPU workloads are separate scope; Docker documents
+  [NVIDIA/WSL2 GPU prerequisites](https://docs.docker.com/desktop/features/gpu/),
+  including compatible current NVIDIA drivers and an updated WSL kernel.
+- **One image recipe/pin contract, two Linux architectures:** use this Dockerfile
+  and the same reviewed table on Apple-silicon Macs (`linux/arm64`) and WSL2
+  (`linux/amd64`). Node selects architecture-specific checksums; apt selects the
+  platform catalog. These are distinct architecture-specific image binaries/IDs,
+  not one byte-identical image or a claimed published multi-platform manifest.
+  First-build base digest must be checked as a multi-platform index supporting
+  both architectures before reuse; a single-platform digest blocks the other host.
+  Direct Debian pins were previously catalog-checked on arm64 only; **amd64 build
+  success remains unproven**. Do not relax unavailable pins or infer build success
+  from label equality.
+
+### Owner live pilot checklist — not executed
+
+1. Review licensing and approve installation/runtime work separately. Follow
+   [owner setup](CONTAINER-HOST-SETUP.md); preserve D5 Air **8 GiB reserve /
+   8 GiB VM / 8 vCPU** (8 cores: owner 2026-12-03). Remeasure Pro independently; Studio remains later scope.
+2. On a quiet, dedicated Docker host, record client/server versions, active context,
+   Linux architecture and VM resources. Require no unrelated containers. Never
+   expose the Docker socket or pass/mount GitHub tokens, SSH home or private home.
+3. Run the build/verify commands at the top of this report. Review/commit the
+   resolved base digest and pins label; record image ID/platform and verify base
+   index support for both arm64 and amd64. Stop if any exact package is unavailable.
+4. Run the synthetic spike with a fresh results path. Preserve stdout, timings,
+   inspected mounts, host UID mapping, internal-network refusal, detached-orphan
+   proof before kill, host scan after kill, instantaneous stats and cgroup peak.
+   Require final zero containers plus successful cleanup; a failed/unknown Docker
+   operation is a failure, not an empty successful reading.
+5. Repeat native build/verify and the applicable synthetic checks on Linux amd64
+   under WSL2 before declaring cross-platform acceptance. Use WSL Linux filesystem
+   paths and confirm uid 1000 ownership mapping; do not assume macOS VirtioFS
+   semantics hold on Windows bind mounts.
+6. Attach actual measurements to the still-empty result cells above, without
+   replacing failed attempts. Obtain separate exact-head full-suite verification
+   and independent review. Real credentials/proxy/learn-mode and real task pilot
+   remain stage 3 and need their own authorization; do not enable routing here.

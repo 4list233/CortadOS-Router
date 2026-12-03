@@ -26,6 +26,10 @@ digests and stale/missing labels. Labels attest configuration, not independent p
 The build context is only this directory (not the private checkout or host home).
 Both arm64 and amd64 use the same Dockerfile. Build on the target host; Node's Docker
 `TARGETARCH` mapping selects the checksum and maps amd64 to Node's x64 name.
+On Windows use Linux amd64 containers under WSL2, not Windows containers; the
+RTX3060 is not required by this CPU-only image. Architecture-specific image IDs
+will differ. Both native builds remain unproven; see the recovery handback and
+owner checklist in the spike report, including the base index/platform check.
 
 ## Provenance and package policy
 

@@ -19,9 +19,10 @@ Recheck eligibility if use changes. No worker may accept terms or install softwa
    Software updates: **Automatically check for updates** off. Choose **Apple
    Virtualization framework** and **VirtioFS** (version-dependent placement may be
    under Virtual Machine Options). Do not enable Docker VMM instead.
-4. Settings → Resources: **CPUs 7; Memory 8 GB; Swap 1 GB; disk limit 64 GB**.
+4. Settings → Resources: **CPUs 8; Memory 8 GB; Swap 1 GB; disk limit 64 GB**.
    File sharing must include **/Users/4list**. Apply and restart.
-   These are D5's 16-GiB Air allocations: host reserve **8 GiB + 1 CPU**.
+   D5's 16-GiB Air memory split: host reserve **8 GiB**. CPUs: all 8 cores
+   (owner decision 2026-12-03, replacing the 7 vCPU plan).
    Only after the separate provider bridge-pool cap is installed and measured may
    the owner reduce reserve to 6 GiB and increase the VM to 10 GiB.
 5. Keep the login session and Docker app running. From another machine's ssh session:
