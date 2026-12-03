@@ -26,7 +26,8 @@ from cortados_router.safe_text import escape_controls  # noqa: E402
 from cortados_router.standard_usage import eq_usd, load_prices, weighted_tokens  # noqa: E402
 
 NO_TASK, NO_PROFILE, UNKNOWN = "(no task)", "(no profile)", "unknown"
-DB_TIMEOUT_S = 5        # a busy ledger is reported as missing, not waited out
+LINE_CAP = 400          # a report line is under 200 characters; a longer one is a hostile or broken name
+DB_TIMEOUT_S = 5       # a busy ledger is reported as missing, not waited out
 
 
 def day_bounds(day: datetime.date) -> tuple:
@@ -149,12 +150,12 @@ def line(name: str, r: dict) -> str:
         note.insert(0, str(r["profile"]))
     if r.get("state"):
         note.append(str(r["state"]) + (f" ({r['stop_reason']})" if r.get("stop_reason") else ""))
-    return escape_controls(f"  {name[:44]:44s} {usd:>10s} {tok:>16s} tok {r['rows']:>5d} rows  {'; '.join(note)}".rstrip())
+    return escape_controls(f"  {name[:44]:44s} {usd:>10s} {tok:>16s} tok {r['rows']:>5d} rows  {'; '.join(note)}".rstrip(), LINE_CAP)
 
 
 def text(rep: dict) -> str:
     out = [f"Cost report {rep['date']} ({rep['tz']} day), $-eq"]
-    out += [escape_controls("  MISSING " + m) for m in rep["missing"]]
+    out += [escape_controls("  MISSING " + m, LINE_CAP) for m in rep["missing"]]
     out += ["Conversations routed that day (router.db)", line("total", rep["total"])]
     for g, title in (("by_profile", "by profile"), ("by_task", "by task"), ("by_model", "by model"), ("by_lane", "by lane")):
         out += [" " + title] + ([line(k, r) for k, r in rep[g].items()] or ["  unknown (nothing recorded)"])

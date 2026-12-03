@@ -42,7 +42,7 @@ REASONS = ("spend_cap_item", "spend_cap_day", "spend_unreadable")
 
 
 class CapError(Exception):
-    """The caps table cannot be used. A start under a Stack profile is refused, never run uncapped."""
+    """The caps table cannot be used. With caps switched on, a start under a Stack profile is refused, never uncapped."""
 
 
 class SpendUnreadable(Exception):
@@ -81,6 +81,15 @@ def load_caps(path=None) -> dict:
         if new not in t["profiles"]:
             raise CapError(f"{TABLE}: alias {old!r} names a profile that has no cap entry")
     return t
+
+
+def switch(path=None):
+    """The table's `enabled` as written, whatever else is wrong with the table; None when it cannot be read. Caps that
+    are not known to be on refuse nothing (owner decision pending, Stack D-17): only an enabled table fails closed."""
+    try:
+        return _load(caps_path() if path is None else path).get("enabled")
+    except (OSError, ValueError):
+        return None
 
 
 def canonical(profile, path=None) -> str:
@@ -300,15 +309,15 @@ class Monitor(threading.Thread):
     """Reads a capped task's spend every `check_s` off the runner's own loop (a slow provider must not delay a cancel)
     and decides. The runner reads `verdict` (None, or judge()'s dict / spend_unreadable) and asks due() when to stop."""
 
-    def __init__(self, d: str, cap: dict, fetch, *, check_s, unreadable_max_s, safe_point_max_s, write, canonical):
+    def __init__(self, d: str, cap: dict, fetch, *, check_s, unreadable_max_s, safe_point_max_s, write, table=None):
         super().__init__(name="cortados-spend-monitor", daemon=True)
+        self.table = table                  # the caps table the start read; the owner's switch in it is honoured live
         self.d, self.cap, self.fetch, self.write = d, cap, fetch, write
         self.root, self.tid = os.path.split(d)
         self.check_s, self.unreadable_max_s, self.safe_point_max_s = check_s, unreadable_max_s, safe_point_max_s
-        self.canonical = canonical
         self.tail = StreamTail(os.path.join(d, "stdout.log"))
         self.halt = threading.Event()
-        self.verdict, self.verdict_at, self.safe_point = None, None, None
+        self.verdict, self.verdict_at, self.safe_point, self.stopped_for = None, None, None, None
         self.good_at = time.monotonic()
         self.rec = {"cap": cap, "state": "pending", "source": "unknown", "day_base_usd": 0.0}
         self._lock = threading.Lock()
@@ -326,7 +335,7 @@ class Monitor(threading.Thread):
         rec = dict(self.rec)
         try:
             t = totals(self.root, self.tid, self.cap["profile"], self.fetch, now, answered=answered,
-                       canonical=self.canonical)
+                       canonical=lambda p: canonical(p, self.table))
             if rec.get("day") not in (None, t["day"]):
                 rec["day_base_usd"] = rec.get("own_usd") or 0.0     # the day rolled over: the last reading before it
             rec.update(state="ok", source="ledger", day=t["day"], at=now, own_usd=round(t["own_usd"], 6),
@@ -345,8 +354,11 @@ class Monitor(threading.Thread):
                 found = {"reason": "spend_unreadable", "message": f"its spend could not be read for {blind:.0f} s "
                          f"(limit {self.unreadable_max_s} s): {why}; the cap for Stack profile "
                          f"{self.cap['profile']} cannot be kept without it"}
+        if switch(self.table) is False:
+            found = self.verdict = None     # switched off while it ran: nothing is stopped
         if self.verdict is None and found is not None:
             self.verdict_at, self.verdict = time.monotonic(), found
+        rec.pop("stopping", None)
         if self.verdict is not None:
             rec["stopping"] = self.verdict["reason"]
         self.rec = rec
@@ -357,21 +369,22 @@ class Monitor(threading.Thread):
 
     def due(self) -> bool:
         """Whether the runner should stop the child now: a verdict, at a safe point or after safe_point_max_s."""
-        if self.verdict is None:
+        verdict = self.verdict              # one reading: the monitor thread may withdraw it at any moment
+        if verdict is None:
             return False
         with self._lock:
-            if not self.tail.read():
-                self.safe_point = True
-                return True
-        if time.monotonic() - self.verdict_at >= self.safe_point_max_s:
-            self.safe_point = False
-            return True
-        return False
+            safe = not self.tail.read()
+        if not safe and time.monotonic() - self.verdict_at < self.safe_point_max_s:
+            return False
+        if switch(self.table) is False:
+            return False                    # switched off since the last reading, which withdraws the verdict
+        self.safe_point, self.stopped_for = safe, verdict
+        return True
 
     def stop_message(self) -> str:
         how = ("between tool calls" if self.safe_point else
                f"in the middle of a tool call (no safe point within {self.safe_point_max_s} s)")
-        return (f"stopped at its spend cap: {self.verdict['message']}. The child was stopped {how}; its work, its "
+        return (f"stopped at its spend cap: {self.stopped_for['message']}. The child was stopped {how}; its work, its "
                 "partial result and its workspace are kept")
 
     def finish(self, stopped: bool, output) -> dict:
