@@ -1,3 +1,5 @@
 ts	phase	decision	why	evidence	result
+2026-12-02	BUILD	[BOUNDED] Refuse cleanup with replacement refs or grafts using workspaces._replace_problem	Synthetic ancestry cannot prove real commits merged	7813099; tests.test_cleanup_worktrees	Two red regressions, then 34 focused tests pass; no actual cleanup
+2026-12-02	BUILD	[FIXED] Keep full-suite and live actions pending	Owner reserves suite token and forbids live changes	Task brief; docs/CLEANUP-59-HANDBACK.md	Focused tests only; no issue closure or readiness comment
 2026-12-02	BUILD	[BOUNDED] Extend existing SpawnSiteTests for both Claude account backends	Reuse fake-CLI subprocess coverage; do not start vendor CLIs or access live account files	tests/test_child_env.py	New test checks all four model aliases and subagent/side-call defaults
 2026-12-02	BUILD	[FIXED] Integrate requested branches and current origin/main without manual conflict edits	Owner explicitly requested combined candidate	Merge commits ef9324a, 56aaccc, 5cb8910	All merges clean; no deploy or manual push

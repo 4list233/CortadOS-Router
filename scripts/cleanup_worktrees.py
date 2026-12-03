@@ -197,6 +197,13 @@ def scratch_files(repo: str) -> list:
 
 
 def base_commit(repo: str) -> str:
+    # Reuse the workspace owner's history-integrity check. Both our git calls and
+    # its recovery helpers must see real ancestry, not replacement objects/grafts.
+    common = _git(["rev-parse", "--git-common-dir"], repo).strip()
+    common = os.path.realpath(os.path.join(repo, common))
+    problem = ws._replace_problem(common, common)
+    if problem:
+        raise CleanupError(problem)
     try:
         return _git(["rev-parse", "--verify", "--quiet", BASE + "^{commit}"], repo).strip()
     except ws.WorkspaceError as exc:
