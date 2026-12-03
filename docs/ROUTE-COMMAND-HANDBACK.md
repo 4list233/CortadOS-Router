@@ -36,8 +36,9 @@ null, and the account is its own field (`claude` + `A`). No field the fixture ha
   `test_live_mod_fixture_matches_live_collect` and `test_the_session_fixture_is_current` (fixtures lack main's new
   `hosting` field). The same 2 fail on a clean checkout of 7bf5361 (93 run). Commit a32d578 on
   `origin/integrate-20261203-batch-b` regenerates them; not copied here, as it belongs to that task.
-- Not run by this task: `tests.test_provider` on its own and the full suite (the Stop gate runs the suite); verify-router
-  (it follows a passing suite, and no Python changed).
+- `tests.test_provider`: 371 run, OK.
+- Not run by this task: the full suite (the Stop gate runs it); verify-router (it follows a passing suite, and no Python
+  changed).
 
 ## Open
 - Main (or batch-b) must land a32d578, else the full suite fails on those two tests, whatever this branch does.
