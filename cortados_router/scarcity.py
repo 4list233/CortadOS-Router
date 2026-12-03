@@ -179,8 +179,9 @@ def _plain(raw: bytes) -> str:
 
 # The probe's PTY size (tui_capture sets it with TIOCSWINSZ).
 _PTY_ROWS, _PTY_COLS = 60, 160
-# The workspace-trust prompt as tui_capture detects it. answer_trust=True (claude / codex / cursor, unchanged from main)
-# sends one Enter for it; the agy lane never answers it (#144 fix round 5): it refuses `workspace_not_trusted` instead.
+# The workspace-trust prompt as tui_capture detects it. answer_trust=True (claude / codex / cursor)
+# answers it once (Down first when the selector is on "No, exit", then Enter); the agy lane never answers it
+# (#144 fix round 5): it refuses `workspace_not_trusted` instead.
 _TRUST_PROMPT = r"trust\s+(this|the\s+contents)|Trust\s+this\s+workspace"
 # Composer glyphs are painted in the installed CLIs, unlike Codex's old "Model:" label.
 # Keep a positive marker AND raw-mode/quiet checks; a raw dialog is not a composer.
@@ -527,11 +528,19 @@ def tui_capture(argv: list[str], command: str, done: str, env: dict[str, str], b
         if eof:
             mark = len(buf)
             return ""
+        def _trust_yes() -> None:
+            # Claude Code 2.1.3xx defaults its trust prompt to "No, exit": Enter alone declines and the CLI quits.
+            # Move the selector to "Yes, I trust this folder" first (2026-12-03 hotfix; captured live on the Air).
+            if re.search(r"\u276f\s*No,\s*exit", _plain(buf)):
+                send(b"\x1b[B", "Down (select Yes, trust)")
+                pump(1.5, quiet_s=0.5, mark=len(buf))
+            send(b"\r", "Enter (workspace trust)")
+
         if answer_trust and trust_seen():
             stage = "trust"
             if wait_input and not wait_until(reads_input) and not eof:
                 raise ProbeNotReady("the CLI never read input at its trust prompt; nothing was typed")
-            send(b"\r", "Enter (workspace trust)")
+            _trust_yes()
             pump(boot_s, until=ready, mark=len(buf))      # a fresh window, as on main (#144 fix round 6)
             startup_chars = len(_plain(buf))
             ready_seen = bool(ready and _screen_has(ready, _plain(buf)))
@@ -548,7 +557,7 @@ def tui_capture(argv: list[str], command: str, done: str, env: dict[str, str], b
             ok = wait_until(composer)
             if not ok and not eof and answer_trust and not answered and trust_seen() and reads_input():
                 stage, answered = "trust", True          # painted only after the boot read: answered once, here
-                send(b"\r", "Enter (workspace trust)")
+                _trust_yes()
                 ok = wait_until(composer)
             if eof:
                 mark = len(buf)
