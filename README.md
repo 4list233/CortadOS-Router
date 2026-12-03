@@ -259,8 +259,8 @@ tests/                     stdlib unittest suite; tests/integration needs a Herm
 ## Quickstart
 
 ```bash
-# tests and table (stdlib only, no network, no CLIs opened)
-python3 -B -m unittest discover -s tests -t .
+# tests and table (stdlib only, no network, no CLIs opened); one full suite at a time per host (#110)
+python3 -B scripts/suite_slot.py run -- python3 -B -m unittest discover -s tests -t .
 python3 -B cortados_router/core.py table                 # -> table v 17 ok
 
 # a routing decision, changing nothing (needs S1 reachable; the switches protect live state + subscriptions)
@@ -1189,6 +1189,28 @@ Left open, none demonstrated as the cause:
 No code here can stop such a `pkill`. So: stop a suite by the pid you started (or the tool's own task stop), never with
 `pkill`/`killall`/`kill $(pgrep …)` on a pattern.
 
+### One full suite at a time per host
+
+`python3 -B scripts/suite_slot.py run [--label TEXT] [--max-wait SECONDS] [--grace SECONDS] -- COMMAND...` (#110; stdlib,
+macOS and Linux) waits for the host's one slot, runs the command in its own process group and returns its exit code
+(128+n for a death by signal n). Reason: on 2026-12-02 up to a dozen suites shared the Air, each slower than the gate's
+limit, and `pgrep` wait loops matched their own shells. `suite_slot.py status` prints owner and queue as JSON.
+
+- **Authority:** an exclusive `flock` on `~/.config/cortados/suite-slot/slot.lock` (home from the password database, so a
+  throwaway `CORTADOS_HOME` or `HOME` cannot make a second slot; `CORTADOS_SUITE_SLOT_DIR` is for tests only). Folder 0700,
+  files 0600, no symlinks, else exit 125 and nothing runs. Never delete its files by hand: a run refuses a replaced lock.
+  `owner.json` is information; with the lock free, status calls it `stale`.
+- **Queue:** first come, first served; a waiter holds a flock on its ticket, so a dead waiter is skipped. No wait limit
+  unless `--max-wait` (exit 75 with the owner). `[ESCALATE]`: any default limit is the owner's decision.
+- **End:** TERM/INT to the wrapper goes to the command's group; what is left gets SIGKILL after `--grace` (10 s). The same
+  clean-up ends leftovers of a finished command (its exit code stands). A guard process ends the group if the wrapper is
+  SIGKILLed. A process that left the group (its own session) neither holds the slot nor is ended. Killing wrapper and
+  guard at once leaves the command running without the slot.
+- **Nested:** a run inside a held slot proves itself with `CORTADOS_SUITE_SLOT_TOKEN` and starts at once, in the same group.
+- **Gate:** with `CSTACK_STEP_WAIT_FILE` naming an existing file, `{"state":"waiting","at":…}` and
+  `{"state":"running","at":…}` lines are appended, so the Stack stop gate can leave the wait out of its step timeout. The
+  command itself does not see the variable. A run that stops while waiting leaves only `waiting`.
+
 ### Nested tasks: sub-orchestrators (one more layer)
 
 Owner decision 2026-11-25; design, threat model and open decisions in `docs/NESTED-TASKS.md`. Depth: the main session
@@ -1504,7 +1526,7 @@ view"), which is where the dashboard's Usage and Live tabs read hardware; nothin
 
 **Known limits:** pointing a whole session at the provider (`cortados`, `sub/`, `api/`) needs the Claude Code CLI, not the desktop app (the routed-subagents mod runs under both); a routed subagent has built-in tools only (no MCP, no browser) and runs under a 10-minute cap; worktree-isolated, remote, forked and named subagents pass through unrouted, not through the provider; and a Codex client on `/v1/responses` cannot use a `sub/`/`api/` pin (refused with 400) — it always routes through `cortados`.
 
-**Tests:** `python3 -B -m unittest discover -s tests -t .` runs **2069 tests, OK, 7 skipped** (2026-11-08) (the Hermes integration suite, which needs an importable Hermes). The tests pin a benchmark catalog (`tests/fixtures/`), so the nightly table refresh cannot break them.
+**Tests:** `python3 -B scripts/suite_slot.py run -- python3 -B -m unittest discover -s tests -t .` runs **2069 tests, OK, 7 skipped** (2026-11-08) (the Hermes integration suite, which needs an importable Hermes). The tests pin a benchmark catalog (`tests/fixtures/`), so the nightly table refresh cannot break them.
 
 ## License
 

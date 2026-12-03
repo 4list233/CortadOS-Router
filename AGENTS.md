@@ -124,7 +124,11 @@ is the long form.
 
 ## Commands
 - Full suite (run before calling any change done):
-  `CORTADOS_HOME=$(mktemp -d) python3 -B -m unittest discover -s tests -t .`
+  `CORTADOS_HOME=$(mktemp -d) python3 -B scripts/suite_slot.py run -- python3 -B -m unittest discover -s tests -t .`
+  `suite_slot.py` (#110) runs one full suite per host: it waits, first come first served, for a kernel lock
+  (`python3 -B scripts/suite_slot.py status` shows owner and queue), so run it in the background and never wait with
+  `pgrep` loops or lock files of your own. To give up, send TERM to the `suite_slot.py` pid you started. Focused runs
+  need no slot. Tests: `tests/test_suite_slot.py`; README "One full suite at a time per host".
   The throwaway home is still the rule (the live `~/.cortados` state). The suite itself forces
   `CORTADOS_SCARCITY_REFRESH=off` and guards `pty.fork` against every vendor CLI (`tests/__init__.py`, #171), so the
   switch is no longer needed for safety; setting it in the shell as well stays recommended (it also covers ad-hoc
@@ -196,7 +200,7 @@ leaves the gates out gets work without them).
   every outward effect (push, post, send, deploy, issue edits) named.
 - An acceptance check with a runnable command.
 - The standard's gates, named in the brief: spec with that acceptance check → focused tests → the full suite
-  (`python3 -B -m unittest discover -s tests -t .`) → review by a different task than the builder (any model;
+  (`python3 -B scripts/suite_slot.py run -- python3 -B -m unittest discover -s tests -t .`) → review by a different task than the builder (any model;
   task identity is what must differ, LIFECYCLE.md REVIEW). The builder never approves its own work.
 - The task's Stack role (LIFECYCLE.md §2: worker, verifier, reviewer, ...). Once Stack stage 1 (#133) is live, build
   tasks are started with a Stack profile/role through `start_task`; until then the role is stated in the brief.
