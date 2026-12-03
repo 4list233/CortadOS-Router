@@ -180,6 +180,19 @@ class SlotExclusion(SlotBase):
         ps = [self.start(*self.py(code, self.root / "marker")) for _ in range(5)]
         self.assertEqual([p.wait(DEADLINE_S) for p in ps], [0] * 5)
 
+    def test_cold_start_create_race(self):
+        """macOS: open(O_CREAT) of a name another process is creating may fail with ENOENT (14 of 480 cold starts)."""
+        code = ("import os,sys\nsys.path.insert(0,sys.argv[1])\nimport suite_slot\n"
+                "real,failed=os.open,set()\n"
+                "def racing(path,flags,*a,**k):\n"
+                "  if flags & os.O_CREAT and path in ('queue.lock','slot.lock') and path not in failed:\n"
+                "    failed.add(path); raise FileNotFoundError(2,'raced',path)\n"
+                "  return real(path,flags,*a,**k)\n"
+                "os.open=racing\nsuite_slot.Slot()\nprint(sorted(failed))\n")
+        r = subprocess.run(self.py(code, str(SCRIPT.parent)), env=self.env(), capture_output=True, text=True,
+                           timeout=DEADLINE_S)
+        self.assertEqual((r.returncode, r.stdout), (0, "['queue.lock', 'slot.lock']\n"), r.stderr)
+
     def test_fifo_order(self):
         self.hold("a")
         self.up("a")
