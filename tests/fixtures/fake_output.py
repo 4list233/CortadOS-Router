@@ -45,8 +45,12 @@ def ready_path(directory, task_id):
 
 
 def publish_ready():
-    """In the fake: its startup is done. The runner gives every child its task id in CORTADOS_TASK_ID."""
-    with atomic_output(ready_path(os.getcwd(), os.environ["CORTADOS_TASK_ID"])) as stream:
+    """In the fake: its startup is done. start_task gives every child its task id in CORTADOS_TASK_ID; a runner a test
+    drives in-process by hand has none, and nobody waits for such a child's readiness (a waiter would fail)."""
+    task_id = os.environ.get("CORTADOS_TASK_ID")
+    if not task_id:
+        return
+    with atomic_output(ready_path(os.getcwd(), task_id)) as stream:
         json.dump({"pid": os.getpid()}, stream)
 
 
