@@ -204,7 +204,7 @@ v2 moves Codex share by +1.2 points and widens the spread.
 | B2 | Demand is priced at the model that happened to serve it. A classifier call costs 4× more on Opus than Sol, so `flex` (53.7 $-eq/h) includes the cost being fixed, and L sits at 100. | S2, Q20 |
 | B3 | Weights assume cost per conversation is proportional to list price; measured 8.5× against 2×. | §6, Q15 |
 | B4 | Owner rate is lost on reset: `owner_direct_rates` needs ≥ 6 h since the last drop, so A's 0.19 %/h (~17 points to 12-07) is planned as 0. | S3: returns only `codex: 0.0` |
-| B5 | One burst of 94 degraded rows on 12-02 becomes 15.1 points of forced Codex use to 12-10 (1.09 $-eq/h × 152 h), cutting Codex's rate. 12-03 had 2. | S5, Q22 |
+| B5 | Forced Codex demand (mostly 94 degraded rows, one burst on 12-02, plus Codex pins) becomes 15.1 points to 12-10 (1.09 $-eq/h × 152 h), cutting Codex's rate. 12-03 had 2 degraded rows. | S5, Q22 |
 | B6 | Reset credit is undeployed, its draft config is wrong, and its handback says full regression is still pending. | §6, `docs/MANUAL-RESETS.md` on that branch |
 
 Gates before turn-on:
@@ -618,5 +618,5 @@ CORTADOS_HOME=/tmp/sv-eval/home CORTADOS_SCARCITY_REFRESH=off python3 -B /tmp/sv
   --repo /tmp/sv-eval/replay --db /tmp/sv-eval/copy/router.db --data /tmp/sv-eval/copy --usage-db /tmp/sv-eval/copy/usage.db \
   --owner-rate claude=0.2 --policy before --out /tmp/sv-eval/out/before.json                  # also equal-pace -> ep.json
 python3 -B /tmp/sv-eval/replay/scripts/scarcity_v2_replay.py --compare /tmp/sv-eval/out/before.json /tmp/sv-eval/out/ep.json
-CORTADOS_HOME=<empty dir> python3 -B -m cortados_router.orchestrator_usage                     # totals only
+python3 -B -m cortados_router.orchestrator_usage                     # totals only
 ```
