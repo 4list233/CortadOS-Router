@@ -766,30 +766,22 @@ class CodexEndpointTests(unittest.TestCase):
         self.assertEqual([m["params"]["baseInstructions"].split("\n\n[cortados relay]")[0] for m in start],
                          ["A"])                                     # one thread, the original prompt (+ the relay note)
 
-    def test_a_changed_tool_set_on_a_continuation_is_warned_about_once_and_served_on_the_original_thread(self):
-        # find() continues by history; the thread declared its tools on thread/start, so a tool added mid-conversation
-        # is never declared to Codex. The limit is said once, names only; the conversation is served as before.
+    def test_a_changed_tool_set_redeclares_dynamic_tools_on_a_new_thread(self):
         edit_tool = {"name": "Edit", "description": "edit", "input_schema": {"type": "object"}}
         history = [{"role": "user", "content": "please use tool"}]
         r1 = self.post({"system": "A", "tools": [READ_TOOL], "messages": history})
+        old, = self.reg.sessions.values()
         use = r1["content"][-1]
         history += [{"role": "assistant", "content": r1["content"]},
                     {"role": "user", "content": [{"type": "tool_result", "tool_use_id": use["id"], "content": "hello"}]}]
-        with self.assertLogs("cortados.provider", level="WARNING") as logs:
-            r2 = self.post({"system": "A", "tools": [READ_TOOL, edit_tool], "messages": history})
-        # #117: the model is told once, with the tool result, that the added tool cannot be called here
-        [text] = [b["text"] for b in r2["content"]]
-        self.assertTrue(text.startswith("tool said: hello"), text)
-        self.assertTrue(text.endswith(provider_server.TOOLS_ADDED_NOTE), text)
-        lines = [l for l in logs.output if "tool set changed mid-conversation" in l]
-        self.assertEqual(len(lines), 1)
-        self.assertIn("added ['Edit'], dropped []", lines[0])
-        self.assertIn("CANNOT be called", lines[0])
-        [session] = self.reg.sessions.values()
-        self.assertTrue(session.tools_warned)
-        self.assertIsNone(session.tools_note)                       # said once
+        self.post({"system": "A", "tools": [READ_TOOL, edit_tool], "messages": history})
+        new, = self.reg.sessions.values()
+        self.assertIsNot(new, old)
+        self.assertTrue(old._closed)
+        self.assertEqual(new.rebuild_budget.used, 0)
         start = [m for m in self.inbound() if m.get("method") == "thread/start"]
-        self.assertEqual([[t["name"] for t in m["params"]["dynamicTools"]] for m in start], [["Read"]])   # one thread
+        self.assertEqual([[t["name"] for t in m["params"]["dynamicTools"]] for m in start],
+                         [["Read"], ["Read", "Edit"]])
 
     def test_two_overlapping_continuations_serve_one_and_refuse_the_other_without_losing_the_session(self):
         # Both pass Registry.find (same history) before either holds the session lock: the test holds the lock so

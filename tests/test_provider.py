@@ -988,28 +988,22 @@ class EndpointTests(EndpointHarness):
         self.assertEqual(r3["content"], [{"type": "text", "text": "echo: thanks"}])
         self.assertEqual(len(self.reg.sessions), 1)
 
-    def test_a_tool_added_mid_conversation_is_logged_as_uncallable_and_the_model_is_told_once(self):
-        # #117: a Claude Code client with tool search on declares an MCP tool only after ToolSearch loads it. The
-        # running CLI keeps its opening tools (#121), so the log says the added tool cannot be called, and the
-        # model gets one fixed note with the next delivery (here the tool result) instead of failing on it unexplained.
-        late = {"name": "mcp__wispr-flow__dictate", "description": "d", "input_schema": {"type": "object"}}
+    def test_a_tool_added_with_a_pending_result_rebuilds_on_current_tools(self):
+        # #121 replaces #117's uncallable-tool stopgap. The pending result goes into the replay seed, not into a
+        # fresh CLI's nonexistent pending call. The current tool set is authoritative.
+        late = {"name": "Late", "description": "d", "input_schema": {"type": "object"}}
         history = [{"role": "user", "content": "please use tool"}]
         r1 = self.post({"model": "cortados", "tools": [READ_TOOL], "messages": history})
+        old, = self.reg.sessions.values()
         use = r1["content"][-1]
         history += [{"role": "assistant", "content": r1["content"]},
                     {"role": "user", "content": [{"type": "tool_result", "tool_use_id": use["id"], "content": "hello"}]}]
-        with self.assertLogs("cortados.provider", level="WARNING") as logs:
-            r2 = self.post({"model": "cortados", "tools": [READ_TOOL, late], "messages": history})
-        [line] = [l for l in logs.output if "tool set changed mid-conversation" in l]
-        self.assertIn("added ['mcp__wispr-flow__dictate'], dropped []", line)
-        self.assertIn("CANNOT be called", line)
-        self.assertIn("ENABLE_TOOL_SEARCH=false", line)
-        [text] = [b["text"] for b in r2["content"]]
-        self.assertEqual(text, "tool said: hello " + server.TOOLS_ADDED_NOTE)
-        history += [{"role": "assistant", "content": r2["content"]}, {"role": "user", "content": "thanks"}]
-        r3 = self.post({"model": "cortados", "tools": [READ_TOOL, late], "messages": history})
-        self.assertEqual(r3["content"], [{"type": "text", "text": "echo: thanks"}])   # said once
-        self.assertEqual(len(self.reg.sessions), 1)
+        self.post({"model": "cortados", "tools": [late, READ_TOOL], "messages": history})
+        new, = self.reg.sessions.values()
+        self.assertIsNot(new, old)
+        self.assertTrue(old._closed)
+        self.assertEqual(new.tool_names, {"Read", "Late"})
+        self.assertEqual(new.rebuild_budget.used, 0)
 
     def test_the_added_tools_note_is_fixed_and_leaves_the_results_unchanged(self):
         self.assertTrue(server.TOOLS_ADDED_NOTE.startswith("[cortados provider] Tools were added"))
@@ -1099,7 +1093,7 @@ class EndpointTests(EndpointHarness):
         self.assertEqual(code, 400)
         self.assertNotIn(marker, err["message"])
         self.assertIn("<invalid name> (1 tool, 0 KB)", err["message"])
-        # 2. Added mid-conversation: the note is fixed, and the log shows <invalid name>.
+        # 2. #121 refresh: provider-authored replay scaffolding/logs never interpolate tool names.
         history = [{"role": "user", "content": "please use tool"}]
         r1 = self.post({"model": "cortados", "tools": [READ_TOOL], "messages": history})
         history += [{"role": "assistant", "content": r1["content"]},
@@ -1107,10 +1101,9 @@ class EndpointTests(EndpointHarness):
                                                   "content": "hello"}]}]
         with self.assertLogs("cortados.provider", level="DEBUG") as logs:
             r2 = self.post({"model": "cortados", "tools": [READ_TOOL, bad_tool], "messages": history})
-        [text] = [b["text"] for b in r2["content"]]
-        self.assertEqual(text, "tool said: hello " + server.TOOLS_ADDED_NOTE)
+        text = " ".join(b.get("text", "") for b in r2["content"])
         self.assertNotIn(marker, text)
-        self.assertTrue(any("added ['<invalid name>']" in l for l in logs.output), logs.output)
+        self.assertTrue(any("rebuilt as" in l for l in logs.output), logs.output)
         self.assertFalse([l for l in logs.output if marker in l])
         # 3. A server tool (the "unavailable" reply is text the model reads as the provider's).
         with self.assertLogs("cortados.provider", level="DEBUG") as logs:
