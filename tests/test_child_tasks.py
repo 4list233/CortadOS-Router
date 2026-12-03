@@ -11,6 +11,7 @@ import tempfile
 import textwrap
 import io
 import shutil
+import threading
 import signal
 import time
 import unittest
@@ -3295,6 +3296,42 @@ class ChildTaskTests(ChildTaskBase):
         self._only_probes(calls)
         self.assertEqual(_load(os.path.join(d, "result.json"))["child_cleanup"],
                          "pgid reused by another user's process; not signalled")
+
+    def test_killpg_refuses_a_group_id_that_is_not_a_child_group(self):
+        """#110: 0 is the caller's own process group to killpg(2) (the session that started the runner and everything
+        in it, e.g. a whole test suite), 1 is launchd, a negative is a group: none is a group we made. A planted
+        record with such a pgid must not reach os.killpg at all."""
+        with mock.patch.object(ct.os, "killpg", side_effect=AssertionError("must not signal")):
+            for pgid in (0, 1, -1, -os.getpgrp(), True, None, "0"):
+                self.assertFalse(ct._killpg(pgid, signal.SIGTERM), pgid)
+                self.assertFalse(ct._killpg(pgid, 0), pgid)
+                self.assertFalse(ct._killpg(pgid, signal.SIGKILL), pgid)
+        self.assertEqual(ct._killpg(os.getpgrp(), 0), True)        # a real id, probe only: the normal path still works
+
+    def test_stop_group_ends_when_the_group_signal_is_refused(self):
+        """#110 review: with a group id _killpg refuses (or EPERM), the child was never signalled and proc.wait() then
+        blocked the runner forever. The child itself (our unreaped Popen) is stopped instead."""
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], start_new_session=True)
+        self.addCleanup(lambda: (proc.poll() is None and proc.kill(), proc.wait()))
+        done = []
+        t = threading.Thread(target=lambda: done.append(ct._stop_group(proc, 0, 0.3)), daemon=True)
+        t.start()
+        t.join(15)
+        self.assertFalse(t.is_alive(), "_stop_group must not block when the group signal is refused")
+        self.assertEqual(done, [True])
+        self.assertIsNotNone(proc.returncode)
+
+    def test_stop_group_wait_is_bounded_when_the_child_cannot_be_reaped(self):
+        class Stuck:
+            pid, returncode = 0, None
+            def poll(self): return None
+            def terminate(self): pass
+            def kill(self): pass
+            def wait(self, timeout=None):
+                if timeout is None:
+                    raise AssertionError("an unbounded wait")
+                raise subprocess.TimeoutExpired("claude", timeout)
+        self.assertIs(ct._stop_group(Stuck(), 0, 0.1), False)
 
     def test_ps_by_absolute_path(self):
         self.assertTrue(os.path.isabs(ct.PS))

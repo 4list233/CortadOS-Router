@@ -265,8 +265,8 @@ tests/                     stdlib unittest suite; tests/integration needs a Herm
 ## Quickstart
 
 ```bash
-# tests and table (stdlib only, no network, no CLIs opened)
-python3 -B -m unittest discover -s tests -t .
+# tests and table (stdlib only, no network, no CLIs opened); one full suite at a time per host (#110)
+python3 -B scripts/suite_slot.py run -- python3 -B -m unittest discover -s tests -t .
 python3 -B cortados_router/core.py table                 # -> table v 17 ok
 
 # a routing decision, changing nothing (needs S1 reachable; the switches protect live state + subscriptions)
@@ -1194,6 +1194,66 @@ and duration, `cancelled`) is also appended as one JSON line to `$CORTADOS_HOME/
 `~/.cortados`): task id, cwd, orchestrator, permission mode, chrome flag, status and timings; never the prompt or a
 secret.
 
+**Kills are scoped to owned process groups (#110).** Several sessions on one host each run child tasks, probes and
+test suites at once, so the rule for every kill is: only processes the killer owns, i.e. a process group it created with
+`start_new_session` (its id cannot be reissued while the leader is unreaped or the group has members), or a recorded
+group whose leader still carries the recorded start time
+(`child_tasks._stop_recorded_child`, `s1/overnight.group_is_ours`); `child_tasks._killpg` refuses group id 0 (the
+caller's own group), 1 and negatives outright. Never by command-line pattern (known exceptions below). In the usage-probe
+reaper (`probe_reaper.reap`, `sweep_stale`) every individual pid signalled from a listing goes through `_signal_verified`, which re-reads start times right before the signal (SIGTERM, SIGKILL and the
+kill by working directory inside the probe's own private folder) and skips a pid that was reissued meanwhile. A check that
+cannot be made signals nobody, is retried, and is reported; the folder then keeps a record and the next stale sweep ends
+those same processes. Residual limits (the moment between check and signal, `lstart`'s one second) are in its docstring.
+
+**#110 is PARTIAL: its killer is not proven.** The report (full-suite runs on the Air dying with "exit 144" and no
+unittest summary, 2026-11-13) was not reproduced from the suite: `tests/test_concurrent_suites.py` runs two lanes of the
+process-signalling modules, each in its own process group with a canary whose command line reads like the suite, and both
+finish untouched. The kill paths the suites reach were re-read on 2026-12-02; none could be shown to reach another run.
+Left open, none demonstrated as the cause:
+- `s1/nightly.sh --stop` with no live run in its pid file falls back to a host-wide `pkill -f "mlx_lm lora"`. The suite's
+  `--stop` tests start from a live run, and a suite's own command line does not match. The pid-file stop itself has no
+  start-time check.
+- `child_tasks._stop_group` and `studio_capacity._stop_group` may signal a group up to one poll (0.1 s / 0.05 s) after it
+  was last seen alive with its leader already reaped; `s1/outcome/containment.py` signals pids from one `ps` / `lsof`
+  listing, and the group after its leader was reaped. To reach a stranger, the host would have to run through the whole
+  pid space (about 100,000 processes) inside that window, so no real-process red test was written for them.
+- An agent session that stops suites by pattern (`pkill -f "unittest discover"`) ends every session's suite, and any shell
+  whose command line holds the pattern. An earlier worker reported such commands; nothing in this repository shows one ran
+  on 2026-11-13, or which signal "exit 144" stands for there.
+
+No code here can stop such a `pkill`. So: stop a suite by the pid you started (or the tool's own task stop), never with
+`pkill`/`killall`/`kill $(pgrep …)` on a pattern.
+
+### One full suite at a time per host
+
+`python3 -B scripts/suite_slot.py run [--label TEXT] [--max-wait SECONDS] [--grace SECONDS] -- COMMAND...` (#110; stdlib,
+macOS and Linux) waits for the host's one slot, runs the command in its own process group and returns its exit code
+(128+n for a death by signal n). Reason: on 2026-12-02 up to a dozen suites shared the Air, each slower than the gate's
+limit, and `pgrep` wait loops matched their own shells. `suite_slot.py status` prints owner and queue as JSON.
+
+- **Authority:** an exclusive `flock` on `~/.config/cortados/suite-slot/slot.lock` (home from the password database, so a
+  throwaway `CORTADOS_HOME` or `HOME` cannot make a second slot; `CORTADOS_SUITE_SLOT_DIR` is for tests only). Folder 0700,
+  files 0600, no symlinks, else exit 125 and nothing runs. Never delete its files by hand: a run refuses a replaced lock.
+  `owner.json` never decides who holds the slot; with the lock free, status calls it `stale`.
+- **Queue:** first come, first served; a waiter holds a flock on its ticket, so a dead waiter is skipped. No wait limit
+  unless `--max-wait` (exit 75 with the owner). `[ESCALATE]`: any default limit is the owner's decision.
+- **End:** TERM/INT to the wrapper goes to the command's group; what is left gets SIGKILL after `--grace` (10 s). The same
+  clean-up ends leftovers of a finished command (its exit code stands). A guard process ends the group if the wrapper is
+  SIGKILLed. A process that left the group (its own session) neither holds the slot nor is ended. Killing wrapper and
+  guard at once leaves the command running without the slot.
+- **Fail closed:** the slot stays held until a process listing confirms the group empty (a failed listing is not "empty"),
+  also after a SIGKILL of the wrapper. There is no time limit, only a line every 30 s with what is left. The way out is
+  the operator's: end the named processes, or as a last resort SIGKILL the tool's remaining processes (wrapper and, if it
+  lives, guard; the line gives the pid), which frees the slot unconfirmed.
+- **Stdin:** inherited, but a terminal is replaced by `/dev/null`: the command's group is not the terminal's foreground
+  group, so a read would stop it for ever (SIGTTIN) with the slot held. A command that opens `/dev/tty` is not covered.
+- **Nested:** a run inside a held slot proves itself with `CORTADOS_SUITE_SLOT_TOKEN` and its process group (the guarded
+  one in `owner.json`) and starts at once, in the same group. From another group or session it waits in the queue, so a
+  suite that waits for such a run of its own needs `--max-wait` on it.
+- **Gate:** with `CSTACK_STEP_WAIT_FILE` naming an existing file, `{"state":"waiting","at":…}` and
+  `{"state":"running","at":…}` lines are appended, so the Stack stop gate can leave the wait out of its step timeout. The
+  command itself does not see the variable. A run that stops while waiting leaves only `waiting`.
+
 ### Nested tasks: sub-orchestrators (one more layer)
 
 Owner decision 2026-11-25; design, threat model and open decisions in `docs/NESTED-TASKS.md`. Depth: the main session
@@ -1509,7 +1569,7 @@ view"), which is where the dashboard's Usage and Live tabs read hardware; nothin
 
 **Known limits:** pointing a whole session at the provider (`cortados`, `sub/`, `api/`) needs the Claude Code CLI, not the desktop app (the routed-subagents mod runs under both); a routed subagent has built-in tools only (no MCP, no browser) and runs under a 10-minute cap; worktree-isolated, remote, forked and named subagents pass through unrouted, not through the provider; and a Codex client on `/v1/responses` cannot use a `sub/`/`api/` pin (refused with 400) — it always routes through `cortados`.
 
-**Tests:** `python3 -B -m unittest discover -s tests -t .` runs **2069 tests, OK, 7 skipped** (2026-11-08) (the Hermes integration suite, which needs an importable Hermes). The tests pin a benchmark catalog (`tests/fixtures/`), so the nightly table refresh cannot break them.
+**Tests:** `python3 -B scripts/suite_slot.py run -- python3 -B -m unittest discover -s tests -t .` runs **2069 tests, OK, 7 skipped** (2026-11-08) (the Hermes integration suite, which needs an importable Hermes). The tests pin a benchmark catalog (`tests/fixtures/`), so the nightly table refresh cannot break them.
 
 ## License
 
