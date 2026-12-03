@@ -459,18 +459,46 @@ def _expand_claude_accounts(cands: list[dict[str, Any]], accounts_aware: bool = 
         accts = _vendor_accounts("claude", "claude", "claude-cli")
     except AccountsConfigError:
         accts = None                                           # broken config: refuse Claude rather than run on an ambient login
+    return _expand_accounts(cands, accts, "claude", "claude-cli", accounts_aware)
+
+
+def codex_accounts() -> list[dict[str, Any]]:
+    """One row per configured Codex account (codex_accounts.load, #38), in _vendor_accounts' shape: `config_dir` is the
+    account's canonical CODEX_HOME. Unconfigured: the single default login (the provider's own Codex home)."""
+    from cortados_router import codex_accounts as ca
+    try:
+        return ca.load()
+    except ca.CodexAccountsError as exc:
+        raise AccountsConfigError(str(exc)) from exc
+
+
+def _expand_codex_accounts(cands: list[dict[str, Any]], accounts_aware: bool = False) -> list[dict[str, Any]]:
+    """_expand_claude_accounts' rule for the codex-cli candidates (#38). `openai-codex` rows are Hermes's own native
+    login, which this registry does not name: they stay as they are."""
+    if not any(_base_provider(c.get("provider", "")) == "codex-cli" for c in cands):
+        return cands                                           # no Codex CLI route: the registry is not read
+    try:
+        accts = codex_accounts()
+    except AccountsConfigError:
+        accts = None
+    return _expand_accounts(cands, accts, "codex", "codex-cli", accounts_aware)
+
+
+def _expand_accounts(cands: list[dict[str, Any]], accts: list[dict[str, Any]] | None, lane: str, provider: str,
+                     accounts_aware: bool) -> list[dict[str, Any]]:
+    """The account expansion of one vendor (_expand_claude_accounts); accts None: its config is broken, refuse it."""
     configured = accts is not None and (len(accts) > 1 or accts[0].get("account") is not None)
     out = []
     for c in cands:
-        is_claude = c.get("lane") == "claude" and _base_provider(c.get("provider", "")) == "claude-cli"
-        if not is_claude or c.get("account") is not None:      # non-Claude, or already expanded
+        mine = c.get("lane") == lane and _base_provider(c.get("provider", "")) == provider
+        if not mine or c.get("account") is not None:           # another vendor, or already expanded
             out.append(c)
         elif accts is None:
-            continue                                           # unreadable accounts config: drop Claude
+            continue                                           # unreadable accounts config: drop the vendor
         elif not configured:
-            out.append(c)                                      # single default login: plain Claude, unchanged for all hosts
+            out.append(c)                                      # single default login: unchanged for all hosts
         elif not accounts_aware:
-            continue                                           # accounts configured but host can't honour one: do not offer Claude
+            continue                                           # accounts configured but host can't honour one: do not offer it
         else:
             for a in accts:
                 out.append({**c, "lane": a["lane"], "provider": a["provider"], "account": a["account"],
@@ -769,15 +797,19 @@ def scarcity_v2_cfg(t: dict[str, Any] | None = None) -> dict[str, Any]:
 
 
 def _other_login_lanes(reading: dict[str, Any]) -> set[str]:
-    """Claude account lanes whose cached reading was sampled from another login than the configured account (the
-    rule of _reading_for_other_login). A broken accounts config marks every Claude lane."""
+    """Claude and Codex account lanes whose cached reading was sampled from another login than the configured account
+    (the rule of _reading_for_other_login). A broken accounts config marks every lane of its vendor."""
     lanes = (reading.get("lanes") or {})
-    try:
-        accts = _vendor_accounts("claude", "claude", "claude-cli")
-    except AccountsConfigError:
-        return {k for k in lanes if _base_lane(k) == "claude"}
-    by_lane = {a["lane"]: a for a in accts}
-    return {k for k, v in lanes.items() if k in by_lane and isinstance(v, dict) and _reading_for_other_login(v, by_lane[k])}
+    out: set[str] = set()
+    for vendor, rows in (("claude", lambda: _vendor_accounts("claude", "claude", "claude-cli")), ("codex", codex_accounts)):
+        try:
+            by_lane = {a["lane"]: a for a in rows()}
+        except AccountsConfigError:
+            out |= {k for k in lanes if _base_lane(k) == vendor}
+            continue
+        out |= {k for k, v in lanes.items()
+                if k in by_lane and isinstance(v, dict) and _reading_for_other_login(v, by_lane[k])}
+    return out
 
 
 def standard_usage_pools(now: float | None = None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -974,7 +1006,11 @@ def _min_headroom_pct(lane: dict[str, Any], pool: str) -> float | None:
 def _reading_for_other_login(reading: dict[str, Any], c: dict[str, Any]) -> bool:
     """The cached reading under this positional lane key was sampled from a DIFFERENT login than the candidate's
     (accounts reordered, or a default<->named transition: the default login's config_dir None is a distinct identity).
-    The one identity rule of candidate_health, _tokens_left_for and headroom_pct_for."""
+    The one identity rule of candidate_health, _tokens_left_for and headroom_pct_for.
+    A named Codex account (#38) also needs a reading at all: an unsampled home, or a reading from before #38 (which
+    carries no config_dir), has proved no login, so nothing is routed there until its own first sample."""
+    if c.get("config_dir") and _base_lane(c.get("lane") or "") == "codex":
+        return reading.get("config_dir") != c["config_dir"]
     return "config_dir" in reading and reading.get("config_dir") != c.get("config_dir")
 
 
@@ -1484,6 +1520,8 @@ def resolve(decision: dict[str, Any], unit_kind: str = "interactive", history_ch
         cands += [dict(c, provider='codex-cli') for c in cands
                   if c['provider'] == 'openai-codex'
                   and not any(k['provider'] == 'codex-cli' and k['model'] == c['model'] for k in cands)]
+        # One candidate per configured Codex account (#38), after the clone that makes the codex-cli rows.
+        cands = _expand_codex_accounts(cands, accounts_aware)
         if scored:
             scored = cands
     if allowed_routes is not None:
@@ -1521,7 +1559,7 @@ def resolve(decision: dict[str, Any], unit_kind: str = "interactive", history_ch
         local_cap = ch_of[id(c)].get("max_context_tokens") if c['lane'] == 'local' else None
         if isinstance(local_cap, int) and local_cap > 0:
             cap = min(cap, local_cap)
-        if execution and c['provider'] == 'codex-cli':
+        if execution and _base_provider(c['provider']) == 'codex-cli':
             cap = int(cx.get('provider_ceiling_tokens', {}).get('codex-cli', 200000))
         why = None
         if need > cap:

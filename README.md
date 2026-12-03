@@ -312,7 +312,7 @@ Codex as a client uses `/v1/responses`; its provider config is in `docs/PROVIDER
 |---|---|---|
 | `cortados` | the cheapest capable route S1 and the tables pick, fixed for the conversation | scores the first user message |
 | `sub/<claude-model>` (or `sub/opus`, `sub/sonnet`, `sub/haiku`, `sub/fable`; bare `sub` = Opus) | that model on a Claude **subscription** account: the least-scarce configured account whose quota is not spent | skipped |
-| `sub/<codex-model>` (e.g. `sub/gpt-6.1-sol`; any model the tables serve on codex-cli) | that model on the Codex backend (`codex app-server`, the provider's one Codex login), if its lane has capacity | skipped |
+| `sub/<codex-model>` (e.g. `sub/gpt-6.1-sol`; any model the tables serve on codex-cli) | that model on the Codex backend (`codex app-server`, the least-scarce configured Codex account, else the provider's one Codex login), if its lane has capacity | skipped |
 | `sub/<friendly name>` (e.g. `sub/gpt-6.1`, `sub/sonnet-5`, `sub/ollama-27b-q3km`; spaces or dashes) | the one pool model whose name carries every word (see **Friendly model names**); an ambiguous name is refused with its candidates, never guessed | skipped |
 | `api/<claude-model>` (bare `api` = Opus) | that model on the Anthropic **API credit** lane (promotional credit only, see **API credit lane**) | skipped |
 
@@ -336,11 +336,11 @@ The `sub/` and `api/` pins are for Claude Code clients (`/v1/messages`); Codex c
 | `CORTADOS_S1_ENDPOINT` | — | a device name in `tables/s1-endpoints.json` (`CORTADOS_S1_ENDPOINTS` relocates that file); else its `default`, else loopback `127.0.0.1:8431` |
 | `CORTADOS_S1_TOKEN` | unset | bearer sent by clients and required by a token-guarded scorer |
 | `CORTADOS_S1_BIND` | `127.0.0.1` | interface `s1/serve.py` listens on |
-| `tables/accounts.json` | absent | multiple accounts per vendor (git-ignored; copy `accounts.example.json`). Each Claude account is its own lane/pool metered from its own `CLAUDE_CONFIG_DIR`; routing steers to the account with unused expiring credit, and a `reserve` account is spared while another has room |
+| `tables/accounts.json` | absent | multiple accounts per vendor (git-ignored; copy `accounts.example.json`). Each Claude account is its own lane/pool metered from its own `CLAUDE_CONFIG_DIR`; routing steers to the account with unused expiring credit, and a `reserve` account is spared while another has room. Codex accounts work the same way, each on its own `CODEX_HOME` (`docs/CODEX-ACCOUNTS.md`) |
 | `CORTADOS_ROUTER_DB_EXTRA` | unset | extra `router.db` files to feed S1 training, `os.pathsep`-separated — e.g. one rsynced from the provider host, so the whole fleet's daily usage is labelled, not just this machine's |
 | `CORTADOS_PROVIDER_TOKEN` | generated | the `cortados` endpoint's bearer token |
 | `CORTADOS_PROVIDER_CLAUDE_BIN` / `CORTADOS_PROVIDER_CODEX_BIN` | `claude` / `codex` | backend CLIs the provider drives |
-| `CORTADOS_PROVIDER_CODEX_HOME` | unset | a dedicated logged-in `CODEX_HOME` for the Codex backend |
+| `CORTADOS_PROVIDER_CODEX_HOME` | unset | a dedicated logged-in `CODEX_HOME` for the Codex backend and its usage sampler; Codex accounts in `tables/accounts.json` take precedence (`docs/CODEX-ACCOUNTS.md`) |
 | `CORTADOS_PROVIDER_FIXED_MODEL` | unset | pin one Claude model, no routing |
 
 Legacy `WANGCAI_*` names still work and log a deprecation warning.

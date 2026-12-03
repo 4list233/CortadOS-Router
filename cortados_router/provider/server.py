@@ -906,9 +906,10 @@ def _claude_session(reg: "Registry", *, account: str | None = None, config_dir: 
 def _codex_session(reg: "Registry", *, account: str | None = None, config_dir: str | None = None,
                    codex_home: str | None = None, **kw) -> CodexSession:
     # Code mode must not yield to the model before the request's turn budget is spent (codex_isolation.EXEC_YIELD_KEY).
-    # `codex_home`: the canonical home a floor-checked route was admitted on (routing._bind_codex); else the provider's.
-    return CodexSession(codex_bin=reg.codex_bin, codex_home=codex_home or reg.codex_home,
-                        exec_yield_ms=int(TURN_TIMEOUT_S * 1000), **kw)   # Codex multi-account is Phase B
+    # `codex_home`: the canonical home Registry._new froze: a floor-checked route's (routing._bind_codex), else the routed
+    # account's (`config_dir`, #38); else the provider's.
+    return CodexSession(codex_bin=reg.codex_bin, codex_home=codex_home or config_dir or reg.codex_home,
+                        exec_yield_ms=int(TURN_TIMEOUT_S * 1000), **kw)
 
 
 # Backend per route provider. Each factory takes the registry (for its binary and gateway settings, read at call time
@@ -1523,7 +1524,20 @@ class Registry:
             # when the route carries it, routing._bind_codex; else the provider's), and remembers it: a CODEX_HOME
             # symlink moved later cannot change which login a running backend uses, and a floor sent on a later
             # continuation is checked against this identity, never a re-resolved one (Codex review fu2).
-            home = (route or {}).get("codex_home") or self.codex_home or getenv("CODEX_HOME") or "~/.codex"
+            # A routed account (#38) runs on its own home, never the provider's; a route that names none is refused
+            # while accounts are configured (its usage would be metered on one login and spent on another), except
+            # a running conversation's frozen home (rebuild).
+            home = (route or {}).get("codex_home") or kw.get("config_dir")
+            if not home and route:
+                from cortados_router import core
+                try:
+                    named = any(a.get("account") for a in core.codex_accounts())
+                except core.AccountsConfigError as exc:
+                    logger.warning("codex accounts: %s", exc)
+                    raise UnservedProvider("the Codex accounts config is not valid (see the provider log)") from exc
+                if named:
+                    raise UnservedProvider(f"routed to {provider!r} without a Codex account, while accounts are configured")
+            home = home or self.codex_home or getenv("CODEX_HOME") or "~/.codex"
             codex_login = os.path.realpath(os.path.abspath(os.path.expanduser(home)))
             kw["codex_home"] = codex_login
         s = factory(self, **kw)
@@ -5998,7 +6012,7 @@ class ProviderServer(ThreadingHTTPServer):
         state = paths.state_dir()
         return usage.collect_live(state_dir=state, scarcity_reader=lambda: usage.read_scarcity_cache(state / "scarcity.json"),
                                   s1_url=s1_url, freshness=scarcity.reading_freshness,
-                                  claude_lanes=scarcity.claude_lanes(), now=now)
+                                  claude_lanes=scarcity.claude_lanes() + scarcity.codex_lanes(), now=now)
 
     def tasks_view(self, registry: Registry) -> dict[str, Any]:
         """GET /v1/cortados/tasks: read-only recorded decisions; no registry/live routing lock."""
@@ -6021,7 +6035,8 @@ class ProviderServer(ThreadingHTTPServer):
         # strict cache-only read, not scarcity.current(refresh=False): that hides a missing/corrupt cache as no lanes
         return usage.collect(state_dir=state, scarcity_reader=lambda: usage.read_scarcity_cache(state / "scarcity.json"),
                              refusals=registry.runs.all_refusals(), runs_since_start=registry.runs.model_counts(),
-                             s1_url=s1_url, freshness=scarcity.reading_freshness, claude_lanes=scarcity.claude_lanes(),
+                             s1_url=s1_url, freshness=scarcity.reading_freshness,
+                             claude_lanes=scarcity.claude_lanes() + scarcity.codex_lanes(),
                              heartbeats=registry.live.snapshot, encoded=True)
 
 
@@ -6144,6 +6159,9 @@ def main(argv=None) -> None:
         # the in-process quota sampler (scarcity._antigravity) reads it from here; a relative path is reported by the
         # sampler as binary-missing, never resolved on PATH (agy_isolation.resolve_binary)
         os.environ["CORTADOS_AGY_BIN"] = a.agy_bin
+    if a.codex_home:
+        # the in-process quota sampler (scarcity._codex) reads the home the backend spends (#38)
+        os.environ["CORTADOS_PROVIDER_CODEX_HOME"] = a.codex_home
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
     raise_nofile_limit()
     token = getenv("CORTADOS_PROVIDER_TOKEN")

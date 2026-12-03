@@ -111,7 +111,9 @@ def cloud_section(core, band: str, *, now: float | None = None) -> dict[str, Any
     face = _num(sel.get("interactive_min_general_index"))
     served = routing.served_routes(core)                  # the provider's own allowlist (claude-cli, codex-cli)
     accounts = core._vendor_accounts("claude", "claude", "claude-cli")
-    acct_of = {a["provider"]: (i, a) for i, a in enumerate(accounts)}
+    codex = routing.codex_accounts(core)
+    acct_of = {a["provider"]: (i, a) for rows in (accounts, codex) for i, a in enumerate(rows)}
+    many = {"claude-cli": len(accounts) > 1, "codex-cli": len(codex) > 1}
     health = core.lane_health(refresh=False)               # cached readings only: never opens a vendor CLI
     from cortados_router import api_credits
     try:
@@ -143,12 +145,12 @@ def cloud_section(core, band: str, *, now: float | None = None) -> dict[str, Any
         routes = []
         for p, m in pairs:
             base = p.split("#", 1)[0]
-            i, acct = acct_of.get(p, (0, None)) if base == "claude-cli" else (0, None)
+            i, acct = acct_of.get(p, (0, None))
             c = routing._pair_lane(core, p, m, row_of, {k: a for k, (_, a) in acct_of.items()})
             st = _route_state(core.candidate_health(c, health)) if c else {"state": "unread", "left_pct": None,
                                                                            "window": None, "resets_at": None}
             routes.append({"provider": _shown_key(p, acct, i), "lane": _shown_key((c or {}).get("lane"), acct, i),
-                           "account": _account_label(acct, i, len(accounts) > 1),
+                           "account": _account_label(acct, i, many.get(base, False)),
                            "reserve": bool((acct or {}).get("reserve")), **st})
         if any(p.split("#", 1)[0] == "claude-cli" for p, _ in pairs) and api.get("on"):
             # E4: a selected Claude model may run on the API credit lane when the lane would be offered anyway
