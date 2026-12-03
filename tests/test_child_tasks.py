@@ -72,8 +72,8 @@ FAKE = textwrap.dedent('''\
     sys.path.insert(0, {fixture_dir!r})
     from fake_output import atomic_output, publish_ready
     if os.environ.get("FAKE_START_GATE"):
-        with open(os.environ["FAKE_START_GATE"]) as gate:
-            gate.read()
+        with open(os.environ["FAKE_START_GATE"], "rb", buffering=0) as gate:
+            gate.read(1)
     prompt = sys.stdin.read()
     mode = os.environ.get("FAKE_CLAUDE_MODE", "ok")
     with atomic_output(os.path.join(os.getcwd(), "fake-argv.json")) as f:

@@ -42,12 +42,11 @@ class WatchTests(ChildTaskBase):
         gate = os.path.join(self.tmp, "startup.fifo")
         os.mkfifo(gate)
         os.environ["FAKE_START_GATE"] = gate
-
-        def release():
-            writer = threading.Thread(target=lambda: open(gate, "w").close(), daemon=True)
-            writer.start()
-            self.addCleanup(writer.join)
-        return gate, release
+        # Both ends open here, so nothing on this side waits for the fake to open its own: the fake waits for the one
+        # byte (kept in the FIFO if it opens late), and gets end of file when a failed test closes this.
+        fd = os.open(gate, os.O_RDWR | os.O_NONBLOCK)
+        self.addCleanup(os.close, fd)
+        return gate, lambda: os.write(fd, b"x")
 
     def polls_until_ready(self, tid, release):
         """wait_ready(tid) with its fake held until the second poll; how many polls it took."""
