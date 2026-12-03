@@ -1174,7 +1174,8 @@ export default {
           "disk_free_pct": 40.0,
           "source": "heartbeat",
           "filled_by": null
-        }
+        },
+        "hosting": null
       },
       {
         "name": "studio",
@@ -1227,7 +1228,8 @@ export default {
           "disk_free_pct": 61.5,
           "source": "sample",
           "filled_by": "heartbeat"
-        }
+        },
+        "hosting": null
       },
       {
         "name": "pro",
