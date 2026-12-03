@@ -14,8 +14,8 @@ Nothing here is built yet.
 ## 1. What 2.0 already decided (and what it did not)
 
 **Law (G-entries):** G112 layered brain, pool {Codex, Claude, local, Gemini}, *Fable is escalation ceiling only, never a
-default*; G153 pool = local / claude / codex / antigravity / cursor (Grok-first, `auto` fallback, every other vendor id
-refused on Cursor); G154 every model call routed; G156 learning starts from live usage, one bounded shadow at a time,
+default*; G153 pool = local / claude / codex / antigravity / cursor (the historical Grok-only rule is
+superseded by exact inventory ids below; Cursor auto ON on the Air, owner 2026-12-02, tool-light text turns only); G154 every model call routed; G156 learning starts from live usage, one bounded shadow at a time,
 blast radius may never be trained downward; G159 "bands follow the host benchmark battery".
 **Not law:** the routing table itself (`routing-table-v1.json` says "CANDIDATE, NOT LAW"), every tier→model pin
 (`recommended_awaiting_ESC-RES-G`), all concurrency caps and spend ceilings (ESC-RES-A/B unset). Two RAM-gate factors
@@ -59,7 +59,7 @@ Candidate order per band (`canary-lane-order.json`, authority G153/G154/G155.2):
 | R3 | claude `claude-opus-5` | codex `gpt-5.6-sol` |
 | R4 | claude `claude-fable-5-1` | codex `gpt-6-astra` (Forest 2026-09-19: R4 may now be the GPT ceiling as well as Fable; 2.0 had Fable 5 only and no substitute) |
 
-Full lane registry: local (`qwen3:8b`), cursor (`latest-grok`, `auto`), antigravity (quota only, not routed: ceiling 0; see
+Full lane registry: local (`qwen3:8b`), cursor (inventory-listed ids; auto ON, tool-light text only), antigravity (quota only, not routed: ceiling 0; see
 docs/AGY-LANE.md), claude (haiku-4-5 / sonnet-5 / opus-5 / fable-5), codex (`gpt-5.3-codex-spark`, `gpt-5.6-luna`,
 `gpt-5.6-terra`, `gpt-5.6-sol`). No DeepSeek or Copilot lane exists.
 
@@ -280,6 +280,13 @@ Placed today, as same-model fallbacks on a second subscription only (no invented
 `cursor/gpt-5.6-terra-medium`; R3 `cursor/claude-opus-5-thinking-high`, `cursor/gpt-5.6-sol-high` (all pool `other-models`).
 The Cursor lane now accepts Grok/auto **or an exact id Cursor lists** (`policy_cursor.allow_other_models`; supersedes the 2.0 Grok-only rule
 for this system). Cursor's Fable ids are flagged NO ZDR by Cursor: refused by the runner and the table validator.
+**Serving policy (owner 2026-12-02): Cursor auto ON on the Air**, tool-light text turns only.
+Before choice, `vendor_lane.eligible_lanes` excludes declared tools, tool history, unrenderable
+content and prompts beyond each adapter's byte limit. Existing S1/outward/blast gates remain unchanged.
+Pins retain the explicit text-tool bridge. Runtime failure before response bytes reroutes once to cloud
+execution lanes; both decision rows receive linked `vendor_<kind>: cursor` notes, and only the
+serving row gets its actual lane/model and tokens. Post-fix live verification on 2026-12-02 is pending
+authorized execution; configuration ON is not evidence that a particular model turn ran.
 Unplaced and waiting for a benchmark or a ruling: Composer 2.5, Grok 4.7, Gemini 3.8/3.1 Pro (Cursor), Gemini 4 Neon / Carbon / Argon /
 Hydrogen and 3.8 Flash (Antigravity), Kimi K3, GLM 5.2, Muse Spark 1.3, GPT-5.6 Luna, GPT-5.5, Antigravity's Claude 5.5 + GPT-OSS group,
 local qwen3.5:27b.
@@ -547,7 +554,7 @@ crash is relaunched and a stop-flag exit 0 is not:
 2. Outward effect (Q7 true or outward verb) → blast_radius 3 → at least R3, and the Door still requires Forest's yes.
 3. `#log` channel → R0 capture path, unless Q7 or Q10 fires.
 4. Client-facing text, money, legal → never below W-std.
-5. Cursor lane accepts only Grok ids and `auto`.
+5. Cursor accepts exact inventory-listed ids (NO ZDR Fable ids refused); auto ON on the Air for tool-light text turns only (owner 2026-12-02).
 6. Local lane only when the RAM gate passes (pick ONE factor: 1.5 or 1.25) and never for outward work.
 7. Lane in cooldown (usage limit, auth failure, keychain) is skipped; fail-up never goes below the resolved band.
 

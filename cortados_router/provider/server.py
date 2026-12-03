@@ -3106,6 +3106,8 @@ class Handler(BaseHTTPRequestHandler):
             why = None
             if not cfg["pins" if route.get("pinned") else "auto"]:
                 why = "settings-refused"
+            if not why and not route.get("pinned") and lane not in vendor_lane.eligible_lanes(body):
+                why = "unsupported"
             if not why and not created and not route.get("pinned"):
                 checker = reg.local_recheck
                 try:
@@ -4395,6 +4397,9 @@ class Handler(BaseHTTPRequestHandler):
             # A continuation refused admission must not be routed from its harmless opening text back to any
             # automatic local/vendor lane; this retry offers only the cloud execution lanes, once. NO_LOCAL_KEY also
             # removes the API credit lane (routing.prefer_api_credit is skipped under it): the retry is CLI lanes only.
+            failed_route = session.route or {}
+            failed_lane = next(k for k, p in routing.vendor_lanes_config.PROVIDERS.items()
+                               if p == failed_route.get("provider"))
             retry_body = dict(body, _no_vendor_lanes=True, _vendor_lane_error=kind,
                               **{routing.NO_LOCAL_KEY: True})
             retry_seed = anthropic_wire.rebuild_transcript(wire.history_messages(body)) if turn.history else seed
@@ -4402,6 +4407,19 @@ class Handler(BaseHTTPRequestHandler):
                                               pick=pick, seed=retry_seed)
             if session is None:
                 return
+            old_rid, new_rid = failed_route.get("route_id"), (session.route or {}).get("route_id")
+            # Keep the failed decision as evidence, linked to the route which owns
+            # actual_model and tokens. Never copy tokens or erase a prior turn's usage.
+            if self.server.registry.route_note is not None:
+                for rid, direction, other in ((old_rid, "to", new_rid), (new_rid, "from", old_rid)):
+                    if rid:
+                        note = _route_note_line(f"vendor_{kind}: {failed_lane}",
+                                                f"; rerouted {direction} {other}")
+                        try:
+                            if not self.server.registry.route_note(rid, note):
+                                logger.warning("route %s: vendor reroute note not recorded", rid)
+                        except Exception:
+                            logger.warning("route %s: vendor reroute note failed", rid)
             created, findable = True, retry_seed is not None
             if isinstance(session, VendorSession):
                 self.server.registry.drop(session)      # never served: it must not stay registered (R2 finding 10)

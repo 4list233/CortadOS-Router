@@ -71,7 +71,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable
 
-from cortados_router import child_tasks, router_db, s1_breaker
+from cortados_router import child_tasks, router_db, s1_breaker, task_admission
 from cortados_router.provider import office, work_split
 
 logger = logging.getLogger("cortados.provider.live")
@@ -178,7 +178,7 @@ _TASK_STATUS = {"running": "running", "queued": "waiting", "succeeded": "done", 
 MEMO_KEYS = 16              # live.Memo: the fleet view plus this many-1 session views memoised side by side
 ORIGINS_MAX = 32            # origin groups listed (sessions with a task in the window); the rest flagged truncated
 ORIGIN_IDS_MAX = 20         # task ids per origin group and per orchestrator item, newest first
-_HB_KEYS = {"host", "jobs", "ttl_s", "hardware", "s1", "orchestrator", "tasks"}
+_HB_KEYS = {"host", "jobs", "ttl_s", "hardware", "s1", "orchestrator", "tasks", "hosting"}
 # heartbeat `hardware`: percentages, byte counts, the 1-min load, the chip name and when it was sampled; nothing else
 _HB_PCT = ("cpu_busy_pct", "gpu_busy_pct", "disk_free_pct")
 _HB_BYTES = ("mem_available_bytes", "mem_total_bytes")
@@ -283,6 +283,11 @@ def validate_heartbeat(body: Any, now: float) -> tuple[dict[str, Any] | None, st
             return None, where + ".progress_pct"
         out_jobs.append(job)
     out: dict[str, Any] = {"host": host, "ttl_s": int(ttl), "jobs": out_jobs}
+    if body.get("hosting") is not None:
+        hosting = task_admission.clean(body["hosting"])
+        if hosting is None or set(body["hosting"]) - set(hosting):
+            return None, "hosting"
+        out["hosting"] = hosting
     if body.get("hardware") is not None:
         hw, bad = _validate_hw(body["hardware"], now)
         if bad is not None:
@@ -2082,6 +2087,7 @@ def hosts_section(u: dict[str, Any] | None, heartbeats: dict[str, dict[str, Any]
         stale = heartbeat_stale(hb, now)
         it = item(h)
         it["heartbeat_state"] = "stale" if stale else "fresh"
+        it["hosting"] = None if stale else task_admission.clean(hb.get("hosting"))
         it["heartbeat"] = {"received_at": hb["received_at"], "age_s": round(age, 1), "ttl_s": hb["ttl_s"],
                            "stale": stale, "jobs": hb["jobs"], "s1": hb.get("s1")}
     for h, hh, hw_age in fresh_hardware(heartbeats, now):

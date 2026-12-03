@@ -998,6 +998,15 @@ class PreferenceRuleTests(unittest.TestCase):
         out, _ = self.prefer(local_route(bind="index"))
         self.assertEqual(out["provider"], routing.API_PROVIDER)
 
+    def test_overdue_spend_by_is_labelled_as_pacing_target_not_expiry(self):
+        state = {**ON, "grant": {"expires_at": time.time() + 10 * DAY,
+                                 "spend_by": time.time() - DAY}}
+        out, _ = self.prefer(local_route(), state)
+        rule = out["route"]["hard_rules"][-1]
+        self.assertIn("pacing target", rule)
+        self.assertNotIn("a grant expires in", rule)
+        self.assertEqual(out["provider"], routing.API_PROVIDER)
+
     def test_everything_else_stays_where_it_was(self):
         cases = [
             (local_route(), {**ON, "expiring_soon": False}),            # no grant close to expiry

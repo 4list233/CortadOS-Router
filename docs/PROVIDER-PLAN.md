@@ -18,7 +18,7 @@ its own tools; the chosen model only thinks.
 - Vendor terms: confirmed by Forest as compatible.
 - S1 keeps training nightly on the Studio (or this Mac), from the route log the endpoint writes.
 
-Stateless vendor lanes: Messages-only wiring, default-off auto/pin switches and qualified Cursor/agy pins; see [design/setup](STATELESS-VENDOR-LANES.md#routing-and-switches). Integration with the parallel adapters/bridge awaits combined verification.
+Stateless vendor lanes: Messages-only wiring, fail-closed auto/pin switches and qualified Cursor/agy pins. Cursor auto is ON on the Air (owner 2026-12-02), tool-light text only; Antigravity auto remains OFF. Missing config defaults off. Post-fix live verification is pending authorized execution; see [design/setup](STATELESS-VENDOR-LANES.md#routing-and-switches).
 
 ## Conversation lifetime and timeouts
 
