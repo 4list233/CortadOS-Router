@@ -110,7 +110,7 @@ for ((i=0; i<150; i++)); do
   sleep 0.1
 done
 docker logs "$name" | tee "$scratch/stdout.txt"
-[[ -f "$task/ready" ]]
+test -f "$task/ready"
 python3 -c 'import sys,time; elapsed=time.time()-float(sys.argv[1]); print("ready_seconds="+str(elapsed)); print("Includes both network checks (up to 5s each); boot measured separately from StartedAt below.")' "$start"
 docker inspect --format 'created={{.Created}} started={{.State.StartedAt}}' "$name"
 docker inspect --format '{{json .Mounts}}' "$name" | tee "$scratch/mounts.json"
@@ -126,7 +126,7 @@ docker kill "$name"
 # is the evidence that its pid namespace, orphan included, is gone.
 state="$(docker inspect --format '{{.State.Running}} {{.State.Pid}} {{.State.ExitCode}}' "$name")"
 printf 'state after kill (running pid exit): %s\n' "$state"
-[[ "$state" == "false 0 137" ]]
+test "$state" = "false 0 137"
 printf 'killed-state=PASS\n'
 docker rm "$name"
 printf 'Host ORPHAN scan (must be empty):\n'
@@ -135,6 +135,6 @@ python3 -c 'import re,sys; s=open(sys.argv[1]).read(); matches=[x for x in s.spl
 printf 'All remaining containers (empty required on dedicated spike host):\n'
 docker ps -a
 remaining="$(docker ps -aq)"
-[[ -z "$remaining" ]]
+test -z "$remaining"
 printf 'ORPHAN=PASS\n'
 printf 'Results file: %s\n' "$report"
