@@ -1,5 +1,45 @@
 # Handback: t20261202174430-591d2b77
 
+## Air-cap fix round: t20261202212048-4aeeb446 (2026-12-02)
+
+- Base: `95fe839`; worker only, not independent approval. Owning defect:
+  `tables/exec-hosts.example.json:19` left the Air uncapped. Runtime defaults unchanged.
+- Regression commit `ce0eed3` adds the example-policy test. Its red run reported
+  `Ran 1 test`, `FAILED (failures=1)`, Air `AssertionError: None != 8`.
+  The first attempted red command was blocked by the Stack shell-substitution guard;
+  the committed test was then run with a literal throwaway home before the fix.
+- Fix: example, README, host admission, nested-task policy and proposed-live handback
+  agree on Air 8 / Pro 2 / Studio 1; reasons and compatibility are explicit.
+- Focused command (literal throwaway path used for `CORTADOS_HOME`):
+  `CORTADOS_HOME=<throwaway> CORTADOS_VENDOR_LANES_CONFIG=/nonexistent CORTADOS_SCARCITY_REFRESH=off python3 -B -m unittest tests.test_task_admission tests.test_exec_hosts tests.test_child_tasks tests.test_nested_tasks`
+  **330 run, 330 passed, 0 failures/errors/skips, 186.341 s, exit 0**.
+  Raw report: `/tmp/air-eight-focused.log`. Expected fault-injection tracebacks and
+  existing invalid-escape DeprecationWarnings appeared; unittest result was OK.
+- `git diff --check`: exit 0. No configured static type checker (N/A, not evidence).
+- Full suite and verify-router: NOT RUN, per explicit owner instruction; the
+  orchestrator will run one combined integration suite. #110 suite serialization
+  is not implemented here. Non-author verification/review remain pending.
+- One tracker attempt: exit 1, only unrelated unindexed branches
+  `codex/native-background-exams`, `codex/native-tool-refresh-exams`,
+  `codex/recovery-failed-budget-exams` (#184); no merged-branch/open-issue drift.
+  No retries or changes to those branches. Runner push may remain blocked;
+  orchestrator must push if needed. No live paths were read or written.
+- Exact proposed merge into the same `~/.config/cortados/exec-hosts.json` on
+  **each** of Air, Pro and Studio, preserving all other fields (**NOT APPLIED**):
+
+  ```json
+  {
+    "default": "air",
+    "hosts": {
+      "air": {"hosting_enabled": true, "max_concurrent_tasks": 8},
+      "pro": {"hosting_enabled": true, "max_concurrent_tasks": 2},
+      "studio": {"hosting_enabled": true, "max_concurrent_tasks": 1}
+    }
+  }
+  ```
+
+The original build evidence below is historical and is not a final-candidate gate pass.
+
 ## Identity and status
 
 - Role: Stack worker; routed session `t20261202174430-591d2b77-d5`.
@@ -35,9 +75,11 @@ part of this branch; contract was sent to the container worker.
 
 The proposed shared config is in [HOST-TASK-ADMISSION.md](HOST-TASK-ADMISSION.md)
 and the full example in `tables/exec-hosts.example.json`: Studio on/1, Pro on/2,
-Air on/uncapped. **Not applied.** Studio 2 requires the Air container trial and
-owner approval. #103 gives no measured safe Air child-count limit; backend memory
-admission remains separate.
+Air on/8. **Not applied.** Owner decision 2026-12-02: cap the 8-core Air at 8 after
+15 tasks ran 13 full suites, overloading it and killing conversations. Every configured
+host should set a cap; missing/null stays uncapped only for compatibility. Studio 2
+requires the Air container trial and owner approval. Backend memory admission (#103)
+and one full suite per host (#110) remain separate work.
 
 ## Red / green and attempts
 

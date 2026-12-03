@@ -7,7 +7,8 @@ The Air is the default and sole session powerhouse; the Studio is protected for 
 are for heavy local-model work only, not general build/test parallelism.
 
 `exec-hosts.json` accepts optional `max_concurrent_tasks` on each host:
-a positive integer, or omitted/null for no cap from this feature. Each host also has
+a positive integer, or omitted/null for no cap from this feature (backward compatibility).
+Every configured host should explicitly set a cap; omission/null is not the recommended policy. Each host also has
 `hosting_enabled` (boolean, default true), the initial hosting toggle. The same modular
 policy applies to Air, Pro, Studio and future hosts (including the home PC); there
 are no hard-coded host-name admission rules. Zero, booleans,
@@ -26,7 +27,7 @@ CORTADOS_HOME=$(mktemp -d) CORTADOS_SCARCITY_REFRESH=off python3 -B -m unittest 
 | Host | Now | Reason |
 | --- | --- | --- |
 | Studio | 1 | Protect S1's +1 s latency budget (#116). On 2026-12-01, 26 explicit Studio child starts competed with S1/models. Too high recreates that contention; too low prevents the occasional model-specific task. Raise to 2 only **after** the Air container trial and owner approval, per [the hybrid harness PRD](PRD-HYBRID-HARNESS-CONTAINERS.md). |
-| Air | null (uncapped by this feature) | Session powerhouse. #103 records backend OOM at eight concurrent sessions and proposes memory-based provider admission, but does not establish a safe task-count limit. A host child cap does not count provider backend processes hosted on the Air for tasks elsewhere; do not invent a memory guarantee here. Provider/backend memory admission remains separate work under #103. |
+| Air | 8 | Owner choice on 2026-12-02 for the 8-core session powerhouse after 15 tasks ran 13 full suites, overloading the Air and killing conversations. Too high repeats that contention; too low restricts useful parallel child work. This is a child-count limit, not a memory guarantee: provider backend processes for tasks elsewhere are not counted. Provider/backend memory admission remains #103; one full suite per host is separate work under #110. |
 | Pro | 2 | Modest owner-suggested allowance for browser/local-file tasks while preserving the interactive laptop. Lower constrains local-only work; higher increases contention with the owner. |
 
 These are recommendations applied in the example, not hard-coded host-name rules,
@@ -76,7 +77,7 @@ existing file on **all three machines**, preserving every other host field:
   "default": "air",
   "hosts": {
     "pro": {"hosting_enabled": true, "max_concurrent_tasks": 2},
-    "air": {"hosting_enabled": true, "max_concurrent_tasks": null},
+    "air": {"hosting_enabled": true, "max_concurrent_tasks": 8},
     "studio": {"hosting_enabled": true, "max_concurrent_tasks": 1}
   }
 }
@@ -108,6 +109,7 @@ No containers are implemented by this change.
 To change a cap, edit the same host field in each machine's
 `~/.config/cortados/exec-hosts.json` (or `CORTADOS_EXEC_HOSTS_FILE`) after an approved
 rollout; starts load it each time, so no admission daemon restart is required.
-Keep `default: "air"`; remove/null a cap to disable this feature on that host.
+Keep `default: "air"` and explicit caps on every configured host. Removing/nulling a cap
+remains supported for compatibility but disables count admission on that host.
 To raise Studio to 2, first complete the Air container trial and obtain the owner
 decision; observe S1 p50/p90 versus its baseline during deployment.

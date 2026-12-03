@@ -56,7 +56,7 @@ and the full suite (`python3 -B -m unittest discover -s tests -t .`), both OK.
   means the child's host, as the cortados-route server runs there. The origin (Office/live attribution) is the parent's,
   so workers stay in the main session's tree (also when sent to another host: the parent's origin is sent along).
 - Workers consume the execution host's optional `max_concurrent_tasks` allowance, as does their sub-orchestrator.
-  [Host admission](HOST-TASK-ADMISSION.md) recommends Studio 1, Pro 2 and Air uncapped by this feature; at capacity
+  [Host admission](HOST-TASK-ADMISSION.md) sets the owner policy to Studio 1, Pro 2 and Air 8 (8 cores; 2026-12-02 overload); at capacity
   start_task refuses with an Air suggestion, never queues or redirects. Router quota gates remain independent.
 - Workspaces: unchanged. A worker with `repo` gets its own worktree; naming the branch the sub-orchestrator holds is
   refused as today. The directive tells the sub-orchestrator to give each worker no `branch` (it gets `task/<id>`) or a

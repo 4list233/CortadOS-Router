@@ -847,8 +847,10 @@ older checkout that does not confirm it adds a warning to the result; `docs/LOCA
   names the hosts and the `default` new tasks run on; `host` picks another; `CORTADOS_EXEC_HOST` overrides the default.
   **The Air is the default and session powerhouse, including nested workers** (owner 2026-12-02).
   The Studio is reserved for S1 and models: explicit `host: "studio"` is for heavy local-model work only.
-  See [host concurrency admission](docs/HOST-TASK-ADMISSION.md) for recommended caps (Studio 1, Pro 2, Air uncapped),
+  See [host concurrency admission](docs/HOST-TASK-ADMISSION.md) for configured caps (Studio 1, Pro 2, Air 8),
   refusal semantics and the proposed live config change; no config is applied by this repository.
+  Every configured host should set a cap. The owner chose Air 8 for its 8 cores after the 2026-12-02
+  overload (15 tasks, 13 full suites, killed conversations); full-suite serialization remains #110.
   Without the file start_task refuses: a task never quietly runs on the requesting machine. An entry whose `hostnames`
   include this machine (or that has neither `ssh` nor `hostnames`) is local and the child is spawned as before; an
   entry with no `ssh` whose `hostnames` name another machine (the Pro, read on the Air) is refused; otherwise start_task runs
