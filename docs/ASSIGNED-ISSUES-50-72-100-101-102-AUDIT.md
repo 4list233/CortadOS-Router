@@ -22,6 +22,40 @@ deployment, restart, live configuration change, token rotation or live cache del
 Full suite deliberately NOT RUN: the parent requested serialization after independent review.
 The full-suite stop gate and verify-router evidence remain pending, not waived.
 
+## Resume evidence — t20261202230911-aefcde4f
+
+Resumed saved branch `wip-sweep-workspaces` at
+`cae88e47a4c65a5b916ef1c9d506901ba87ea390`. Read saved commits, this handback,
+all five current issue bodies, standards 00/01 from the host's repository copies,
+and the installed pinned Stack lifecycle. No new owner decision resolving the
+#100/#102 contract conflicts was supplied; their dependent changes remain BLOCKED.
+No finished implementation was repeated.
+
+Fresh focused verification on the unchanged implementation, with literal throwaway
+`CORTADOS_HOME=/tmp/sweep-home.tNQ2zF`,
+`CORTADOS_TASKS_DIR=/tmp/sweep-tasks.G1OWeY` and refresh off:
+- The 55-test Python selection in evidence item 2 plus the five origin tests in item 3:
+  **60 run, OK**, no skips (43.792 s).
+- `claude plugin test integrations/claude-mod/cortados-routed-subagents`:
+  **217 pass, 0 fail**, four files.
+- `python3 -B scripts/tracker_check.py`: **clean**, exit 0.
+- Initial test invocations using shell substitutions for throwaway directories were
+  blocked before execution; allocated paths separately and used them literally as
+  the hook instructed.
+
+The owner authorized pushing this saved branch. One attempt,
+`git push origin wip-sweep-workspaces`, was refused by
+`custom.cstack-outward-git/git-push`: **Workers do not push; hand back to the integrator.**
+This is a role block, not tracker drift #184. No retry or workaround.
+The saved candidate already matched the local origin tracking ref before this
+documentation update; no fresh remote publication is claimed.
+
+Full suite and verify-router remain NOT RUN pending the owner's explicit suite
+token. No live checks, independent acceptance/review, ready comment, #60 edit,
+merge, deploy, restart or live-state/configuration change was performed.
+The bounded code candidate is available for independent inspection, not accepted
+as resolving all five issues.
+
 ## Per issue
 
 ### #72 — Agent hook abort near 220 seconds: diagnosis improved, historical cause unresolved
