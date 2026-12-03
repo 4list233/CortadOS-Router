@@ -4,7 +4,7 @@
     "cortados-task": {
       "base": {
         "image": "debian:12-slim",
-        "digest": "pending-first-build"
+        "digest": "sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e"
       },
       "claude": {
         "version": "2.1.333",
