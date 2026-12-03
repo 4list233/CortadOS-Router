@@ -176,13 +176,14 @@ class RefreshLeavesCheckoutCleanTest(unittest.TestCase):
     def test_failed_inventory_sources_keep_the_previous_lists(self):
         gen = self.home / ".cortados/tables"
         (gen / "inventory").mkdir(parents=True)
-        for name in ("codex", "ollama"):
+        for name in ("codex", "ollama", "cursor"):
             (gen / f"inventory/{name}.txt").write_text("kept\n")
         (self.home / ".codex/models_cache.json").unlink()
         _exe(self.tmp / "fakebin/ollama", "#!/bin/bash\nexit 1\n")
+        _exe(self.tmp / "fakebin/cursor-agent", "#!/bin/bash\necho 'partial-model - Partial'\nexit 1\n")
         subprocess.run(["/bin/bash", str(self.repo / "bin/refresh-inventory.sh")], cwd=self.tmp, env=self.env,
                        capture_output=True, text=True, timeout=60)
-        for name in ("codex", "ollama"):
+        for name in ("codex", "ollama", "cursor"):
             self.assertEqual((gen / f"inventory/{name}.txt").read_text(), "kept\n")
         self.assertEqual(self._status(), "")
 
