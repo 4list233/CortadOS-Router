@@ -5,3 +5,4 @@ ts	phase	decision	why	evidence	result
 2026-12-02	BUILD	[BOUNDED] #82: gate token files change only when they hold the old S1 token	They are a separate credential	tests/test_rotate_s1_token.py	Other gate tokens left alone
 2026-12-02	BUILD	[BOUNDED] #53: recorded version and hashes of the codex/sidecar pair	The sidecar has no version string	tests/test_codex_install_check.py	Warning only
 2026-12-02	BUILD	[BOUNDED] #52: copy-then-truncate log rotation	launchd holds the log O_APPEND; no provider restart	tests/test_air_housekeeping.py	Live append writer keeps its file
+2026-12-02	BUILD	[FIXED] #80: check Cursor exit before publishing inventory	A failed command can print a partial list; pipeline status hid its exit	tests/test_generated_tables.py::test_failed_inventory_sources_keep_the_previous_lists	Regression red at e9541d2; capture command status before filtering, as with agy and Ollama
