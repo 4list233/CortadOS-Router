@@ -497,6 +497,59 @@ class BudgetTests(World):
         self.post(history + [u("x")])
         self.assertEqual(self.lineages(), [(2, 0)])
 
+    def test_a_missing_lineage_is_corrupt_never_zero_used(self):
+        history = self.converse("hello")
+        for damage in ("DELETE FROM lineage", "UPDATE lineage SET used='x', pending=1", "UPDATE lineage SET pending=0.5"):
+            with self.subTest(damage):
+                self.sql("DELETE FROM lineage")
+                for r in self.rows():
+                    self.sql(f"INSERT INTO lineage VALUES ('{r['lineage']}', 5, 0)")
+                self.crash()
+                self.sql(damage)
+                before = self.lineages()
+                for _ in range(2):                                           # kept as it is, start after start
+                    with self.assertLogs("cortados.provider", "ERROR") as logs:
+                        self.start()
+                    self.assertTrue(any("lineage" in line for line in logs.output), logs.output)
+                    self.assertEqual(self.reg.recoverable, {})
+                    self.terminal("recovery_corrupt", history + [u("x")])
+                    self.assertEqual((len(self.rows()), self.lineages()), (1, before))
+                    self.crash()
+                self.start()
+
+    def test_a_lineage_lost_while_running_refuses_its_rebuild(self):
+        history = self.converse("hello")
+        self.restart()
+        self.sql("DELETE FROM lineage")
+        for _ in range(2):
+            status, msg, retry = self.refused(history + [u("x")])
+            self.assertEqual((status, retry), (400, "false"), msg)
+        self.assertEqual((len(self.backends), self.lineages(), self.sent), (1, [], ["hello"]))
+
+    def test_a_lineage_lost_while_running_refuses_the_next_turn(self):
+        history = self.converse("hello")
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                self.sql("DELETE FROM lineage")
+                if stream:
+                    raw = self.post(history + [u("x")], stream=True)
+                    self.assertIn("event: error", raw)
+                    self.assertIn("invalid_request_error", raw)
+                else:
+                    status, msg, retry = self.refused(history + [u("x")])
+                    self.assertEqual((status, retry), (400, "false"), msg)
+                self.assertEqual((self.lineages(), self.sent), ([], ["hello"]))
+
+    def test_an_owed_record_is_written_with_its_lineage(self):
+        """A seeded conversation's first record can be an owed one: its write failed, so did its lineage's."""
+        self.converse("hello")
+        (s,) = self.reg.sessions.values()
+        self.sql("DELETE FROM conversation", "DELETE FROM lineage")
+        with mock.patch.object(self.store, "put", side_effect=recovery.RecoveryError("write_failed")):
+            with self.assertRaises(recovery.RecoveryError):
+                self.reg.record_dispatch(s)
+        self.assertEqual((len(self.rows()), self.lineages()), (1, [(0, 0)]))
+
     def test_budget_is_reserved_before_the_backend_starts(self):
         history = self.converse("hello")
         self.restart()
