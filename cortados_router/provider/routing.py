@@ -2226,7 +2226,7 @@ def prefer_api_credit(core, body: dict[str, Any], r: dict[str, Any], *, client: 
         return r
     old = r.get("route") or {}
     days = (float(st["grant"].get("spend_by", st["grant"]["expires_at"])) - (time.time() if now is None else now)) / 86400.0
-    rule = (f"api credit expiry preference: a grant expires in {days:.1f} days (within {st['prefer_within_days']:g}); "
+    rule = (f"api credit expiry preference: grant pacing target in {days:.1f} days (within {st['prefer_within_days']:g}); "
             f"{API_PROVIDER}/{model} instead of {old.get('chosen', {}).get('model')} on {old.get('chosen', {}).get('lane')}")
     chosen = {"lane": API_PROVIDER, "provider": API_PROVIDER, "model": model, "account": None, "config_dir": None,
               "reserve": False, "pool": None}
