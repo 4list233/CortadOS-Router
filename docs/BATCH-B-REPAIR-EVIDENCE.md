@@ -150,3 +150,24 @@ Throwaway `CORTADOS_HOME`, `CORTADOS_SCARCITY_REFRESH=off`, `CORTADOS_VENDOR_LAN
   and 8 of 8 repeats.
 - Full suite and `verify-router`: NOT RUN here (the brief gives the suite to an independent verifier). No static type
   checker is configured.
+
+# Owner decisions 2026-12-03
+
+Stack worker self-report, not independent approval. No merge, deploy or live configuration.
+
+| decision | red | green |
+|---|---|---|
+| (a) a `run:ended` client ends only the runs of its own host (the owner token ends any) | `e979c6b` | `11383c1` |
+| (b) a suite slot wait is bounded, 4 h by default | `72b1ea6` | `0146129` |
+| (c) a repo workspace whose clone's git config cannot be parsed settles to `held/` (#182) | `afc3941`, `fe1b00d` | the commit adding this section |
+
+(c) Root cause: `workspaces.settle` deferred on every `protect_clone` failure, and `_settle_deferred` (daily cleanup)
+skipped unprotected clones, so an unparseable config kept the task in `active/` for good. Both now hold it unassessed
+(`_unparseable_config`, `clone_protection_failed`); the reason names the config file and git's parse error. Nothing is
+deleted and the config is not touched.
+
+`[BOUNDED]`: only an unparseable config holds. A timeout, busy config lock or unreadable file stays deferred, because a
+retry can succeed. The registry keeps the old path (`repair_error`) until the config is mended, as for any failed repair.
+
+(c) verification: `core.py table`: `table v 25 ok`. `tests.test_workspaces tests.test_stack_push`: 226 run, OK, 200.1 s.
+Full suite: NOT RUN here (an independent verifier runs it). No static type checker is configured.

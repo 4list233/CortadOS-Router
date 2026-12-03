@@ -1487,14 +1487,18 @@ def settle(rec: dict, root: str, lock_wait=SETTLE_LOCK_WAIT_S, recheck_delays=SE
             if os.path.isdir(rec.get("repo_dir") or ""):
                 protect_clone(rec["repo_dir"])          # before pushed()'s fetch, which can start an auto-gc
         except WorkspaceError as exc:
-            rec.update(error=f"not settled: {exc}", settle_deferred=True)
-            return rec
-        ok, reason, paths, rechecks, snap = _quiet_assess(path, recheck_delays)
-        rec.pop("held_paths", None)
-        if paths:
-            rec["held_paths"] = paths
-        if rechecks:
-            rec["settle_rechecks"] = rechecks
+            unparseable = _unparseable_config(rec["repo_dir"])
+            if unparseable is None:                     # a timeout or a busy config lock: the next cleanup retries
+                rec.update(error=f"not settled: {exc}", settle_deferred=True)
+                return rec
+            ok, reason = False, unparseable
+        else:
+            ok, reason, paths, rechecks, snap = _quiet_assess(path, recheck_delays)
+            rec.pop("held_paths", None)
+            if paths:
+                rec["held_paths"] = paths
+            if rechecks:
+                rec["settle_rechecks"] = rechecks
     else:
         ok = not _contains_git_entry(path)
         reason = _Reason("no_repository", "no repository") if ok else \
@@ -1784,6 +1788,30 @@ def protect_clone(repo_dir: str) -> None:
             raise GitTimeoutError(f"git config did not finish within {GIT_TIMEOUT_S:g} s") from None
         if have != value:
             _git(["config", "--local", key, value], cwd=repo_dir)
+
+
+def _unparseable_config(repo_dir: str):
+    """The held reason when the clone's own config file does not parse, else None (#182, owner 2026-12-03). Such a
+    clone can be neither protected nor assessed, and no retry repairs it, so its worktree goes to held/ unassessed
+    instead of waiting in active/; nothing is deleted and the config is not touched. Any other failure to protect is
+    None: it may pass, so the settle stays deferred. git gets only the file's bytes, outside the clone and without the
+    host's own config, so its "bad config" can only be about this file."""
+    config = os.path.join(repo_dir, ".git", "config")
+    try:
+        data = _read_nofollow(config)
+        if data is None:
+            return None
+        p = subprocess.run([GIT, "config", "--file", "-", "--no-includes", "--list", "-z"], input=data, cwd=os.sep,
+                           capture_output=True, timeout=GIT_TIMEOUT_S,
+                           env={"PATH": os.environ.get("PATH", os.defpath), "LC_ALL": "C",
+                                "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
+    except (_NotPlain, OSError, subprocess.TimeoutExpired):
+        return None                                     # not known to be unparseable: the caller keeps its deferral
+    why = p.stderr.decode("utf-8", "replace").strip()
+    if p.returncode == 0 or "bad config" not in why:
+        return None
+    return _Reason("clone_protection_failed", f"the clone's git config {config} cannot be parsed, so could not protect "
+                   f"the clone or assess the work: {why[-300:]}")
 
 
 def _same_path(a: str, b: str) -> bool:
@@ -2377,8 +2405,12 @@ def _settle_deferred(root: str, out: dict, deadline, unprotected: set) -> None:
         repo_dir = rec.get("repo_dir")
         if rec.get("kind") == "repo":
             if isinstance(repo_dir, str) and _in_dirs(repo_dir, unprotected):
-                continue
-            ok, reason, paths, _, snap = _quiet_assess(path, (CLEANUP_QUIESCE_S,), deadline=deadline)
+                reason = _unparseable_config(repo_dir)
+                if reason is None:
+                    continue
+                ok, paths, snap = False, [], None       # as in settle(): held unassessed (#182)
+            else:
+                ok, reason, paths, _, snap = _quiet_assess(path, (CLEANUP_QUIESCE_S,), deadline=deadline)
             if ok is None:
                 out["timed_out"].append(f"{tid}: deferred settle: {reason}")
                 continue
