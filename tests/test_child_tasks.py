@@ -3338,6 +3338,7 @@ class ChildTaskTests(ChildTaskBase):
             settle.assert_not_called()
             removed.assert_not_called()
             self.assertEqual(_load(os.path.join(d, "unreaped.json"))["reason"], "unreaped")
+            self.assertEqual(ct.status(tid)["phase"], "unreaped")
             proc.returncode = -9
             proc.poll.return_value = -9
             return True
@@ -3356,6 +3357,20 @@ class ChildTaskTests(ChildTaskBase):
         self.assertTrue(res["unreaped"])
         self.assertEqual(ct.classify(res), "failed")
         self.assertEqual(res["exit_code"], -9)
+
+    def test_unreaped_incident_never_auto_pushes_or_archives(self):
+        tid, d = self._manual_task("ok")
+        spec = _load(os.path.join(d, "cmd.json"))
+        spec["workspace_root"] = self.work
+        ct._write_json(os.path.join(d, "cmd.json"), spec)
+        ct._write_json(os.path.join(d, "workspace.json"), {"state": "active", "path": self.work})
+        ct._write_json(os.path.join(d, "unreaped.json"), {"reason": "unreaped"})
+        with mock.patch.object(ct, "_stack_push") as push, \
+                mock.patch.object(ct.workspaces, "settle", return_value={"state": "held"}) as settle, \
+                mock.patch.object(ct.workspaces, "update_index"):
+            self.assertEqual(ct._settle_workspace(d)["state"], "held")
+        push.assert_not_called()
+        self.assertTrue(settle.call_args.kwargs["writers_alive"]())
 
     def test_stop_group_wait_is_bounded_when_the_child_cannot_be_reaped(self):
         class Stuck:

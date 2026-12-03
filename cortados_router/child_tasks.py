@@ -3269,6 +3269,8 @@ def status(task_id, red=None, provider_url="", token="", deadline=None) -> dict:
         out["workspace"] = {**meta["workspace"], "state": "preparing" if state == "running" else "not created"}
     if state == "running" and os.path.exists(os.path.join(d, QUEUED_MARKER)):
         out["phase"] = "queued: waiting for the host's Chrome (one browser task at a time)"
+    if state == "running" and os.path.exists(os.path.join(d, "unreaped.json")):
+        out.update(phase="unreaped", reason="child not reaped after SIGKILL; workspace retained")
     if state == "running":
         out["last_output_at"] = _last_output_at(d)    # progress signal for --watch (None until the child has written)
     if meta.get("depth"):
@@ -4544,11 +4546,14 @@ def _settle_workspace(d: str, push_url=None):
     if ws.get("state") != "active":
         return ws
     try:
-        push = _stack_push(d, ws, push_url)
+        unreaped = os.path.exists(os.path.join(d, "unreaped.json"))
+        # An unreaped incident is never auto-pushed/archived, even after supervision
+        # finally reaps it: retain the workspace for inspection.
+        push = None if unreaped else _stack_push(d, ws, push_url)
         if push is not None:
             ws = {**ws, **push}
             _write_json(os.path.join(d, WORKSPACE_FILE), ws)    # the push happened: record it before the move
-        ws = workspaces.settle(ws, root, writers_alive=lambda: _child_group_alive(d))
+        ws = workspaces.settle(ws, root, writers_alive=lambda: unreaped or _child_group_alive(d))
         _write_json(os.path.join(d, WORKSPACE_FILE), ws)
         workspaces.update_index(root, {**ws, "settled_from": "runner" if ws.get("state") != "active" else None})
     except (OSError, workspaces.WorkspaceError) as exc:
@@ -5980,6 +5985,13 @@ def _run(d: str, lock_fd=None) -> int:
             if not reaped:
                 note = f"the child (pid {proc.pid}) was still not reaped {KILL_REAP_S} s after SIGKILL; it may still run"
                 result["error"] = "; ".join(x for x in (result.get("error"), note) if x)
+                result["unreaped"] = True
+                _write_json(os.path.join(d, "unreaped.json"), {"reason": "unreaped", "pid": proc.pid})
+                # A timed-out wait is not an exit. Keep the runner lock and workspace
+                # in place, with credentials/logs untouched, until our Popen is reaped.
+                # Each stop attempt is bounded; supervision itself must outlive the child.
+                while not reaped:
+                    reaped = _stop_group(proc, pgid, grace)
             result["exit_code"] = proc.returncode
             result["cancelled"] = flag["term"]
             _log_deliveries(d, steer_seen)     # a note the child took in its last moments
