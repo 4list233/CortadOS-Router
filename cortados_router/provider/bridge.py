@@ -329,6 +329,7 @@ class BridgeSession:
         "refusal"), so the server can apply its refusal fallback; otherwise "end_turn" or "tool_use"."""
         blocks: list[dict[str, Any]] = []
         refused = False
+        quota_refused = False
         usage: dict[str, int] = {}
         pending: set[str] = set()                        # tool_use ids of this turn, not yet answered
         blocked_on: str | None = None
@@ -358,6 +359,8 @@ class BridgeSession:
             if ev.get("type") == "system" and ev.get("subtype") == REFUSAL_EVENT:
                 refused = True
             if ev.get("type") == "assistant":
+                if ev.get("error") in ("rate_limit", "rate_limit_error", "usage_limit"):
+                    quota_refused = True
                 msg = ev.get("message") or {}
                 usage = msg.get("usage") or usage
                 if msg.get("stop_reason") == "refusal":
@@ -417,6 +420,8 @@ class BridgeSession:
                     # A refusal is the model's answer, not a backend failure, even when the CLI marks the result an
                     # error: the conversation stays usable and the server decides what the client sees.
                     return blocks, "refusal", usage or ev.get("usage") or {}
+                if quota_refused:
+                    raise BridgeError("the headless CLI reported an error: usage_limit_reached")
                 if ev.get("is_error"):
                     raise BridgeError("the headless CLI reported an error: "
                                       f"{log_text(ev.get('result') or ev.get('subtype'))}")

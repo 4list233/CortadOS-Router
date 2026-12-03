@@ -1903,6 +1903,8 @@ def subscriptions_section(u: dict[str, Any], now: float,
             r = w.get("reset_epoch")
             hours = round((r - now) / 3600, 1) if _num(r) else w.get("resets_in_h")
             wins.append({"window": w.get("window"), "pool": w.get("pool"), "left_pct": w.get("left_pct"),
+                         **{k: w[k] for k in ("manual_resets_remaining", "manual_reset_status",
+                                             "pacing_used_pct", "capacity_factor") if k in w},
                          "resets_in_h": hours if _num(hours) else None, "stale": bool(w.get("stale"))})
         lanes.append({"lane": l.get("lane"), "label": l.get("label"), "account": l.get("account"),
                       "left_pct": l.get("left_pct"), "stale": bool(l.get("stale")), "error": l.get("error"),

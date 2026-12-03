@@ -714,6 +714,7 @@ function renderSubs(box, s) {
         (isNum(w.resets_in_h) ? " · resets in " + (w.resets_in_h < 1 ? Math.round(w.resets_in_h * 60) + " min" : w.resets_in_h.toFixed(1) + " h") : "")));
       add(r, el("span", "p", pct(w.left_pct)), meter(w.left_pct, w.stale || l.stale));
       add(d, r);
+      if (w.manual_reset_status) add(d, el("div", "sub", w.manual_reset_status));
     });
     add(P.body, d);
   });
@@ -1155,7 +1156,8 @@ function render(d) {
     add(c, el("div", "big", pct(l.left_pct)), bar(l.left_pct));
     (l.windows || []).forEach(w => { const left = (typeof w.headroom_pct === "number") ? w.headroom_pct : w.left_pct;
       add(c, el("div", "sub", (w.window || "window") + (w.pool && w.pool !== "all" ? " [" + w.pool + "]" : "") + ": " + pct(left) + " left" +
-        (w.resets_at ? " · resets " + w.resets_at : "") + (w.stale ? " (stale)" : ""))); });
+        (w.resets_at ? " · resets " + w.resets_at : "") + (w.stale ? " (stale)" : "")));
+      if (w.manual_reset_status) add(c, el("div", "sub", w.manual_reset_status)); });
     Object.entries(l.pools || {}).forEach(([p, v]) => add(c, el("div", "sub", "pool " + p + ": " + pct(v) + " left")));
     add(c, el("div", "sub", "sample " + age(l.sample_age_s) + " old" + (l.stale ? " (stale)" : "")));
     if (l.state) add(c, el("div", "sub err", l.state));

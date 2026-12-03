@@ -1898,9 +1898,10 @@ def agy_pool(model: str) -> str:
 
 
 def _roll(wins: list[dict[str, Any]]) -> dict[str, Any]:
+    from cortados_router.manual_resets import spent
     tight = select_binding(wins)      # the binding window (reading_state.select_binding: the one rule the hold binds with too, #170 round 3)
     return {"scarcity": tight["scarcity"] if tight else None, "tightest": tight, "expiring_pct": min([w.get("expiring_pct", 0) for w in wins if not w["window"].startswith("5-hour")], default=0),   # only if EVERY long window it draws on has spare
-            "spent": any(w["used_pct"] >= 99 for w in wins)}
+            "spent": any(spent(w) for w in wins)}
 
 
 def _pool_windows(wins: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
@@ -1953,9 +1954,10 @@ def _held_pools(lane: str, wins: list[dict[str, Any]], now: float) -> dict[str, 
         elif binding is not None and any(binding is w for w in live):
             pools[p] = {**_spent_is_one(_roll(live)), "expiring_pct": 0}
         else:
-            spent = [w for w in live if w["used_pct"] >= 99]
-            if spent:
-                pools[p] = {"scarcity": None, "tightest": spent[0], "expiring_pct": 0, "spent": True}
+            from cortados_router.manual_resets import spent
+            full = [w for w in live if spent(w)]
+            if full:
+                pools[p] = {"scarcity": None, "tightest": full[0], "expiring_pct": 0, "spent": True}
     return _overflow(lane, pools)
 
 
@@ -2028,10 +2030,13 @@ def sample(force: bool = False, only: list[str] | None = None, *, serial: bool =
 _write_lock = threading.Lock()
 
 
-def _write_cache(update: dict[str, Any], stamp: float | None, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+def _write_cache(update: dict[str, Any], stamp: float | None, extra: dict[str, Any] | None = None,
+                 *, exhausted: tuple[str, float, dict] | None = None) -> dict[str, Any]:
     """Merge the lanes this run sampled onto whatever is on disk NOW and write atomically. Two samplers can run at once
     (the managed local refresh never waits for the vendor probes), so neither may write back the lanes it read at its
-    start. `stamp` sets the top-level fetched_at; None keeps the one on disk."""
+    start. `stamp` sets the top-level fetched_at; None keeps the one on disk. `exhausted` (lane, the observed sample's
+    fetched_at, manual_resets.attribute_refusal) records a vendor refusal only while that sample is still the one on
+    disk: the caller reads the returned cache to learn whether it was written."""
     STATE.mkdir(parents=True, exist_ok=True)
     with _write_lock, open(STATE / "scarcity-write.lock", "w") as lockf:
         fcntl.flock(lockf, fcntl.LOCK_EX)
@@ -2039,6 +2044,22 @@ def _write_cache(update: dict[str, Any], stamp: float | None, extra: dict[str, A
             disk = json.loads(CACHE.read_text())
         except Exception:
             disk = {"fetched_at": 0, "lanes": {}}
+        from cortados_router.manual_resets import merge_refusal, observe
+        for lane, rec in list(update.items()):
+            # A failed or skipped probe republishes the reading it started from: it is no new sample, so it must not
+            # erase a refusal recorded on that same sample meanwhile.
+            kept = (disk.get("lanes") or {}).get(lane) or {}
+            if (kept.get("vendor_exhausted") and rec.get("fetched_at") is not None
+                    and rec.get("fetched_at") == kept.get("fetched_at")):
+                update = {**update, lane: {**rec, "vendor_exhausted": kept["vendor_exhausted"]}}
+        if exhausted is not None:
+            lane, fetched, refusal = exhausted
+            latest = (disk.get("lanes") or {}).get(lane) or {}
+            if latest.get("fetched_at") == fetched:
+                update = {**update, lane: {**latest, "vendor_exhausted":
+                                           merge_refusal(latest.get("vendor_exhausted"), refusal)}}
+        update = {lane: observe(lane, rec, (disk.get("lanes") or {}).get(lane, {}), time.time())
+                  for lane, rec in update.items()}
         out = {**disk, **(extra or {}), "lanes": {**(disk.get("lanes") or {}), **update}}
         if stamp is not None:
             out["fetched_at"] = stamp
@@ -2270,6 +2291,10 @@ def lane_scarcity(max_reading_age_s: int = 6 * 3600, *, refresh: bool = True, ho
     now = time.time()
     managed_local = bool(_env_get("CORTADOS_LOCAL_RESOURCES_CONFIG"))
     for lane, v in (current(refresh=refresh).get("lanes") or {}).items():
+        from cortados_router.manual_resets import project
+        projected = project(lane, v, now)
+        if projected is not v:
+            v = finish(lane, projected)
         state = reading_state(lane, v, max_reading_age_s, now)
         fresh, failed = state["fresh"], state["failed"]
         held = bool(hold and state["held"])

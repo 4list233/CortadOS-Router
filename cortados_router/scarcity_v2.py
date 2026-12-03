@@ -51,7 +51,7 @@ def cap_of(p: dict[str, Any], cfg: dict[str, Any] | None = None) -> float:
     """The highest % routed work may bring the pool to: uniform (#170). `reserve_base_pct` is read for one table
     version when `cap_pct` is absent; `owner_pct` and `reserve_owner_factor` are not read any more."""
     cfg = cfg or {}
-    if p.get("spend_down"):
+    if p.get("spend_down") or p.get("manual_resets_remaining", 0) > 0:
         return 100.0
     cap = float(cfg.get("cap_pct", cfg.get("reserve_base_pct", CAP_PCT)))
     if p.get("K_source") not in CONFIDENT_K_SOURCES or p.get("K_confidence") in ("weak", "none"):
