@@ -68,7 +68,7 @@ EXPOSED = ("start_task", "wait_task", "task_status", "list_tasks", "cancel_task"
 START_PASSTHROUGH = ("cwd", "repo", "branch", "host", "title", "orchestrator", "permission_mode", "chrome",
                      "connectors", "allowed_tools", "profile", "playbook", "role", "overlay", "review_of",
                      "exclude_models", "acceptance", "owned_paths", "acceptance_paths", "local", "parent_task_id",
-                     "files")        # files (#102): dropped, a bot's task could write a file another task holds
+                     "files", "isolation")        # files (#102): dropped, a bot's task could write a file another task holds
 # start_task arguments of the owner's schema the bot may NOT use: left out of the bot's copy of the schema (tool_list)
 # and, when a bot sends one anyway, the call is REFUSED naming the field, never started with the field dropped.
 # delegate (#163): a sub-orchestrator starts its own tasks (docs/NESTED-TASKS.md). #86 gave the bot the owner's START

@@ -74,7 +74,7 @@ if __name__ == "__main__" and not __package__:
     # environment (it would shadow `tests`, `s1`, `cortados_router` in unrelated repos); put the root on sys.path here.
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from cortados_router import exec_hosts, hosting_control, paths, redact, run_ended, session, stack, task_admission, steer as steer_notes, workspaces  # noqa: E402
+from cortados_router import container_runner, exec_hosts, hosting_control, isolation as container_isolation, paths, redact, run_ended, session, stack, task_admission, steer as steer_notes, workspaces  # noqa: E402
 from cortados_router.safe_text import escape_controls, quoted  # noqa: E402
 from cortados_router.provider import routing as _routing  # noqa: E402  (model names only; session loads it anyway)
 
@@ -406,6 +406,7 @@ SUB_WAIT_TIMEOUT_S = 540
 # Matches the runner's own command line, as _start (spawn: `--run <d> --lock-fd N`) and _launch_launchd (`--run <d>`)
 # write it. Any tasks root: the root in the command line is the runner's own, not an env var of the caller.
 RUNNER_CMD_RE = re.compile(r"child_tasks\.py --run (/.*/(t\d{14}-[0-9a-f]{8}))(?: --lock-fd \d+)?$")
+INIT_CMD_RE = re.compile(r"child_tasks\.py --container-init (/.*/(t\d{14}-[0-9a-f]{8})) -- .+$")
 # Which runner ancestors count: "any" (production: wherever the runner's tasks root is) or "tasks_dir" (only runners under
 # this process's tasks_dir(); tests/__init__.py sets it, so a suite run INSIDE a real child task does not see its own
 # runner as the caller of every in-process start). A module attribute, never an env var: an env var would be the very
@@ -1795,10 +1796,10 @@ def _ancestor_run_dir(pid=None, table=None):
     table = _process_table() if table is None else table
     cur, seen = os.getpid() if pid is None else pid, set()
     root = tasks_dir()
-    while cur and cur > 1 and cur not in seen and len(seen) < 256:
+    while cur and cur >= 1 and cur not in seen and len(seen) < 256:
         seen.add(cur)
         ppid, cmd = table.get(cur, (0, ""))
-        m = RUNNER_CMD_RE.search(cmd.rstrip())
+        m = RUNNER_CMD_RE.search(cmd.rstrip()) or (INIT_CMD_RE.search(cmd.rstrip()) if cur == 1 else None)
         if m and (ANCESTRY_SCOPE != "tasks_dir" or os.path.dirname(m.group(1)) == root):
             return m.group(1)
         cur = ppid
@@ -2001,7 +2002,7 @@ def _start(progress, task, cwd=None, orchestrator="cortados", permission_mode=No
            title=None, session_tag=None, repo=None, branch=None, host=None, parent_task_id=None, local=None,
            origin=None, delegate=False, depth=None, task_id=None, profile=None, playbook=None, role=None,
            overlay=None, exclude_models=None, review_of=None, acceptance=None, owned_paths=None,
-           acceptance_paths=None, files=None) -> dict:
+           acceptance_paths=None, files=None, isolation=None) -> dict:
     """Nesting (docs/NESTED-TASKS.md), then _start_task. `exclude_models` (model ids) / `review_of` (a task id whose
     builder models the host resolves, review_builders): the child's requests carry x-cortados-avoid-model (#95).
     `profile` / `playbook` / `role` [+ `overlay`, and the task file's `acceptance` / `owned_paths` / `acceptance_paths`,
@@ -2010,6 +2011,8 @@ def _start(progress, task, cwd=None, orchestrator="cortados", permission_mode=No
     sub-orchestrator; `depth` is sent only by a requesting execution host (--remote). Inside a sub-orchestrator the
     parent and the origin (the parent's, so the task stays in
     the main session's tree) are set here, and the whole start runs under its children guard."""
+    if isolation not in (None, "host", "container"):
+        raise TaskError('isolation must be "host" or "container"')
     try:
         stack_req = stack.request(profile, playbook, role, overlay, acceptance, owned_paths, acceptance_paths)
     except stack.StackError as exc:
@@ -2037,7 +2040,7 @@ def _start(progress, task, cwd=None, orchestrator="cortados", permission_mode=No
                 out = _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tools, provider_url,
                                   token_file, chrome, red, connectors, client, title, session_tag, repo, branch, host,
                                   parent_task_id, local, origin, delegate, new_depth, caller, task_id, stack_req, review,
-                                  files, admission=admission)
+                                  files, admission=admission, isolation=isolation)
         except BaseException as exc:
             tid = progress.get("recorded")
             if tid and _parent_cancelled(caller):
@@ -2251,7 +2254,7 @@ def _cwd_hint(msg: str, cwd, target) -> str:
 def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tools, provider_url, token_file, chrome,
                 red, connectors, client, title, session_tag, repo, branch, host, parent_task_id, local, origin,
                 delegate, depth, caller, requested_id=None, stack_req=None, review=None, files=(), *,
-                admission) -> dict:
+                admission, isolation=None) -> dict:
     """`client` (optional, e.g. "grokbot" from the bot gateway) is recorded in meta.json and every event line, so usage
     can be attributed to the caller. `red` carries the launch credentials (env token and token file's token as they are now). `permission_mode`
     None picks auto where the model supports it (resolve_permission_mode). `title` (<= 80 chars) and `session_tag`
@@ -2295,6 +2298,18 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
     if host is not None and not isinstance(host, str):
         raise TaskError("host must be the name of a configured execution host, or 'here' for this machine")
     target = _resolve_host(host)
+    isolation = isolation or target.default_isolation()
+    if requested_id and target.is_local():
+        existing = os.path.join(_private_root(), requested_id)
+        if os.path.isdir(existing):
+            return _duplicate_start(existing, requested_id, target, depth, delegate)
+    if isolation == "container":
+        try:
+            container_runner.validate(target, chrome=chrome, connectors=connectors, delegate=delegate, cwd=cwd,
+                                      stack_req=stack_req)
+        except container_isolation.IsolationError as exc:
+            log_event("refused", reason=exc.reason, host=target.name, isolation=isolation)
+            raise TaskError(str(exc)) from None
     if not target.is_local():
         if _REMOTE_SERVING:
             raise TaskError(f"this request reached {exec_hosts.short_hostname()} for host {target.describe()}, but that "
@@ -2328,12 +2343,13 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
                               + ((STACK_PUSH_CAPABILITY,) if stack_req and repo
                                  and stack_req.get("role") in stack.PUSH_ROLES else ())
                               + ((REVIEW_CAPABILITY,) if reviewing else ()) + ((FILES_CAPABILITY,) if files else ())
+                              + ((container_isolation.CAPABILITY,) if isolation == "container" else ())
                               + ((task_admission.CAPABILITY,) if target.max_concurrent_tasks is not None else ()))
         # The remote-start INTENT (review r1, P1): the id is chosen here and the stub (flagged start_unconfirmed) and
         # the parent's child record are written BEFORE the request is sent. The host starts the task under exactly
         # this id (idempotent: a second start with it launches nothing), so a lost or timed-out reply leaves a record
         # here that status reconciles and cancel reaches (by id; a cancel that arrives first leaves a tombstone there).
-        args = {"task": start_red.text(task), "cwd": cwd, "orchestrator": orchestrator,
+        args = {"task": start_red.text(task), "cwd": cwd, "orchestrator": orchestrator, "isolation": isolation,
                 "permission_mode": permission_mode, "allowed_tools": allowed_tools, "chrome": chrome,
                 "connectors": connectors, "client": start_red.text(str(client)) if client else client,
                 "title": start_red.text(title) if isinstance(title, str) else title,
@@ -2545,6 +2561,13 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
                                   workspace=ws_spec, ws_root=target.root, host_name=target.name, launchd=launchd,
                                   local=local, origin_tag=org["origin_session"], depth=depth, delegate=delegate,
                                   stack_plan=stack_plan, title=office.get("title"), avoid_models=avoid)
+        meta["isolation"] = isolation
+        if isolation == "container":
+            spec = _read_json(os.path.join(d, "cmd.json"))
+            spec["isolation"] = "container"
+            spec["host"] = target.name
+            meta["launch"] = "container"
+            _write_json(os.path.join(d, "cmd.json"), spec)
         # Again with the child's launch env known: its credentials are the ones the export is checked against.
         launch_red = _start_redactor(red, env)
         _refuse_credentials(launch_red, caller_fields)
@@ -2657,7 +2680,7 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
     if runner is not None:
         _REAP[task_id] = runner
     out = {"task_id": task_id, "state": "running", "dir": d, "permission_mode": permission_mode, "host": target.name,
-           "launch": "launchd" if launchd else "spawn", "watch_command": watch_command(task_id),
+           "launch": meta["launch"], "isolation": isolation, "watch_command": watch_command(task_id),
            # the orchestrator the task is recorded under (an Office tag, "grokbot" or None): the pulse pane of the session
            # that called start_task reads it from this result, so a task recorded under the tag the cortados-route
            # server started with (before a /clear or a resume) is still found by that session (#127)
@@ -3034,6 +3057,8 @@ def _add_child_directive(cmd: list, directive: str = CHILD_DIRECTIVE) -> None:
 
 def _event_fields(meta: dict) -> dict:
     out = {k: meta.get(k) for k in ("task_id", "cwd", "orchestrator", "permission_mode", "chrome")}
+    if meta.get("isolation") == "container":
+        out.update(isolation="container", launch="container", harness="claude")
     if meta.get("client"):
         out["client"] = meta["client"]
     if meta.get("lane"):
@@ -3283,8 +3308,21 @@ def _recover(d: str, meta: dict):
             return res
         # The runner died without writing result.json: its claude group may still be running (stop it before the
         # terminal state is published, or it could never be cancelled), and it never removed the settings file.
-        child = _stop_recorded_child(d, RECOVERY_GRACE_S)
+        if meta.get("isolation") == "container":
+            cleanup = container_runner.cleanup(d, meta, RECOVERY_GRACE_S)
+            if not cleanup["released"]:
+                # Keep settings, logs and workspace while a container may still write.
+                log_event("container_reclaim_pending", task_id=os.path.basename(d))
+                return None
+            child = cleanup["termination"]
+        else:
+            child = _stop_recorded_child(d, RECOVERY_GRACE_S)
         removed = _remove_settings(d)
+        if meta.get("isolation") == "container":
+            try:
+                os.unlink(os.path.join(d, container_isolation.ENV_FILE_NAME))
+            except FileNotFoundError:
+                pass
         if os.path.exists(os.path.join(d, "cancelled")):
             res = {"cancelled": True, "settings_removed": removed, "ended_at": time.time(),
                    "error": "cancelled before the runner recorded a result; no child output"}
@@ -3295,6 +3333,14 @@ def _recover(d: str, meta: dict):
         else:
             res = {"error": "the runner exited without recording a result (killed or crashed); see runner.log",
                    "settings_removed": removed, "ended_at": time.time()}
+        if meta.get("isolation") == "container":
+            pending = _read_json(os.path.join(d, "container-result.json")) or {}
+            for key in ("exit_code", "timed_out", "cancelled", "container"):
+                if key in pending:
+                    res[key] = pending[key]
+            if pending.get("timed_out"):
+                res["error"] = "container_timeout (cleanup completed during recovery)"
+            res["container_cleanup"] = cleanup
         res["child_cleanup"] = child
         if meta.get("delegate"):
             _children_report(d, res)            # a failed sub-orchestrator: its workers are cancelled (owner default)
@@ -3430,6 +3476,11 @@ def status(task_id, red=None, provider_url="", token="", deadline=None) -> dict:
             out["stack_push"] = ws["stack_push"]    # #161 part 2: the router's push of a Stack worker's branch
     elif meta.get("workspace"):
         out["workspace"] = {**meta["workspace"], "state": "preparing" if state == "running" else "not created"}
+    if meta.get("isolation") == "container":
+        out.update(isolation="container", harness="claude", container=(res or {}).get("container") or meta.get("container"))
+        if state == "running" and meta.get("phase"):
+            out["phase"] = meta["phase"]
+            out["queued_s"] = meta.get("queued_s", 0)
     if state == "running" and os.path.exists(os.path.join(d, QUEUED_MARKER)):
         out["phase"] = "queued: waiting for the host's Chrome (one browser task at a time)"
     if state == "running" and os.path.exists(os.path.join(d, "unreaped.json")):
@@ -4652,6 +4703,9 @@ def _child_group_alive(d: str):
     """For workspaces.settle's writer-quiescence check: False once the child's recorded process group is gone (or no
     child was ever recorded: nothing ran in the folder), True while it is alive, None when child.json cannot be read.
     A pgid reused by another user's process ('foreign') is not ours: gone. One reused by ours reads as alive: held."""
+    meta = _read_json(os.path.join(d, "meta.json")) or {}
+    if meta.get("isolation") == "container":
+        return container_runner.alive(d, meta)
     path = os.path.join(d, "child.json")
     if not os.path.lexists(path):
         return False
@@ -5265,6 +5319,9 @@ def build_export_record(d: str, meta: dict, res: dict, red: "Redactor", router_r
         "orchestrator": meta.get("orchestrator"), "permission_mode": meta.get("permission_mode"),
         "effective_permission_mode": act.get("effective_permission_mode"),
         "chrome": bool(meta.get("chrome")), "launch": meta.get("launch"),
+        **({"isolation": "container", "harness": "claude",
+            "container": res.get("container") or meta.get("container")}
+           if meta.get("isolation") == "container" else {}),
         **({"lane": meta.get("lane"), "model": meta.get("model")} if meta.get("lane") else {}),
         "router_run": router_run if isinstance(router_run, dict) else None,
         "tool_uses": act.get("tool_uses") or {}, "tool_errors": act.get("tool_errors") or 0,
@@ -6216,61 +6273,66 @@ def _run(d: str, lock_fd=None) -> int:
                 open(os.path.join(d, "stdout.log"), "ab") as so, open(os.path.join(d, "stderr.log"), "ab") as se:
             if flag["pre"] or os.path.exists(os.path.join(d, "cancelled")):
                 raise _CancelledBeforeSpawn()
-            # claude leads its own process group, so stopping it also stops the tools and servers it spawned.
-            proc = subprocess.Popen(spec["argv"], cwd=spec["cwd"], stdin=stdin, stdout=so, stderr=se,
-                                    start_new_session=True, preexec_fn=_child_record_writer(d))
-            holder["proc"] = proc
-            pgid = proc.pid
-            reaped = True
-            steer_seen, steer_next = set(), 0.0     # before the try: the final _log_deliveries below always has them
-            try:
-                if flag["pre"]:
-                    flag["term"] = True         # the SIGTERM landed while Popen ran: stop the child now
-                _note_child(d, pgid)
-                deadline = time.monotonic() + max_s
-                cancelled_marker = os.path.join(d, "cancelled")
-                while proc.poll() is None:
-                    if time.monotonic() >= steer_next:
-                        steer_next = time.monotonic() + STEER_POLL_S
-                        _log_deliveries(d, steer_seen)
-                    if not flag["term"] and os.path.exists(cancelled_marker):
-                        flag["term"] = True     # marked without a signal (a cancel while the task was starting)
-                    if flag["term"] or time.monotonic() >= deadline:
-                        if not flag["term"]:
-                            result["timed_out"] = True
-                            result["error"] = (f"child exceeded {max_s} s ({spec.get('max_s_env') or MAX_S_ENV}) "
-                                               "and was terminated")
+            if spec.get("isolation") == "container":
+                container_runner.run(d, spec, flag, holder, stdin, so, se, result)
+            else:
+                # claude leads its own process group, so stopping it also stops the tools and servers it spawned.
+                proc = subprocess.Popen(spec["argv"], cwd=spec["cwd"], stdin=stdin, stdout=so, stderr=se,
+                                        start_new_session=True, preexec_fn=_child_record_writer(d))
+                holder["proc"] = proc
+                pgid = proc.pid
+                reaped = True
+                steer_seen, steer_next = set(), 0.0     # before the try: the final _log_deliveries below always has them
+                try:
+                    if flag["pre"]:
+                        flag["term"] = True         # the SIGTERM landed while Popen ran: stop the child now
+                    _note_child(d, pgid)
+                    deadline = time.monotonic() + max_s
+                    cancelled_marker = os.path.join(d, "cancelled")
+                    while proc.poll() is None:
+                        if time.monotonic() >= steer_next:
+                            steer_next = time.monotonic() + STEER_POLL_S
+                            _log_deliveries(d, steer_seen)
+                        if not flag["term"] and os.path.exists(cancelled_marker):
+                            flag["term"] = True     # marked without a signal (a cancel while the task was starting)
+                        if flag["term"] or time.monotonic() >= deadline:
+                            if not flag["term"]:
+                                result["timed_out"] = True
+                                result["error"] = (f"child exceeded {max_s} s ({spec.get('max_s_env') or MAX_S_ENV}) "
+                                                   "and was terminated")
+                            reaped = _stop_group(proc, pgid, grace)
+                            break
+                        time.sleep(0.1)
+                    if _killpg(pgid, 0):
+                        # On EVERY exit (clean, crash, stop): a tool process left in claude's group would be orphaned.
                         reaped = _stop_group(proc, pgid, grace)
-                        break
-                    time.sleep(0.1)
-                if _killpg(pgid, 0):
-                    # On EVERY exit (clean, crash, stop): a tool process left in claude's group would be orphaned.
-                    reaped = _stop_group(proc, pgid, grace)
-            except BaseException as exc:
-                # Anything failing after the spawn (even writing child.pid) must not orphan claude: stop its group first.
-                result["error"] = f"runner error after the child started: {type(exc).__name__}: {exc}"
-                reaped = _try_stop_group(proc, pgid, grace, d, result)
-            if not reaped:
-                note = f"the child (pid {proc.pid}) was still not reaped {KILL_REAP_S} s after SIGKILL; it may still run"
-                result["error"] = "; ".join(x for x in (result.get("error"), note) if x)
-                result["unreaped"] = True
-                # A timed-out wait is not an exit. Keep the runner lock and workspace
-                # in place, with credentials/logs untouched, until our Popen is reaped.
-                # Each stop attempt is bounded; supervision itself must outlive the child. Nothing in this loop may
-                # raise: the marker is only what others read, so a failed write is recorded and tried again.
-                marked = False
-                while not reaped:
-                    marked = marked or _mark_unreaped(d, proc.pid, result)
+                except BaseException as exc:
+                    # Anything failing after the spawn (even writing child.pid) must not orphan claude: stop its group first.
+                    result["error"] = f"runner error after the child started: {type(exc).__name__}: {exc}"
                     reaped = _try_stop_group(proc, pgid, grace, d, result)
-            result["exit_code"] = proc.returncode
-            result["cancelled"] = flag["term"]
-            _log_deliveries(d, steer_seen)     # a note the child took in its last moments
+                if not reaped:
+                    note = f"the child (pid {proc.pid}) was still not reaped {KILL_REAP_S} s after SIGKILL; it may still run"
+                    result["error"] = "; ".join(x for x in (result.get("error"), note) if x)
+                    result["unreaped"] = True
+                    # A timed-out wait is not an exit. Keep the runner lock and workspace
+                    # in place, with credentials/logs untouched, until our Popen is reaped.
+                    # Each stop attempt is bounded; supervision itself must outlive the child. Nothing in this loop may
+                    # raise: the marker is only what others read, so a failed write is recorded and tried again.
+                    marked = False
+                    while not reaped:
+                        marked = marked or _mark_unreaped(d, proc.pid, result)
+                        reaped = _try_stop_group(proc, pgid, grace, d, result)
+                result["exit_code"] = proc.returncode
+                result["cancelled"] = flag["term"]
+                _log_deliveries(d, steer_seen)     # a note the child took in its last moments
     except _CancelledBeforeSpawn:
         result["cancelled"] = True
         result["error"] = "cancelled before the child was started"
     except _QueueTimeout:
         result["error"] = (f"waited {CHROME_QUEUE_MAX_S} s for the host's Chrome (another browser task held it the whole "
                            "time) and gave up; the child was never started")
+    except (container_isolation.IsolationError, container_runner.capacity.CapacityError) as exc:
+        result["error"] = exc.reason
     except (workspaces.WorkspaceError, TaskError) as exc:
         result["error"] = f"could not prepare the task on this host: {exc}"
     except (OSError, subprocess.SubprocessError) as exc:   # SubprocessError: e.g. preexec_fn failed in the child
@@ -6280,7 +6342,13 @@ def _run(d: str, lock_fd=None) -> int:
             os.close(chrome_fd)                 # releases the Chrome lock to the next queued browser task
         # The settings file holds the provider token; once the child has exited (normally, cancelled or timed out)
         # nothing needs it, so it does not stay at rest. (A SIGKILLed runner cannot do this; _state() does it then.)
-        result["settings_removed"] = _remove_settings(d)
+        if not (result.get("container_cleanup") and not result["container_cleanup"]["released"]):
+            result["settings_removed"] = _remove_settings(d)
+    if result.get("container_cleanup") and not result["container_cleanup"]["released"]:
+        # No result yet: recovery must prove the container gone before redacting live
+        # logs, removing credentials, settling paths, or freeing the host session slot.
+        _write_json(os.path.join(d, "container-result.json"), result)
+        return 1
     # The run is over (its group stopped above, the last attempt included): owed to the provider from here, durably, so
     # a runner that dies below still leaves it to _recover or the heartbeat's flush (docs/RUN-ENDED.md).
     result["run_ended"] = _run_ended_begin(d)
@@ -6476,13 +6544,13 @@ def serve_remote(stdin=None, stdout=None) -> int:
                         playbook=args.get("playbook"), role=args.get("role"), overlay=args.get("overlay"),
                         exclude_models=args.get("exclude_models"), review_of=args.get("review_of"),
                         acceptance=args.get("acceptance"), owned_paths=args.get("owned_paths"),
-                        acceptance_paths=args.get("acceptance_paths"), files=args.get("files"))
+                        acceptance_paths=args.get("acceptance_paths"), files=args.get("files"), isolation=args.get("isolation"))
         elif op == "host_switch":
             out = host_switch(args.get("state", "status"), req.get("host"))
         elif op == "capabilities":
             out = {"capabilities": list(REMOTE_CAPABILITIES) + [STACK_CAPABILITY, STACK_TASK_CAPABILITY,
                                                                 STACK_PUSH_CAPABILITY, REVIEW_CAPABILITY,
-                                                                FILES_CAPABILITY, task_admission.CAPABILITY]}
+                                                                FILES_CAPABILITY, task_admission.CAPABILITY, container_isolation.CAPABILITY]}
         elif op == "steer" and _absent_here(args):
             tid = args["task_id"]
             return reply(False, f"no such task {tid}", {"absent": True, "task_id": tid})
@@ -6556,6 +6624,11 @@ def cleanup_main(argv: list) -> int:
         root = me.root
     report = workspaces.cleanup_archive(root, in_use=held_in_use)
     try:
+        report["containers"] = container_runner.daily(_private_root(), PRUNE_AGE_S)
+    except (exec_hosts.HostError, container_isolation.IsolationError,
+            container_runner.capacity.CapacityError, TaskError, OSError) as exc:
+        report["errors"].append(f"container cleanup failed: {type(exc).__name__}")
+    try:
         report["unconfirmed_starts"] = reconcile_unconfirmed()
     except TaskError as exc:                    # the tasks dir itself is unusable: reported, the archive pass stands
         report["unconfirmed_starts"] = {"errors": [str(exc)]}
@@ -6567,6 +6640,8 @@ def cleanup_main(argv: list) -> int:
 
 if __name__ == "__main__":
     a = sys.argv[1:]
+    if len(a) >= 4 and a[0] == "--container-init" and a[2] == "--":
+        sys.exit(container_runner.init(a[1], a[3:]))
     if len(a) in (2, 4) and a[0] == "--run" and (len(a) == 2 or a[2] == "--lock-fd"):
         sys.exit(_run(a[1], int(a[3]) if len(a) == 4 else None))
     if a == ["--remote"]:
