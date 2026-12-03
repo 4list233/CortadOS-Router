@@ -136,6 +136,22 @@ def open_file(dirfd: int, name: str, flags: int) -> int:
     return fd
 
 
+def open_lock_file(dirfd: int, name: str, create: bool) -> int:
+    """Open a lock file, creating it once. On macOS open(O_CREAT) of a name that another process is creating at that moment
+    can fail with ENOENT, so a first use by several processes retries; a folder that is really gone still ends in ENOENT."""
+    for attempt in range(100):
+        try:
+            return open_file(dirfd, name, os.O_RDWR)
+        except FileNotFoundError:
+            if not create or attempt == 99:
+                raise
+        try:
+            return open_file(dirfd, name, os.O_RDWR | os.O_CREAT | os.O_EXCL)
+        except (FileExistsError, FileNotFoundError):
+            time.sleep(0.01)
+    raise AssertionError("unreachable")
+
+
 def check_same(dirfd: int, name: str, fd: int) -> None:
     """Somebody who deleted or replaced a lock file made two locks out of one: refuse instead of running twice."""
     for what, held, path, where in ((name, fd, name, dirfd), (slot_dir(), dirfd, slot_dir(), None)):
@@ -206,9 +222,8 @@ class Slot:
         self.dirfd = open_dir(create)
         if self.dirfd is None:
             raise FileNotFoundError(slot_dir())
-        flags = os.O_RDWR | (os.O_CREAT if create else 0)
-        self.queue = open_file(self.dirfd, QUEUE, flags)
-        self.lock = open_file(self.dirfd, SLOT, flags)
+        self.queue = open_lock_file(self.dirfd, QUEUE, create)
+        self.lock = open_lock_file(self.dirfd, SLOT, create)
         self.ticket = None          # (name, fd)
 
     def enter(self, deadline) -> None:
