@@ -2316,6 +2316,7 @@ class ChildTaskTests(ChildTaskBase):
     def test_cancel_kills_stubborn_child_and_grandchild(self):
         os.environ["FAKE_CLAUDE_MODE"] = "stubborn"
         tid = self.start()
+        self.wait_ready(tid)
         gpath = os.path.join(self.work, "grandchild.pid")
         self.assertTrue(_wait_file(gpath))
         time.sleep(0.2)
@@ -3044,6 +3045,7 @@ class ChildTaskTests(ChildTaskBase):
     def test_runner_death_stops_child_group(self):
         os.environ["FAKE_CLAUDE_MODE"] = "stubborn"
         tid = self.start()
+        self.wait_ready(tid)
         gpath = os.path.join(self.work, "grandchild.pid")
         self.assertTrue(_wait_file(gpath))
         time.sleep(0.3)
