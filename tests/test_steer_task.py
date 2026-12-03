@@ -55,7 +55,8 @@ STEER_FAKE = textwrap.dedent('''\
                            capture_output=True, text=True, timeout=60)
         with atomic_output(os.path.join(cwd, "self-steer.json")) as f:
             json.dump({{"stdout": p.stdout, "stderr": p.stderr[-2000:]}}, f)
-    open(os.path.join(cwd, "ready"), "w").close()
+    with atomic_output(os.path.join(cwd, "fake-ready.json")) as f:
+        json.dump({{"pid": os.getpid()}}, f)
     deadline = time.time() + 90
     while not os.path.exists(os.path.join(cwd, "go")) and time.time() < deadline:
         time.sleep(0.05)
@@ -109,7 +110,7 @@ class SteerBase(ChildTaskBase):
 class LocalSteerTests(SteerBase):
     def test_a_note_is_delivered_once_at_the_next_main_loop_tool_boundary(self):
         tid = self.start(task="work on it")
-        _wait_for(os.path.join(self.work, "ready"))
+        self.wait_ready(tid)
         argv = json.load(open(os.path.join(self.work, "fake-argv.json")))
         self.assertEqual(sorted(argv["hooks"]), ["PostToolUse", "PostToolUseFailure", "PreToolUse"])
         r, out = self.steer_call(tid)
@@ -160,7 +161,7 @@ class LocalSteerTests(SteerBase):
         r, _ = self.steer_call("nope")
         self.assertIn("invalid task_id", r["content"][0]["text"])
         tid = self.start()
-        _wait_for(os.path.join(self.work, "ready"))
+        self.wait_ready(tid)
         for bad, why in (("   ", "empty"), ("x" * (steer.MAX_NOTE_CHARS + 1), "at most 2000"),
                          ("ring \x07 bell", "non-printable"), ("esc \x1b[31m", "non-printable")):
             r, _ = self.steer_call(tid, bad)
@@ -175,7 +176,7 @@ class LocalSteerTests(SteerBase):
     def test_a_plain_child_cannot_steer_itself_by_the_process_tree(self):
         os.environ["FAKE_SELF_STEER"] = "1"
         tid = self.start()
-        _wait_for(os.path.join(self.work, "ready"))
+        self.wait_ready(tid)
         res = json.load(open(os.path.join(self.work, "self-steer.json")))
         r = json.loads(res["stdout"].strip().splitlines()[-1])
         self.assertTrue(r.get("isError"), res)
@@ -186,7 +187,7 @@ class LocalSteerTests(SteerBase):
 
     def test_scope_worker_plain_child_and_foreign_task_refused_own_worker_allowed(self):
         tid = self.start()
-        _wait_for(os.path.join(self.work, "ready"))
+        self.wait_ready(tid)
         root = ct._private_root()
 
         def ident(name, depth, delegate, kids=()):
@@ -223,7 +224,7 @@ class LocalSteerTests(SteerBase):
 
     def test_pending_notes_are_bounded(self):
         tid = self.start()
-        _wait_for(os.path.join(self.work, "ready"))
+        self.wait_ready(tid)
         for i in range(steer.MAX_PENDING):
             r, _ = self.steer_call(tid, f"note {i}")
             self.assertFalse(r.get("isError"), r)
@@ -245,14 +246,8 @@ class RemoteSteerTests(SteerBase):
         self._air()
         tid = self.start(cwd=None, host="air")
         air_log = os.path.join(self.air_home, "state", ct.EVENT_LOG)
-        end = time.time() + 60
-        while True:
-            _, st = self.call("task_status", task_id=tid)
-            path = (st.get("workspace") or {}).get("path")
-            if path and os.path.exists(os.path.join(path, "ready")):
-                break
-            self.assertLess(time.time(), end, st)
-            time.sleep(0.2)
+        path = os.path.join(self.air_root, "active", tid)
+        self.wait_ready(tid, path)
         before = len(self.transport_calls)
         r, out = self.steer_call(tid)
         self.assertFalse(r.get("isError"), r)

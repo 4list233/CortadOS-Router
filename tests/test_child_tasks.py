@@ -90,6 +90,8 @@ FAKE = textwrap.dedent('''\
                            "CORTADOS_PROVIDER_TOKEN_FILE", "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_MODEL",
                            "ANTHROPIC_DEFAULT_OPUS_MODEL", "CLAUDE_CONFIG_DIR", "ANTHROPIC_BASE_URL",
                            "ANTHROPIC_AUTH_TOKEN", "HOME", "PATH", "ENABLE_TOOL_SEARCH")}}}}, f)
+    with atomic_output(os.path.join(os.getcwd(), "fake-ready.json")) as f:
+        json.dump({{"pid": os.getpid()}}, f)
     if mode == "sleep":
         time.sleep(60)
     if mode == "stubborn":
@@ -477,7 +479,9 @@ class ChildTaskBase(unittest.TestCase):
         return out["task_id"]
 
     def wait_ready(self, tid, cwd=None):
-        self.assertTrue(_wait_file(os.path.join(cwd or self.work, "fake-argv.json")))
+        from tests.fixtures.fake_output import wait_ready
+        wait_ready(os.path.join(cwd or self.work, "fake-ready.json"),
+                   lambda: self.call("task_status", task_id=tid)[1])
 
     def _air(self, transport=None, caps=True):
         """Configure host 'air' as another machine. Its side (HOME, tasks dir, state, hosts file, token, provider URL)
@@ -865,7 +869,7 @@ class ChildTaskTests(ChildTaskBase):
         second waits for the host's Chrome lock (phase 'queued') until the first ends, then runs (owner, #89)."""
         os.environ["FAKE_CLAUDE_MODE"] = "sleep"
         tid = self.start(chrome=True)
-        self.assertTrue(_wait_file(os.path.join(self.work, "fake-argv.json")))   # the first holds Chrome
+        self.wait_ready(tid)   # the first holds Chrome
         second_work = os.path.join(self.tmp, "second")
         other_work = os.path.join(self.tmp, "other")
         os.mkdir(second_work)
@@ -891,7 +895,7 @@ class ChildTaskTests(ChildTaskBase):
         self.call("cancel_task", task_id=tid)
         _, w = self.call("wait_task", task_id=tid, timeout_s=30)
         self.assertEqual(w["state"], "cancelled")
-        self.assertTrue(_wait_file(os.path.join(second_work, "fake-argv.json")), "the queued chrome task did not start")
+        self.wait_ready(tid2, second_work)
         self.assertFalse(os.path.exists(os.path.join(ct.task_path(tid2), ct.QUEUED_MARKER)))
         for t in (tid2, other):
             self.call("cancel_task", task_id=t)
@@ -977,7 +981,7 @@ class ChildTaskTests(ChildTaskBase):
     def test_a_queued_chrome_task_can_be_cancelled(self):
         os.environ["FAKE_CLAUDE_MODE"] = "sleep"
         tid = self.start(chrome=True)
-        self.assertTrue(_wait_file(os.path.join(self.work, "fake-argv.json")))
+        self.wait_ready(tid)
         tid2 = self.start(chrome=True)
         self.assertTrue(_wait_file(os.path.join(ct.task_path(tid2), ct.QUEUED_MARKER)))
         self.call("cancel_task", task_id=tid2)
@@ -1209,7 +1213,7 @@ class ChildTaskTests(ChildTaskBase):
         os.environ["FAKE_CLAUDE_MODE"] = "sleep"
         _, out2 = self.call("start_task", task="zzz", cwd=self.air_root)   # an existing dir ON THE HOST is fine
         self.assertFalse(out2.get("workspace"))
-        self.assertTrue(_wait_file(os.path.join(self.air_root, "fake-argv.json")))
+        self.wait_ready(out2["task_id"], self.air_root)
         _, c = self.call("cancel_task", task_id=out2["task_id"])
         self.assertEqual((c["cancelled"], c["host"]), (True, "air"))
         _, w2 = self.call("wait_task", task_id=out2["task_id"], timeout_s=30)
@@ -1484,7 +1488,7 @@ class ChildTaskTests(ChildTaskBase):
         self._gui_host()
         os.environ["FAKE_CLAUDE_MODE"] = "sleep"
         r, out = self.call("start_task", task="browse", cwd=self.work, chrome=True)
-        self.assertTrue(_wait_file(os.path.join(self.work, "fake-argv.json")))
+        self.wait_ready(out["task_id"])
         pid = _load(os.path.join(self.work, "fake-argv.json"))["pid"]
         _, c = self.call("cancel_task", task_id=out["task_id"])
         self.assertTrue(c["cancelled"])
@@ -1575,7 +1579,7 @@ class ChildTaskTests(ChildTaskBase):
         r, _ = self.call("start_task", task="browse", cwd=self.work, chrome=True)
         tid, text = self._uncertain_start(r)
         self.assertIn("launchctl bootstrap did not answer", text)
-        self.assertTrue(_wait_file(os.path.join(self.work, "fake-argv.json")))   # the runner really is running
+        self.wait_ready(tid)   # the runner really is running
         pid = _load(os.path.join(self.work, "fake-argv.json"))["pid"]
         _, st = self.call("task_status", task_id=tid)
         self.assertEqual(st["state"], "running")
@@ -2304,7 +2308,7 @@ class ChildTaskTests(ChildTaskBase):
         self.assertFalse(c["cancelled"])
         meta["runner_pid"] = real
         ct._write_json(os.path.join(d, "meta.json"), meta)
-        _wait_file(os.path.join(self.work, "fake-argv.json"))
+        self.wait_ready(tid)
         _, c = self.call("cancel_task", task_id=tid)
         self.assertTrue(c["cancelled"])
         self.call("wait_task", task_id=tid, timeout_s=30)
