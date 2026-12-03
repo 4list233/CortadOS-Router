@@ -1233,6 +1233,7 @@ class Registry:
         if memory and self.memory.low():
             raise self._refuse("memory")
         retired: list = []
+        going: list = []
         try:
             with self._lock:
                 if not self._fits_locked(conversation):
@@ -1245,6 +1246,9 @@ class Registry:
                         b.replaced = True               # not resident beside what replaces it: that starts after its exit
         finally:
             self._finish_retired(retired)
+            end = time.monotonic() + admission.HELPER_EXIT_S
+            for b in going:
+                b.wait_gone(end)
             with self._lock:
                 for s in retired:
                     if isinstance(getattr(s, "admitted", None), admission.Backend):

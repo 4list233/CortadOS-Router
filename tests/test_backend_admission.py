@@ -101,7 +101,7 @@ class RegistryBase(unittest.TestCase):
 
 
 class CountingTests(RegistryBase):
-    @mock.patch.object(run_procs, "same_process", return_value=True, create=True)
+    @mock.patch.object(run_procs, "same_process", return_value=True)
     def test_orphaned_tracked_helper_keeps_backend_charged(self, _same):
         # The watcher recorded a helper before its root exited. Its reparenting must
         # not free admission; only a later observation proving its exit can do that.

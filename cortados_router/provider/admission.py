@@ -31,6 +31,10 @@ MIN_CAP = 4
 SIDE_LANE_SLOTS = 8
 SIDE_WAIT_S = 15.0
 SIDE_POLL_S = 0.1
+# How long an admission waits for the helpers of what it retired after their root is gone: an MCP shim ends on its CLI's
+# exit, in milliseconds on an idle host, and refusing over those would be a false 503. One that stays is refused.
+HELPER_EXIT_S = 5.0
+HELPER_POLL_S = 0.02
 # Rebuilds that may run over a full cap at once (old and new backend resident together for one start and one close).
 OVERLAP_MAX = 2
 RETRY_AFTER_S = 15                  # a refused opening: about one turn or one close later there may be room
@@ -82,9 +86,15 @@ class Backend:
             self.kind = kind if kind in WEIGHTS_MB else "claude"
 
     def running(self) -> bool:
-        # The root exiting is not proof its resident helpers exited. Use the same
-        # identity-checked observations as run cleanup; never run ps under admission's lock.
-        return any(e.left() for e in list(self.trees)) or any(run_procs.running(p) for p in list(self.procs))
+        # The root exiting is not proof its resident helpers exited, and the watcher's last look is not proof they still
+        # run: each remembered helper is looked at again here (system calls only, never ps under admission's lock).
+        return any(run_procs.running(p) for p in list(self.procs)) or any(e.alive() for e in list(self.trees))
+
+    def wait_gone(self, end: float) -> None:
+        """Until its helpers have followed their exited root, or monotonic `end`. A root that still runs is not waited
+        for: close() already did."""
+        while (not any(run_procs.running(p) for p in list(self.procs)) and self.running() and time.monotonic() < end):
+            time.sleep(HELPER_POLL_S)
 
     def live(self) -> bool:
         return self.opening or self.held or self.running()

@@ -8,10 +8,14 @@ belongs to no run. Stdlib only.
 from __future__ import annotations
 
 import contextlib
+import ctypes
+import errno
 import logging
 import os
 import signal
+import struct
 import subprocess
+import sys
 import threading
 import time
 from typing import Any, Iterator
@@ -84,7 +88,7 @@ def _table() -> dict[int, tuple[int, str]] | None:
     (ps lstart) with the pid names one process: a reused pid has another."""
     try:
         r = subprocess.run([PS, "-Ao", "pid=,ppid=,stat=,lstart="], capture_output=True, text=True, timeout=PS_TIMEOUT_S,
-                           env={"PATH": "/bin:/usr/bin", "LC_ALL": "C"})
+                           env={"PATH": "/bin:/usr/bin", "LC_ALL": "C", "TZ": "UTC"})   # as _start_time writes it
     except (OSError, subprocess.SubprocessError):
         return None
     if r.returncode != 0:
@@ -95,6 +99,42 @@ def _table() -> dict[int, tuple[int, str]] | None:
         if len(parts) == 4 and parts[0].isdigit() and parts[1].isdigit() and not parts[2].startswith("Z"):
             out[int(parts[0])] = (int(parts[1]), parts[3].strip())
     return out
+
+
+# proc_pidinfo(pid, PROC_PIDTBSDINFO) fills a 136-byte struct proc_bsdinfo, pbi_start_tvsec at 120 (<sys/proc_info.h>).
+_PIDTBSDINFO, _BSDINFO_SIZE, _BSDINFO_START = 3, 136, 120
+try:
+    _pidinfo = ctypes.CDLL(None, use_errno=True).proc_pidinfo if sys.platform == "darwin" else None
+except (OSError, AttributeError):
+    _pidinfo = None
+if _pidinfo is not None:
+    _pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+    _pidinfo.restype = ctypes.c_int
+
+
+def _start_time(pid: int) -> str | None:
+    """The start time _table() gives `pid`, by one system call; "" when there is no such process (a zombie is none), None
+    when it cannot be told (another user's process, another OS)."""
+    if _pidinfo is None:
+        return None
+    buf = ctypes.create_string_buffer(_BSDINFO_SIZE)
+    ctypes.set_errno(0)
+    if _pidinfo(pid, _PIDTBSDINFO, 0, buf, _BSDINFO_SIZE) != _BSDINFO_SIZE:
+        return "" if ctypes.get_errno() == errno.ESRCH else None
+    return time.asctime(time.gmtime(struct.unpack_from("=Q", buf, _BSDINFO_START)[0]))
+
+
+def same_process(pid: int, start: str) -> bool:
+    """Whether the process remembered as (pid, start) still runs: no process is started, so it is cheap enough for a
+    caller holding a lock. What cannot be told counts as running (the watcher's next look tells)."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        pass                                            # there, but not ours to signal
+    now = _start_time(pid)
+    return now is None or now == start
 
 
 def _below(roots: list[int], table: dict[int, tuple[int, str]]) -> dict[int, str]:
@@ -140,6 +180,11 @@ class Tracked:
         with self.lock:
             n = len(self.seen)
         return n + (1 if running(self.proc) else 0)
+
+    def alive(self) -> bool:
+        """Whether anything of it runs NOW: the remembered helpers are looked at again, so one that exited (or whose pid
+        is another process's) since the last observation does not count. Helpers never observed are not seen."""
+        return running(self.proc) or any(same_process(pid, start) for pid, start in self.helpers().items())
 
     def helpers(self) -> dict[int, str]:
         with self.lock:
