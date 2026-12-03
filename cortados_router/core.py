@@ -218,12 +218,16 @@ def _s1_spent_deadline(exc: BaseException) -> bool:
 def decide_s1(text: str, unit_kind: str = "interactive", *, task_context=None) -> dict[str, Any] | None:
     """The trained scorer, CortadOS Router S1 (s1/serve.py): ~1 s, typed answers with probabilities; degraded (answers
     None) when it gives no score or the breaker skips it."""
-    d = _ask_s1(text, unit_kind, task_context=task_context)
-    S1_BREAKER.note(bool(d["degraded"]), skipped=str(d.get("error", "")).startswith(s1_breaker.SKIPPED))
+    call = s1_breaker.Call()
+    try:
+        d = _ask_s1(text, unit_kind, call, task_context=task_context)
+    finally:                                             # a dying or cancelled probe must not keep the breaker half-open
+        S1_BREAKER.release(call)
+    S1_BREAKER.note(bool(d["degraded"]))
     return d
 
 
-def _ask_s1(text: str, unit_kind: str, *, task_context=None) -> dict[str, Any]:
+def _ask_s1(text: str, unit_kind: str, call: s1_breaker.Call, *, task_context=None) -> dict[str, Any]:
     t0 = time.time()
     from cortados_router.task_context import validate_context, context_digest
     digest = None
@@ -242,7 +246,7 @@ def _ask_s1(text: str, unit_kind: str, *, task_context=None) -> dict[str, Any]:
                                      headers=headers, method="POST")
     except Exception as exc:                             # building the request failed: nothing to retry
         return {"answers": None, "degraded": True, "engine": "s1", "engine_ms": int((time.time() - t0) * 1000), "error": f"{type(exc).__name__}: {str(exc)[:120]}"}
-    skip = S1_BREAKER.admit(S1_TIMEOUT_S)
+    skip = S1_BREAKER.admit(S1_TIMEOUT_S, call)
     if skip:
         return {"answers": None, "degraded": True, "engine": "s1", "engine_ms": int((time.time() - t0) * 1000), "error": skip}
     sent = S1_BREAKER.now()
@@ -265,7 +269,7 @@ def _ask_s1(text: str, unit_kind: str, *, task_context=None) -> dict[str, Any]:
                     "error": ("S1 busy: " if busy else "") + f"{type(exc).__name__}: {str(exc)[:120]}"}
     if d.get("error") or not d.get("answers"):
         return {"answers": None, "degraded": True, "engine": "s1", "engine_ms": int((time.time() - t0) * 1000), "error": str(d.get("error"))[:200]}
-    S1_BREAKER.answered()
+    S1_BREAKER.answered(call)
     if digest is not None and d.get('task_context_digest') != digest:
         return {'answers': None, 'degraded': True, 'engine': 's1',
                 'engine_ms': int((time.time()-t0)*1000),
