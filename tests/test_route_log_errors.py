@@ -234,15 +234,16 @@ class ReaderBackoffTests(Base):
 
     def test_a_locked_read_is_not_tried_again_until_its_hold_runs_out(self):
         self.lock()
-        with self.assertRaises(sqlite3.OperationalError) as cm:
-            usage._routed(self.db, time.time())
-        self.assertNotIsInstance(cm.exception, router_db.LockedBackoff)    # the first one really tried
-        seen = self.connects()
-        with self.assertLogs("cortados.router_db", "WARNING") as logs:
-            with self.assertRaises(router_db.LockedBackoff):
+        with self.assertLogs("cortados.router_db", "WARNING") as logs:     # said once, when the hold starts
+            with self.assertRaises(sqlite3.OperationalError) as cm:
                 usage._routed(self.db, time.time())
-        self.assertEqual(seen, [])                                           # ... the next did not open the db
+        self.assertNotIsInstance(cm.exception, router_db.LockedBackoff)    # the first one really tried
         self.assertIn("reads skipped for", logs.output[0])
+        self.assertEqual(len(logs.output), 1)
+        seen = self.connects()
+        with self.assertRaises(router_db.LockedBackoff):
+            usage._routed(self.db, time.time())
+        self.assertEqual(seen, [])                                           # ... the next did not open the db
         v = tasks.collect(core.STATE)
         self.assertIn({"source": "router.db", "error": "LockedBackoff"}, v["errors"])
         rb = router_db.stats()["read_backoff"]
@@ -312,7 +313,12 @@ class ViewTests(Base):
         bad = {"count": -3, "lost": "x", "recovered": True, "last_error_type": "/Users/someone/.cortados/router.db",
                "last_error_at": float("nan"), "last_op": "DROP TABLE"}
         self.assertEqual(live.route_log_errors(bad), {"count": 0, "lost": 0, "recovered": 0, "last_error_type": None,
-                                                      "last_error_at": None, "last_op": None})
+                                                      "last_error_at": None, "last_op": None, "read_backoff": None})
+        # #187: the reader's hold is published as counts and seconds only, re-validated like the rest
+        good = {**bad, "read_backoff": {"locked": 2, "skipped": 7, "retry_in_s": 3.5, "path": "/x"}}
+        self.assertEqual(live.route_log_errors(good)["read_backoff"], {"locked": 2, "skipped": 7, "retry_in_s": 3.5})
+        for junk in ({"locked": "2"}, [], {"locked": 1, "skipped": -1, "retry_in_s": float("inf")}):
+            self.assertIsNone(live.route_log_errors({**bad, "read_backoff": junk})["read_backoff"], junk)
         snap = live.collect(now=time.time(), child_events=lambda: [], office_view=lambda ev: {},
                             tasks_view=lambda: {}, usage_view=lambda: {}, heartbeats=lambda: {}, host_names=[],
                             route_log=lambda: 1 / 0)

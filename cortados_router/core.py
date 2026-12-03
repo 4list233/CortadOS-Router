@@ -16,6 +16,7 @@ from cortados_router.compat import getenv as _env_get
 import json
 import math
 import os
+import random
 import re
 import socket
 import sqlite3
@@ -2115,14 +2116,26 @@ def _db() -> sqlite3.Connection:
     return c
 
 
-ROUTE_LOG_RETRY_S = 0.05     # one brief retry: the lock errors seen in #99 were transient
+ROUTE_LOG_RETRY_S = 0.05     # the first wait before a retry: the lock errors seen in #99 were transient
+# #187: a write that found the db locked or busy (another process, or a reader's SHARED lock outlasting the busy
+# timeout) is retried up to this many attempts in all, the wait doubling from ROUTE_LOG_RETRY_S and jittered within
+# ROUTE_LOG_JITTER, so the writer threads that piled up behind one lock do not come back in step and lock it again
+# (a 50 ms fixed retry did exactly that on 2026-12-02). Three: each attempt already waits up to the connection's own
+# busy timeout (10 s, _db), so a lock that outlasts three is not transient and holding the request thread longer
+# would only add to the pile. Any other error (disk I/O: waiting does not heal it) keeps the single retry of #99.
+ROUTE_LOG_BUSY_ATTEMPTS = 3
+ROUTE_LOG_JITTER = (0.5, 1.5)
 
 
 def _write_routes(op: str, write: Callable[[sqlite3.Connection], None], *, raise_final: bool) -> bool:
-    """Run one router.db write (open, write, commit) with one retry after ROUTE_LOG_RETRY_S. Every failed attempt is
-    counted in router_db (published by the usage and live views). After the retry fails: raise when raise_final, else
-    return False. The retry waits outside _db_lock so other writers are not held up."""
-    for attempt in (1, 2):
+    """Run one router.db write (open, write, commit) with bounded retries: one after ROUTE_LOG_RETRY_S for any
+    sqlite error, up to ROUTE_LOG_BUSY_ATTEMPTS attempts with doubling, jittered waits while the db is locked or busy
+    (#187). Every failed attempt is counted in router_db (published by the usage and live views) and the last one
+    logged there as given up: a lost write is never silent. After the last attempt fails: raise when raise_final,
+    else return False. The waits happen outside _db_lock so other writers are not held up."""
+    attempt = 0
+    while True:
+        attempt += 1
         try:
             with _db_lock:
                 c = _db()
@@ -2132,17 +2145,17 @@ def _write_routes(op: str, write: Callable[[sqlite3.Connection], None], *, raise
                 finally:
                     c.close()
         except sqlite3.Error as exc:
-            router_db.note_error(op, exc, final=attempt == 2)
-            if attempt == 2:
+            last = attempt >= (ROUTE_LOG_BUSY_ATTEMPTS if router_db._is_locked(exc) else 2)
+            router_db.note_error(op, exc, final=last)
+            if last:
                 if raise_final:
                     raise
                 return False
-            time.sleep(ROUTE_LOG_RETRY_S)
+            time.sleep(ROUTE_LOG_RETRY_S * 2 ** (attempt - 1) * random.uniform(*ROUTE_LOG_JITTER))
         else:
-            if attempt == 2:
+            if attempt > 1:
                 router_db.note_recovered(op)
             return True
-    return False   # unreachable
 
 
 def log_route(turn_id: str, meta: dict[str, Any], decision: dict[str, Any], r: dict[str, Any]) -> bool:

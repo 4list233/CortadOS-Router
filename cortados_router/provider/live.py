@@ -1792,10 +1792,17 @@ def route_log_errors(stats: Any) -> dict[str, Any] | None:
         return None
     count = lambda k: stats.get(k) if isinstance(stats.get(k), int) and not isinstance(stats.get(k), bool) and stats.get(k) >= 0 else 0  # noqa: E731
     t = stats.get("last_error_type")
+    # #187: the reader backoff in force (router_db.ReadBackoff.view): two counts and the seconds left, or None
+    rb = stats.get("read_backoff")
+    if isinstance(rb, dict) and all(isinstance(rb.get(k), int) and not isinstance(rb.get(k), bool) and rb.get(k) >= 0
+                                    for k in ("locked", "skipped")) and _num(rb.get("retry_in_s")) and rb["retry_in_s"] >= 0:
+        rb = {"locked": rb["locked"], "skipped": rb["skipped"], "retry_in_s": rb["retry_in_s"]}
+    else:
+        rb = None
     return {"count": count("count"), "lost": count("lost"), "recovered": count("recovered"),
             "last_error_type": t if isinstance(t, str) and _TYPE_RE.fullmatch(t) else None,
             "last_error_at": stats.get("last_error_at") if _num(stats.get("last_error_at")) else None,
-            "last_op": stats.get("last_op") if stats.get("last_op") in _LOG_OPS else None}
+            "last_op": stats.get("last_op") if stats.get("last_op") in _LOG_OPS else None, "read_backoff": rb}
 
 
 def routed_section(view: dict[str, Any], now: float, log_errors: dict[str, Any] | None = None) -> dict[str, Any]:
