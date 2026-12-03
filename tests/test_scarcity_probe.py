@@ -57,8 +57,9 @@ class Base(unittest.TestCase):
 
 class CaptureTests(Base):
     def real_boot(self, lane, dialog=False):
-        screen = (Path(__file__).parent / "fixtures" / "usage-ready" / (lane + ".ansi")).read_text()
-        argv = self.argv(banner=screen, pieces=(CLAUDE if lane == "claude" else "limit: [===] 99% left",))
+        screen = (Path(__file__).parent / "fixtures" / "usage-ready" / (lane + ".ansi")).read_bytes().decode("utf-8")
+        from tests.test_router_usage_capture import codex_screen
+        argv = self.argv(banner=screen, pieces=(CLAUDE if lane == "claude" else codex_screen(99),))
         original = sc.tui_capture
         def capture(args, command, done, env, **kw):
             kw.update(boot_s=2, run_s=2)
@@ -70,17 +71,21 @@ class CaptureTests(Base):
                 return sc._claude()
             return sc._codex_probe({}, "/fake/codex", None, [])
 
+    def test_real_trust_dialog_is_not_a_composer(self):
+        screen = (Path(__file__).parent / "fixtures" / "usage-ready" / "claude-trust.ansi").read_bytes().decode()
+        with self.assertRaises(sc.ProbeRefused):
+            sc.tui_capture(self.argv(banner=screen), "/usage", "done", dict(os.environ),
+                           boot_s=2, ready=sc._CLAUDE_READY, dialog=sc._INPUT_DIALOG,
+                           wait_input=True, answer_trust=False, retype=False)
+        self.assertEqual(self.keys(), b"")
+
     def test_real_claude_composer_can_receive_usage(self):
         self.assertTrue(self.real_boot("claude")["windows"])
         self.assertEqual(self.keys(), b"/usage\r")
 
     def test_real_codex_composer_can_receive_status(self):
-        # Minimal answer can fail parsing, but must nevertheless receive /status.
-        try:
-            self.real_boot("codex")
-        except (ValueError, RuntimeError) as exc:
-            self.assertNotIsInstance(exc, sc.ProbeNotReady)
-        self.assertIn(b"/status\r", self.keys())
+        self.assertTrue(self.real_boot("codex")["windows"])
+        self.assertEqual(self.keys(), b"/status\r")
 
     def test_real_composer_followed_by_dialog_gets_no_command(self):
         for lane in ("claude", "codex"):
@@ -100,7 +105,7 @@ class CaptureTests(Base):
         return sc.tui_capture(argv, "/usage", done, dict(os.environ), ready="Fake", wait_input=True, retype=False, **kw)
 
     def keys(self):
-        return self.log.read_bytes() if self.log.exists() else b""
+        return self.log.read_bytes().replace(b"\x1b[?62;c", b"") if self.log.exists() else b""
 
     def test_nothing_is_typed_before_the_tui_reads_input(self):
         text = self.capture(self.argv(late=4.0))
