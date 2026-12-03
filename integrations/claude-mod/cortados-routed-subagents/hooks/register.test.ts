@@ -1,5 +1,5 @@
 import { test, expect } from 'claude-code/testing'
-import { SHARED_SALT_TRIES, SHARED_SALT_RETRY_MS } from './register'
+import { SHARED_SALT_TRIES, SHARED_SALT_RETRY_MS, WT_SETUP_SH, WT_FINISH_SH } from './register'
 import officeVectors from './office-vectors.fixture'
 import { resolveProviderUrl, officeTitle, officeName, baseName, sessionTag, officeHeaderLines, OFFICE_SALT_KEY, OFFICE_BEAT_MIN_MS, OFFICE_BEAT_REFRESH_MS, OFFICE_BEAT_TIMEOUT_MS } from './register'
 import { BG_SWEEP_SH, BG_SWEEP_MS, sweepBackgroundRuns } from './register'
@@ -972,6 +972,24 @@ test('a timed-out child hands back its transcript text, session id, elapsed time
   expect(out.deny).toContain('found A and B; WebSearch empty ***') // partial text, token scrubbed
 })
 
+test('an early process abort names the Agent hook and configured deadline, without claiming a timeout (#72)', async () => {
+  const h = agentHandlerFor({})
+  const $ = {
+      process: { run: async (a: string[]) => {
+        if (a[0] === 'sh') return { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false }
+        throw new Error('HooksError: $.process.run(claude) aborted tok')
+      } },
+      fs: { read: async () => '' }, ui: { status() {}, toast() {} },
+      http: { fetch: async () => ({ ok: false }) },
+    }
+    const out = await h($, { prompt: 'build', description: 'd' }, nativeNeverRuns)
+    expect(out.deny).toContain('tool.call(Agent)')
+    expect(out.deny).toContain('before configured deadline 600 s')
+    expect(out.deny).toContain('mcp__cortados-route__start_task')
+    expect(out.deny).not.toContain('(timeout')
+    expect(out.deny).not.toContain(' tok')
+})
+
 test('an unreadable transcript still reports the session id and never throws', async () => {
   const h = agentHandlerFor({})
   const $ = {
@@ -1161,6 +1179,103 @@ test('a background subagent is routed by default: async_launched now, the result
   expect(seen.writes[seen.writes.length - 1][1]).toContain('built it')
 })
 
+/** A host whose git worktree scripts answer from a fake; everything else goes to `inner`. */
+function worktreeHost(inner: any, o: { setup?: any; finish?: any } = {}) {
+  const wt = { calls: [] as string[][], opts: [] as any[] }
+  const run = inner.process.run
+  inner.process.run = async (argv: string[], opts: any) => {
+    if (argv[0] === 'sh' && argv[2] === WT_SETUP_SH) {
+      wt.calls.push(['setup', ...argv.slice(4)])
+      return o.setup ?? { exitCode: 0, stdout: `/repo/.claude/worktrees/routed-${argv[4]}\nworktree-routed-${argv[4]}\nbase0\n`, stderr: '' }
+    }
+    if (argv[0] === 'sh' && argv[2] === WT_FINISH_SH) {
+      wt.calls.push(['finish', ...argv.slice(4)])
+      return o.finish ?? { exitCode: 0, stdout: 'removed\n', stderr: '' }
+    }
+    wt.opts.push(opts)
+    return run(argv, opts)
+  }
+  return wt
+}
+
+test('a worktree-isolated Agent call is routed in its own git worktree, removed when unchanged (#50)', async () => {
+  const { $, seen } = bgHost()
+  const wt = worktreeHost($)
+  const out = await agentHandlerFor({})($, { prompt: 'build it', description: 'd', isolation: 'worktree' }, nativeNeverRuns)
+  expect(out.result.status).toBe('completed')
+  expect(seen.fgRuns).toBe(1)
+  const name = wt.calls[0][1]
+  expect(name).toMatch(/^[0-9a-f]{16}$/)
+  const dir = `/repo/.claude/worktrees/routed-${name}`
+  expect(wt.opts.some((x) => x?.cwd === dir && x?.env?.ANTHROPIC_BASE_URL)).toBe(true)
+  expect(wt.calls[1]).toEqual(['finish', dir, `worktree-routed-${name}`, 'base0'])
+  expect(out.result.content[0].text.includes('worktree kept')).toBe(false)
+})
+
+test('a changed worktree is kept and named in the result (#50)', async () => {
+  const { $ } = bgHost()
+  worktreeHost($, { finish: { exitCode: 0, stdout: 'kept\n', stderr: '' } })
+  const out = await agentHandlerFor({})($, { prompt: 'p', description: 'd', isolation: 'worktree' }, nativeNeverRuns)
+  expect(out.result.content[0].text).toMatch(/worktree kept: \/repo\/\.claude\/worktrees\/routed-[0-9a-f]{16}, branch worktree-routed-/)
+})
+
+test('a failed or aborted isolated child keeps its worktree and names it (#50)', async () => {
+  const { $ } = bgHost()
+  const wt = worktreeHost($)
+  const run = $.process.run
+  $.process.run = async (argv: string[], opts: any) => {
+    if (argv[0] !== 'sh') throw new Error('HooksError: $.process.run(claude) aborted')
+    return run(argv, opts)
+  }
+  const out = await agentHandlerFor({})($, { prompt: 'p', description: 'd', isolation: 'worktree' }, nativeNeverRuns)
+  expect(out.deny).toContain('worktree kept: /repo/.claude/worktrees/routed-')
+  expect(wt.calls.map((c) => c[0])).toEqual(['setup'])           // the child may still be writing: never cleaned here
+})
+
+test('a background isolated call launches detached in its worktree and settles it when the child ends (#50)', async () => {
+  const { $, seen, done } = bgHost()
+  const wt = worktreeHost($, { finish: { exitCode: 0, stdout: 'kept\n', stderr: '' } })
+  const out = await agentHandlerFor({})($, { prompt: 'p', description: 'd', isolation: 'worktree', run_in_background: true }, nativeNeverRuns)
+  expect(out.result.status).toBe('async_launched')
+  expect(seen.runOpts.cwd).toBe(`/repo/.claude/worktrees/routed-${wt.calls[0][1]}`)
+  expect(reportOf(await done).result).toContain('worktree kept: ')
+})
+
+test('isolation that cannot be given is refused before any child runs, never dropped or run natively (#50)', async () => {
+  for (const run_in_background of [false, true]) {
+    const a = bgHost()
+    worktreeHost(a.$, { setup: { exitCode: 1, stdout: '', stderr: 'not a git repository' } })
+    const out = await agentHandlerFor({})(a.$, { prompt: 'p', isolation: 'worktree', run_in_background }, nativeNeverRuns)
+    expect(out.deny).toContain('mcp__cortados-route__start_task')
+    expect([a.seen.argv, a.seen.fgRuns]).toEqual([null, 0])
+    for (const isolation of ['remote', 'something-new']) {
+      const b = bgHost()
+      const wt = worktreeHost(b.$)
+      const r = await agentHandlerFor({})(b.$, { prompt: 'p', isolation, run_in_background }, nativeNeverRuns)
+      expect(r.deny).toContain('mcp__cortados-route__start_task')
+      expect([b.seen.argv, b.seen.fgRuns, wt.calls.length]).toEqual([null, 0, 0])
+    }
+  }
+})
+
+test('an abort names the parent as its cause, the host timer its deadline (#72)', async () => {
+  for (const [message, want] of [
+    ['HooksError: $.process.run(claude) aborted', 'the parent session cancelled'],
+    ['HooksError: $.process.run(claude) aborted: still running after 600000ms', 'timeout 600 s'],
+    ['HooksError: $.process.run(claude) failed to start: ENOENT', 'ended before configured deadline'],
+  ]) {
+    const { $ } = bgHost()
+    const run = $.process.run
+    $.process.run = async (argv: string[], opts: any) => {
+      if (argv[0] !== 'sh') throw new Error(message)
+      return run(argv, opts)
+    }
+    const out = await agentHandlerFor({})($, { prompt: 'p', description: 'd' }, nativeNeverRuns)
+    expect(out.deny).toContain(want)
+    expect(out.deny.includes('the parent session cancelled')).toBe(want === 'the parent session cancelled')
+  }
+})
+
 test('routeBackground off still hands a background subagent to native', async () => {
   const h = agentHandlerFor({ routeBackground: false })
   const { $, seen } = bgHost()
@@ -1171,7 +1286,7 @@ test('routeBackground off still hands a background subagent to native', async ()
 
 test('the other pass-through rules still apply to background calls', async () => {
   const h = agentHandlerFor({})
-  for (const extra of [{ subagent_type: 'fork' }, { isolation: 'worktree' }, { isolation: 'remote' }, { name: 'builder' }]) {
+  for (const extra of [{ subagent_type: 'fork' }, { name: 'builder' }]) {
     const { $, seen } = bgHost()
     const out = await h($, { subagent_type: 'general-purpose', prompt: 'p', description: 'd', run_in_background: true, ...extra }, async () => 'native')
     expect(out).toBe('native')

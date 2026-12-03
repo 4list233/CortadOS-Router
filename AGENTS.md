@@ -259,7 +259,8 @@ silent fallback to the requesting machine)
 through the provider (every child spends subscription quota). Workspaces (`cortados_router/workspaces.py`): `repo`
 [+ `branch`] gives a git worktree under `<root>/active/<task_id>`, settled to `archive/` (pushed; HEAD detached so
 the branch is free for the next task) or `held/` (unpushed, or a plain folder containing a nested `.git`; keeps its
-branch, so a new task on it is refused naming the held path; a pending autostash or stopped operation naming unpushed
+branch, so a new task on it is refused naming the held path, until a daily cleanup proves it published and unused and
+archives it: `_release_held` / `held_in_use`, #100; a pending autostash or stopped operation naming unpushed
 commits holds too) when the task ends; commits only `ORIG_HEAD` or the worktree's reflog reach get
 `refs/cortados-recovery/<YYYYMMDD>/<task_id>/*` refs in the clone before archiving (a failed write holds; the daily
 cleanup deletes them 30 days after creation, owner 2026-11-14; undated older refs are dated on first sight); only
@@ -297,6 +298,12 @@ tasks root: `tests/__init__.py` sets a throwaway `CORTADOS_TASKS_DIR` and guards
 `depth`/`delegate`; the host keeps the deeper depth. Tests: `tests/test_nested_tasks.py` (fake claude playing the
 sub-orchestrator and workers under real runners); the suite's ancestry scope is set in `tests/__init__.py`
 (`ANCESTRY_SCOPE = "tasks_dir"`, a module attribute on purpose).
+
+Two writers, and a resumed session (#102): `start_task` `files` (absolute paths on the execution host) reserves what a
+task will change; an overlap with a live task's reservation there is refused before anything is created (`files.json`
+in the task dir, `files.lock`; host capability `files`). After a restart the cortados-route server's MCP `instructions`
+send the session to `list_tasks` with `mine: true`: its unfinished tasks and one `watch_command` to run in the
+background. Tests: `tests/test_file_reservations.py`.
 
 Being told when a child ends (#87): `start_task` returns `watch_command`, a blocking CLI for this machine
 (`python3 -B <repo>/cortados_router/child_tasks.py --watch <task_id> [...] [--timeout S] [--interval S] [--stall S]`).

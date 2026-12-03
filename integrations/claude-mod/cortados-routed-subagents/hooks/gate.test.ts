@@ -192,6 +192,30 @@ test('research is pointed at route_task for a text answer', async () => {
   expect(r.deny).toMatch(/WebSearch \(web research\) is delegated work — route_task returns a researched text answer/)
 })
 
+// ---- First-try delegation reminder (#101) -----------------------------------------------------------------------
+
+test('each prompt composition reminds the plan-only main loop before it drafts an edit', async () => {
+  const w = gateWorld()
+  for (let turn = 0; turn < 2; turn++) {
+    const r = await w.h['prompt.compose'](w.$, { traits: [] }, async () => ({ sections: [] }))
+    const reminder = r.sections.find((s: any) => s.id === 'cortados-routed-subagents:delegate-first')
+    expect(reminder.text).toContain('Do not compose Edit, Write or MultiEdit')
+    expect(reminder.text).toContain('host "here"')
+    expect(reminder.text).toContain('memory')
+    expect(reminder.text).toContain('plan file')
+  }
+  expect(w.state.fetches).toEqual([]) // composing guidance never probes a vendor/provider
+})
+
+test('the plan-only reminder is absent for teammates, mode off, gate off and a positive edit budget', async () => {
+  for (const opts of [{ orchestratorMode: false }, { orchestratorGate: 'off' }, { orchestratorEditBudget: 2 }, {}]) {
+    const w = gateWorld(opts)
+    const traits = Object.keys(opts).length ? [] : ['teammate']
+    const r = await w.h['prompt.compose'](w.$, { traits }, async () => ({ sections: [] }))
+    expect(r.sections.some((s: any) => s.id === 'cortados-routed-subagents:delegate-first')).toBe(false)
+  }
+})
+
 // ---- The small-edit budget ---------------------------------------------------------------------------------------
 
 test('the default edit budget is 0: every small edit on the main loop is refused, saying the session plans and delegates', async () => {
