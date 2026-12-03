@@ -7,8 +7,8 @@
 `run` waits for the slot, runs COMMAND in a process group of its own with the caller's stdio and returns its exit code
 (128+n for a death by signal n). `status` prints the owner and the queue as JSON.
 
-AUTHORITY. An exclusive kernel flock on slot.lock, nothing else. owner.json and the tickets' contents are information for
-people; no lock is ever deleted or taken over because of a pid, an age or a process listing.
+AUTHORITY. An exclusive kernel flock on slot.lock, nothing else. owner.json and the tickets' contents are information (and,
+while the lock is held, what a nested run is checked against); no lock is ever deleted or taken over because of a pid, an age or a process listing.
 
 DIRECTORY. ~/.config/cortados/suite-slot of the password database's home: the per-user folder the host's other machine-wide
 locks already live in (local-gate-epoch.lock). Not $CORTADOS_HOME (every suite has a throwaway one), not $HOME or
@@ -25,11 +25,20 @@ by SIGKILL and the other ends the group before the slot is free:
   - wrapper dead (a gate's killpg on timeout): the guard, outside that group, sees its control pipe close;
   - guard dead: the wrapper sees the result pipe close and kills the group. The guard is not reaped until the group is
     empty, so its group id cannot be reissued: no signal here ever rests on a pid read from a listing.
-When COMMAND ends, whatever it left in the group gets SIGTERM, then SIGKILL after --grace, before the release. Limits:
-both killed at once frees the slot with COMMAND still running; a process that left the group is not followed.
+When COMMAND ends, whatever it left in the group gets SIGTERM, then SIGKILL after --grace, before the release. For that
+SIGKILL the guard steps out of the group, so it goes on holding the lock even if the wrapper is killed meanwhile.
+FAIL CLOSED: the slot is held until a listing confirms the group empty; a failed listing is not "empty" and there is no
+time limit, only a line every 30 s naming what is left. The way out is the operator's: end those processes, or as a last
+resort SIGKILL the tool's remaining processes (the wrapper and, if it lives, the guard). Other limits: both killed at
+once frees the slot with COMMAND still running; a process that left the group is not followed.
+
+STDIN. COMMAND inherits it, except a terminal: then it gets /dev/null, because its group is not the terminal's foreground
+group and a read would stop it (SIGTTIN) while it holds the slot. Opening /dev/tty itself is not covered.
 
 NESTED. COMMAND gets CORTADOS_SUITE_SLOT_TOKEN. A `run` whose token matches the hash in owner.json WHILE slot.lock is held
-runs its command at once, in the same group (so the holder still ends it). Any other token waits like everybody else.
+AND whose own process group is the guarded one recorded there runs its command at once, in the same group (so the holder
+still ends it). Any other run waits like everybody else, so a COMMAND that waits for a nested run it started in another
+group or session waits for itself: use --max-wait there.
 
 GATE. With CSTACK_STEP_WAIT_FILE set, {"state":"waiting"|"running","at":<time.time()>} lines are appended to that existing
 file; a failed write is reported on stderr and the run goes on. The variable is removed from COMMAND's environment.
@@ -66,7 +75,8 @@ SLOT, QUEUE, OWNER = "slot.lock", "queue.lock", "owner.json"
 TICKET = re.compile(r"ticket-(\d{12})\Z")
 POLL_S = 0.2                # one small directory scan per waiter and poll
 GRACE_S = 10.0              # SIGTERM to SIGKILL: time for a suite's own clean-up
-KILL_WAIT_S = 30.0          # after SIGKILL only an uninterruptible process is left; it must not hold the slot for ever
+KILL_WAIT_S = 30.0          # between reports that a SIGKILLed group is still not confirmed empty; not a limit
+KILL_NOW = b"K"             # the wrapper's word to the guard: the grace is over
 STATUS_WAIT_S = 10.0        # queue.lock is held for milliseconds
 EX_TEMPFAIL, EX_SLOT, EX_NOEXEC, EX_NOTFOUND = 75, 125, 126, 127
 
@@ -315,14 +325,14 @@ class Slot:
                     os.fstat(self.ticket[1]).st_ino:
                 raise SlotError("our ticket was replaced")
             if position == 1 and try_lock(self.lock):
-                self._write_owner(record)
+                self.write_owner(record)
                 self._drop_ticket()
                 return True, 0, None
             return False, position, read_json(self.dirfd, OWNER)[0]
         finally:
             self.leave()
 
-    def _write_owner(self, record: dict) -> None:
+    def write_owner(self, record: dict) -> None:
         # Not optional although it only informs: without it a nested run could not prove itself and would deadlock.
         tmp = OWNER + ".tmp"
         fd = open_file(self.dirfd, tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
@@ -348,8 +358,10 @@ class Slot:
             owner = read_json(self.dirfd, OWNER)[0] or {}
         finally:
             self.leave()
-        want = owner.get("token_sha256")
-        return isinstance(want, str) and hmac.compare_digest(want.encode(), token_hash(token).encode())
+        # The group is what the holder can end. While the lock is held its id cannot be another group's: see HOLDING.
+        want, group = owner.get("token_sha256"), owner.get("group")
+        return type(group) is int and group == os.getpgrp() and isinstance(want, str) \
+            and hmac.compare_digest(want.encode(), token_hash(token).encode())
 
 
 def token_hash(token: str) -> str:
@@ -415,17 +427,13 @@ def live_members(pgid: int):
             except subprocess.TimeoutExpired:
                 ps.kill()
                 return None
-    except OSError:
+        rows = [(int(pid), int(group), state) for pid, group, state in (row.split() for row in out.splitlines())]
+    except (OSError, ValueError):
         return None
-    if ps.returncode != 0:
-        return None
-    found = []
-    for row in out.splitlines():
-        cols = row.split()
-        if len(cols) >= 3 and int(cols[1]) == pgid and int(cols[0]) not in (os.getpid(), ps.pid) \
-                and not cols[2].startswith("Z"):
-            found.append(int(cols[0]))
-    return found
+    if ps.returncode != 0 or os.getpid() not in [pid for pid, _, _ in rows]:
+        return None             # a listing without ourselves is not a full one: it must not read as "empty"
+    return [pid for pid, group, state in rows
+            if group == pgid and pid not in (os.getpid(), ps.pid) and not state.startswith("Z")]
 
 
 def kill_group(pgid: int, sig: int) -> None:
@@ -435,8 +443,66 @@ def kill_group(pgid: int, sig: int) -> None:
         pass
 
 
-def guard_main(command: list, env: dict, ctl_r: int, res_w: int, grace: float) -> None:
+def kill_until_empty(pgid: int, proc=None) -> None:
+    """SIGKILL the group until a listing confirms that nothing of it lives. No limit: a slot released on a guess is two
+    suites at once. The caller keeps the id from being reissued (it is, or has not reaped, the process it belongs to)."""
+    report = time.monotonic() + KILL_WAIT_S
+    while True:
+        kill_group(pgid, signal.SIGKILL)
+        if proc is not None:
+            proc.poll()
+        members = live_members(pgid)
+        if members == []:
+            return
+        if time.monotonic() >= report:
+            report = time.monotonic() + KILL_WAIT_S
+            left = "the process listing failed" if members is None else f"left: {members}"
+            say(f"still holding the slot: group {pgid} is not confirmed empty after SIGKILL ({left}). End those processes; "
+                f"as a last resort SIGKILL every process of the tool that says this (this one is {os.getpid()}), which "
+                f"frees the slot unconfirmed")
+        time.sleep(0.05)
+
+
+def step_out() -> None:
+    """Move this process (the leader of its group) into a new group, so that it survives a SIGKILL of the old one. A leader
+    cannot found another group itself: a helper does, and ends once this process has joined. While this process lives its
+    pid, the old group's id, cannot be reissued."""
+    r, w = os.pipe()
+    try:
+        helper = os.fork()
+        if helper == 0:
+            try:
+                os.close(w)
+                os.read(r, 1)           # EOF: joined, or the guard is gone
+            finally:
+                os._exit(0)
+        try:
+            os.setpgid(helper, helper)
+            os.setpgid(0, helper)
+        finally:
+            os.close(w)
+            w = None
+            os.waitpid(helper, 0)
+    finally:
+        os.close(r)
+        if w is not None:
+            os.close(w)
+
+
+def command_stdin():
+    """Not the terminal: the command's group is not its foreground group, so a read would stop the command (SIGTTIN) for
+    ever while it holds the slot."""
+    return subprocess.DEVNULL if os.isatty(0) else None
+
+
+def told(ctl_r: int, wait: float):
+    """The wrapper's word: KILL_NOW, b"" when the wrapper is gone, None when there is none yet."""
+    return os.read(ctl_r, 1) if select.select([ctl_r], [], [], wait)[0] else None
+
+
+def guard_main(slot: Slot, record: dict, command: list, env: dict, ctl_r: int, res_w: int, grace: float) -> None:
     """Lead the group, run the command, and end what is left of the group. Never returns."""
+    group = os.getpgrp()
     stop = []
     # Signals aimed at the whole group must not end or stop the guard; handlers (not SIG_IGN) so that the command's exec
     # resets them to the default.
@@ -445,42 +511,56 @@ def guard_main(command: list, env: dict, ctl_r: int, res_w: int, grace: float) -
     for s in (signal.SIGHUP, signal.SIGQUIT, signal.SIGUSR1, signal.SIGUSR2, signal.SIGALRM, signal.SIGVTALRM,
               signal.SIGPROF, signal.SIGTSTP, signal.SIGTTIN, signal.SIGTTOU):
         signal.signal(s, lambda _sig, _frame: None)
-    proc = None
+    proc = code = order = None
     if stop:
         code = 128 + stop[0]
     else:
         try:
-            proc = subprocess.Popen(command, env=env)
-            code = None
+            slot.write_owner(dict(record, group=group))  # before the command: a nested run proves itself with it
+        except (OSError, SlotError) as exc:
+            say(f"cannot record the command's group: {exc}")
+            code = EX_SLOT
+    if code is None:
+        try:
+            proc = subprocess.Popen(command, env=env, stdin=command_stdin())
         except OSError as exc:
             say(f"cannot run {command[0]!r}: {exc.strerror or exc}")
             code = EX_NOTFOUND if isinstance(exc, FileNotFoundError) else EX_NOEXEC
-    while code is None:
+    while code is None and order is None:
         rc = proc.poll()
         if rc is not None:
             code = rc if rc >= 0 else 128 - rc
-        elif select.select([ctl_r], [], [], 0.05)[0]:    # EOF: the wrapper is gone
-            break
+        else:
+            order = told(ctl_r, 0.05)
     if code is not None:
         try:
             os.write(res_w, b"%d\n" % code)
         except OSError:
             pass                                        # the wrapper is gone; the group still has to end
-    if live_members(os.getpgrp()) == []:
+    if live_members(group) == []:
         os._exit(0)
-    os.killpg(os.getpgrp(), signal.SIGTERM)
+    if order != KILL_NOW:
+        os.killpg(group, signal.SIGTERM)
     end = time.monotonic() + grace
-    while time.monotonic() < end:
-        if live_members(os.getpgrp()) == []:
+    while order != KILL_NOW and time.monotonic() < end:
+        if live_members(group) == []:
             os._exit(0)
         if proc is not None:
             proc.poll()
+        order = told(ctl_r, 0)
         time.sleep(0.05)
-    os.killpg(os.getpgrp(), signal.SIGKILL)              # this process too: the kernel then frees its share of the lock
-    os._exit(1)
+    while True:                                         # this process must outlive the SIGKILL: it holds the lock
+        try:
+            step_out()
+            break
+        except OSError as exc:
+            say(f"cannot leave group {group} to end it, still holding the slot: {exc}")
+            time.sleep(1)
+    kill_until_empty(group, proc)
+    os._exit(0)
 
 
-def run_in_group(command: list, env: dict, grace: float) -> int:
+def run_in_group(slot: Slot, record: dict, command: list, env: dict, grace: float) -> int:
     ctl_r, ctl_w = os.pipe()
     res_r, res_w = os.pipe()
     sys.stdout.flush()
@@ -491,11 +571,11 @@ def run_in_group(command: list, env: dict, grace: float) -> int:
             os.setpgid(0, 0)
             os.close(ctl_w)
             os.close(res_r)
-            guard_main(command, env, ctl_r, res_w, grace)
+            guard_main(slot, record, command, env, ctl_r, res_w, grace)
         except BaseException as exc:
             say(f"guard failed: {exc!r}")
-            os.killpg(os.getpid(), signal.SIGKILL)       # nothing of the group may outlive a broken guard
-        finally:
+            os.killpg(os.getpid(), signal.SIGKILL)       # nothing of the group may outlive a broken guard; the wrapper,
+        finally:                                         # which still holds the lock, confirms it
             os._exit(1)
     try:
         os.setpgid(pid, pid)                             # both sides, so the group exists before either signals it
@@ -512,23 +592,19 @@ def run_in_group(command: list, env: dict, grace: float) -> int:
             if deadline is None:
                 deadline = time.monotonic() + grace
         if deadline is not None and time.monotonic() >= deadline:
-            kill_group(pid, signal.SIGKILL)
+            # The guard does it, so that it still holds the slot if this process is killed next (a gate's TERM, then KILL).
+            kill_group(pid, signal.SIGCONT)             # it may be stopped with its group
+            try:
+                os.write(ctl_w, KILL_NOW)
+            except OSError:
+                pass                                    # the guard is gone: the loop ends below
             deadline = math.inf
         if select.select([res_r], [], [], 0.05)[0]:
             chunk = os.read(res_r, 64)
             if not chunk:
                 break                                   # the guard is gone, and stays unreaped until the group is empty
             data += chunk
-    end = time.monotonic() + KILL_WAIT_S
-    while True:
-        kill_group(pid, signal.SIGKILL)
-        members = live_members(pid)
-        if members == []:
-            break
-        if time.monotonic() >= end:
-            say(f"could not confirm that group {pid} ended after SIGKILL (left: {members}); releasing the slot")
-            break
-        time.sleep(0.05)
+    kill_until_empty(pid)
     os.waitpid(pid, 0)
     os.close(res_r)
     os.close(ctl_w)
@@ -542,7 +618,7 @@ def run_in_group(command: list, env: dict, grace: float) -> int:
 def run_nested(command: list, env: dict) -> int:
     """Inside a held slot: same group, so the holder's own clean-up covers it."""
     try:
-        proc = subprocess.Popen(command, env=env)
+        proc = subprocess.Popen(command, env=env, stdin=command_stdin())
     except OSError as exc:
         say(f"cannot run {command[0]!r}: {exc.strerror or exc}")
         return EX_NOTFOUND if isinstance(exc, FileNotFoundError) else EX_NOEXEC
@@ -578,7 +654,7 @@ def cmd_run(args) -> int:
             raise Interrupted(pending[0])
         note_wait("running")
         env[TOKEN_ENV] = token
-        code = run_in_group(args.command, env, args.grace)
+        code = run_in_group(slot, record, args.command, env, args.grace)
         slot.release()
         return code
     except Interrupted as exc:

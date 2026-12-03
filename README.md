@@ -1199,14 +1199,22 @@ limit, and `pgrep` wait loops matched their own shells. `suite_slot.py status` p
 - **Authority:** an exclusive `flock` on `~/.config/cortados/suite-slot/slot.lock` (home from the password database, so a
   throwaway `CORTADOS_HOME` or `HOME` cannot make a second slot; `CORTADOS_SUITE_SLOT_DIR` is for tests only). Folder 0700,
   files 0600, no symlinks, else exit 125 and nothing runs. Never delete its files by hand: a run refuses a replaced lock.
-  `owner.json` is information; with the lock free, status calls it `stale`.
+  `owner.json` never decides who holds the slot; with the lock free, status calls it `stale`.
 - **Queue:** first come, first served; a waiter holds a flock on its ticket, so a dead waiter is skipped. No wait limit
   unless `--max-wait` (exit 75 with the owner). `[ESCALATE]`: any default limit is the owner's decision.
 - **End:** TERM/INT to the wrapper goes to the command's group; what is left gets SIGKILL after `--grace` (10 s). The same
   clean-up ends leftovers of a finished command (its exit code stands). A guard process ends the group if the wrapper is
   SIGKILLed. A process that left the group (its own session) neither holds the slot nor is ended. Killing wrapper and
   guard at once leaves the command running without the slot.
-- **Nested:** a run inside a held slot proves itself with `CORTADOS_SUITE_SLOT_TOKEN` and starts at once, in the same group.
+- **Fail closed:** the slot stays held until a process listing confirms the group empty (a failed listing is not "empty"),
+  also after a SIGKILL of the wrapper. There is no time limit, only a line every 30 s with what is left. The way out is
+  the operator's: end the named processes, or as a last resort SIGKILL the tool's remaining processes (wrapper and, if it
+  lives, guard; the line gives the pid), which frees the slot unconfirmed.
+- **Stdin:** inherited, but a terminal is replaced by `/dev/null`: the command's group is not the terminal's foreground
+  group, so a read would stop it for ever (SIGTTIN) with the slot held. A command that opens `/dev/tty` is not covered.
+- **Nested:** a run inside a held slot proves itself with `CORTADOS_SUITE_SLOT_TOKEN` and its process group (the guarded
+  one in `owner.json`) and starts at once, in the same group. From another group or session it waits in the queue, so a
+  suite that waits for such a run of its own needs `--max-wait` on it.
 - **Gate:** with `CSTACK_STEP_WAIT_FILE` naming an existing file, `{"state":"waiting","at":…}` and
   `{"state":"running","at":…}` lines are appended, so the Stack stop gate can leave the wait out of its step timeout. The
   command itself does not see the variable. A run that stops while waiting leaves only `waiting`.
