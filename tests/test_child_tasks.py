@@ -1519,7 +1519,8 @@ class ChildTaskTests(ChildTaskBase):
         self.assertTrue(r.get("isError"))
         self.assertIn("desktop session", r["content"][0]["text"])
         self.assertIn("exited 5", r["content"][0]["text"])
-        self.assertEqual(os.listdir(os.path.join(self.tmp, "tasks")), [])
+        # Only the durable host admission lock remains; no task or launch files leaked.
+        self.assertEqual(os.listdir(os.path.join(self.tmp, "tasks")), ["host-task-admission.lock"])
         # a routed (non-chrome) task on the same gui host spawns as before, without launchd
         r, out = self.call("start_task", task="x", cwd=self.work)
         self.assertEqual(out["launch"], "spawn")
@@ -1638,7 +1639,8 @@ class ChildTaskTests(ChildTaskBase):
         self.assertTrue(r.get("isError"), r)
         self.assertIn("the task was stopped (ValueError)", r["content"][0]["text"])
         self.assertNotIn("secret-record-content", r["content"][0]["text"])
-        self.assertEqual(os.listdir(os.path.join(self.tmp, "tasks")), [])
+        # Only the durable host admission lock remains; no task or launch files leaked.
+        self.assertEqual(os.listdir(os.path.join(self.tmp, "tasks")), ["host-task-admission.lock"])
 
     def test_plain_spawn_bookkeeping_failure_with_an_unconfirmed_child_stop_keeps_the_task(self):
         # The child group was left alone (its identity could not be checked): not "stopped", and the record stays.
@@ -1659,7 +1661,8 @@ class ChildTaskTests(ChildTaskBase):
         self.assertTrue(r.get("isError"), r)
         self.assertIn("the task was stopped (ValueError)", r["content"][0]["text"])
         self.assertNotIn("secret-record-content", r["content"][0]["text"])
-        self.assertEqual(os.listdir(os.path.join(self.tmp, "tasks")), [])
+        # Only the durable host admission lock remains; no task or launch files leaked.
+        self.assertEqual(os.listdir(os.path.join(self.tmp, "tasks")), ["host-task-admission.lock"])
 
     def test_chrome_launchd_task_in_a_workspace_checks_project_settings_in_the_runner(self):
         self._gui_host()
@@ -4074,7 +4077,8 @@ class StartTaskErrorTextTests(ChildTaskBase):
         self.assertIn("run list_tasks", text)
         self.assertNotIn("secret-record-content", text)
         self.assertEqual(r["_meta"], {m.AMBIGUOUS_META: True})
-        self.assertEqual(os.listdir(os.path.join(self.tmp, "tasks")), [])   # the pre-spawn rollback still ran
+        # Only the durable host admission lock remains; no task or launch files leaked.
+        self.assertEqual(os.listdir(os.path.join(self.tmp, "tasks")), ["host-task-admission.lock"])   # the pre-spawn rollback still ran
 
     def test_a_failure_after_the_launch_names_the_running_task(self):
         with mock.patch.object(ct, "watch_command", side_effect=ValueError("secret-record-content")):

@@ -2028,14 +2028,11 @@ def _start(progress, task, cwd=None, orchestrator="cortados", permission_mode=No
         raise TaskError("task_id is chosen by start_task itself; omit it")
     with _children_guard(caller):
         try:
-            if host is not None and not isinstance(host, str):
-                raise TaskError("host must be the name of a configured execution host, or 'here' for this machine")
-            target = _resolve_host(host)
-            with task_admission.guard(target, _private_root(), task_id, TASK_ID_RE, _state, TaskError):
+            with contextlib.ExitStack() as admission:
                 out = _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tools, provider_url,
                                   token_file, chrome, red, connectors, client, title, session_tag, repo, branch, host,
                                   parent_task_id, local, origin, delegate, new_depth, caller, task_id, stack_req, review,
-                                  target)
+                                  admission=admission)
         except BaseException as exc:
             tid = progress.get("recorded")
             if tid and _parent_cancelled(caller):
@@ -2105,7 +2102,7 @@ def _cwd_hint(msg: str, cwd, target) -> str:
 
 def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tools, provider_url, token_file, chrome,
                 red, connectors, client, title, session_tag, repo, branch, host, parent_task_id, local, origin,
-                delegate, depth, caller, requested_id=None, stack_req=None, review=None, target=None) -> dict:
+                delegate, depth, caller, requested_id=None, stack_req=None, review=None, *, admission) -> dict:
     """`client` (optional, e.g. "grokbot" from the bot gateway) is recorded in meta.json and every event line, so usage
     can be attributed to the caller. `red` carries the launch credentials (env token and token file's token as they are now). `permission_mode`
     None picks auto where the model supports it (resolve_permission_mode). `title` (<= 80 chars) and `session_tag`
@@ -2146,7 +2143,7 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
                         "routed children only); omit one of them")
     if host is not None and not isinstance(host, str):
         raise TaskError("host must be the name of a configured execution host, or 'here' for this machine")
-    target = target or _resolve_host(host)
+    target = _resolve_host(host)
     if not target.is_local():
         if _REMOTE_SERVING:
             raise TaskError(f"this request reached {exec_hosts.short_hostname()} for host {target.describe()}, but that "
@@ -2341,6 +2338,7 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
     # connectors task stays routed: no chrome lock, no login mode.
     launchd = bool(target.gui and (chrome or selected))
     launch_warning = CONNECTORS_NO_GUI_WARNING if (selected and not target.gui) else None
+    admission.enter_context(task_admission.guard(target, root, requested_id, TASK_ID_RE, _state, TaskError))
     d = os.path.join(root, task_id)
     try:
         os.mkdir(d, 0o700)

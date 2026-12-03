@@ -92,10 +92,14 @@ def guard(target, root, requested_id, task_id_re, state, error):
     with locked(root):
         # Replays still reach existing idempotency/depth checks, even when off.
         if not (requested_id and os.path.lexists(os.path.join(root, requested_id))):
-            row = status(target, root, task_id_re, state)
-            reason = ("hosting is off" if row["switch"] == "off" else
-                      f"max_concurrent_tasks={target.max_concurrent_tasks} ({row['running']} running)")
-            if not row["available"]:
+            on = enabled(target, root)
+            cap = target.max_concurrent_tasks
+            # An uncapped start does not depend on unrelated historical task records.
+            # For a capped host unreadable records still refuse: never invent a free slot.
+            running = running_count(root, task_id_re, state) if cap is not None else 0
+            reason = ("hosting is off" if not on else
+                      f"max_concurrent_tasks={cap} ({running} running)")
+            if not on or (cap is not None and running >= cap):
                 exc = error(f"start_task refused: execution host '{target.name}': {reason}. "
                             'The Air is the main session host (host: "air"); nothing was redirected or queued.')
                 exc.hosting_refused = True

@@ -43,8 +43,9 @@ liveness/recovery reader. Remote requester stubs are not local work. A queued Ch
 runner is still a running child and consumes a slot. Completed/recovered dead runners
 do not consume slots. No second counter/slot ledger needs reconciliation.
 
-An exclusive flock on `<tasks_dir>/host-task-admission.lock` spans count, validation,
-publication and launch. All starts and owner switch writes on that host and its aliases share it;
+An exclusive flock on `<tasks_dir>/host-task-admission.lock` spans the final count,
+publication and launch. Input/Stack/workspace validation precedes admission and cannot
+launch a task; malformed requests retain their original validation errors. All starts and owner switch writes on that host and its aliases share it;
 separate RPC processes cannot both observe the last free slot. A crash releases
 the lock; task state recovery handles an interrupted start. Completed task pruning
 can race the scan, so a vanished completed record is ignored. Other read/lock errors
