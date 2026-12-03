@@ -11,7 +11,7 @@ import sys
 import time
 from pathlib import Path
 
-from common import DATA, read_labels, read_jsonl
+from common import DATA, band_of, bands_only, read_jsonl, read_labels
 
 THRESH = float(os.environ.get("CORTADOS_S1_DRIFT", "0.25"))
 
@@ -34,12 +34,8 @@ def main() -> int:
     wk = collections.Counter(json.loads(a).get("work_kind") for a, _ in week); wb = collections.Counter(b for _, b in week)
     reqs = {r["id"] for r in read_jsonl(DATA / "requests.jsonl") if r["split"] == "train"}
     tk = collections.Counter(l["answers"]["work_kind"] for l in read_labels() if l["id"] in reqs)
-    # bands of the training labels via the same table
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cortados_router"))
-    import core
-    os.environ["CORTADOS_SCARCITY_REFRESH"] = "off"   # band only: no vendor usage probe (see common.bands_only)
-    core.lane_health = lambda **_: {}
-    tb = collections.Counter(core.resolve({"answers": l["answers"], "degraded": False, "engine": "t", "engine_ms": 0})["band"] for l in read_labels() if l["id"] in reqs)
+    bands_only()   # band only: no vendor usage probe
+    tb = collections.Counter(band_of(l["answers"]) for l in read_labels() if l["id"] in reqs)
     score = 0.5 * (tvd(mix(wk), mix(tk)) + tvd(mix(wb), mix(tb)))
     print(f"drift {score:.2f} (threshold {THRESH}) · week kinds {dict(wk.most_common(4))} vs train {dict(tk.most_common(4))} · week bands {dict(wb)} vs train {dict(tb)}")
     return 0 if score >= THRESH else 1

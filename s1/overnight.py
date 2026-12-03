@@ -888,6 +888,7 @@ class Guard:
         # Whether the running cycle may train (run_cycle sets it from train_policy and the day stop). A labelling-only cycle
         # is never stopped for the day: there is no training in it to stop (owner 2026-11-22, item 2).
         self.cycle_trains = True
+        self.last_cycle_trained = True   # whether the last finished cycle was allowed to train (pending_delay)
         self.stopped_groups: list[int] = []   # the groups the last pause stopped (each gets SIGCONT on resume or stop)
         self.stopped_starts: dict[int, str | None] = {}   # their leaders' start times, as recorded in stopped_path
         self.trainer_unreadable_logged = False
@@ -1904,7 +1905,7 @@ def run_cycle(command: list[str], guard: Guard, *, result_file: Path, poll_s: fl
         # after the gate wrapper crashes (studio_capacity.run_holding_lock).
         env["CORTADOS_S1_TRAINER_GROUP_FILE"] = str(guard.trainer_file)
     guard.new_cycle()
-    guard.cycle_trains = allowed
+    guard.cycle_trains = guard.last_cycle_trained = allowed
     child = subprocess.Popen(command, env=env, start_new_session=True)
     guard.in_cycle = True
     guard.write_state()
@@ -2282,6 +2283,18 @@ def sweep_delay(delay: float, rc: int, result, now: datetime, *, window_raw: str
     return delay, None
 
 
+def pending_delay(delay: float, trained: bool, now: datetime, **policy) -> tuple[float, str | None]:
+    """The sleep after a rc-0 'quota' cycle while a trained candidate waits for its evaluation: (delay, note or None). The
+    evaluation runs only in the night window, so the labeler's cooldown may not cover it (2026-12-03: a cycle begun the day before
+    ended at 02:15 and its 5 h cooldown took the rest of the window). Outside the window: wake at its start, as for a sweep.
+    Inside: the next cycle starts at once only when the finished one began before the window (`trained` False), so a window
+    gets one extra labelling attempt at most (label.py keeps its own headroom floor) and never a hot loop."""
+    if train_policy(now, **policy)[0]:
+        return (delay, None) if trained else (0.0, "a candidate waits for evaluation and the window is open: no quota cooldown")
+    delay, note = sweep_delay(delay, 0, "quota", now, **policy)
+    return delay, note and note.replace("a sweep request is pending", "a candidate waits for evaluation")
+
+
 def _failures_file(result_file: Path) -> Path:
     return result_file.with_name(result_file.name + ".failures")
 
@@ -2310,8 +2323,10 @@ def _save_failures(result_file: Path, failures: int) -> None:
 
 def run_continuous(command: list[str], guard: Guard | None = None, *, result_file: Path, idle_s: float | None = None,
                    sleep=_time.sleep, cycles: int | None = None, poll_s: float = 1.0, stopflag: Path | None = None,
-                   pidfile: Path | None = None, quota_s: float | None = None, sweep_request: Path | None = None) -> int:
-    """sweep_request: data/sweep-request.json; while it exists, sweep_delay shortens the sleep between cycles."""
+                   pidfile: Path | None = None, quota_s: float | None = None, sweep_request: Path | None = None,
+                   pending: Path | None = None) -> int:
+    """sweep_request: data/sweep-request.json; while it exists, sweep_delay shortens the sleep between cycles.
+    pending: data/pending-candidate; while it exists, pending_delay keeps a quota cooldown out of the night window."""
     guard = guard or Guard()
     # >= 60 s: a 0 s idle interval is a hot relaunch loop against the scorer and the accounts.
     idle_s = _env_float("CORTADOS_S1_CYCLE_IDLE_S", 900.0, minimum=60) if idle_s is None else idle_s
@@ -2355,6 +2370,11 @@ def run_continuous(command: list[str], guard: Guard | None = None, *, result_fil
         # no cooldown needed" would relaunch straight into labelling: the delay stands as computed.
         if sweep_request is not None and delay and sweep_request.exists() and not guard.day_stop_active():
             delay, note = sweep_delay(delay, rc, result, guard.wall())
+            if note:
+                print(f"overnight: {note}", flush=True)
+        elif (pending is not None and delay and rc == 0 and result == "quota" and pending.exists()
+              and not guard.day_stop_active()):
+            delay, note = pending_delay(delay, guard.last_cycle_trained, guard.wall())
             if note:
                 print(f"overnight: {note}", flush=True)
         what = f"failure #{failures}, backing off" if rc else {"worked": "worked", "quota": "quota stop, cooling down"}.get(
@@ -2411,7 +2431,8 @@ def main(argv: list[str]) -> int:
         guard.load_day_stop()   # a restart (every deploy) keeps a day stop
         guard.load_unresolved()   # #116 review round 2: groups the recovery could not confirm continued, retried
         return run_continuous(command, guard, result_file=data / "cycle-result", stopflag=data / "nightly.stop",
-                              pidfile=data / "nightly.pid", sweep_request=data / "sweep-request.json")
+                              pidfile=data / "nightly.pid", sweep_request=data / "sweep-request.json",
+                              pending=data / "pending-candidate")
     if argv == ["--check-window"]:
         print(f"seconds left in Toronto overnight window: {seconds_left():.0f}")
         return 0

@@ -9,7 +9,7 @@ import random
 import sys
 from collections import Counter, defaultdict
 
-from common import DATA, bands_only, core, dumps_jsonl, read_jsonl, read_labels, valid_answers
+from common import DATA, band_of, bands_only, core, dumps_jsonl, read_jsonl, read_labels, valid_answers
 from student import messages
 
 
@@ -22,10 +22,6 @@ for kv in (os.environ.get("CORTADOS_S1_REPS") or "").split(","):      # e.g. "R2
 
 
 bands_only()   # resolve below only maps answers to a band: no vendor usage probe (common.bands_only)
-
-
-def band_of(a: dict) -> str:
-    return core.resolve({"answers": a, "degraded": False, "engine": "teacher", "engine_ms": 0})["band"]
 
 
 # Outcome-loop training data (RT-S1-OUTCOME-002): each train-split outcome becomes one example built from the trace

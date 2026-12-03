@@ -32,6 +32,24 @@ def bands_only() -> None:
     core.lane_health = lambda **_: {}
 
 
+_band_table, _band_memo = None, {}
+
+
+def band_of(answers: dict) -> str:
+    """core.resolve's band for twelve answers, remembered per distinct answer set. resolve also runs the whole vendor
+    selection (~11 ms and ~300 file reads a call on the Studio), and every nightly step maps every label: 95k labels held only
+    9.9k distinct answer sets on 2026-12-03, and the repeated passes ate the night window. A reloaded routing table drops
+    the memory. Only for band-only tools (bands_only): the route resolve picks is not kept."""
+    global _band_table, _band_memo
+    t = core.table()
+    if t is not _band_table:
+        _band_table, _band_memo = t, {}
+    key = json.dumps(answers, sort_keys=True, default=str)
+    if key not in _band_memo:
+        _band_memo[key] = core.resolve({"answers": answers, "degraded": False, "engine": "s1-tools", "engine_ms": 0})["band"]
+    return _band_memo[key]
+
+
 def split_of(row_id: str) -> str:
     """Fixed by hash, forever: a row never moves between train and holdout, whatever gets added later."""
     return "holdout" if int(hashlib.sha1(row_id.encode()).hexdigest(), 16) % 100 < 15 else "train"

@@ -18,8 +18,8 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from build_sft import OUTCOME_UNIT_KIND                # the one reading outcome tasks are graded under (interactive)
-from common import DATA, QUESTIONS, bands_only, core, read_jsonl, read_labels, valid_answers
-from student import N_OPTIONS, Scorer, encode
+from common import DATA, QUESTIONS, band_of, bands_only, core, read_jsonl, read_labels, valid_answers
+from student import N_OPTIONS, Scorer, decode, encode, messages, prefix_cache_enabled, readout
 
 BANDS = ["R0", "R1", "R2", "R3", "R4"]
 
@@ -38,6 +38,47 @@ def incumbent_scorer(cur: dict) -> Scorer:
     return Scorer(cur["base"], cur["adapter"], cur.get("temperatures"))
 
 
+class ResumableScorer:
+    """A Scorer whose finished rows survive a kill. An evaluation is ~12,000 model passes (2026-12-03: 2,657 validation and 4,699
+    holdout rows, the holdout again for the bar), longer than one night window; it was stopped at 07:00 and started over from
+    row 0 every night. Raw logits are kept, not probabilities: they do not depend on the temperatures, so refitting those (new
+    validation labels) rescores nothing, and reading them back gives exactly what Scorer.score returns. The key is a hash of
+    what the model reads; no request text is stored."""
+
+    def __init__(self, scorer, cache):
+        self.scorer, self.cache, self.T = scorer, cache, dict(scorer.T)
+        cache.begin()
+
+    def score(self, request: str, unit_kind: str = "interactive") -> dict:
+        key = hashlib.sha256(f"{unit_kind}\0{request}".encode()).hexdigest()
+        row = self.cache.rows.get(key)
+        if row is None:
+            ms = self.scorer.score(request, unit_kind)["ms"]
+            row = {"logits": self.scorer.last_logits, "ms": ms}
+            self.cache.add(key, row)
+        answers, probs = {}, {}
+        for q in QUESTIONS:
+            d, p = readout(q, row["logits"][q], self.T)
+            answers[q], probs[q] = decode(q, d), [round(x, 4) for x in p]
+        return {"answers": answers, "probs": probs, "confidence": {q: max(p) for q, p in probs.items()}, "ms": row["ms"]}
+
+
+def resumable(scorer, base: str, adapter: str | None, root: Path):
+    """scorer with its scores kept under root/<identity>, where the identity is everything that changes a logit: base, adapter
+    weights and config, the prompt, the prefix cache switch. Without adapter weights to identify, the scorer itself."""
+    from calibrate import ScoreCache, file_hash, file_sha256      # calibrate imports this module: not at import time
+    weights = file_sha256(Path(adapter) / "adapters.safetensors") if adapter else None
+    if weights is None:
+        return scorer
+    identity = {"base": base, "weights": weights, "config": file_hash(Path(adapter) / "adapter_config.json"),
+                "prompt": hashlib.sha256(json.dumps([messages("x", k) for k in ("interactive", "background")]).encode()).hexdigest(),
+                "questions": [[q, N_OPTIONS[q]] for q in QUESTIONS], "prefix_cache": prefix_cache_enabled()}
+    name = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:16]
+    cache = ScoreCache(Path(root) / name, identity)
+    print(f"evaluate: {len(cache.rows)} rows already scored for {adapter}", flush=True)
+    return ResumableScorer(scorer, cache)
+
+
 def outcome_holdout() -> list[tuple[dict, str]]:
     """Held-out tasks the loop actually ran, as (request_row, outcome_band). 'above' (no band passed) is not a label,
     so it is dropped. Empty until the loop has judged holdout tasks."""
@@ -48,10 +89,6 @@ def outcome_holdout() -> list[tuple[dict, str]]:
 
 
 bands_only()   # resolve below only maps answers to a band: no vendor usage probe (common.bands_only)
-
-
-def band_of(a: dict) -> str:
-    return core.resolve({"answers": a, "degraded": False, "engine": "eval", "engine_ms": 0})["band"]
 
 
 def teacher_view(samples: list[dict]) -> dict:
@@ -397,7 +434,7 @@ def promoted_bar_for_laya(holdout: list, fail_up: float) -> tuple[dict | None, s
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", required=False); ap.add_argument("--adapter"); ap.add_argument("--out")
-    ap.add_argument("--baseline", action="store_true", help="also grade the incumbent engine (ollama 14B) on the holdout; slow, cached")
+    ap.add_argument("--baseline", action="store_true", help="with no promoted model to compare with, grade the live scorer on the holdout instead; slow, cached")
     ap.add_argument("--fail-up", type=float, default=float(__import__("os").environ.get("CORTADOS_S1_FAIL_UP", "0.6")),
                     help="grade what production runs: a difficulty feature whose top probability is below this takes the higher of its two most likely levels (0 = off)")
     ap.add_argument("--engine", choices=["qwen", "laya"], default="qwen", help="qwen (default: --base/--adapter, MLX) or laya (--checkpoint, torch/MPS; run from s1/.venv-laya; the laya candidate code is not published)")
@@ -435,7 +472,7 @@ def main() -> int:
         from predict import LayaScorer                    # duck-types Scorer: .T and .score(request, unit_kind) -> answers/probs/confidence/ms
         scorer = LayaScorer(a.checkpoint)
     else:
-        scorer = Scorer(a.base, a.adapter)
+        scorer = resumable(Scorer(a.base, a.adapter), a.base, a.adapter, out / "eval-scores")
     T = fit_temperatures(scorer, valid)
     scorer.T = T
     report = {"when": time.strftime("%Y-%m-%d %H:%M"), "base": a.base, "adapter": a.adapter, "engine": a.engine, "checkpoint": a.checkpoint,
@@ -449,23 +486,7 @@ def main() -> int:
         report["outcome_holdout_rows"] = len(o_holdout)
         report["outcome"] = grade_outcome(lambda r: failed_up(scorer.score(r["request"], r["unit_kind"]), a.fail_up), o_holdout,
                                            rows_out=out / "outcome-rows.jsonl")
-    if a.baseline:
-        cache_p = DATA / "baseline-incumbent.jsonl"
-        cache = {x["id"]: x for x in read_jsonl(cache_p)}
-
-        def incumbent(r):
-            if r["id"] not in cache:
-                t0 = time.time()
-                d = core.decide(r["request"], {"unit_kind": r["unit_kind"]})
-                cache[r["id"]] = {"id": r["id"], "answers": d.get("answers"), "degraded": d.get("degraded"), "ms": int((time.time() - t0) * 1000)}
-                with cache_p.open("a") as f:
-                    f.write(json.dumps(cache[r["id"]]) + "\n")
-            c = cache[r["id"]]
-            if c.get("degraded") or not valid_answers(c.get("answers") or {}):
-                return None                                   # the incumbent sometimes returns off-schema values (e.g. work_kind="interactive"): a miss
-            return {"answers": c["answers"], "ms": c["ms"]}
-        report["incumbent"] = {"engine": core.ENGINE_MODEL, **grade(incumbent, holdout)}
-    c, i = report["candidate"], report.get("incumbent")
+    c = report["candidate"]
     # 2.0's promotion rule, carried over: better routing, and NO regression where mistakes are expensive (under-routing, outward actions)
     # the bar is the model currently PROMOTED (s1/current.json), not the old 14B: no regression on band accuracy (±1 request of noise allowed),
     # under-routing or outward recall. Falls back to the 14B when nothing has been promoted yet.
@@ -499,7 +520,7 @@ def main() -> int:
                     if not rows_p.exists():
                         report["bar_rows_note"] = f"cached bar {cache_p.name} predates per-row files; no live rows until the holdout key changes"
                 else:
-                    inc = incumbent_scorer(cur)
+                    inc = resumable(incumbent_scorer(cur), cur["base"], cur["adapter"], DATA / "eval-scores")
                     bar = grade(lambda r: failed_up(inc.score(r["request"], r["unit_kind"]), a.fail_up), holdout, rows_out=rows_p)
                     cache_p.write_text(json.dumps(bar))
                 report["bar_source"] = f"promoted adapter {cur['adapter']} re-graded on this holdout"
@@ -516,14 +537,32 @@ def main() -> int:
                     if cached and "band_hits" in cached:       # a legacy cache without raw counts is recomputed, not trusted
                         report["outcome_bar"] = cached
                     else:
-                        inc = inc or incumbent_scorer(cur)
+                        inc = inc or resumable(incumbent_scorer(cur), cur["base"], cur["adapter"], DATA / "eval-scores")
                         obar = grade_outcome(lambda r: failed_up(inc.score(r["request"], r["unit_kind"]), a.fail_up), o_holdout,
                                              rows_out=obar_p.with_suffix(".rows.jsonl"))
                         obar_p.write_text(json.dumps(obar))
                         report["outcome_bar"] = obar
                 except Exception as exc:
                     report["outcome_bar_error"] = f"{type(exc).__name__}: {exc}"
-    bar = bar or i
+    # Only when there is no promoted model to compare with: each row here is a request to the LIVE scorer, which serves that same
+    # promoted model, so beside the bar above it graded the same thing twice and queued thousands of calls in front of routing.
+    if a.baseline and bar is None and not report.get("bar_error"):
+        cache_p = DATA / "baseline-incumbent.jsonl"
+        cache = {x["id"]: x for x in read_jsonl(cache_p)}
+
+        def incumbent(r):
+            if r["id"] not in cache:
+                t0 = time.time()
+                d = core.decide(r["request"], {"unit_kind": r["unit_kind"]})
+                cache[r["id"]] = {"id": r["id"], "answers": d.get("answers"), "degraded": d.get("degraded"), "ms": int((time.time() - t0) * 1000)}
+                with cache_p.open("a") as f:
+                    f.write(json.dumps(cache[r["id"]]) + "\n")
+            c = cache[r["id"]]
+            if c.get("degraded") or not valid_answers(c.get("answers") or {}):
+                return None                                   # the incumbent sometimes returns off-schema values (e.g. work_kind="interactive"): a miss
+            return {"answers": c["answers"], "ms": c["ms"]}
+        report["incumbent"] = {"engine": core.ENGINE_MODEL, **grade(incumbent, holdout)}
+    bar = bar or report.get("incumbent")
     report["bar"] = bar
     # Forest 2026-09-24: the right answer over cost (the rule lives in promote_decision, exercised directly in tests).
     # Auto-promote purely on the no-regression bar (Forest 2026-10-25): a candidate goes live only if it does not regress

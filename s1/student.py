@@ -151,6 +151,15 @@ def common_prefix(a, b) -> list:
     return list(a[:n])
 
 
+def readout(q: str, logits: list[float], T: dict[str, float]) -> tuple[int, list[float]]:
+    """(chosen digit, probabilities) of one question from its raw option logits at that question's temperature."""
+    z = [float(x) / T.get(q, 1.0) for x in logits]
+    m = max(z)
+    e = [math.exp(x - m) for x in z]
+    p = [x / sum(e) for x in e]
+    return max(range(len(p)), key=p.__getitem__), p
+
+
 class Scorer:
     def __init__(self, base: str, adapter: str | None = None, temperatures: dict[str, float] | None = None, *,
                  prefix_cache: bool | None = None):
@@ -178,6 +187,7 @@ class Scorer:
         self.digit_ids = [self._single(str(d)) for d in range(7)]
         self.prefixes = PrefixCache(model, make_cache, copy_array, materialize, prefix_slots)
         self._prefix_ids: dict[str, tuple] = {}         # system prompt -> its token prefix in the chat template
+        self.last_logits: dict[str, list[float]] = {}   # raw option logits of the last score (evaluate.py's resumable cache)
         self.last_stats: dict[str, int] = {}            # metadata of the last score (token counts), for the serve log
 
     def _single(self, s: str) -> int:
@@ -224,7 +234,7 @@ class Scorer:
         if not reused and prefill_split and 0 < prefill_split < len(prompt):
             self.model(mx.array([prompt[:prefill_split]]), cache=cache)
             feed = prompt[prefill_split:]
-        n_fed_completion = 0
+        n_fed_completion, raw = 0, {}
         for q in QUESTIONS:
             done_text += ("\n" if done_text else "") + f"{q}="
             ids = self.tok.encode(done_text, add_special_tokens=False)
@@ -233,13 +243,11 @@ class Scorer:
             logits = self.model(mx.array([feed]), cache=cache)[0, -1]
             feed = []
             allowed = self.digit_ids[:N_OPTIONS[q]]
-            z = [float(x) / self.T.get(q, 1.0) for x in logits[mx.array(allowed)].tolist()]
-            m = max(z)
-            e = [math.exp(x - m) for x in z]
-            p = [x / sum(e) for x in e]
-            d = max(range(len(p)), key=p.__getitem__)
+            raw[q] = logits[mx.array(allowed)].tolist()
+            d, p = readout(q, raw[q], self.T)
             answers[q], probs[q] = decode(q, d), [round(x, 4) for x in p]
             done_text += str(d)
+        self.last_logits = raw
         del cache
         mx.clear_cache()
         return {"answers": answers, "probs": probs, "confidence": {q: max(p) for q, p in probs.items()}, "ms": int((time.time() - t0) * 1000)}
