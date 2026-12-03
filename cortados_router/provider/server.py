@@ -68,7 +68,7 @@ from cortados_router.compaction import prune as compaction_prune, store as compa
 from cortados_router.provider import (admission, anthropic_wire, clients, dashboard_auth, effect_boundary, live,
                                       local_lane, local_switch, office, responses_wire, route_options, routing, run_procs,
                                       search_lane, sensitive_notice, work_split)
-from cortados_router.provider.bridge import BridgeError, BridgeSession, ToolWaitExpired, claude_env
+from cortados_router.provider.bridge import BridgeError, BridgeSession, ToolWaitExpired, claude_env, exit_text
 from cortados_router.provider.codex_bridge import CodexSession
 from cortados_router.provider import transcripts
 from cortados_router.provider.timeouts import IDLE_S, TOOL_WAIT_S, TURN_TIMEOUT_S, effective_tool_wait
@@ -1383,6 +1383,7 @@ class Registry:
             if self.sessions.get(old.id) is old:
                 del self.sessions[old.id]
             self.sessions[new.id] = new
+        logger.info("conversation %s: closed (reason=refusal_fallback, moved to %s)", str(old.id)[:8], str(new.id)[:8])
         try:
             old.close()
         except Exception as exc:                        # the conversation has moved on; only the old backend leaked
@@ -2103,8 +2104,13 @@ class Registry:
         return (f"class={cls} candidates={len(cands)} common_prefix={common} request_len={len(h)} "
                 f"candidate_len={len(best)}")
 
-    def note_closed(self, s, reason: str) -> None:
-        """Remember a closed conversation for _lost_diagnostic (see self.closed) and, for a run's, the live tree."""
+    def note_closed(self, s, reason: str, diagnostic: str = "") -> None:
+        """Remember a closed conversation for _lost_diagnostic (see self.closed) and, for a run's, the live tree; and log
+        why it ended and how its backend stood then (its final exit is BridgeSession.close()'s line). `diagnostic`:
+        failure_diagnostic's fixed text, never raw error text."""
+        proc = getattr(s, "proc", None)
+        logger.info("conversation %s: closed (reason=%s, backend=%s%s)", str(s.id)[:8], reason,
+                    exit_text(proc.poll()) if proc is not None else "none", "; " + diagnostic if diagnostic else "")
         compaction_prune.shadow_decide_async(str(s.id))     # background thread; no-op unless the store is on
         hist = getattr(s, "history", None)
         with self._lock:
@@ -2182,7 +2188,7 @@ class Registry:
                         "Logged once per process.", unkeyed_reason)
         released = getattr(s, "run_ended", False)       # release_run already accounted for it; not a failure
         if not released:
-            self.note_closed(s, "failed")
+            self.note_closed(s, "failed", diagnostic)
         with self._lock:
             self.sessions.pop(s.id, None)
             if key and not released:
@@ -5675,6 +5681,11 @@ class Handler(BaseHTTPRequestHandler):
 
 class ProviderServer(ThreadingHTTPServer):
     daemon_threads = True
+    # The listen backlog. socketserver's default of 5 fills when a burst arrives faster than the accept loop drains it;
+    # new loopback connects then fail with ETIMEDOUT after about 7 s, and a shim whose call cannot reach the provider
+    # ends its paid conversation (docs/POSTMORTEM-AIR-OVERLOAD-2026-12-02.md). 128 is macOS's default somaxconn, so
+    # asking for more would gain nothing; the same value as local_gate.GateServer.
+    request_queue_size = 128
 
     def __init__(self, addr, registry: Registry):
         super().__init__(addr, Handler)

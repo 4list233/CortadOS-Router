@@ -2,11 +2,13 @@
 
 The fake runs the real mcp_shim, so every bridged call crosses the same process and HTTP boundaries as in production.
 """
+import errno
 import io
 import json
 import queue
 import os
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -4061,6 +4063,345 @@ runpy.run_module("cortados_router.provider.mcp_shim", run_name="__main__")
                     httpd.server_close()
                     import shutil
                     shutil.rmtree(tmp, ignore_errors=True)
+
+
+class ShimRefusedConnectTests(unittest.TestCase):
+    def test_the_real_shim_survives_a_provider_that_refuses_one_connect(self):
+        # The incident's failure with no test seam: the shim's own main(), real sockets, real backoff. os.kill is
+        # replaced inside the shim process only, so a regression reports instead of killing this test process.
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        calls = []
+
+        class Bridge(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                calls.append(json.loads(self.rfile.read(int(self.headers["content-length"]))))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"result": {"content": [{"type": "text", "text": "REAL RESULT"}]}}')
+        shim = """
+import os, runpy, sys
+os.kill = lambda *a: (print("KILLED", flush=True), os._exit(7))
+sys.argv = ["mcp_shim"] + sys.argv[1:]
+runpy.run_module("cortados_router.provider.mcp_shim", run_name="__main__")
+"""
+        root = Path(__file__).resolve().parent.parent
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            addr = probe.getsockname()                  # closed below: every connect to it is refused
+        with tempfile.TemporaryDirectory() as tmp:
+            tools = Path(tmp) / "tools.json"
+            tools.write_text(json.dumps([READ_TOOL]))
+            p = subprocess.Popen([sys.executable, "-B", "-c", shim, f"http://127.0.0.1:{addr[1]}",
+                                  "sess-x", str(tools)], cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 text=True)
+            try:
+                for m in ({"id": 1, "method": "ping"}, {"id": 2, "method": "tools/call", "params": {
+                        "name": "Read", "arguments": {}, "_meta": {"claudecode/toolUseId": "tu1"}}}):
+                    p.stdin.write(json.dumps({"jsonrpc": "2.0", **m}) + "\n")
+                p.stdin.flush()
+                self.assertEqual(json.loads(p.stdout.readline())["id"], 1)      # the shim is up and has read the call
+                time.sleep(1)                           # its first connect is refused in this second
+                httpd = HTTPServer(addr, Bridge)
+                self.addCleanup(httpd.server_close)
+                threading.Thread(target=httpd.serve_forever, args=(0.02,), daemon=True).start()
+                self.addCleanup(httpd.shutdown)
+                line = p.stdout.readline()
+                self.assertIn("REAL RESULT", line)
+                self.assertEqual([c["tool_use_id"] for c in calls], ["tu1"])
+            finally:
+                p.kill()
+                p.communicate()
+
+
+class ShimTransportTests(unittest.TestCase):
+    """Post-mortem 2026-12-02: one failed loopback connect must not end a paid conversation; anything that may have been
+    delivered still fails closed at once; whoever kills says so in a file that outlives the scratch dir."""
+
+    PARAMS = {"name": "Read", "arguments": {"p": "PRIVATE-ARG"}, "_meta": {"claudecode/toolUseId": "toolu_1"}}
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.log = self.tmp / "logs" / "mcp-shim.log"
+        self.addCleanup(urllib.request.install_opener, urllib.request._opener)
+        mcp_shim.install_transport()
+        self.pauses = []
+        self.on_pause = lambda n: None
+
+        def pause(seconds):
+            self.pauses.append(seconds)
+            self.on_pause(len(self.pauses))
+        for p in (mock.patch.object(mcp_shim, "_pause", pause), mock.patch.object(mcp_shim, "LOG_PATH", str(self.log)),
+                  mock.patch.object(mcp_shim.os, "getppid", return_value=1234),
+                  mock.patch.object(mcp_shim.os, "_exit", side_effect=SystemExit(1))):
+            p.start()
+            self.addCleanup(p.stop)
+        p = mock.patch.object(mcp_shim.os, "kill")
+        self.kill = p.start()
+        self.addCleanup(p.stop)
+
+    def port(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            return s.getsockname()[1]
+
+    def serve(self, port, reply):
+        """A provider stand-in on `port`; `reply(body)` returns (status, headers, bytes), or None to hang up unanswered."""
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        seen = []
+
+        class Bridge(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+                seen.append(body)
+                out = reply(body)
+                if out is None:
+                    self.close_connection = True
+                    return
+                self.send_response(out[0])
+                for k, v in out[1].items():
+                    self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(out[2])
+        httpd = ThreadingHTTPServer(("127.0.0.1", port), Bridge)
+        threading.Thread(target=httpd.serve_forever, args=(0.02,), daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        return seen
+
+    @staticmethod
+    def ok(body):
+        return 200, {}, (b'{"closed": true}' if body.get("abort") else b'{"result": {"content": [], "ok": 1}}')
+
+    def forward(self, port):
+        return mcp_shim._forward(f"http://127.0.0.1:{port}", "session-id-long", "SECRET-TOKEN", self.PARAMS)
+
+    def records(self):
+        return [json.loads(x) for x in self.log.read_text().splitlines()]
+
+    def test_connect_refused_then_ok_delivers_the_call_once(self):
+        port, seen = self.port(), []
+        self.on_pause = lambda n: seen.append(self.serve(port, self.ok)) if n == 2 else None
+        self.assertEqual(self.forward(port), {"content": [], "ok": 1})
+        self.assertEqual([len(s) for s in seen], [1])
+        self.assertEqual(len(self.pauses), 2)
+        self.kill.assert_not_called()
+        self.assertFalse(self.log.exists())
+
+    def test_connect_timeouts_are_retried(self):
+        port, real, fails = self.port(), socket.create_connection, [
+            socket.timeout("timed out"), OSError(errno.ETIMEDOUT, "Operation timed out")]
+        seen = self.serve(port, self.ok)
+
+        def connect(*a, **k):
+            if fails:
+                raise fails.pop(0)
+            return real(*a, **k)
+        with mock.patch.object(socket, "create_connection", connect):
+            self.assertEqual(self.forward(port)["ok"], 1)
+        self.assertEqual(len(seen), 1)
+        self.kill.assert_not_called()
+
+    def test_other_connect_errors_are_not_retried(self):
+        with mock.patch.object(socket, "create_connection", side_effect=OSError(errno.EHOSTUNREACH, "no route")) as c, \
+                mock.patch.object(mcp_shim, "_abort", return_value=True):
+            self.assertTrue(self.forward(9)["isError"])
+        self.assertEqual(c.call_count, 1)
+
+    def test_a_failure_after_the_request_was_sent_is_never_retried(self):
+        port = self.port()
+        seen = self.serve(port, lambda b: self.ok(b) if b.get("abort") else None)
+        self.assertTrue(self.forward(port)["isError"])
+        self.assertEqual([b.get("abort") for b in seen], [None, True])
+        self.assertEqual(self.pauses, [])
+        self.kill.assert_not_called()
+        self.assertEqual([(r["event"], r["stage"]) for r in self.records()], [("call-failed-aborting", "maybe-delivered")])
+
+    def test_the_same_errors_outside_connect_are_never_retried(self):
+        # A refused/timed-out error that did not come from connect() proves nothing about delivery.
+        for exc in (urllib.error.URLError(socket.timeout("timed out")), socket.timeout("read timed out"),
+                    urllib.error.URLError(ConnectionRefusedError(errno.ECONNREFUSED, "refused"))):
+            with self.subTest(exc=exc), mock.patch.object(mcp_shim, "_abort", return_value=True), \
+                    mock.patch.object(mcp_shim.urllib.request, "urlopen", side_effect=exc) as opened:
+                self.assertTrue(self.forward(9)["isError"])
+                self.assertEqual(opened.call_count, 1)
+        self.assertEqual(self.pauses, [])
+
+    def test_a_refused_redirect_target_is_not_a_connect_stage_failure(self):
+        port, dead = self.port(), self.port()
+        seen = self.serve(port, lambda b: self.ok(b) if b.get("abort") else
+                          (302, {"Location": f"http://127.0.0.1:{dead}/"}, b""))
+        self.assertTrue(self.forward(port)["isError"])
+        self.assertEqual([b.get("abort") for b in seen], [None, True])      # the delivered POST was not repeated
+        self.assertEqual(self.pauses, [])
+
+    def test_retries_exhausted_takes_the_same_kill_path_and_logs_before_it(self):
+        logged_at_kill = []
+        self.kill.side_effect = lambda *_: logged_at_kill.extend(self.records())
+        with mock.patch.object(socket, "create_connection", wraps=socket.create_connection) as connect:
+            with self.assertRaises(SystemExit):
+                self.forward(self.port())
+        self.assertEqual(connect.call_count, 2 * mcp_shim.CONNECT_TRIES)        # the call, then the abort
+        self.assertEqual(self.pauses, list(mcp_shim.CONNECT_BACKOFF_S) * 2)
+        self.kill.assert_called_once_with(1234, mcp_shim.signal.SIGKILL)
+        self.assertEqual([r["event"] for r in logged_at_kill], ["call-failed-aborting", "kill-owner"])
+        r = logged_at_kill[1]
+        self.assertEqual((r["stage"], r["error"], r["errno"], r["attempts"], r["owner_pid"]),
+                         ("connect", "ConnectionRefusedError", errno.ECONNREFUSED, 3, 1234))
+        self.assertEqual((r["abort"]["stage"], r["abort"]["attempts"]), ("connect", 3))
+        self.assertGreaterEqual(r["elapsed_s"], 0)
+        text = self.log.read_text()
+        for private in ("SECRET-TOKEN", "PRIVATE-ARG", "session-id-long", "toolu_1", "Read"):
+            self.assertNotIn(private, text)
+        self.assertEqual(self.log.stat().st_mode & 0o777, 0o600)
+
+    def test_abort_refused_then_ok_does_not_kill(self):
+        port = self.port()
+        # 2 pauses for the call, 1 for the abort
+        self.on_pause = lambda n: self.serve(port, self.ok) if n == 3 else None
+        self.assertTrue(self.forward(port)["isError"])
+        self.kill.assert_not_called()
+
+    def test_abort_retries_stay_inside_the_abort_budget(self):
+        now = [0.0]
+        timeouts_used = []
+
+        def opened(req, timeout):
+            timeouts_used.append(timeout)
+            now[0] += 40
+            raise urllib.error.URLError(mcp_shim._ConnectStageError(socket.timeout("timed out")))
+        self.on_pause = lambda n: now.__setitem__(0, now[0] + 45)
+        with mock.patch.object(mcp_shim, "_clock", lambda: now[0]), mock.patch.object(mcp_shim, "ABORT_TIMEOUT_S", 120.0), \
+                mock.patch.object(mcp_shim.urllib.request, "urlopen", side_effect=opened):
+            self.assertFalse(mcp_shim._abort("http://127.0.0.1:9", "s", "t"))
+        self.assertEqual(timeouts_used, [120.0, 35.0])      # the third would start past the budget
+
+    def test_the_connect_bound_does_not_cut_a_slow_reply(self):
+        port = self.port()
+        self.serve(port, lambda b: (time.sleep(0.6), self.ok(b))[1])
+        with mock.patch.object(mcp_shim, "CONNECT_TIMEOUT_S", 0.2):
+            self.assertEqual(self.forward(port)["ok"], 1)
+
+    def test_retry_bounds_leave_the_cli_margin_untouched(self):
+        from cortados_router.provider import timeouts
+        worst = mcp_shim.CONNECT_TRIES * mcp_shim.CONNECT_TIMEOUT_S + sum(mcp_shim.CONNECT_BACKOFF_S)
+        self.assertEqual(len(mcp_shim.CONNECT_BACKOFF_S), mcp_shim.CONNECT_TRIES - 1)
+        self.assertLess(worst, 60)
+        self.assertLess(worst, timeouts.ABORT_TIMEOUT_S)
+
+    def test_main_installs_the_connect_stage_transport(self):
+        urllib.request.install_opener(None)
+        tools = self.tmp / "tools.json"
+        tools.write_text("[]")
+        with mock.patch.object(mcp_shim.sys, "stdin", io.StringIO("")):
+            mcp_shim.main(["shim", "http://127.0.0.1:9", "s", str(tools)])
+        self.assertTrue(any(isinstance(h, mcp_shim._ConnectStageHandler) for h in urllib.request._opener.handlers))
+
+    def test_an_unwritable_or_hung_log_never_stops_the_kill(self):
+        stuck = threading.Event()
+        self.addCleanup(stuck.set)
+        with mock.patch.object(mcp_shim, "LOG_WAIT_S", 0.05):
+            for write in (mock.Mock(side_effect=OSError("disk full")), lambda *_: stuck.wait(20)):
+                self.kill.reset_mock()
+                with mock.patch.object(mcp_shim, "_append_log", write), \
+                        mock.patch.object(mcp_shim, "_abort", return_value=False), \
+                        mock.patch.object(mcp_shim.sys, "stderr", io.StringIO()):
+                    started = time.monotonic()
+                    with self.assertRaises(SystemExit):
+                        self.forward(self.port())
+                    self.assertLess(time.monotonic() - started, 10)
+                self.kill.assert_called_once()
+
+    def test_the_log_is_bounded(self):
+        with mock.patch.object(mcp_shim, "LOG_MAX_BYTES", 10):
+            mcp_shim._append_log("first line\n")
+            mcp_shim._append_log("second\n")
+        self.assertEqual(self.log.read_text(), "second\n")
+        self.assertEqual((self.log.parent / "mcp-shim.log.1").read_text(), "first line\n")
+
+    def test_the_deadline_threads_kill_is_logged_first(self):
+        logged, done = [], threading.Event()
+
+        def kill(*_):
+            logged.extend(self.records())
+            done.set()
+        self.kill.side_effect = kill
+        release = threading.Event()
+        self.addCleanup(release.set)
+        with mock.patch.object(mcp_shim, "CALL_TIMEOUT_S", 0.05), mock.patch.object(mcp_shim, "_abort", return_value=True), \
+                mock.patch.object(mcp_shim, "_forward", side_effect=lambda *_: release.wait(20)):
+            d = mcp_shim._Dispatcher("g", "session-id-long", "t", workers=1)
+            d.submit(1, self.PARAMS)
+            self.assertTrue(done.wait(10))
+            self.assertTrue(d.cleanup_done.wait(10))
+        self.assertEqual([(r["event"], r["stage"]) for r in logged], [("kill-owner", "deadline")])
+
+
+class KillerLogTests(unittest.TestCase):
+    def session(self, code, tools=()):
+        return BridgeSession(system="", tools=list(tools), gateway_url="http://127.0.0.1:9",
+                             claude_bin=[sys.executable, "-c", code])
+
+    def test_the_shim_log_is_kept_outside_the_scratch_dir(self):
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"CORTADOS_HOME": home}):
+            s = self.session("import sys; sys.stdin.read()", tools=[READ_TOOL])
+            try:
+                env = json.loads((s.dir / "mcp.json").read_text())["mcpServers"]["bridge"]["env"]
+                self.assertEqual(env["CORTADOS_PROVIDER_SHIM_LOG"], os.path.join(home, "logs", "mcp-shim.log"))
+                self.assertNotIn(str(s.dir), env["CORTADOS_PROVIDER_SHIM_LOG"])
+            finally:
+                s.close()
+
+    def test_close_logs_its_sigkill(self):
+        s = self.session("import time; print('{}', flush=True); time.sleep(60)")
+        with mock.patch.object(bridge, "CLOSE_WAIT_S", 0.1), self.assertLogs(bridge.logger, "INFO") as logs:
+            s.close()
+            s.close()
+        text = "\n".join(logs.output)
+        self.assertEqual(text.count("close() sent SIGKILL"), 1)
+        self.assertEqual(text.count("backend closed (exit=signal 9 (SIGKILL), killed by close())"), 1)
+        self.assertIn(s.id[:8], text)
+
+    def test_a_clean_close_logs_its_exit_and_no_kill(self):
+        s = self.session("import sys; sys.stdin.read()")
+        with self.assertLogs(bridge.logger, "INFO") as logs:
+            s.close()
+        text = "\n".join(logs.output)
+        self.assertIn("backend closed (exit=code 0)", text)
+        self.assertNotIn("SIGKILL", text)
+
+    def test_a_foreign_kill_is_logged_with_its_signal(self):
+        reg = Registry(gateway_url="", token=TOKEN, claude_bin=[sys.executable, str(FAKE)])
+        s = self.session("import time; time.sleep(60)")
+        with reg._lock:
+            reg.sessions[s.id] = s
+        done, real = threading.Event(), s.close
+        s.close = lambda: (real(), done.set())
+        with self.assertLogs(server.logger, "INFO") as logs:
+            s.set_exit_handler(reg._backend_exited)
+            s.proc.kill()
+            self.assertTrue(done.wait(10))
+        text = "\n".join(logs.output)
+        self.assertIn(f"conversation {s.id[:8]}: closed (reason=exited, backend=signal 9 (SIGKILL))", text)
+
+    def test_a_failed_conversation_logs_only_the_allowlisted_diagnostic(self):
+        reg = Registry(gateway_url="", token=TOKEN, claude_bin=[sys.executable, str(FAKE)])
+        s = types.SimpleNamespace(id="conv-fail-1", close=lambda: None, proc=types.SimpleNamespace(poll=lambda: -9))
+        with self.assertLogs(server.logger, "INFO") as logs:
+            reg.fail(s, BridgeError("the headless CLI exited with code -9; PRIVATE"), None)
+        text = "\n".join(logs.output)
+        self.assertIn("conversation conv-fai: closed (reason=failed, backend=signal 9 (SIGKILL); "
+                      "backend_exited: the backend process exited)", text)
+        self.assertNotIn("PRIVATE", text)
+
+    def test_the_provider_listens_with_a_backlog_for_bursts(self):
+        self.assertEqual(ProviderServer.request_queue_size, 128)
 
 
 class StalledCliTests(unittest.TestCase):
