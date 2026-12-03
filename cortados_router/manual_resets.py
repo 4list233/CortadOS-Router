@@ -150,7 +150,7 @@ def project(lane: str, rec: dict, now: float) -> dict:
         if used is None or elapsed is None:
             windows.append(w)
             continue
-        from cortados_router.scarcity import window_view
+        from cortados_router.scarcity import window_view, reading_freshness
         # Capacity is the current vendor window plus the resets still held.
         factor = 1 + remaining
         effective = used / factor
@@ -161,7 +161,8 @@ def project(lane: str, rec: dict, now: float) -> dict:
         blocked = used >= stop_pct({"manual_resets_remaining": remaining}, 99) or bool(rec.get("vendor_exhausted"))
         # A carried-forward meter can hold spending, but cannot justify asking
         # the owner to spend a reset without a current vendor observation.
-        waiting = blocked and remaining > 0 and not w.get("stale")
+        fresh, _ = reading_freshness(lane, rec, now=now)
+        waiting = blocked and remaining > 0 and not w.get("stale") and fresh
         windows.append({**w, "pacing_used_pct": effective, "capacity_factor": factor,
                         "manual_resets_remaining": remaining,
                         "manual_reset_status": STATUS if waiting else None,
