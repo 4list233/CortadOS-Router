@@ -21,8 +21,9 @@ class KillReasonTests(unittest.TestCase):
         with self.assertLogs(bridge.logger, "WARNING") as logs:
             proc.kill.side_effect = lambda: self.assertTrue(logs.output)
             with self.assertRaises(bridge.BridgeError):
-                bridge.write_line(proc, "PRIVATE prompt/token", .01, "backend",
-                                  conversation_id="conversation-id")
+                session = object.__new__(bridge.BridgeSession)
+                session.proc, session.id = proc, "conversation-id"
+                session.send_user([{"type": "text", "text": "PRIVATE prompt/token"}], .01)
         text = "\n".join(logs.output)
         self.assertIn("conversation conv", text)
         self.assertIn("reason=input-write-timeout", text)
