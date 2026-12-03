@@ -2403,7 +2403,9 @@ def _settle_deferred(root: str, out: dict, deadline, unprotected: set) -> None:
             update_index(root, {**done, "settled_from": "cleanup"})
             continue
         repo_dir = rec.get("repo_dir")
-        if rec.get("kind") == "repo":
+        if rec.get("unreaped"):                         # its child may still write here: held, as settle() would
+            ok, reason, snap = False, _Reason("writers_running", WRITERS_RUNNING), None
+        elif rec.get("kind") == "repo":
             if isinstance(repo_dir, str) and _in_dirs(repo_dir, unprotected):
                 reason = _unparseable_config(repo_dir)
                 if reason is None:
