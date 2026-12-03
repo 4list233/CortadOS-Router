@@ -10,7 +10,7 @@ stop (SIGTERM) drains turns so a planned restart reaches that state. The frozen 
 promised: first turns, lost replies, a turn in flight at SIGKILL, local/API/vendor lanes, per-run isolation (same shared
 bearer trust as today; the flag's documentation says so), orphan-backend cleanup.
 
-**Slice 1a, store and recovery.** Files: `provider/recovery.py` (new, stdlib sqlite3), `provider/server.py`,
+**Slice 1a, store and recovery.** Files: `provider/recovery.py` (new, stdlib sqlite3), `provider/retirement.py` (new, slice 1b), `provider/server.py`,
 `tests/test_restart_survival.py`. Not `session.py` / `child_tasks.py`.
 - Store: process-lifetime exclusive lock taken before listening; dir 0700, files 0600, no symlink; one transaction per
   state change, synchronous=FULL; schema version; limits only from existing RECOVERABLE_MAX / recovery TTL / child run
@@ -33,7 +33,9 @@ bearer trust as today; the flag's documentation says so), orphan-backend cleanup
   clause has no caller in this slice.
 - **Rebuild budget (R5).** Reserved durably before `_new` (which starts the backend), marked used before `_publish`. A
   reservation left by a crash is charged to used when the store is next opened. A failed in-process start releases it
-  only when no backend process started; otherwise it is used.
+  only when no backend process started; otherwise it is used. A conversation whose lineage row is missing or unusable is
+  refused as corrupt (`recovery_corrupt`, terminal), when the store is opened and whenever its record or budget is
+  written; the damage is kept as found, never replaced and never read as zero used.
 - **Retire / expire / fail** are recorded before the in-memory record goes. A conversation that ends for a reason that
   makes it unrecoverable today (dropped, exited, superseded) loses its record: its return is the terminal `no_writer`.
 - **Anchors after a restart (R3).** Live sessions and their normal exact / replay / branch rules come first; durable
@@ -57,6 +59,16 @@ bearer trust as today; the flag's documentation says so), orphan-backend cleanup
 EXISTING turn deadline (`timeouts.py` TURN_TIMEOUT_S; no new limit); the process keeps serving its admitted clients and
 its backends' bridge calls meanwhile. Then backends retire and the store lock is released last. A turn not committed by
 its deadline stays RUNNING_UNKNOWN. Flag off: current stop behaviour (no handler).
+- **Retirement** (`provider/retirement.py`). Every backend is tracked from before it starts until it is confirmed gone: a
+  conversation's, a one-shot's, one still starting and one whose close() is running; a search or vendor lane call is
+  waited for (it ends its own process group). When the drain is over a fence stops every start and every publication
+  (503). Then all close at once, each with the bridges' own close time (5 s, kill, 5 s: `CLOSE_WAIT_S`); a process still
+  starting is killed at once, and one whose close() is stuck is killed after that time and given one more wait.
+- **Residual.** A backend not confirmed gone by then (an unkillable process, a lane call or a start that does not return)
+  is logged, and the lock is NOT released by the provider; the process still ends, and the OS drops the lock with it. Such
+  a backend can then outlive the lock, as can any backend after a SIGKILL or a crash of the provider, and a grandchild
+  (an MCP shim) whose parent was killed, until it sees its pipe close. Closing that gap is the backend guardian
+  (deferred); no process is ever killed from a recorded pid.
 - [ESCALATE, not built] A drain bound shorter than TURN_TIMEOUT_S (30 min by default) is the owner's decision.
   Recommendation: keep the turn deadline, and before turning the flag on set the provider LaunchAgent's `ExitTimeOut` to
   at least TURN_TIMEOUT_S, because launchd SIGKILLs after its own timeout (20 s by default), which turns the rest of the
@@ -81,8 +93,15 @@ its deadline stays RUNNING_UNKNOWN. Flag off: current stop behaviour (no handler
 - drain: `test_sigterm_drain_both_wires`, `test_sigterm_drain_deadline_leaves_running_unknown`
 - real subprocess, kill -9: `test_kill9_between_turns_child_finishes`, `test_kill9_mid_turn_is_refused`
 
-**Deferred, not in this slice:** the opt-in installed-CLI and installed-Codex drain / retry measurement (needs installed
-clients; no promise in this contract rests on it).
+- retirement: `RetirementTests` (real backend processes that try to take the lock while they live), `FenceTests`
+- lineage: `test_a_missing_lineage_is_corrupt_never_zero_used`, `test_a_lineage_lost_while_running_refuses_its_rebuild`,
+  `test_a_lineage_lost_while_running_refuses_the_next_turn`, `test_an_owed_record_is_written_with_its_lineage`
+- store failures: `test_commit_write_failure_exposes_no_reply_on_responses` (JSON, SSE),
+  `test_a_full_disk_exposes_no_reply_and_damages_no_record`, `test_a_database_another_process_holds_sends_nothing`
+- installed clients, opt-in (`CORTADOS_TEST_INSTALLED_CLIS=1`): `InstalledClientTests`, Claude Code and Codex each through a
+  drained restart in the middle of a tool loop, against the fixture's fake model: no network but localhost
+  (sandbox-exec), no real login readable. Skipped otherwise: it needs installed clients of a version nobody pins.
+  Run 2026-12-02: Claude Code 2.1.335 and codex-cli 0.172.0, both continued.
 
 **For the owner (none blocks slice 1):** E1 encrypted replay, E2 per-run capability, E3 promised outage, E4 buffering on
 streaming lanes, E5 new limits, the backend guardian, turning the flag on, a shorter drain bound.

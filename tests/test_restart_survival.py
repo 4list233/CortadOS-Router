@@ -1231,5 +1231,87 @@ class Kill9Tests(unittest.TestCase):
         self.assertEqual(len(prov.lines("dispatched")), 2)
 
 
+INSTALLED = "CORTADOS_TEST_INSTALLED_CLIS"
+
+
+@unittest.skipUnless(os.environ.get(INSTALLED) == "1", f"opt-in ({INSTALLED}=1): drives the installed Claude and Codex CLIs")
+class InstalledClientTests(unittest.TestCase):
+    """The installed clients, through a graceful restart in the middle of their tool loop (contract R6). The model is the
+    fixture's in-process fake. No paid call and no credential is possible: the CLI gets an environment built from nothing,
+    a throwaway home and the fixture's token, and runs under sandbox-exec with no network but localhost and no read of the
+    real logins (~/.claude*, ~/.codex, the keychains)."""
+
+    def client(self, binary, *args, env=None):
+        path = shutil.which(binary)
+        if path is None or not os.path.exists("/usr/bin/sandbox-exec"):
+            self.skipTest(f"{binary} or sandbox-exec is not installed")
+        real = os.path.expanduser("~")
+        home = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, home, True)
+        work = os.path.join(home, "work")
+        os.mkdir(work)
+        Path(work, "f0.md").write_text("file text\n")
+        profile = Path(home, "client.sb")
+        profile.write_text(f"""(version 1)
+(allow default)
+(deny network-outbound)
+(allow network-outbound (remote ip "localhost:*"))
+(deny file-read* (subpath "{real}/.claude") (literal "{real}/.claude.json") (subpath "{real}/.codex")
+  (subpath "{real}/Library/Keychains"))
+(deny mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd"))
+""")
+        self.home = home
+        return subprocess.Popen(
+            ["/usr/bin/sandbox-exec", "-f", str(profile), path, *args], cwd=work, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env={"HOME": home, "TMPDIR": home, "PATH": os.path.dirname(path) + ":/usr/bin:/bin", "TERM": "dumb",
+                 **{k: v.format(home=home) for k, v in (env or {}).items()}})
+
+    def through_a_restart(self, start):
+        prov = Process(self)
+        p = start(prov)
+        self.addCleanup(lambda: p.poll() is None and p.kill())
+        end = time.time() + 60
+        while not any("use tool" in line for line in prov.lines("dispatched")):
+            if p.poll() is not None or time.time() > end:
+                p.kill()
+                self.fail(f"the client never asked: {p.communicate()} {(prov.work / 'log').read_text()[-1500:]}")
+            time.sleep(0.05)
+        prov.term()                                                          # a turn is in flight: the drain waits for it
+        (prov.work / "release").touch()
+        self.assertEqual(prov.p.wait(30), 0)
+        before = len(prov.lines("dispatched"))
+        time.sleep(1)                                                        # the client meets the closed port and retries
+        prov.start()
+        out, err = p.communicate(timeout=120)
+        log = (prov.work / "log").read_text()
+        self.assertEqual(p.returncode, 0, (out, err, log[-2000:]))
+        self.assertIn("echo:", out, (out, err, log[-2000:]))
+        self.assertIn("recovered as", log)
+        self.assertGreater(len(prov.lines("dispatched")), before)
+        self.assertEqual(sum("use tool" in line for line in prov.lines("dispatched")[:before]), 1)   # asked once
+
+    def test_claude_code_continues_across_a_drained_restart(self):
+        self.through_a_restart(lambda prov: self.client(
+            "claude", "-p", "block, then use tool", "--model", "cortados", "--tools", "Read", "--allowedTools", "Read",
+            "--setting-sources", "", "--strict-mcp-config",
+            env={"CLAUDE_CONFIG_DIR": "{home}/.claude", "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{prov.port}",
+                 "ANTHROPIC_AUTH_TOKEN": TOKEN, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+                 "ENABLE_TOOL_SEARCH": "false", "DISABLE_AUTOUPDATER": "1"}))
+
+    def test_codex_continues_across_a_drained_restart(self):
+        def start(prov):
+            provider = (f'model_providers.cortados={{ name="CortadOS", base_url="http://127.0.0.1:{prov.port}/v1", '
+                        'env_key="CORTADOS_PROVIDER_TOKEN", wire_api="responses", request_max_retries=8, '
+                        'stream_max_retries=8 }')
+            return self.client("codex", "exec", "-c", provider, "-c", 'model_provider="cortados"', "-m", "cortados",
+                               "-c", "model_context_window=200000", "-c", "check_for_update_on_startup=false",
+                               "-c", "analytics.enabled=false", "--disable", "apps", "--disable", "multi_agent",
+                               "-c", 'web_search="disabled"', "-s", "read-only", "--ephemeral", "--skip-git-repo-check",
+                               "block, then use tool",
+                               env={"CODEX_HOME": "{home}", "CORTADOS_PROVIDER_TOKEN": TOKEN})
+        self.through_a_restart(start)
+
+
 if __name__ == "__main__":
     unittest.main()

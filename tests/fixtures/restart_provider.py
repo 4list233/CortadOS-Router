@@ -36,7 +36,9 @@ class Backend:
             f.write(text.replace("\n", " ")[-200:] + "\n")
 
     def send_user(self, content, timeout):
-        self._sent(content[-1].get("text", "") if content else "")
+        # A real client may put its own reminders after the prompt: then the installed-client prompt is looked for.
+        texts = [c.get("text", "") for c in content] or [""]
+        self._sent(next((t for t in texts if t.strip() == "block, then use tool"), texts[-1]))
 
     def deliver(self, results, timeout=None):
         self._sent("result")
@@ -48,7 +50,7 @@ class Backend:
                 if time.time() > end and "wedge" not in self.text:
                     raise BridgeError("the backend produced nothing for 1s")
                 time.sleep(0.02)
-        if self.text.endswith("use tool"):
+        if self.text.strip().endswith("use tool"):
             return ([{"type": "tool_use", "id": "toolu_" + uuid.uuid4().hex[:12], "name": "Read",
                       "input": {"file_path": "f0.md"}}], "tool_use", {})
         return [{"type": "text", "text": "echo: " + self.text[-60:]}], "end_turn", {}
