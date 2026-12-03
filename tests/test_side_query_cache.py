@@ -2,7 +2,7 @@
 
 A prompt cache hit needs the same system prompt and the same content blocks up to a cache marker an earlier call
 wrote, at most LOOKBACK blocks before a marker of this call. These tests read what each headless CLI was really given
-(argv, env, stdin) from a recording fake; no vendor CLI is opened."""
+(argv, stdin) from a recording fake; no vendor CLI is opened."""
 import json
 import os
 import sys
@@ -25,7 +25,7 @@ log, args = sys.argv[1], sys.argv[2:]
 for line in sys.stdin:
     content = json.loads(line)["message"]["content"]
     with open(log, "a") as f:
-        f.write(json.dumps({"argv": args, "content": content, "force5m": os.environ.get("FORCE_PROMPT_CACHING_5M")}) + "\n")
+        f.write(json.dumps({"argv": args, "content": content}) + "\n")
     if os.path.exists(log + ".refuse") and "cache_control" in json.dumps(content):
         out = [{"type": "result", "is_error": True, "result": "API Error: 400 A maximum of 4 blocks with cache_control may be provided."}]
     else:
@@ -95,7 +95,8 @@ class SideQueryCacheTests(unittest.TestCase):
                 self.assertTrue(0 < m2 - m1 <= LOOKBACK)
                 self.assertLess(m2, len(two["content"]) - 1)                    # the CLI marks the last block itself
                 # The marker's 5-minute TTL must equal the CLI's own markers' (a longer one after it is a 400).
-                self.assertEqual((one["force5m"], two["force5m"]), ("1", "1"))
+                settings = json.loads(one["argv"][one["argv"].index("--settings") + 1])
+                self.assertEqual(settings, {"disableAllHooks": True, "promptCacheTtl": "5m"})
 
     def test_the_judge_is_shown_exactly_what_it_was_shown_before(self):
         for claude_md in (True, False):

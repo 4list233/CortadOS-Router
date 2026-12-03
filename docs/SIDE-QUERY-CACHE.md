@@ -21,8 +21,8 @@ A cache hit needs an identical prefix up to a marker that an earlier call wrote.
 - `anthropic_wire.marked_side_query` sends the classifier the same text, cut at the client's own block boundaries, with
   one provider-owned marker on the action under review. It recognises the request by its `<transcript>` block and the
   client's own marker. Anything else is sent as before.
-- The marker lasts 5 minutes, so the CLI of a tool-less session runs with `FORCE_PROMPT_CACHING_5M=1`. The API refuses
-  a 1-hour marker after a 5-minute one.
+- The marker lasts 5 minutes, so the CLI of a tool-less session runs with the setting `promptCacheTtl: "5m"`. The API
+  refuses a 1-hour marker after a 5-minute one.
 - If the API refuses the marker, that call fails as any backend error does, and no marker is sent again until the
   provider restarts.
 
@@ -33,10 +33,14 @@ The model, the text it is shown and its verdict handling do not change. Vendor c
 Proven with a recording fake CLI (`tests/test_side_query_cache.py`): consecutive calls share the system prompt and every
 block up to the earlier marker. Read from the text of the installed CLI 2.1.336, without running it: it passes earlier
 prompt blocks through unchanged, uses at most two system markers and one message marker in this mode (the API allows
-four), and checks `FORCE_PROMPT_CACHING_5M` first (also in 2.1.334 and 2.1.335).
+four), and reads `promptCacheTtl` (also in 2.1.334 and 2.1.335).
 
-Not proven: a real cache hit, which needs a live call. Also unproven is where the CLI puts its own environment block,
-which names the random directory, for every model. If it comes before the transcript, that model still misses.
+Not proven: a real cache hit, which needs a live call.
+
+**Known limit.** The CLI adds its own environment block, which names the random working directory. Where the model takes
+mid-conversation system messages the block follows the prompt (seen on Opus 5.5, 92 % of the calls on `claude#b`). On
+other models the CLI moves it in front, and those calls probably still miss. A fixed working directory would cover them
+too, but the CLI keeps per-project memory by working directory, so one client's content could reach another's judge.
 
 ## Expected saving
 
@@ -44,7 +48,7 @@ which names the random directory, for every model. If it comes before the transc
 they hit as on the API lane (about 54k read and 4k written per call), each costs roughly 85 % less. That is up to about
 two thirds of the classifier's cost on Claude. It is an upper bound, because parallel subagents of one run have separate
 transcripts. A 1-hour TTL would catch more calls (1,318) but its writes cost 2× the input price instead of 1.25×; the two
-came out within about 10 % of each other, and 5 minutes is the TTL the CLI can be forced to on every account.
+came out within about 10 % of each other.
 
 ## Confirm it live
 

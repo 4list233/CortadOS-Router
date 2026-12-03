@@ -147,6 +147,7 @@ class BridgeSession:
                  config_dir: str | None = None, popen: Callable[..., subprocess.Popen] = subprocess.Popen):
         self.config_dir = config_dir            # CLAUDE_CONFIG_DIR of the routed account; None = the default login
         self.id = uuid.uuid4().hex
+        self.marked_prompt: list[dict[str, Any]] | None = None     # anthropic_wire.marked_side_query of the one turn
         # The shim's credential (#106 review): random, minted per session, good for POST /bridge/call on THIS session
         # only (server.Registry.bridge_session) and revoked when the session leaves the registry or closes. The
         # owner token never reaches the CLI, its mcp.json or the shim. Never logged.
@@ -170,7 +171,6 @@ class BridgeSession:
         # independent of the shim's abort, which may never be sent if the shim dies with its owner.
         self._exited = False
         self._closing = False
-        self.marked_prompt: list[dict[str, Any]] | None = None     # anthropic_wire.marked_side_query of the one turn
         self._exit_handler: Callable[[Any], None] | None = None
         self.dir = Path(tempfile.mkdtemp(prefix=SCRATCH_PREFIX, dir=scratch_root))
         self._stderr = None
@@ -181,8 +181,10 @@ class BridgeSession:
             # prompt must not name this CLI's random directory (docs/SIDE-QUERY-CACHE.md). With tools it must: the model
             # can aim a call at that path.
             named = self.dir if tools else self.dir.with_name(SCRATCH_PREFIX + "*")
+            # marked_prompt's marker lasts 5 minutes and the API refuses a longer one after it, so the CLI's own match it.
+            settings = {"disableAllHooks": True, **({} if tools else {"promptCacheTtl": "5m"})}
             args = prefix + ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-                    "--tools", "", "--setting-sources", "", "--settings", json.dumps({"disableAllHooks": True}),
+                    "--tools", "", "--setting-sources", "", "--settings", json.dumps(settings),
                     "--system-prompt", (system or "You are a helpful assistant.") + "\n\n"
                     + SCRATCH_NOTE.format(work=named / SCRATCH_WORK)]
             if tools:
@@ -204,9 +206,7 @@ class BridgeSession:
                 args += ["--strict-mcp-config"]
             if model:
                 args += ["--model", model]
-            env = claude_env(config_dir, {"MCP_TOOL_TIMEOUT": str(int(CLI_TOOL_TIMEOUT_S * 1000)),  # call + abort + startup slack
-                                          # marked_prompt's marker lasts 5 minutes; the API refuses a longer one after it
-                                          **({} if tools else {"FORCE_PROMPT_CACHING_5M": "1"})})
+            env = claude_env(config_dir, {"MCP_TOOL_TIMEOUT": str(int(CLI_TOOL_TIMEOUT_S * 1000))})  # call + abort + startup slack
             self._stderr = open(self.dir / "stderr.log", "w")
             self.proc = popen(args, cwd=self.dir / SCRATCH_WORK, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=self._stderr, text=True, bufsize=1)
