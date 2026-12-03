@@ -19,6 +19,19 @@ class ConfigurationTests(unittest.TestCase):
 
 
 class ProbeSlotTests(BreakerBase):
+    def test_failed_probe_cooldown_starts_after_its_wait(self):
+        import socket
+        self.trip()
+        self.clock.t += 15
+
+        def slow_failure():
+            self.clock.t += 15
+            return socket.timeout("timed out")
+
+        self.assertTrue(self.ask(slow_failure)["degraded"])
+        self.skipped()
+
+
     def test_skipped_call_does_not_release_an_inflight_probe(self):
         self.trip()
         self.clock.t += 15
