@@ -59,6 +59,15 @@ class FullMeterTests(unittest.TestCase):
         self.assertIn("carried-forward reading", why)
         self.assertNotIn("owner action", why)
 
+    def test_projection_missing_or_old_sample_never_requests_owner_reset(self):
+        for stamp in (None, NOW - 6 * 3600):
+            with self.subTest(stamp=stamp):
+                raw = reading(100)
+                raw["fetched_at"] = stamp
+                with patch.object(mr, "load_config", return_value=CFG):
+                    view = mr.project("claude", raw, NOW)
+                self.assertIsNone(view["windows"][0].get("manual_reset_status"))
+
     def test_projection_stale_meter_never_requests_owner_reset(self):
         raw = reading(100)
         raw["windows"][0]["stale"] = True
