@@ -229,6 +229,8 @@ def daily(root, max_age_s):
     if host is None or host.container is None:
         return {"removed": [], "reclaimed": [], "pending": []}
     snap = capacity.snapshot(root)  # corrupt state refuses before deleting any container
+    if not host.container.enabled and not snap["reservations"] and not snap["queue"]:
+        return {"removed": [], "reclaimed": [], "pending": []}
     protected = {isolation.container_name(tid) for tid, row in snap["reservations"].items()
                  if row["runner"] != "gone"}
     removed = isolation.prune(isolation.TASK_LABEL, max_age_s, host.container, exclude=protected)
