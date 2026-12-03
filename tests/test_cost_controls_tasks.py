@@ -363,6 +363,53 @@ class StartGateTests(CapTaskBase):
         self.assertEqual(self.done(tid)["state"], "succeeded")
 
 
+class DisabledTests(CapTaskBase):
+    """Owner decision pending (Stack D-17): with caps off no task may be refused, slowed or stopped."""
+
+    def runs_untouched(self, **kw):
+        os.environ["FAKE_CAP"] = "finish"
+        self.go()
+        st = self.done(self.begin(**kw))
+        self.assertEqual((st["state"], st["result"]), ("succeeded", "all done"))
+        self.assertNotIn("spend", st)
+        self.assertNotIn("stop_reason", st)
+        self.assertEqual(self.provider.asked, [])                        # no ledger reading: nothing to wait for
+        self.assertEqual([e for e in self.events() if e["event"] == "refused"], [])
+
+    def test_the_shipped_table_lets_any_spend_through(self):
+        self.provider.usd["*"] = 1e6
+        self.runs_untouched()
+
+    def test_an_unreadable_ledger_does_not_matter(self):
+        self.provider.status = 500
+        self.runs_untouched()
+
+    def test_a_disabled_table_with_other_faults_refuses_nothing(self):
+        self.cap(enabled=False, aliases=[])
+        self.runs_untouched()
+
+    def test_a_table_that_cannot_be_read_is_not_enabled(self):
+        for text in (None, "{"):
+            path = os.path.join(self.tmp, "broken-caps.json")
+            if text is not None:
+                Path(path).write_text(text)
+            with mock.patch.object(cc, "caps_path", lambda: path):
+                self.runs_untouched()
+
+    def test_switching_caps_off_releases_a_running_task(self):
+        self.cap()
+        os.environ["FAKE_CAP"] = "finish"
+        tid = self.begin()
+        self.provider.usd["*"] = 9.0
+        self.until(lambda: self.running(tid).get("spend", {}).get("stopping"))
+        self.cap(enabled=False)                                          # same file: the owner turns the switch
+        self.until(lambda: "stopping" not in self.running(tid)["spend"])
+        self.go()
+        st = self.done(tid)
+        self.assertEqual(st["state"], "succeeded")
+        self.assertNotIn("over_cap", st["spend"])
+
+
 class PartialResultTests(CapTaskBase):
     """Outage salvage: no Stack profile and no cap needed."""
 

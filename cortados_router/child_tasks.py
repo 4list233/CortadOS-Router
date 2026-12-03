@@ -178,7 +178,7 @@ LOGS_WITHHELD_NOTE = ("logs withheld: the runner died before redaction, and the 
 # The partial result kept of a child that did not succeed (#137): its own newest answers. As large as a result, because
 # it goes through the same MCP tool result and stands in for one.
 PARTIAL_CHARS = RESULT_CHARS
-LOG_TAIL_CHARS = 2_000             # stderr tail shown on failure
+LOG_TAIL_CHARS = 2_000              # stderr tail shown on failure
 # The Claude desktop app's Code session times every MCP request out at 60 s (observed 2026-11-03: "Request timed out"
 # at ~61 s on wait_task calls). The reply must land before that, end to end: the polling loop AND the status() work
 # after it (a crashed child's recovery: RECOVERY_GRACE_S + ps calls; the run-record fetch, which shrinks to what is
