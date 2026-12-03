@@ -543,7 +543,7 @@ def parse_config(raw: Any) -> dict[str, Any]:
     for i, g in enumerate(grants_raw):
         if not isinstance(g, dict):
             raise ConfigError(f"grant {i} must be an object")
-        gknown = {"name", "amount_usd", "granted", "expires", "remaining_usd", "remaining_as_of"}
+        gknown = {"name", "amount_usd", "granted", "expires", "spend_by", "remaining_usd", "remaining_as_of"}
         extra = sorted(k for k in g if k not in gknown and not str(k).startswith("_"))
         if extra:
             raise ConfigError(f"grant {i}: unknown field(s): {', '.join(extra)}")
@@ -555,6 +555,9 @@ def parse_config(raw: Any) -> dict[str, Any]:
         expires = _when(g.get("expires"), f"grant {name!r} expires")
         if expires <= granted:
             raise ConfigError(f"grant {name!r} expires before it is granted")
+        spend_by = _when(g["spend_by"], f"grant {name!r} spend_by") if "spend_by" in g else expires
+        if "spend_by" in g and not granted < spend_by <= expires - EXPIRY_MARGIN_S:
+            raise ConfigError(f"grant {name!r}: spend_by must be after granted and no later than its last counting hour")
         has_rem, has_asof = "remaining_usd" in g, "remaining_as_of" in g
         if has_rem != has_asof:
             raise ConfigError(f"grant {name!r}: remaining_usd and remaining_as_of go together")
@@ -567,7 +570,7 @@ def parse_config(raw: Any) -> dict[str, Any]:
             if since < granted:
                 raise ConfigError(f"grant {name!r}: remaining_as_of is before granted")
         grants.append({"name": name.strip(), "amount_usd": amount, "granted": granted, "expires": expires,
-                       "used_outside_usd": round(amount - remaining, 6), "counted_from": since})
+                       "spend_by": spend_by, "used_outside_usd": round(amount - remaining, 6), "counted_from": since})
     return {"enabled": enabled, "grants": grants, "org_monthly_limit_usd": limit, "stop_fraction": float(stop),
             "prefer_within_days": float(prefer)}
 
@@ -759,7 +762,7 @@ def _numbers(cfg: dict[str, Any], data: dict[str, Any], now: float) -> dict[str,
         "month": {"limit_usd": month_limit, "used_usd": round(month_used, 6),
                   "stop_line_usd": round(stop * month_limit, 6), "resets_at": _month_end(now)},
         "grants": [{"name": g["name"], "amount_usd": g["amount_usd"], "expires_at": g["expires"],
-                    "counting": g in grants} for g in cfg["grants"]],
+                    "spend_by": g["spend_by"], "counting": g in grants} for g in cfg["grants"]],
         "stop_fraction": stop,
     }
     if not grants:
@@ -784,6 +787,7 @@ def _numbers(cfg: dict[str, Any], data: dict[str, Any], now: float) -> dict[str,
                       "left_usd": round(max(0.0, amount - grant_used), 6),
                       "expires_at": min(g["expires"] for g in grants),
                       "stops_counting_at": min(g["expires"] for g in grants) - EXPIRY_MARGIN_S,
+                      "spend_by": min(g["spend_by"] for g in grants),
                       "granted_at": min(g["granted"] for g in grants)},
                headroom_usd=round(headroom, 6), pct_used=round(pct, 2))
     return out
@@ -830,7 +834,7 @@ def state(now: float, *, path: Path | None = None, config: Path | None = None) -
     out["alert_level"] = alert_level(nums.get("pct_used"))
     grant = nums.get("grant")
     if grant:
-        out["expiring_soon"] = grant["expires_at"] - now <= cfg["prefer_within_days"] * 86400.0
+        out["expiring_soon"] = grant["spend_by"] - now <= cfg["prefer_within_days"] * 86400.0
     if not cfg["enabled"]:
         out["reason"] = "turned off in the API credit config (enabled: false)"
     elif why:
@@ -929,8 +933,8 @@ def settle(res_id: str, actual_cost: float, now: float | None = None, path: Path
 
 
 def window_numbers(now: float, path: Path | None = None) -> tuple[float, float, float]:
-    """(used_pct, reset_at_epoch, window_s) for scarcity.window_view: % of the binding budget used, the soonest
-    counting grant's end as the reset (credit does not refill), the grant's life as the window. Raises LedgerError
+    """(used_pct, reset_at_epoch, window_s) for scarcity.window_view: % of the binding budget used, the earliest
+    counting grant pacing target as reset (real cutoff caps it), its life as window. Raises LedgerError
     when the lane cannot be read; a lane with no counting grant reads 100 % used."""
     st = state(now, path=path)
     if str(st.get("reason") or "").startswith("ledger:") or st.get("month") is None:
@@ -939,7 +943,10 @@ def window_numbers(now: float, path: Path | None = None) -> tuple[float, float, 
     if not grant:
         return 100.0, now + 86400.0, 86400.0
     used = min(100.0, max(0.0, float(st["pct_used"] or 0.0) / st["stop_fraction"]))   # 100 % = the stop line
-    end = grant["stops_counting_at"]
+    # Spend-by is a pacing target, never an accounting cutoff. Once overdue, keep
+    # one hour of urgent demand rather than letting core.api_pace retire the lane.
+    # The real counting cutoff always wins, including its last partial hour.
+    end = min(grant["stops_counting_at"], max(grant["spend_by"], now + 3600.0))
     return used, end, max(86400.0, end - grant["granted_at"])
 
 

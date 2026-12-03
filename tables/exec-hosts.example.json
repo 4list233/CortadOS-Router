@@ -1,8 +1,10 @@
 {
-  "_comment": "ONE file, the same on every machine: copy to ~/.config/cortados/exec-hosts.json on the Pro, the Air and the Studio (scripts/install_exec_host.sh prints the entry for the machine it runs on). Each machine recognises its own entry by `hostnames` (short hostname, case-insensitive), so start_task's host \"here\" (or \"local\") means the machine whose cortados-route server got the call; a machine with no entry naming it refuses \"here\" instead of running elsewhere. `default` is where start_task runs without a host (owner decision 2026-11-08: the always-on Air). An entry with `ssh` can be reached from other machines and needs `router` (its cortados-router checkout); set `claude`, `path` (ssh sessions get a bare PATH) and `provider_url` (the token is read from ~/.config/cortados/provider-token ON THAT MACHINE). An entry without `ssh` (the Pro: nothing ssh-es into the laptop) runs only tasks started on that machine itself; from anywhere else it is refused. `gui: true` means chrome (login-mode) and connector children are launched as per-task LaunchAgents in that machine's desktop session; Chrome serves one client at a time per machine. The Studio is an execution host (owner 2026-12-01, reversing 2026-11-13's 'Studio is a server only: no task host entry'): gui false, root /Users/velox/cortados-tasks, because macOS paths are case-insensitive and the Studio's ~/cortados (= ~/CortadOS) is an unrelated older repository; see docs/runbooks/STUDIO-ENROLLMENT.md.",
+  "_comment": "Every configured host should set max_concurrent_tasks. Owner decision 2026-12-02: Air 8 (8 cores; overload from 15 tasks running 13 full suites killed conversations), Pro 2, Studio 1. Full-suite serialization is separate work (#110). ONE file, the same on every machine: copy to ~/.config/cortados/exec-hosts.json on the Pro, the Air and the Studio (scripts/install_exec_host.sh prints the entry for the machine it runs on). Each machine recognises its own entry by `hostnames` (short hostname, case-insensitive), so start_task's host \"here\" (or \"local\") means the machine whose cortados-route server got the call; a machine with no entry naming it refuses \"here\" instead of running elsewhere. `default` is where start_task runs without a host (owner decision 2026-11-08: the always-on Air). An entry with `ssh` can be reached from other machines and needs `router` (its cortados-router checkout); set `claude`, `path` (ssh sessions get a bare PATH) and `provider_url` (the token is read from ~/.config/cortados/provider-token ON THAT MACHINE). An entry without `ssh` (the Pro: nothing ssh-es into the laptop) runs only tasks started on that machine itself; from anywhere else it is refused. `gui: true` means chrome (login-mode) and connector children are launched as per-task LaunchAgents in that machine's desktop session; Chrome serves one client at a time per machine. The Studio is an execution host (owner 2026-12-01, reversing 2026-11-13's 'Studio is a server only: no task host entry'): gui false, root /Users/velox/cortados-tasks, because macOS paths are case-insensitive and the Studio's ~/cortados (= ~/CortadOS) is an unrelated older repository; see docs/runbooks/STUDIO-ENROLLMENT.md.",
   "default": "air",
   "hosts": {
     "pro": {
+      "hosting_enabled": true,
+      "max_concurrent_tasks": 2,
       "hostnames": ["Forests-MacBook-Pro"],
       "root": "/Users/5425855/CortadOS",
       "router": "/Users/5425855/Ai/CortadOS-Router",
@@ -13,6 +15,8 @@
       "provider_url": "https://air.tailb38028.ts.net:8444"
     },
     "air": {
+      "hosting_enabled": true,
+      "max_concurrent_tasks": 8,
       "ssh": "air",
       "hostnames": ["Forests-MacBook-Air"],
       "root": "/Users/4list/CortadOS",
@@ -24,6 +28,8 @@
       "provider_url": "http://127.0.0.1:8432"
     },
     "studio": {
+      "hosting_enabled": true,
+      "max_concurrent_tasks": 1,
       "ssh": "studio",
       "hostnames": ["Forests-Mac-Studio"],
       "root": "/Users/velox/cortados-tasks",

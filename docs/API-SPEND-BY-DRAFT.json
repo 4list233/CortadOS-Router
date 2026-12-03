@@ -1,0 +1,10 @@
+{
+  "_comment": "DRAFT ONLY, not a replacement config. Merge this field into the existing grant named below after review. Keep every existing grant field, especially granted, expires and remaining baseline, unchanged. Do not apply automatically. December monthly target is $190 (95% of the unchanged $200 org limit), not the whole grant.",
+  "org_monthly_limit_usd": 200,
+  "grants_patch": [
+    {
+      "name": "API credit (Ultra) Dec",
+      "spend_by": "2026-12-16T20:16:00-05:00"
+    }
+  ]
+}

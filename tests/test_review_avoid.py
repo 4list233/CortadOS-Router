@@ -459,7 +459,9 @@ class ReviewStartTests(ChildTaskBase):
         second = json.loads(ct.exec_hosts.TRANSPORT(argv, json.dumps(req).encode(), 60)[1])
         self.assertTrue(second.get("ok"), second)
         self.assertEqual((second["result"]["task_id"], second["result"]["duplicate"]), (tid, True))
-        self.assertEqual(sorted(os.listdir(air_tasks)), [tid])  # nothing else started
+        # The host admission lock is durable host metadata, not another task.
+        self.assertEqual(sorted(n for n in os.listdir(air_tasks) if ct.TASK_ID_RE.fullmatch(n)), [tid])
+        self.assertTrue(os.path.isfile(os.path.join(air_tasks, "host-task-admission.lock")))
         # a fresh id with the same unreadable builder is still refused (the check did not go away)
         fresh = json.loads(ct.exec_hosts.TRANSPORT(argv, json.dumps(
             {**req, "args": {**req["args"], "task_id": "t20261129120001-cafef00d"}}).encode(), 60)[1])
