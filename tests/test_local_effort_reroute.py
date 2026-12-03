@@ -212,6 +212,73 @@ class SlotReleasedBeforeTheAnswerEndsTests(unittest.TestCase):
         self.assertEqual(outcome, "incomplete")
         self.assertEqual([seen for raw, seen in writes if b"event: error" in raw], [{}])
 
+    def assert_closed_while_counted(self, conn, want, stream=False, **kw):
+        """Response and connection are both closed (the node is told to stop) while the turn still counts, and the
+        write that ends the answer finds it given back."""
+        closes = {"response": [], "connection": []}
+        conn.response.close = lambda: closes["response"].append(dict(local_lane._inflight))
+        conn.close = lambda: closes["connection"].append(dict(local_lane._inflight))
+        outcome, writes = self.serve(conn, stream=stream, **kw)
+        self.assertEqual(outcome, want)
+        self.assertEqual({k: v[:1] for k, v in closes.items()},
+                         {"response": [{"pro": 1}], "connection": [{"pro": 1}]})
+        return writes
+
+    def stalling(self, status=200, readline=None):
+        """A response whose read stalls past the node's read timeout: the node may still be running the turn."""
+        def stall(*_a):
+            raise TimeoutError("timed out")
+        conn = RelayConnection(status, b"")
+        conn.response.read = stall
+        conn.response.readline = readline or stall
+        return conn
+
+    def lines(self, *events):
+        """readline() of a stream that sends `events`, then stalls."""
+        raw = io.BytesIO(b"".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n".encode() for e in events))
+
+        def readline():
+            line = raw.readline()
+            if not line:
+                raise TimeoutError("timed out")
+            return line
+        return readline
+
+    def test_a_turn_given_up_on_is_disconnected_before_it_stops_counting(self):
+        """The node may still be generating when the relay stops reading (a stall, a blocked tool call, the thinking
+        guard): its connection is closed first, so the count never drops while the node still runs the turn."""
+        tool = {"type": "content_block_start", "index": 0,
+                "content_block": {"type": "server_tool_use", "id": "t", "name": "NoSuchTool", "input": {}}}
+        starved = {"type": "message_delta", "delta": {"stop_reason": "max_tokens"}}
+        auto = {"auto_routed": True, "bind_reason": "auto_route"}
+        cases = {"single body stalls": (self.stalling(), "incomplete", {}),
+                 "error body stalls": (self.stalling(500), "incomplete", {}),
+                 "stream stalls": (self.stalling(readline=self.lines(self.START, *self.TEXT)), "incomplete",
+                                   {"stream": True}),
+                 "blocked": (self.stalling(readline=self.lines(self.START, tool)), "blocked",
+                             {"stream": True, **auto}),
+                 "starved": (self.stalling(readline=self.lines(self.START, starved)), "incomplete",
+                             {"stream": True, **auto})}
+        for name, (conn, want, kw) in cases.items():
+            with self.subTest(name):
+                writes = self.assert_closed_while_counted(conn, want, **kw)
+                self.assertEqual(writes[-1][1], {})
+
+    def test_a_client_that_left_is_disconnected_from_the_node_before_it_stops_counting(self):
+        with patch.object(_WatchedWrites, "flush", side_effect=BrokenPipeError):
+            self.assert_closed_while_counted(self.stalling(readline=self.lines(self.START, *self.TEXT)), "incomplete",
+                                             stream=True)
+
+    def test_an_unexpected_error_gives_the_count_back_once(self):
+        def commit(_reply):
+            raise RuntimeError("commit")
+        local_lane._inflight["pro"] = 1                            # another turn's, which must survive
+        with patch.object(local_lane, "_connection",
+                          lambda base, timeout: RelayConnection(200, json.dumps(self.MESSAGE).encode())), \
+                self.assertRaises(RuntimeError):
+            local_lane.serve(FakeHandler(), body(), self.NODE, self.MODEL, echo_model="cortados", commit=commit)
+        self.assertEqual(local_lane._inflight, {"pro": 1})
+
 
 class SensitivityPrecedenceTests(unittest.TestCase):
     """#122 round 2 guard: every sensitivity detector is asked before the cost preference, and the cloud re-route's
