@@ -1,4 +1,5 @@
-"""Spend caps per CortadOS Stack profile (#137, docs/COST-CONTROLS.md). Off unless tables/spend-caps.json enables them.
+"""Spend caps per CortadOS Stack profile (#137, docs/COST-CONTROLS.md). Off unless tables/spend-caps.json enables them;
+while off nothing is refused, slowed or stopped, and everything below applies only when they are on.
 
 SPEND is the $-eq of the tokens the provider recorded for a task's routed conversations (router.db `routes`, joined on
 the task's run id; provider/spend.py serves it, priced as standard_usage.eq_usd). Never the CLI's own cost estimate:

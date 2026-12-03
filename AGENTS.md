@@ -53,6 +53,8 @@ is the long form.
   Grounds (#91, README "Task run export"); a task dir whose export failed is never pruned; `steer()` queues a steering
   note for a running child, main session any task, a sub-orchestrator its own workers, remote by the `steer` op;
   sub-orchestrators have a 6 h cap, every other child 3 h; docs/STEER-TASK.md),
+  `cost_controls.py` (#137: spend caps per Stack profile, off in `tables/spend-caps.json`, an owner decision; with
+  `provider/spend.py`, and `scripts/cost_report.py` for the daily report; docs/COST-CONTROLS.md),
   `steer.py` (standalone: a task's `steer.jsonl` note store and the child's PostToolUse/PostToolUseFailure hook that
   hands pending notes to its main loop as `additionalContext`, once; installed by `session.py --steer-dir`),
   `stack.py` (#133 stage 1, opt-in: a `start_task` with `profile`/`playbook`/`role` resolves the CortadOS Stack bundle
