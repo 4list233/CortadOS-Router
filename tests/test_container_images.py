@@ -186,6 +186,15 @@ exit "$BODY"
         self.assertLess(kill, state)
         self.assertLess(state, text.index('docker rm "$name"'))
 
+    def test_spike_checks_can_fail_on_macos_bash(self):
+        # Pilot attempt 3 printed ORPHAN=PASS with a container left: bash 3.2 (macOS)
+        # does not apply set -e to a bare [[ ... ]], so such a check can never fail.
+        for name in ("container_image.sh", "container_spike.sh"):
+            text = (ROOT / "scripts" / name).read_text()
+            self.assertEqual([line for line in text.splitlines()
+                              if line.lstrip().startswith("[[") and line.rstrip().endswith("]]")],
+                             [], name)
+
     def test_scripts_and_dockerfile(self):
         for name in ("container_image.sh", "container_spike.sh"):
             script = ROOT / "scripts" / name
