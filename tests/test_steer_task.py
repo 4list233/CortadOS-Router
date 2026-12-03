@@ -246,7 +246,7 @@ class RemoteSteerTests(SteerBase):
         tid = self.start(cwd=None, host="air")
         air_log = os.path.join(self.air_home, "state", ct.EVENT_LOG)
         path = os.path.join(self.air_root, "active", tid)
-        self.wait_ready(tid, path)
+        self.wait_ready(tid)
         before = len(self.transport_calls)
         r, out = self.steer_call(tid)
         self.assertFalse(r.get("isError"), r)

@@ -39,9 +39,14 @@ def wait_ready(path, status, stop, safety_s):
         time.sleep(0.05)
 
 
-def ready_path(directory, task_id):
-    """Task `task_id`'s own readiness file: children may share a directory, ids are never shared."""
-    return os.path.join(os.fspath(directory), f"fake-ready-{task_id}.json")
+READY_DIR_ENV = "FAKE_READY_DIR"
+
+
+def ready_path(task_id):
+    """Task `task_id`'s own readiness file: every child shares the directory, ids are never shared. The test names the
+    directory in the environment, outside every workspace: a file in a repo task's worktree is untracked work, so the
+    settled folder would be held instead of archived (#157)."""
+    return os.path.join(os.environ[READY_DIR_ENV], f"fake-ready-{task_id}.json")
 
 
 def publish_ready():
@@ -50,7 +55,7 @@ def publish_ready():
     task_id = os.environ.get("CORTADOS_TASK_ID")
     if not task_id:
         return
-    with atomic_output(ready_path(os.getcwd(), task_id)) as stream:
+    with atomic_output(ready_path(task_id)) as stream:
         json.dump({"pid": os.getpid()}, stream)
 
 

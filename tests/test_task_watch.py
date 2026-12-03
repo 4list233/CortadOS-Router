@@ -34,7 +34,7 @@ class WatchTests(ChildTaskBase):
     def start_sleeping(self, **kw):
         os.environ["FAKE_CLAUDE_MODE"] = "sleep"
         tid = self.start(**kw)
-        self.wait_ready(tid, kw.get("cwd", self.work))
+        self.wait_ready(tid)
         return tid
 
     def hold_startup(self):

@@ -20,6 +20,7 @@ from unittest import mock
 
 from cortados_router import child_tasks as ct
 from cortados_router import subagent_mcp as m
+from tests.fixtures.fake_output import READY_DIR_ENV
 from tests.git_isolation import isolate_git
 
 # Cross-language vectors (review 2026-11-13): the Python copies (child_tasks.office_name, subagent_mcp.origin_tag) and
@@ -394,6 +395,8 @@ class ChildTaskBase(unittest.TestCase):
         self.tmp = os.path.realpath(tempfile.mkdtemp())   # macOS /var is a symlink; the private-dir check refuses symlinks
         self.work = os.path.join(self.tmp, "work")
         os.mkdir(self.work)
+        ready = os.path.join(self.tmp, "fake-ready")      # the fakes' readiness: never in a task's workspace (#157)
+        os.mkdir(ready)
         isolate_git(self)                                 # repo tasks settle real worktrees: no machine git config (#119)
         bin_ = os.path.join(self.tmp, "fake-claude")
         with open(bin_, "w") as f:
@@ -410,6 +413,7 @@ class ChildTaskBase(unittest.TestCase):
         self.write_hosts({"default": "here", "hosts": {"here": {"root": self.ws_root}}})
         self.env = mock.patch.dict(os.environ, {"CORTADOS_TASKS_DIR": os.path.join(self.tmp, "tasks"),
                                                 "CORTADOS_CHILD_CLAUDE_BIN": bin_, "FAKE_CLAUDE_MODE": "ok",
+                                                READY_DIR_ENV: ready,
                                                 "CORTADOS_EXEC_HOSTS_FILE": self.hosts_file,
                                                 "CORTADOS_EXEC_HOST": "",
                                                 "CLAUDECODE": "1",
@@ -477,9 +481,9 @@ class ChildTaskBase(unittest.TestCase):
         self.assertFalse(r.get("isError"), r)
         return out["task_id"]
 
-    def wait_ready(self, tid, cwd=None):
+    def wait_ready(self, tid):
         from tests.fixtures.fake_output import ready_path
-        self.wait_started(ready_path(cwd or self.work, tid), tid)
+        self.wait_started(ready_path(tid), tid)
 
     def wait_started(self, path, tid):
         """Wait for a file task `tid`'s fake publishes during its startup."""
@@ -905,7 +909,7 @@ class ChildTaskTests(ChildTaskBase):
         self.call("cancel_task", task_id=tid)
         _, w = self.call("wait_task", task_id=tid, timeout_s=30)
         self.assertEqual(w["state"], "cancelled")
-        self.wait_ready(tid2, second_work)
+        self.wait_ready(tid2)
         self.assertFalse(os.path.exists(os.path.join(ct.task_path(tid2), ct.QUEUED_MARKER)))
         for t in (tid2, other):
             self.call("cancel_task", task_id=t)
@@ -1223,7 +1227,7 @@ class ChildTaskTests(ChildTaskBase):
         os.environ["FAKE_CLAUDE_MODE"] = "sleep"
         _, out2 = self.call("start_task", task="zzz", cwd=self.air_root)   # an existing dir ON THE HOST is fine
         self.assertFalse(out2.get("workspace"))
-        self.wait_ready(out2["task_id"], self.air_root)
+        self.wait_ready(out2["task_id"])
         _, c = self.call("cancel_task", task_id=out2["task_id"])
         self.assertEqual((c["cancelled"], c["host"]), (True, "air"))
         _, w2 = self.call("wait_task", task_id=out2["task_id"], timeout_s=30)
