@@ -1001,7 +1001,8 @@ older checkout that does not confirm it adds a warning to the result; `docs/LOCA
   time a cleanup sees it, so it is kept 30 days from then, never deleted at once. The report carries counts only:
   `recovery_refs_expired`, `recovery_refs_dated`. `settle()`
   moves under `cleanup.lock` (waits at most 60 s; past it the folder stays in `active/` marked `settle_deferred` and
-  the next cleanup settles it; `task_status` then reports the index's settled record). Lock order: clone lock -> `cleanup.lock` -> `index.lock`. `integrations/launchd/com.cortados.archive-cleanup.plist` runs it daily on
+  the next cleanup settles it; `task_status` then reports the index's settled record). A clone whose git config cannot be parsed
+  settles its task to `held/` unassessed (`clone_protection_failed`, the reason names the config; owner 2026-12-03, #182). Lock order: clone lock -> `cleanup.lock` -> `index.lock`. `integrations/launchd/com.cortados.archive-cleanup.plist` runs it daily on
   the Air; task startup never runs cleanup, so starting a task is not delayed by cleanup locks or remote fetches.
 - `chrome: true` on a `gui` host runs the child as a per-task LaunchAgent in the desktop session
   (`launchctl bootstrap gui/<uid> <task dir>/launchd.plist`, label `com.cortados.task.<task_id>`, booted out when the
