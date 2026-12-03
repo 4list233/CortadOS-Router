@@ -56,6 +56,17 @@ class ContainerLifecycleTests(unittest.TestCase):
                     mock.patch.object(isolation, "exists", return_value=False):
                 self.assertTrue(container_runner.cleanup(d, {"host": "air"}, 0)["released"])
 
+    def test_a_live_container_keeps_its_file_reservation_without_a_child_record(self):
+        # A container task has no child.json (no host process group): its reservation (#102) must still read as live.
+        with tempfile.TemporaryDirectory() as root:
+            d = os.path.join(root, TID)
+            os.mkdir(d)
+            with open(os.path.join(d, "meta.json"), "w") as f:
+                json.dump({"isolation": "container", "host": "air"}, f)
+            for alive in (True, None, False):
+                with mock.patch.object(ct.container_runner, "alive", return_value=alive):
+                    self.assertIs(ct._reservation_group_alive(d), alive)
+
     def test_unknown_docker_keeps_reservation(self):
         from cortados_router import container_runner
         with tempfile.TemporaryDirectory() as root:
