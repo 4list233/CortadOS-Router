@@ -47,6 +47,7 @@ class Breaker:
                 return None
             if self._state == "open" and self.now() >= self._until:
                 self._state = "half-open"
+                self._probe_timeout = timeout
                 self._until = self.now() + timeout
                 return None
             return SKIPPED
@@ -80,6 +81,7 @@ class Breaker:
             # transport failure (not just another timeout).
             if self._state == "half-open" and degraded and not skipped:
                 self._state = "open"
+                self._until = now + self._probe_timeout
             while self._calls and self._calls[0][0] < now - WINDOW_S:
                 self._calls.popleft()
             self._calls.append((now, degraded))
