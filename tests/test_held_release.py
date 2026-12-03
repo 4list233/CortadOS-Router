@@ -99,6 +99,19 @@ class HeldReleaseTests(_Base):
         self.assertEqual((now["state"], now["path"]), ("held", rec["path"]))
         self.assertTrue(os.path.exists(os.path.join(rec["path"], "late.txt")))
 
+    def test_an_unreaped_incident_is_never_released(self):
+        # Batch B keeps the folder of a task whose child survived SIGKILL for inspection, also once it is published and
+        # nothing uses it, and after the task's own record (with its unreaped.json) is pruned.
+        rec = self.prepare(TID, repo=self.origin, branch="feature")
+        d = os.path.join(self.tmp, "tasks", TID)
+        os.makedirs(d)
+        ct._write_json(os.path.join(d, ct.WORKSPACE_FILE), rec)
+        ct._write_json(os.path.join(d, "cmd.json"), {"workspace_root": self.root})
+        held = ct._settle_workspace(d, unreaped=True)
+        self.assertEqual(held["state"], "held", held)
+        self.assertEqual(ws.cleanup_archive(self.root, in_use=free)["released"], [])
+        self.assertEqual((self.state(), os.path.isdir(held["path"])), ("held", True))
+
     def test_a_record_naming_another_path_or_a_symlink_is_left_alone(self):
         rec = self.held()
         other = os.path.join(self.tmp, "elsewhere")
