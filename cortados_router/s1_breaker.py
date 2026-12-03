@@ -72,12 +72,12 @@ class Breaker:
             if was != "closed":
                 logger.warning("S1 breaker closed: scoring recovered")
 
-    def note(self, degraded):
+    def note(self, degraded, *, skipped=False):
         with self._lock:
             now = self.now()
             # A failed half-open probe must release its slot, regardless of the
             # transport failure (not just another timeout).
-            if self._state == "half-open" and degraded:
+            if self._state == "half-open" and degraded and not skipped:
                 self._state = "open"
             while self._calls and self._calls[0][0] < now - WINDOW_S:
                 self._calls.popleft()

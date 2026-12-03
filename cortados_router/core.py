@@ -219,7 +219,7 @@ def decide_s1(text: str, unit_kind: str = "interactive", *, task_context=None) -
     """The trained scorer, CortadOS Router S1 (s1/serve.py): ~1 s, typed answers with probabilities; degraded (answers
     None) when it gives no score or the breaker skips it."""
     d = _ask_s1(text, unit_kind, task_context=task_context)
-    S1_BREAKER.note(bool(d["degraded"]))
+    S1_BREAKER.note(bool(d["degraded"]), skipped=str(d.get("error", "")).startswith(s1_breaker.SKIPPED))
     return d
 
 
