@@ -22,10 +22,16 @@ after editing it. HTTPS uses each client's normal certificate verification.
 
 ## Stateless vendor lanes
 
-Cursor (`cursor-cli`) and Antigravity (`agy-cli`) serving lanes are off by default, controlled by
-`~/.config/cortados/vendor-lanes.json` with independent `auto` / `pins` switches. Messages clients can
-opt into `sub/cursor:<model>` / `sub/agy:<model>`; automatic turns require non-degraded, low-blast-radius
-admission, and agy's zero context ceiling still blocks auto routing. See
+Cursor (`cursor-cli`) **auto is ON on the Air** (owner decision 2026-12-02); Antigravity
+(`agy-cli`) auto remains OFF. Missing config still defaults both lanes off.
+`~/.config/cortados/vendor-lanes.json` has independent `auto` / `pins` switches. Messages clients can
+opt into `sub/cursor:<model>` / `sub/agy:<model>`. Automatic Cursor turns are **tool-light text only**:
+no declared tools or tool history; the text bridge must render the entire request within the lane's byte limit
+before selection. Non-degraded, low-blast-radius admission still applies. Tool-bearing/media turns compete
+among capable lanes instead. Runtime failures reroute once with linked source/serving route notes;
+actual execution and tokens belong to the serving row, not the failed Cursor decision.
+The 2026-12-02 post-fix live quota check is pending authorized execution, not claimed verified.
+agy's zero context ceiling still blocks auto routing. See
 [setup, isolation and routing](docs/STATELESS-VENDOR-LANES.md#routing-and-switches).
 
 ## Two ways to use it

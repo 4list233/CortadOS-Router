@@ -1,7 +1,9 @@
 # Stateless vendor lanes: Antigravity (`agy`) and Cursor (`cursor-agent`)
 
-Status: **design approved by the owner 2026-11-29 (#144 "PR B", #78); build in progress on `stateless-vendor-lanes`
-(sub-orchestrator t20261130065156-82abd1f1, 2026-11-30).** The lanes stay off by default.
+Status: **implemented; Cursor auto ON on the Air, tool-light text turns only (owner 2026-12-02);
+Antigravity auto OFF.** Missing config still defaults off. The 2026-11-30 build/probe history is
+preserved below; post-fix 2026-12-02 live serving verification is pending authorized execution.
+See [worker evidence](CURSOR-AUTO-2026-12-02-HANDBACK.md).
 
 **Owner decision 2026-11-29 (replaces the "empty box as a separate macOS user", (3) below):** both CLIs run as the
 SAME user inside a macOS `sandbox-exec` (Seatbelt) profile, because both keep their login in the owner's login
@@ -426,7 +428,9 @@ compact JSON arguments; Responses request rendering remains the server's respons
 ### Routing and switches
 
 The provider reads `~/.config/cortados/vendor-lanes.json` on each decision/turn
-(`CORTADOS_VENDOR_LANES_CONFIG` overrides the path). Both lanes default **off**.
+(`CORTADOS_VENDOR_LANES_CONFIG` overrides the path). Missing config defaults both lanes **off**.
+**Air operating policy, owner 2026-12-02: Cursor auto ON, pins ON; Antigravity auto OFF.**
+The post-fix live quota check is pending authorized execution; no 2026-12-02 model-turn success is claimed here.
 The only top-level keys are `cursor` and `antigravity`; each lane accepts
 `auto` and `pins` (booleans, default false), `binary` (absolute path, required when enabled),
 `timeout_s` (integer 30–540, default 300; one deadline per turn, see "Fix round 2"), and optional `models` (an allowlist subset of the
@@ -435,12 +439,19 @@ enabled binaries fail closed. `vendor_lanes_config.state()` exposes only auto/pi
 not paths. No service restart is needed to change these switches. Scarcity's `--agy-bin` /
 `CORTADOS_AGY_BIN` is unrelated and cannot enable a serving lane.
 
-`auto` adds the lane's table pairs to execution routing. The shared `local_admission` gate
+`auto` adds the lane's table pairs to execution routing only for tool-light text turns.
+The pure `vendor_lane.eligible_lanes` gate runs before choice: no declared tools or tool history,
+and the existing text renderer must accept the full request within that lane's prompt-byte limit.
+It opens no CLI and reads no credentials. Pins retain the text-tool bridge.
+The shared `local_admission` gate
 requires non-degraded S1, outward exactly false and integer blast_radius 0 or 1; rejected pairs
 are removed before final selection without changing core's hard rules. Every automatic vendor
 continuation rechecks admission. A rejected continuation or retryable lane failure retires that
 binding and retries once on cloud execution lanes with the client's complete history; no vendor
-bytes have been sent. The fallback route notes record the fixed lane-error kind. An unlisted
+bytes have been sent. Both source and fallback rows have linked `vendor_<kind>: <lane>` route notes.
+The failed decision remains evidence (no actual execution or tokens for the failed turn);
+the new serving row records the actual provider/model and tokens. Earlier successful turns on a
+continued source route keep their usage; tokens are never copied or double counted. An unlisted
 Cursor table id therefore fails as model-unavailable and reroutes, not as a guessed model id.
 **Antigravity auto remains contained**: `ceiling_tokens.antigravity = 0` is unchanged, so core's
 fit gate still refuses it even with auto enabled. Lifting that ceiling requires an owner decision.
@@ -516,7 +527,7 @@ denied) was checked with FREE commands only through the real `vendor_sandbox.run
 `models`; agy `--version` (1.5.20), `models`. No model turn has run under the narrowed profile yet (first owner pin check).
 The agy adapter's preflight refuses on the owner's machine today: `agy swarm is on` (owner step 2 below).
 
-Owner steps left (none is done by this build):
+Historical owner steps recorded 2026-11-30 (not the current Air configuration; Cursor auto/pins are ON as of 2026-12-02):
 1. Turn the lanes on in `~/.config/cortados/vendor-lanes.json` (absent = both off), pins first:
    `{"cursor": {"auto": false, "pins": true, "binary": "<home>/.local/bin/cursor-agent", "timeout_s": 300},
      "antigravity": {"auto": false, "pins": true, "binary": "<home>/.local/bin/agy", "timeout_s": 300}}`;
@@ -527,7 +538,8 @@ Owner steps left (none is done by this build):
    terminal.
 3. Live pin check from a Claude Code client on the provider: `--model sub/cursor:gpt-5.4-nano-none` and
    `sub/agy:gemini-3.8-flash-low`, a plain question and one tool-using turn (the narrowed profile's first model turns).
-4. Then, if wanted, `"auto": true` for cursor (low-blast-radius turns only). agy auto stays refused while
+4. **Superseded 2026-12-02:** the owner enabled Cursor `"auto": true` on the Air, tool-light text
+   turns only. Post-fix live verification remains pending authorized execution. agy auto stays refused while
    `tables/budgets.json` `ceiling_tokens.antigravity` is 0 (lifting it is an owner decision, docs/AGY-LANE.md).
 5. Saved vendor chats: agy's are deleted per turn by id (`conversations clean --yes <uuid>`); cursor's
    `~/.cursor/chats/<hash>` are kept (the name could not be derived from the workspace; only the turn's
