@@ -321,15 +321,17 @@ class Nested(SlotBase):
 
     def test_a_token_is_not_trusted_when_the_lock_is_free(self):
         record = self.root / "copy"
-        self.run_slot(*self.py("import os,sys;print(os.environ['CORTADOS_SUITE_SLOT_TOKEN'])\n"
-                               "open(sys.argv[2],'w').write(open(sys.argv[1]).read())", self.slot / "owner.json", record))
-        # a stale record with a matching token, lock free: an ordinary run, which takes the slot itself
+        r = self.run_slot(*self.py("import os,sys;print(os.environ['CORTADOS_SUITE_SLOT_TOKEN'])\n"
+                                   "open(sys.argv[2],'w').write(open(sys.argv[1]).read())",
+                                   self.slot / "owner.json", record))
+        token = r.stdout.strip()
+        # a leftover record with a matching token, lock free: an ordinary run, which takes the slot itself
         (self.slot / "owner.json").write_text(record.read_text())
         os.chmod(self.slot / "owner.json", 0o600)
         r = self.run_slot(*self.py("import os;print(os.environ['CORTADOS_SUITE_SLOT_TOKEN'])"),
-                          env=self.env(CORTADOS_SUITE_SLOT_TOKEN="x"))
+                          env=self.env(CORTADOS_SUITE_SLOT_TOKEN=token))
         self.assertEqual(r.returncode, 0)
-        self.assertNotEqual(r.stdout.strip(), "x")
+        self.assertNotEqual(r.stdout.strip(), token)
 
     def test_status_never_shows_the_token(self):
         self.start(*self.py("import os,sys,time\nopen(sys.argv[1],'w').write(os.environ['CORTADOS_SUITE_SLOT_TOKEN'])\n"
