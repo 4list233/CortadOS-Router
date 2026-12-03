@@ -479,9 +479,12 @@ class ChildTaskBase(unittest.TestCase):
         return out["task_id"]
 
     def wait_ready(self, tid, cwd=None):
+        self.wait_started(os.path.join(cwd or self.work, "fake-ready.json"), tid)
+
+    def wait_started(self, path, tid):
+        """Wait for a file task `tid`'s fake publishes during its startup."""
         from tests.fixtures.fake_output import wait_ready
-        wait_ready(os.path.join(cwd or self.work, "fake-ready.json"),
-                   lambda: self.call("task_status", task_id=tid)[1])
+        wait_ready(path, lambda: self.call("task_status", task_id=tid)[1])
 
     def _air(self, transport=None, caps=True):
         """Configure host 'air' as another machine. Its side (HOME, tasks dir, state, hosts file, token, provider URL)
