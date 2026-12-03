@@ -25,6 +25,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+[[ -n "$IMAGE" && "$IMAGE" != -* && "$IMAGE" != *[[:space:]]* ]] || { printf 'Invalid image: %s\n' "$IMAGE" >&2; exit 2; }
 [[ "$MEMORY" =~ ^[1-9][0-9]*[mMgG]$ ]] || { printf 'Invalid memory: %s\n' "$MEMORY" >&2; exit 2; }
 [[ "$CPUS" =~ ^(0[.]([2-9][0-9]*)|[1-9][0-9]*([.][0-9]+)?)$ ]] || { printf 'Invalid cpus: %s\n' "$CPUS" >&2; exit 2; }
 [[ "$PIDS" =~ ^[1-9][0-9]*$ ]] || { printf 'Invalid pids-limit: %s\n' "$PIDS" >&2; exit 2; }
@@ -34,32 +35,40 @@ if ! command -v "$DOCKER_BIN" >/dev/null 2>&1; then
   exit 127
 fi
 
-# Production images carry the stage-1 pins label. Non-production images are useful only for
-# launcher tests and deliberately do not bypass this check for cortados-task.
-if [[ "$IMAGE" == "cortados-task" ]]; then
-  expected="$({ PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}" python3 -B -c 'from cortados_router.container_images import expected_label; print(expected_label("cortados-task"))'; })" || {
-    printf 'Pinned image contract unavailable: stage1 container_images is required.\n' >&2
-    exit 1
-  }
-  actual="$($DOCKER_BIN image inspect --format '{{index .Config.Labels "cortados.pins"}}' "$IMAGE")" || {
-    printf 'Unable to inspect pinned image: %s\n' "$IMAGE" >&2
-    exit 1
-  }
-  [[ "$actual" == "$expected" ]] || {
-    printf 'Image pins mismatch for %s; run the stage1 image verifier.\n' "$IMAGE" >&2
-    exit 1
-  }
-fi
+# All tags, including --image overrides, must attest the canonical stage-1 pins.
+# Isolated Python ignores the caller's cwd/PYTHONPATH; only this checkout supplies the API.
+expected="$(python3 -I -B -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+from cortados_router.container_images import expected_label, load_table
+if load_table()["images"]["cortados-task"]["base"]["digest"] == "pending-first-build":
+    sys.exit("Base digest pending: build and verify stage1 first.")
+print(expected_label("cortados-task"))
+' "$ROOT")" || {
+  printf 'Pinned image contract unavailable: a resolved stage1 container_images is required.\n' >&2
+  exit 1
+}
+inspection="$("$DOCKER_BIN" image inspect --format '{{index .Config.Labels "cortados.pins"}} {{.Id}}' "$IMAGE")" || {
+  printf 'Unable to inspect pinned image: %s\n' "$IMAGE" >&2
+  exit 1
+}
+read -r actual image_id extra <<< "$inspection"
+[[ "$actual" == "$expected" && -z "$extra" && "$image_id" =~ ^sha256:[a-f0-9]{64}$ ]] || {
+  printf 'Image pins mismatch or invalid image ID for %s; run the stage1 image verifier.\n' "$IMAGE" >&2
+  exit 1
+}
 
 name="cortados-suite-$(date +%s)-$$-${RANDOM}"
 # No inherited environment is passed. The only env entries are throwaway test state and
 # the suite's existing vendor-probe safety switches. Repo and tmpfs paths are absolute.
 args=(
-  run --rm
+  run --rm --pull never
   --name="$name"
   --network none
   --read-only
-  --tmpfs /tmp:rw,noexec,nosuid,nodev,size=512m
+  # Executable temp storage is required by suite fakes, but removing noexec awaits owner approval.
+  --tmpfs /tmp:rw,noexec,nosuid,nodev,size=512m,mode=1777
+  --ipc=private
   --cap-drop ALL
   --security-opt no-new-privileges
   --user 1000:1000
@@ -69,13 +78,15 @@ args=(
   --pids-limit "$PIDS"
   --mount "type=bind,src=$ROOT,dst=/workspace,readonly"
   --workdir /workspace
-  --env PATH=/usr/bin:/bin
+  --env PATH=/opt/cortados/node/bin:/usr/bin:/bin
+  --env TMPDIR=/tmp
   --env HOME=/tmp/home
   --env CORTADOS_HOME=/tmp/cortados-home
   --env CORTADOS_TASKS_DIR=/tmp/cortados-tasks
   --env CORTADOS_SCARCITY_REFRESH=off
   --env CORTADOS_VENDOR_LANES_CONFIG=/nonexistent
-  "$IMAGE" python3 -B -m unittest discover -s tests -t /workspace
+  --entrypoint /bin/sh
+  "$image_id" -eu -c 'mkdir -p "$HOME" "$CORTADOS_HOME" "$CORTADOS_TASKS_DIR"; exec python3 -B -m unittest discover -s tests -t /workspace'
 )
 
 set +e

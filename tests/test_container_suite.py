@@ -16,6 +16,10 @@ class ContainerSuiteLauncherTests(unittest.TestCase):
         fake = Path(directory) / "docker"
         fake.write_text(
             "#!/bin/sh\n"
+            'if [ "$1" = image ]; then\n'
+            '  printf "fixture-pins sha256:%064d\\n" 0\n'
+            '  exit 0\n'
+            'fi\n'
             "printf '%s\\n' \"$@\" > \"$FAKE_DOCKER_LOG\"\n"
             f"exit {exit_code}\n"
         )
@@ -26,8 +30,9 @@ class ContainerSuiteLauncherTests(unittest.TestCase):
         env = os.environ.copy()
         env["CORTADOS_DOCKER_BIN"] = str(fake)
         env["FAKE_DOCKER_LOG"] = str(log)
+        root = self._pinned_checkout(Path(fake).parent)
         return subprocess.run(
-            [str(SCRIPT), "--image", "test-image", *args],
+            [str(root / "scripts/container_suite.sh"), "--image", "test-image", *args],
             cwd=ROOT,
             env=env,
             text=True,
@@ -65,7 +70,8 @@ class ContainerSuiteLauncherTests(unittest.TestCase):
             self.assertIn("CORTADOS_TASKS_DIR=/tmp/cortados-tasks", argv)
             self.assertIn("CORTADOS_SCARCITY_REFRESH=off", argv)
             self.assertIn("CORTADOS_VENDOR_LANES_CONFIG=/nonexistent", argv)
-            self.assertEqual(argv[-4:-1], ["test-image", "-eu", "-c"])
+            self.assertEqual(argv[-4:-1], ["sha256:" + "0" * 64, "-eu", "-c"])
+            self.assertEqual(argv[argv.index("--pull") + 1], "never")
             self.assertTrue(argv[-1].endswith("exec python3 -B -m unittest discover -s tests -t /workspace"))
 
     def test_tmp_allows_suite_fake_executables(self):
@@ -118,10 +124,10 @@ class ContainerSuiteLauncherTests(unittest.TestCase):
     def _pinned_checkout(self, directory):
         """Tiny stage-1 API fixture; no merge or changes to the real checkout."""
         root = Path(directory) / "checkout"
-        (root / "scripts").mkdir(parents=True)
+        (root / "scripts").mkdir(parents=True, exist_ok=True)
         shutil.copy2(SCRIPT, root / "scripts/container_suite.sh")
         package = root / "cortados_router"
-        package.mkdir()
+        package.mkdir(exist_ok=True)
         (package / "__init__.py").write_text("")
         (package / "container_images.py").write_text(
             "def expected_label(image):\n"
@@ -161,6 +167,50 @@ class ContainerSuiteLauncherTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("digest pending", result.stderr)
             self.assertFalse(log.exists())
+
+    def test_missing_stage1_fails_closed_before_docker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = self._pinned_checkout(directory)
+            (root / "cortados_router/container_images.py").unlink()
+            fake, log = self._fake_docker(directory)
+            env = dict(os.environ, CORTADOS_DOCKER_BIN=str(fake), FAKE_DOCKER_LOG=str(log))
+            result = subprocess.run([str(root / "scripts/container_suite.sh")], cwd=directory,
+                                    env=env, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Pinned image contract unavailable", result.stderr)
+            self.assertFalse(log.exists())
+
+    def test_pins_match_but_invalid_image_id_still_refuses(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = self._pinned_checkout(directory)
+            fake, log = self._fake_docker(directory)
+            fake.write_text('#!/bin/sh\nprintf "fixture-pins not-an-image-id\\n"\n')
+            env = dict(os.environ, CORTADOS_DOCKER_BIN=str(fake), FAKE_DOCKER_LOG=str(log))
+            result = subprocess.run([str(root / "scripts/container_suite.sh")], cwd=directory,
+                                    env=env, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("invalid image ID", result.stderr)
+            self.assertFalse(log.exists())
+
+    def test_bootstrap_creates_private_state_and_preserves_discovery_command(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fake, log = self._fake_docker(directory)
+            self.assertEqual(self._run(fake, log).returncode, 0)
+            command = log.read_text().splitlines()[-1]
+            binary = Path(directory) / "python3"
+            binary.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$BOOTSTRAP_LOG"\n')
+            binary.chmod(0o755)
+            home, state, tasks = [str(Path(directory) / name) for name in ("home", "state", "tasks")]
+            output = Path(directory) / "bootstrap"
+            env = dict(os.environ, PATH=directory + os.pathsep + os.environ["PATH"],
+                       HOME=home, CORTADOS_HOME=state, CORTADOS_TASKS_DIR=tasks,
+                       BOOTSTRAP_LOG=str(output))
+            result = subprocess.run(["/bin/sh", "-eu", "-c", command], env=env,
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(all(Path(p).is_dir() for p in (home, state, tasks)))
+            self.assertEqual(output.read_text().splitlines(),
+                             ["-B", "-m", "unittest", "discover", "-s", "tests", "-t", "/workspace"])
 
     def test_docker_failure_is_reported(self):
         with tempfile.TemporaryDirectory() as directory:
