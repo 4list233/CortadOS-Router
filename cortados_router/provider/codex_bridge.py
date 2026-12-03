@@ -49,6 +49,7 @@ from cortados_router.provider.codex_isolation import (BENIGN_MCP_TOOLS, DEFAULT_
                                                        REFUSED_EFFORTS, V1_APPROVALS, V2_APPROVALS, check_account,
                                                        check_command_line, check_effective_config, child_env,
                                                        command_line, tool_aliases)
+from cortados_router.provider.timeouts import CLOSE_WAIT_S
 
 # The dynamic-tools API is experimental; the shared range is intentionally wider than the one live-tested app-server version.
 # The app-server's environment is codex_isolation.child_env: an allowlist (child_env.py, #106), so an OpenAI/Codex API
@@ -885,10 +886,10 @@ class CodexSession:
                 except OSError:
                     pass                                # a broken pipe to a dead server: nothing left to flush
                 try:
-                    self.proc.wait(timeout=5)
+                    self.proc.wait(timeout=CLOSE_WAIT_S)
                 except subprocess.TimeoutExpired:
                     self.proc.kill()
-                    self.proc.wait(timeout=5)
+                    self.proc.wait(timeout=CLOSE_WAIT_S)
         finally:
             for pipe in (self.proc.stdin, self.proc.stdout):
                 try:

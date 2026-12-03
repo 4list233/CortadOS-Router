@@ -121,7 +121,7 @@ class World(unittest.TestCase):
         self.start()
 
     def post(self, messages, headers=None, token=TOKEN, stream=False, path="/v1/messages", tools=None, key="messages"):
-        body = {"model": "cortados", "tools": tools or [READ], key: messages, "stream": stream}
+        body = {"model": "cortados", "tools": [READ] if tools is None else tools, key: messages, "stream": stream}
         req = urllib.request.Request(self.url + path, data=json.dumps(body).encode(), method="POST",
                                      headers={"content-type": "application/json", "authorization": f"Bearer {token}",
                                               **HEADERS, **(headers or {})})
@@ -444,6 +444,93 @@ class FailureTests(World):
                 self.assertEqual(self.reg.sessions, {})
                 self.assertEqual(self.rows()[-1]["state"], "FAILED_UNKNOWN")
                 self.assertEqual(self.refused(history + [u("second")])[0], 400)
+
+    def test_commit_write_failure_exposes_no_reply_on_responses(self):
+        kw = dict(path="/v1/responses", key="input", tools=[READ_FN], headers={"session-id": "codex-restart"})
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                history = [Process.user("responses", f"hello {stream}")]
+                history += self.post(history, **kw)["output"] + [Process.user("responses", "second")]
+                real, calls = self.store.put, []
+
+                def second_fails(rec, **put):
+                    calls.append(rec["state"])
+                    if rec["state"] == "COMMITTED":
+                        raise recovery.RecoveryError("write_failed")
+                    return real(rec, **put)
+                with mock.patch.object(self.store, "put", side_effect=second_fails):
+                    if stream:
+                        raw = self.post(history, stream=True, **kw)
+                        self.assertIn("event: response.failed", raw)
+                        for body in ("echo: second", "response.output_item", "response.completed", "output_text"):
+                            self.assertNotIn(body, raw)
+                    else:
+                        with self.assertRaises(urllib.error.HTTPError) as cm:
+                            self.post(history, **kw)
+                        self.assertEqual(cm.exception.code, 502)
+                        self.assertNotIn("echo: second", cm.exception.read().decode())
+                self.assertEqual(calls, ["RUNNING_UNKNOWN", "COMMITTED"])
+                self.assertTrue(self.backends[-1].closed)
+                self.assertEqual(self.reg.sessions, {})
+                self.assertEqual(self.rows()[-1]["state"], "FAILED_UNKNOWN")
+                with self.assertRaises(urllib.error.HTTPError) as cm:
+                    self.post(history, **kw)
+                self.assertEqual((cm.exception.code, cm.exception.headers.get("x-should-retry")), (400, "false"))
+
+    def test_a_full_disk_exposes_no_reply_and_damages_no_record(self):
+        """sqlite's own SQLITE_FULL, not a fake: the database may not grow any more."""
+        history = self.converse("hello")
+        db = self.store._db
+        db.execute(f"PRAGMA max_page_count={db.execute('PRAGMA page_count').fetchone()[0]}")
+        n = 0
+        with self.assertLogs("cortados.provider", "ERROR") as logs:
+            while True:
+                n += 1
+                self.assertLess(n, 200, "the database never filled up")
+                try:
+                    self.post([u(f"opening {n}")], headers={"X-Claude-Code-Session-Id": f"s{n}"})
+                except urllib.error.HTTPError as exc:
+                    self.assertEqual(exc.code, 502)
+                    self.assertNotIn("echo:", exc.read().decode())
+                    break
+        self.assertTrue(any("write failed: OperationalError" in line for line in logs.output), logs.output)
+        self.assertTrue(self.backends[-1].closed)
+        self.assertEqual(len(self.rows()), n)                                # hello and the n-1 that were committed
+        self.assertEqual({r["state"] for r in self.rows()}, {"COMMITTED"})
+        db.execute("PRAGMA max_page_count=1000000")                          # space again
+        self.restart()
+        self.post(history + [u("second")])
+
+    def test_a_database_another_process_holds_sends_nothing(self):
+        history = self.converse("hello")
+        self.store._db.execute("PRAGMA busy_timeout=200")
+        other = sqlite3.connect(os.path.join(self.home, "recovery", "v1", "state.sqlite"), isolation_level=None,
+                                check_same_thread=False)
+        self.addCleanup(other.close)
+        other.execute("BEGIN EXCLUSIVE")
+        with self.assertLogs("cortados.provider", "ERROR") as logs:
+            self.assertEqual(self.refused(history + [u("second")])[0], 503)
+        self.assertTrue(any("write failed: OperationalError" in line for line in logs.output), logs.output)
+        self.assertEqual(self.sent, ["hello"])
+        other.execute("ROLLBACK")
+        self.store._db.execute("PRAGMA busy_timeout=10000")
+        other.execute("BEGIN EXCLUSIVE")                                     # held for a moment: waited out
+        t = threading.Timer(0.3, other.execute, ("ROLLBACK",))
+        t.start()
+        r = self.post(history + [u("second")])
+        t.join()
+        history += [u("second"), {"role": "assistant", "content": r["content"]}]
+        self.assertEqual((self.rows()[0]["state"], len(self.backends)), ("COMMITTED", 1))
+        self.store._db.execute("PRAGMA busy_timeout=200")
+        self.on_run = lambda b: other.execute("BEGIN EXCLUSIVE")             # between the dispatch and the commit
+        status, msg, _ = self.refused(history + [u("third")])
+        self.on_run = None
+        self.assertEqual(status, 502, msg)
+        self.assertNotIn("echo:", msg)
+        other.execute("ROLLBACK")
+        self.assertEqual(self.rows()[0]["state"], "RUNNING_UNKNOWN")         # the failure itself could not be written
+        self.restart()
+        self.terminal("inflight_unknown", history + [u("third")])
 
     def test_an_opening_whose_commit_fails_exposes_no_reply(self):
         p = self.failing_store("put")
@@ -818,7 +905,7 @@ class Process:
 
 class DrainTests(unittest.TestCase):
     def test_sigterm_drain_both_wires(self):
-        for wire, stream in (("messages", False), ("messages", True), ("responses", False)):
+        for wire, stream in (("messages", False), ("messages", True), ("responses", False), ("responses", True)):
             with self.subTest(wire=wire, stream=stream):
                 self.drain(wire, stream)
 
@@ -858,7 +945,9 @@ class DrainTests(unittest.TestCase):
         self.assertEqual(len(got), 1)                                        # the admitted turn was answered
         if stream:
             self.assertIn("echo: block", got[0])
-            answer = [{"role": "assistant", "content": [{"type": "text", "text": "echo: block"}]}]
+            self.assertIn("event: response.completed" if wire == "responses" else "event: message_stop", got[0])
+            answer = [json.loads(line[6:])["response"]["output"] for line in got[0].splitlines()
+                      if line.startswith("data: ") and '"response.completed"' in line][0] if wire == "responses" else [{"role": "assistant", "content": [{"type": "text", "text": "echo: block"}]}]
         else:
             answer = Process.reply(wire, got[0])
         self.assertEqual(len(prov.lines("dispatched")), 2)
@@ -1009,9 +1098,9 @@ class FenceTests(World):
         return go, out, t
 
     def test_a_backend_that_finishes_starting_after_the_fence_is_never_published(self):
-        for tools in (None, "one-shot"):
+        for tools in (None, []):                                             # a conversation's and a one-shot's
             with self.subTest(tools=tools):
-                go, out, t = self.blocked("on_create")
+                go, out, t = self.blocked("on_create", tools=tools)
                 n = []
                 r = threading.Thread(target=lambda: n.append(self.reg.retire()))
                 r.start()
@@ -1042,8 +1131,6 @@ class FenceTests(World):
 
     def test_a_superseded_backend_still_closing_is_waited_for(self):
         """Out of the registry is not retired: its close() is still running."""
-        self.converse("hello")
-        (s,) = self.reg.sessions.values()
         go, closing = threading.Event(), threading.Event()
 
         def slow(b):
@@ -1051,7 +1138,9 @@ class FenceTests(World):
             go.wait(20)
             b.closed = True
         with mock.patch.object(Backend, "close", slow):
-            d = threading.Thread(target=self.reg.drop, args=(s,))
+            self.converse("hello")
+            (s,) = self.reg.sessions.values()
+            d= threading.Thread(target=self.reg.drop, args=(s,))
             d.start()
             self.assertTrue(closing.wait(5))
             self.assertEqual(self.reg.sessions, {})

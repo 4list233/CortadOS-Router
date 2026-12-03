@@ -14,6 +14,8 @@ TOOL_WAIT_S = positive("CORTADOS_PROVIDER_TOOL_WAIT_S", 10800)
 TURN_TIMEOUT_S = positive("CORTADOS_PROVIDER_TURN_TIMEOUT_S", 1800)
 CALL_SLACK_S = positive("CORTADOS_PROVIDER_CALL_SLACK_S", 120)
 ABORT_TIMEOUT_S = 120.0
+# A bridge's close(): how long its process has to end by itself, and again once it was killed.
+CLOSE_WAIT_S = 5.0
 # The CLI starts its timer before the shim: cover process startup/scheduling as well as abort completion.
 CLI_SLACK_S = 120.0
 

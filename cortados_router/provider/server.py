@@ -67,12 +67,12 @@ from cortados_router.compat import getenv
 from cortados_router.safe_text import install_log_sanitizer
 from cortados_router.compaction import prune as compaction_prune, store as compaction_store
 from cortados_router.provider import (anthropic_wire, clients, dashboard_auth, effect_boundary, live, local_lane,
-                                      local_switch, office, recovery, responses_wire, route_options, routing, search_lane,
-                                      sensitive_notice, work_split)
+                                      local_switch, office, recovery, responses_wire, retirement, route_options, routing,
+                                      search_lane, sensitive_notice, work_split)
 from cortados_router.provider.bridge import BridgeError, BridgeSession, ToolWaitExpired, claude_env
 from cortados_router.provider.codex_bridge import CodexSession
 from cortados_router.provider import transcripts
-from cortados_router.provider.timeouts import IDLE_S, TOOL_WAIT_S, TURN_TIMEOUT_S, effective_tool_wait
+from cortados_router.provider.timeouts import CLOSE_WAIT_S, IDLE_S, TOOL_WAIT_S, TURN_TIMEOUT_S, effective_tool_wait
 
 DEFAULT_PORT = 8432                                     # next to S1's 8431
 # A turn covers the model's thinking until it finishes or asks for a tool; long agentic turns run minutes.
@@ -437,6 +437,15 @@ wire = ANTHROPIC                                        # the endpoint's own err
 
 class UnservedProvider(BridgeError):
     """The route names a provider this endpoint has no backend for; the server answers 503, never a guess."""
+
+
+class ProviderStopping(UnservedProvider):
+    """#107: the drain is over, so no backend starts and no conversation is published. `started`: a process had started
+    for it (retired again), so a rebuild is spent."""
+
+    def __init__(self, started: bool):
+        super().__init__("the provider is restarting; retry shortly")
+        self.started = started
 
 
 def _base_provider(p: str) -> str:
@@ -1036,7 +1045,8 @@ class Registry:
         # below does anything), and the previous process's records that are only ever refused, never rebuilt from.
         self.recovery: "recovery.Store | None" = None
         self.survivors: "list[SurvivingRecord]" = []
-        self.stopping = False                       # serve() is closing the conversations for good (#107)
+        self.stopping = False                       # the conversations are being closed for good (fence, #107)
+        self.backends: "retirement.Backends | None" = None      # every backend not confirmed gone (#107)
 
     # ------------------------------------------------------------------ restart survival (#107, flag on only)
     def attach_recovery(self, store: "recovery.Store | None") -> None:
@@ -1047,7 +1057,7 @@ class Registry:
             return
         budgets: dict[str, RebuildBudget] = {}
         with self._lock:
-            self.recovery = store
+            self.recovery, self.backends = store, retirement.Backends()
             for row, corrupt, base in store.survivors:
                 rec = SurvivingRecord(row, corrupt, base)
                 self.survivors.append(rec)
@@ -1132,6 +1142,32 @@ class Registry:
         if self.recovery is not None and not self.stopping:
             self.recovery.end(str(s.id), failed=failed)
 
+    def fence(self) -> None:
+        """The drain is over (flag on): no backend starts and no conversation is published from here on, whatever
+        request is still running, and no conversation's end is recorded."""
+        with self._lock:
+            self.stopping = True
+        if self.backends is not None:
+            self.backends.stop()
+
+    def retire(self) -> int:
+        """End every backend of this process (fence first): conversations', one-shots', those still starting and those
+        already closing. How many are not confirmed gone, after a bounded wait (Backends.retire): while any is, the
+        store's lock must not be released."""
+        self.fence()
+        for s in list(self.sessions.values()):
+            if isinstance(s, LocalSession):             # a binding, no backend
+                self.drop(s)
+        left = self.backends.retire(lambda s: self.drop(s) if self.get(s.id) is s else s.close(), CLOSE_WAIT_S)
+        if left:
+            logger.error("stopping: %d backend(s) not confirmed gone; the recovery store stays locked until this process "
+                         "has ended", left)
+        return left
+
+    def backend_call(self):
+        """Around a lane call that runs its own short-lived process (search, vendor lanes): retire() waits for it."""
+        return contextlib.nullcontext() if self.backends is None else self.backends.call()
+
     def _survivor_refusal(self, turn, scope: str, wire_path: str, window: Any) -> str | None:
         """Under self._lock, for a continuation no live conversation answers: the terminal code the previous process's
         records give it, or None (docs/RESTART-SURVIVAL-107.md, "Anchors after a restart")."""
@@ -1199,8 +1235,13 @@ class Registry:
         critical section. Everything find() and a turn read (history, rebuild_seed, the rebuild budget) must be set
         before this call: from here on any request can find it and take its turn lock."""
         with self._lock:
-            self.sessions[s.id] = s
             self._opening -= 1
+            stopping = self.stopping                    # the drain is over (fence): nothing becomes findable any more
+            if not stopping:
+                self.sessions[s.id] = s
+        if stopping:
+            s.close()
+            raise ProviderStopping(True)
         if hasattr(s, "set_exit_handler"):
             s.set_exit_handler(self._backend_exited)
 
@@ -1336,6 +1377,8 @@ class Registry:
 
     def _new(self, turn: anthropic_wire.ClientTurn, *, keep: bool, route: dict | None,
              scope: str | None, wire_path: str | None, client: str | None = None):
+        if self.stopping:
+            raise ProviderStopping(False)
         provider = route["provider"] if route else "claude-cli"
         factory = self._factories.get(provider) or self._factories.get(_base_provider(provider))
         if factory is None and route and route.get("local") and provider.startswith(local_lane.LANE_PREFIX):
@@ -1366,7 +1409,13 @@ class Registry:
             home = (route or {}).get("codex_home") or self.codex_home or getenv("CODEX_HOME") or "~/.codex"
             codex_login = os.path.realpath(os.path.abspath(os.path.expanduser(home)))
             kw["codex_home"] = codex_login
-        s = factory(self, **kw)
+        if self.backends is None or (isinstance(factory, type) and issubclass(factory, LocalSession)):
+            s = factory(self, **kw)                     # flag off, or a binding without a backend
+        else:
+            try:
+                s = self.backends.start(factory, self, **kw)
+            except retirement.Stopping as exc:
+                raise ProviderStopping(exc.started) from exc
         s.codex_login = codex_login
         s.route, s.route_logged, s.system = route, False, turn.system
         s.scope = scope                             # conversation_scope of the request that opened it (failure())
@@ -1775,7 +1824,8 @@ class Registry:
             except BaseException as exc:
                 # No process exists when the binding was refused before the factory or the CLI could not be executed
                 # (both bridges' "cannot start"); after any other failure one did, and its lineage has spent a rebuild.
-                started = not (isinstance(exc, UnservedProvider) or str(exc).startswith("cannot start"))
+                started = (exc.started if isinstance(exc, ProviderStopping) else
+                           not (isinstance(exc, UnservedProvider) or str(exc).startswith("cannot start")))
                 self.release_opening()
                 raise
             new.history = list(turn.history)
@@ -3409,7 +3459,8 @@ class Handler(BaseHTTPRequestHandler):
                 if why:
                     raise LaneError(why)
                 adapter = vendor_lane.adapter_for(lane, cfg)
-                message = vendor_lane.complete(body, adapter, session.model, timeout_s=cfg["timeout_s"])
+                with reg.backend_call():
+                    message = vendor_lane.complete(body, adapter, session.model, timeout_s=cfg["timeout_s"])
             except Exception as exc:
                 # R2 finding 5: ANY failure of the relay is a lane failure (an unexpected exception is vendor-error,
                 # its type logged only); nothing was written, so an automatic turn re-routes, a pin errors.
@@ -4288,8 +4339,9 @@ class Handler(BaseHTTPRequestHandler):
                         return self._error(429, "rate_limit_error", f"cortados: {why}", wire,
                                            reason="the search account is below the client's quota floor")
                     reserved = rid
-                result = search_lane.run(getattr(reg, "search_bin", None) or reg.claude_bin,
-                                         query, who.config_dir, allowed=allowed, blocked=blocked, slot_held=True)
+                with reg.backend_call():
+                    result = search_lane.run(getattr(reg, "search_bin", None) or reg.claude_bin,
+                                             query, who.config_dir, allowed=allowed, blocked=blocked, slot_held=True)
         except search_lane.SearchFailed as exc:
             logger.warning("web search lane failed (%s): %s", exc.kind, anthropic_wire.log_text(exc.detail, 200))
             if exc.kind == "start_failed" and reserved:
@@ -5498,6 +5550,7 @@ class ProviderServer(ThreadingHTTPServer):
                              len(self._admitted))
             else:
                 logger.warning("drain: complete")
+        self.registry.fence()                           # a request past its deadline publishes nothing any more
         self.shutdown()
 
     def drain_on_sigterm(self) -> None:
@@ -5709,14 +5762,18 @@ def serve(host: str, port: int, token: str, *, claude_bin: str, codex_bin: str, 
             httpd.drain_on_sigterm()
         httpd.serve_forever()
     finally:
+        left = 0
         if store is not None:                           # what is recorded now is what the next start recovers
-            registry.stopping = True
+            registry.fence()
             store.freeze()
-        for s in list(registry.sessions.values()):
-            registry.drop(s)                                # each drop enqueues that conversation's shadow decisions
+            left = registry.retire()                    # every backend, registered or not (bounded)
+        else:
+            for s in list(registry.sessions.values()):
+                registry.drop(s)                            # each drop enqueues that conversation's shadow decisions
         compaction_store.STORE.shutdown()                   # then drain them (bounded) and count what did not run
-        if store is not None:
+        if store is not None and not left:
             store.close()                                   # the singleton lock, last: no backend of ours is left
+        # A backend not confirmed gone: the lock is not released here; the OS drops it when this process has ended.
 
 
 def raise_nofile_limit() -> None:

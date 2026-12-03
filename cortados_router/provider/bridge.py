@@ -26,7 +26,7 @@ from typing import Any, Callable
 from cortados_router.provider.anthropic_wire import log_ids, log_safe, log_text, shown_name
 from cortados_router.provider.child_env import backend_env
 from cortados_router.provider.timeouts import (
-    ABORT_TIMEOUT_S, CALL_SLACK_S, CALL_TIMEOUT_S, CLI_TOOL_TIMEOUT_S, IDLE_S, TOOL_WAIT_S, TURN_TIMEOUT_S,
+    ABORT_TIMEOUT_S, CALL_SLACK_S, CALL_TIMEOUT_S, CLI_TOOL_TIMEOUT_S, CLOSE_WAIT_S, IDLE_S, TOOL_WAIT_S, TURN_TIMEOUT_S,
     effective_tool_wait,
 )
 
@@ -406,10 +406,10 @@ class BridgeSession:
             if self.proc.poll() is None:
                 self.proc.stdin.close()
                 try:
-                    self.proc.wait(timeout=5)
+                    self.proc.wait(timeout=CLOSE_WAIT_S)
                 except subprocess.TimeoutExpired:
                     self.proc.kill()
-                    self.proc.wait(timeout=5)
+                    self.proc.wait(timeout=CLOSE_WAIT_S)
         finally:
             for pipe in (self.proc.stdin, self.proc.stdout):
                 try:
