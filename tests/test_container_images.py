@@ -1,6 +1,7 @@
 """Offline image pin contract; never invokes Docker."""
 import copy
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -70,46 +71,81 @@ class ContainerImagesTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "^image_missing: unknown$"):
             images.expected_label("unknown")
 
-    def test_cleanup_sweeps_all_spike_labels(self):
+    def test_cleanup_targets_only_this_run(self):
         text = (ROOT / "scripts/container_spike.sh").read_text()
         cleanup = text.split("cleanup() {", 1)[1].split("\n}", 1)[0]
-        self.assertIn('docker ps -aq --filter label=cortados.spike=1', cleanup)
-        self.assertIn('while IFS= read -r id; do', cleanup)
-        self.assertIn('docker rm -f "$id"', cleanup)
-        self.assertIn('docker network rm "$network"', cleanup)
-        self.assertIn('docker ps -a --filter label=cortados.spike=1', cleanup)
-        self.assertIn('trap cleanup EXIT', text)
+        self.assertIn('run_label="cortados.spike.run=$run_id"', text)
+        self.assertIn('docker ps -aq --filter "label=$run_label"', cleanup)
+        self.assertIn('docker network ls -q --filter "label=$run_label"', cleanup)
+        # Everything the spike creates carries the run label, so cleanup can find it.
+        self.assertRegex(text, r'docker network create [^\n]*--label "\$run_label"')
+        self.assertRegex(text, r'docker run [^\n]*--label "\$run_label"')
+        self.assertIn("trap cleanup EXIT", text)
+        self.assertNotIn("prune", text)
 
     def test_cleanup_reports_docker_failures(self):
         # Execute only the trap body against a shell function, never a Docker binary.
         source = (ROOT / "scripts/container_spike.sh").read_text()
         cleanup = "cleanup() {" + source.split("cleanup() {", 1)[1].split("\n}", 1)[0] + "\n}"
-        for failure in ("enumerate", "remove", "network", "remaining"):
-            fake = """
+        fake = """
+mine=1
+net=1
 docker() {
+  printf '%s\\n' "$*" >> "$CALLS"
   case "$*" in
-    "ps -aq --filter label=cortados.spike=1")
+    "ps -aq --filter label=cortados.spike.run=mine")
       [ "$FAILURE" != enumerate ] || return 1
-      printf 'fake-id\\n' ;;
-    "rm -f fake-id") [ "$FAILURE" != remove ] ;;
-    "network rm fake-network") [ "$FAILURE" != network ] ;;
-    "ps -a --filter label=cortados.spike=1") return 0 ;;
+      [ "$mine" = 0 ] || printf 'mine-id\\n' ;;
+    "rm -f mine-id")
+      [ "$FAILURE" != remove ] || return 1
+      [ "$FAILURE" = remaining ] || mine=0 ;;
+    "network ls -q --filter label=cortados.spike.run=mine")
+      [ "$FAILURE" != network_enumerate ] || return 1
+      [ "$net" = 0 ] || printf 'mine-net\\n' ;;
+    "network rm mine-net")
+      [ "$FAILURE" != network ] || return 1
+      net=0 ;;
+    "ps -aq --filter label=cortados.spike=1")
+      [ "$FAILURE" != final ] || return 1
+      [ "$FAILURE" != other_run ] || printf 'other-id\\n'
+      [ "$mine" = 0 ] || printf 'mine-id\\n' ;;
+    "ps -a --filter label=cortados.spike=1")
+      [ "$FAILURE" != other_run ] || printf 'other-id listed\\n' ;;
     *) return 99 ;;
   esac
 }
 """
-            command = "set -euo pipefail\n" + fake + cleanup + """
-network=fake-network
+        command = "set -euo pipefail\n" + fake + cleanup + """
+run_label=cortados.spike.run=mine
 scratch=/synthetic
 trap cleanup EXIT
-true
+exit "$BODY"
 """
-            import os
-            with self.subTest(failure=failure):
-                result = subprocess.run(["bash", "-c", command],
-                                        env={**os.environ, "FAILURE": failure},
-                                        capture_output=True, text=True)
-                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        cases = [(failure, 0, 1) for failure in (
+            "enumerate", "remove", "network_enumerate", "network", "remaining", "final", "other_run")]
+        # A clean run passes; an earlier failure keeps its own status.
+        cases += [("none", 0, 0), ("none", 7, 7), ("remove", 7, 7)]
+        for failure, body, expected in cases:
+            with self.subTest(failure=failure, body=body), tempfile.TemporaryDirectory() as directory:
+                calls = Path(directory) / "calls"
+                result = subprocess.run(
+                    ["bash", "-c", command],
+                    env={**os.environ, "FAILURE": failure, "BODY": str(body), "CALLS": str(calls)},
+                    capture_output=True, text=True)
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, expected, output)
+                removals = [call for call in calls.read_text().splitlines()
+                            if call.startswith(("rm", "kill", "network rm"))]
+                # Another run's container is never removed, and one failed
+                # step never skips the others.
+                wanted = []
+                if failure != "enumerate":
+                    wanted.append("rm -f mine-id")
+                if failure != "network_enumerate":
+                    wanted.append("network rm mine-net")
+                self.assertEqual(removals, wanted)
+                if failure == "other_run":
+                    self.assertIn("other-id listed", output)
 
     def test_scripts_and_dockerfile(self):
         for name in ("container_image.sh", "container_spike.sh"):
