@@ -199,6 +199,30 @@ def image_pins_ok(image: str, block=None, expected=None) -> bool:
     return True
 
 
+def network_ready(block, name="cortados-tasks") -> bool:
+    """Validate stage 3's pre-provisioned network; never create or relax one.
+
+    A name alone is not a boundary: an external network with the right name must
+    not give a stage 2 task unrestricted egress. Missing/unknown fails closed.
+    """
+    rc, out, err = _docker(block, ["network", "inspect", "--format", "{{json .}}", name], CALL_TIMEOUT_S)
+    try:
+        network = json.loads(out) if rc == 0 else None
+    except ValueError:
+        network = None
+    if (not isinstance(network, dict) or network.get("Internal") is not True
+            or not isinstance(network.get("IPAM"), dict)
+            or network["IPAM"].get("Config") != [{"Subnet": block.subnet}]):
+        # Docker may add Gateway/IPRange fields; compare only the subnet while
+        # requiring a single IPv4 address pool (no unaccounted second network).
+        pools = (network.get("IPAM") or {}).get("Config") if isinstance(network, dict) else None
+        if not (isinstance(network, dict) and network.get("Internal") is True
+                and isinstance(pools, list) and len(pools) == 1 and isinstance(pools[0], dict)
+                and pools[0].get("Subnet") == block.subnet):
+            raise IsolationError("egress_unavailable", "internal cortados-tasks network with configured subnet required")
+    return True
+
+
 # ---- the run argv ----
 
 @dataclass

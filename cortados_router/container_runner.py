@@ -36,6 +36,7 @@ def validate(host, *, chrome=False, connectors=None, delegate=False, cwd=None, s
     if host.is_local():
         isolation.version(block)
         isolation.image_pins_ok(IMAGE, block)
+        isolation.network_ready(block, NETWORK)
     return block
 
 
