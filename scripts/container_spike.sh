@@ -130,8 +130,8 @@ test "$state" = "false 0 137"
 printf 'killed-state=PASS\n'
 docker rm "$name"
 printf 'Host ORPHAN scan (must be empty):\n'
-ps -ax -o pid=,command= > "$scratch/host-ps.txt"
-python3 -c 'import re,sys; s=open(sys.argv[1]).read(); matches=[x for x in s.splitlines() if re.search(r"(?:^|[ /])sleep 100000\s*$",x)]; print("\n".join(matches)); assert not matches, "orphan sleep found on host"' "$scratch/host-ps.txt"
+# Never saved to disk: host command lines may hold private arguments.
+ps -ax -o pid=,command= | python3 -c 'import re,sys; s=sys.stdin.read(); assert s.strip(), "empty process list"; matches=[x for x in s.splitlines() if re.search(r"(?:^|[ /])sleep 100000\s*$",x)]; print("\n".join(matches)); assert not matches, "orphan sleep found on host"'
 printf 'All remaining containers (empty required on dedicated spike host):\n'
 docker ps -a
 remaining="$(docker ps -aq)"
