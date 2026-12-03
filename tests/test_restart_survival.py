@@ -1,0 +1,803 @@
+"""#107 slice 1: a provider restart between turns (docs/RESTART-SURVIVAL-107.md). Fake backends only; no vendor CLI and no
+paid call. A "crash" in process abandons the server and the store exactly as a SIGKILL would (no record is written); the
+real-process tests SIGKILL / SIGTERM their own tests/fixtures/restart_provider.py on a throwaway home and port."""
+import contextlib
+import json
+import os
+import shutil
+import signal
+import socket
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+import uuid
+from pathlib import Path
+from unittest import mock
+
+from cortados_router.provider import recovery, server
+from cortados_router.provider.bridge import BridgeError
+from cortados_router.provider.server import ProviderServer, Registry
+
+TOKEN = "test-token"
+FIXTURE = Path(__file__).with_name("fixtures") / "restart_provider.py"
+READ = {"name": "Read", "description": "Read", "input_schema": {"type": "object", "properties": {}}}
+READ_FN = {"type": "function", "name": "Read", "description": "Read", "parameters": {"type": "object", "properties": {}}}
+HEADERS = {"X-Claude-Code-Session-Id": "8c0f6a52-restart", "User-Agent": "claude-cli/2.1.304 (external, cli)"}
+
+
+class Backend:
+    """A backend with no process: it answers "echo: <text>"; `world` (shared by a test) hooks and records it."""
+
+    def __init__(self, world, kw):
+        self.id, self.kw, self.world = uuid.uuid4().hex, kw, world
+        self.history, self.lock, self.last_used, self.closed = [], threading.Lock(), time.time(), False
+
+    def send_user(self, content, timeout):
+        if self.world.on_send:
+            self.world.on_send(self)
+        self.text = content[-1].get("text", "")
+        self.world.sent.append(self.text)
+
+    def deliver(self, results, timeout=None):
+        self.text = "result"
+        self.world.sent.append(self.text)
+
+    def run_turn(self, timeout):
+        if self.world.on_run:
+            self.world.on_run(self)
+        if self.text.endswith("use tool"):
+            return ([{"type": "tool_use", "id": "toolu_" + uuid.uuid4().hex[:12], "name": "Read",
+                      "input": {"file_path": "SECRET-ARGUMENT"}}], "tool_use", {})
+        return [{"type": "text", "text": "echo: " + self.text}], "end_turn", {}
+
+    def close(self):
+        self.closed = True
+
+
+class World(unittest.TestCase):
+    """One provider "life" at a time over one throwaway home."""
+
+    ROUTE = {"provider": "claude-cli", "model": "claude-test-model", "band": "R2", "context_length": 200000,
+             "answers": {"secret": "SECRET-PROMPT"}, "decision": {"text": "SECRET-PROMPT"},
+             "route": {"hard_rules": ["SECRET-PROMPT"], "chosen": {"lane": "claude", "pool": "weekly", "provider": "claude-cli",
+                                                                   "model": "claude-test-model", "api_key": "SECRET-KEY"}}}
+
+    def setUp(self):
+        self.home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.home, True)
+        self.env(CORTADOS_HOME=self.home, CORTADOS_PROVIDER_RESTART_SURVIVAL="on")
+        self.sent, self.backends, self.routed = [], [], []
+        self.on_send = self.on_run = self.on_create = None
+        self.httpd = None
+        self.start()
+        self.addCleanup(self.crash)
+
+    def env(self, **kw):
+        p = mock.patch.dict(os.environ, kw)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def start(self):
+        def make(reg, **kw):
+            if self.on_create:
+                self.on_create()
+            b = Backend(self, kw)
+            self.backends.append(b)
+            return b
+
+        def router(body, client, **kw):
+            self.routed.append(client)
+            return {**self.ROUTE, "route_id": f"r{len(self.routed)}"}
+
+        self.reg = Registry(gateway_url="", token=TOKEN, router=router, executed=lambda r: None, codex_home=self.home,
+                            session_factories={"claude-cli": lambda reg, **kw: make(reg, **kw),
+                                               "codex-cli": lambda reg, **kw: make(reg, **kw)})
+        self.store = server.open_recovery()
+        self.reg.attach_recovery(self.store)
+        self.httpd = ProviderServer(("127.0.0.1", 0), self.reg)
+        self.url = f"http://127.0.0.1:{self.httpd.server_port}"
+        threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+
+    def crash(self):
+        """The process is gone: nothing is written on the way out; the OS drops the lock."""
+        if self.httpd is None:
+            return
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.httpd = None
+        if self.store is not None:
+            self.store.close()
+
+    def restart(self):
+        self.crash()
+        self.start()
+
+    def post(self, messages, headers=None, token=TOKEN, stream=False, path="/v1/messages", tools=None, key="messages"):
+        body = {"model": "cortados", "tools": tools or [READ], key: messages, "stream": stream}
+        req = urllib.request.Request(self.url + path, data=json.dumps(body).encode(), method="POST",
+                                     headers={"content-type": "application/json", "authorization": f"Bearer {token}",
+                                              **HEADERS, **(headers or {})})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            raw = r.read().decode()
+            return raw if stream else json.loads(raw)
+
+    def refused(self, messages, **kw):
+        """(status, message, x-should-retry) of a refused request."""
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            self.post(messages, **kw)
+        e = cm.exception
+        return e.code, json.loads(e.read())["error"]["message"], e.headers.get("x-should-retry")
+
+    def terminal(self, code, messages, **kw):
+        n, m = len(self.backends), len(self.routed)
+        with self.assertLogs("cortados.provider", "WARNING") as logs:
+            status, msg, retry = self.refused(messages, **kw)
+        self.assertEqual((status, retry), (400, "false"), msg)
+        self.assertTrue(any(f"rebuild=refused:{code}" in line for line in logs.output), logs.output)
+        self.assertEqual((len(self.backends), len(self.routed)), (n, m))    # no backend, no fresh route
+        return msg
+
+    def converse(self, *texts, headers=None):
+        history = []
+        for t in texts:
+            history.append({"role": "user", "content": t})
+            history.append({"role": "assistant", "content": self.post(history, headers=headers)["content"]})
+        return history
+
+    def rows(self):
+        db = sqlite3.connect(os.path.join(self.home, "recovery", "v1", "state.sqlite"))
+        db.row_factory = sqlite3.Row
+        with contextlib.closing(db):
+            return [dict(r) for r in db.execute("SELECT * FROM conversation ORDER BY created_at")]
+
+    def lineages(self):
+        db = sqlite3.connect(os.path.join(self.home, "recovery", "v1", "state.sqlite"))
+        with contextlib.closing(db):
+            return list(db.execute("SELECT used, pending FROM lineage"))
+
+    def sql(self, *stmts):
+        db = sqlite3.connect(os.path.join(self.home, "recovery", "v1", "state.sqlite"))
+        with contextlib.closing(db):
+            for s in stmts:
+                db.execute(s)
+            db.commit()
+
+    def failing_store(self, method):
+        p = mock.patch.object(self.store, method, side_effect=recovery.RecoveryError("write_failed"))
+        p.start()
+        return p
+
+
+def u(text):
+    return {"role": "user", "content": text}
+
+
+class CommitAndRestartTests(World):
+    def test_committed_conversation_survives_restart_on_its_frozen_route(self):
+        history = self.converse("hello", "second")
+        (row,) = self.rows()
+        self.assertEqual((row["state"], row["length"]), ("COMMITTED", 2))
+        self.restart()
+        r = self.post(history + [u("third")])
+        self.assertTrue(r["content"][0]["text"].endswith("third"))
+        self.assertEqual(len(self.routed), 1)                               # never re-scored
+        self.assertEqual(self.backends[-1].kw["model"], "claude-test-model")
+        (s,) = self.reg.sessions.values()
+        self.assertEqual(s.route["route_id"], "r1")
+        self.assertEqual(s.route["route"]["chosen"]["lane"], "claude")       # what the quota floor reads
+        self.assertEqual(s.rebuild_budget.used, 1)
+        (row,) = self.rows()                                                 # the old record was replaced
+        self.assertEqual((row["id"], row["state"], row["length"]), (s.id, "COMMITTED", 3))
+        history += [u("third"), {"role": "assistant", "content": r["content"]}]
+        self.assertEqual(self.post(history + [u("4")])["content"][0]["text"], "echo: 4")
+        self.assertEqual(len(self.backends), 2)
+
+    def test_codex_conversation_survives_restart(self):
+        self.ROUTE = {**World.ROUTE, "provider": "codex-cli", "model": "gpt-test"}
+        history = self.converse("hello")
+        home = os.path.realpath(self.home)
+        self.assertEqual(self.backends[0].kw["codex_home"], home)
+        self.restart()
+        self.reg.codex_home = tempfile.gettempdir()                          # the default moved meanwhile
+        self.post(history + [u("second")])
+        self.assertEqual(self.backends[1].kw["codex_home"], home)            # the frozen login, not the new default
+
+    def test_a_moved_codex_login_is_refused_not_replaced(self):
+        self.ROUTE = {**World.ROUTE, "provider": "codex-cli", "model": "gpt-test"}
+        login = os.path.join(self.home, "codex")
+        os.mkdir(login)
+        self.reg.codex_home = login
+        history = self.converse("hello")
+        os.rmdir(login)
+        self.restart()
+        self.terminal("binding_unavailable", history + [u("second")])
+
+    def test_pending_tool_call_is_answered_after_restart(self):
+        history = [u("please use tool")]
+        use = self.post(history)["content"]
+        self.restart()
+        history += [{"role": "assistant", "content": use},
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": use[0]["id"], "content": "ok"}]}]
+        self.post(history)
+        self.assertEqual(len(self.backends), 2)
+
+    def test_first_recovered_turn_is_running_before_dispatch(self):
+        history = self.converse("hello")
+        self.restart()
+        seen = []
+        self.on_send = lambda b: seen.append([(r["id"], r["state"]) for r in self.rows()])
+        self.post(history + [u("second")])
+        self.assertEqual(seen, [[(self.backends[-1].id, "RUNNING_UNKNOWN")]])
+
+    def test_a_crash_after_a_recovered_turn_started_is_inflight_unknown(self):
+        history = self.converse("hello")
+        self.restart()
+        with mock.patch.object(Backend, "run_turn", side_effect=KeyboardInterrupt):   # this thread dies; nothing is written
+            with mock.patch.object(threading, "excepthook"):
+                with self.assertRaises(Exception):
+                    self.post(history + [u("second")])
+        self.restart()
+        self.terminal("inflight_unknown", history + [u("second")])
+
+
+class AnchorTests(World):
+    def test_previous_anchor_with_same_input_is_lost_reply(self):
+        history = self.converse("hello", "second")
+        self.restart()
+        msg = self.terminal("lost_reply", history[:2] + [u("second")])
+        self.assertIn("start a new conversation", msg)
+        self.assertTrue(self.post(history + [u("third")]))                   # its own anchor still recovers
+
+    def test_previous_anchor_with_other_input_is_no_writer(self):
+        history = self.converse("hello", "second")
+        self.restart()
+        self.terminal("no_writer", history[:2] + [u("another direction")])
+
+    def test_running_anchor_is_inflight_unknown(self):
+        history = self.converse("hello")
+        self.sql("UPDATE conversation SET state='RUNNING_UNKNOWN', digest=''")
+        self.crash()
+        self.reseal()
+        self.start()
+        self.terminal("inflight_unknown", history + [u("second")])
+
+    def reseal(self):
+        """Give every edited row a valid digest, as the store itself would have written it."""
+        for row in self.rows():
+            self.sql(f"UPDATE conversation SET digest='{recovery.row_digest(row)}' WHERE id='{row['id']}'")
+
+    def test_duplicate_durable_anchors_are_terminal(self):
+        history = self.converse("hello")
+        (row,) = self.rows()
+        twin = {**row, "id": uuid.uuid4().hex}
+        twin["digest"] = recovery.row_digest(twin)
+        cols = ", ".join(twin)
+        db = sqlite3.connect(os.path.join(self.home, "recovery", "v1", "state.sqlite"))
+        with contextlib.closing(db):
+            db.execute(f"INSERT INTO conversation ({cols}) VALUES ({', '.join('?' * len(twin))})", list(twin.values()))
+            db.commit()
+        self.restart()
+        self.terminal("ambiguous_writer", history + [u("second")])
+
+    def test_wrong_scope_gets_generic_refusal(self):
+        history = self.converse("hello")
+        self.restart()
+        msg = self.terminal("no_writer", history + [u("x")], headers={"X-Claude-Code-Session-Id": "another"})
+        self.assertIn("no live conversation of this client", msg)
+        self.assertTrue(self.post(history + [u("mine")]))
+
+    def test_wrong_bearer_fails_before_lookup(self):
+        history = self.converse("hello")
+        self.restart()
+        with mock.patch.object(self.reg, "find", side_effect=AssertionError("looked up")):
+            self.assertEqual(self.refused(history + [u("x")], token="nope")[0], 401)
+
+    def test_a_request_in_another_band_window_never_continues_a_durable_record(self):
+        history = self.converse("hello")
+        self.restart()
+        (rec,) = self.reg.recoverable.values()
+        self.assertIsNone((rec.route or {}).get(server.ASKED_WINDOW_KEY))
+        turn = server.anthropic_wire.parse_request({"tools": [READ], "messages": history + [u("x")]})
+        with self.assertRaises(server.Fork):
+            self.reg.find(turn, None, rec.scope, rec.wire_path, client=rec.client, window="R2")
+
+
+class InProcessTests(World):
+    def test_normal_continuation_and_retry_replay_with_flag_on(self):
+        history = self.converse("hello", "second")
+        again = self.post(history[:2] + [u("second")])                       # a lost response, retried in process
+        self.assertEqual(again["content"], history[3]["content"])
+        self.assertEqual((len(self.backends), self.sent), (1, ["hello", "second"]))
+        self.post(history[:2] + [u("edited")])                               # a branch, as without the flag
+        self.assertEqual(len(self.backends), 2)
+
+    def test_identical_openings_are_not_refused(self):
+        a, b = self.converse("same"), self.converse("same")
+        self.assertEqual(len(self.backends), 2)
+        self.restart()
+        self.post([u("same")])                                               # an opening resent after a crash opens fresh
+        self.assertEqual(len(self.routed), 3)
+        self.assertEqual(a, b)
+
+    def test_idle_expiry(self):
+        history = self.converse("hello")
+        (s,) = self.reg.sessions.values()
+        s.last_used = time.time() - server.IDLE_S - 1
+        self.reg.reap(server.IDLE_S)
+        self.assertIsNotNone(self.rows()[0]["closed_at"])                    # reaped, recorded first
+        self.restart()
+        self.assertEqual(len(self.reg.recoverable), 1)
+        self.crash()
+        real = time.time
+        with mock.patch.object(recovery.time, "time", lambda: real() + server.recover_ttl_s() + 5):
+            self.start()
+            self.assertEqual(self.reg.recoverable, {})
+            self.assertEqual(self.rows(), [])
+            self.terminal("no_writer", history + [u("late")])
+
+    def test_a_run_past_its_own_deadline_is_not_recovered(self):
+        history = self.converse("hello", headers={"x-cortados-run-id": "t20261202000000-aaaaaaaa"})
+        (s,) = self.reg.sessions.values()
+        s.run_since -= server.CHILD_RUN_MAX_S
+        history += [u("2")]
+        history += [{"role": "assistant", "content": self.post(history, headers={
+            "x-cortados-run-id": "t20261202000000-aaaaaaaa"})["content"]}]
+        self.restart()
+        self.assertEqual(self.reg.recoverable, {})
+
+    def test_a_dropped_conversation_leaves_no_record(self):
+        self.converse("hello")
+        (s,) = self.reg.sessions.values()
+        self.reg.drop(s)
+        self.assertEqual(self.rows(), [])
+
+    def test_a_reap_whose_record_cannot_be_written_keeps_the_conversation(self):
+        self.converse("hello")
+        (s,) = self.reg.sessions.values()
+        s.last_used = time.time() - server.IDLE_S - 1
+        p = self.failing_store("put")
+        with self.assertLogs("cortados.provider", "ERROR"):
+            self.reg.reap(server.IDLE_S)
+        p.stop()
+        self.assertEqual(list(self.reg.sessions.values()), [s])
+        self.assertFalse(s.closed)
+
+
+class FailureTests(World):
+    def test_dispatch_intent_write_failure_sends_nothing_and_keeps_committed(self):
+        history = self.converse("hello")
+        p = self.failing_store("put")
+        status, _, _ = self.refused(history + [u("second")])
+        p.stop()
+        self.assertEqual((status, self.sent), (503, ["hello"]))
+        self.assertEqual(self.rows()[0]["state"], "COMMITTED")
+        self.post(history + [u("second")])                                   # the same backend still serves it
+        self.assertEqual(len(self.backends), 1)
+
+    def test_an_ambiguous_intent_write_is_restored_to_committed(self):
+        history = self.converse("hello")
+        real = self.store.put
+
+        def written_then_failed(rec, **kw):
+            real(rec, **kw)
+            raise recovery.RecoveryError("write_failed")
+        with mock.patch.object(self.store, "put", side_effect=written_then_failed):
+            self.assertEqual(self.refused(history + [u("second")])[0], 503)
+        self.assertEqual(self.sent, ["hello"])
+        self.restart()
+        self.post(history + [u("second")])                                   # nothing was sent: still committed
+
+    def test_failed_dispatch_is_terminal(self):
+        history = self.converse("hello")
+
+        def boom(b):
+            raise BridgeError("the headless CLI exited with code 1")
+        self.on_send = boom
+        self.assertEqual(self.refused(history + [u("second")])[0], 502)
+        self.on_send = None
+        self.assertTrue(self.backends[0].closed)
+        self.assertEqual(self.rows()[0]["state"], "FAILED_UNKNOWN")
+        self.assertEqual(self.refused(history + [u("second")])[0], 400)      # the tombstone, as today
+        self.restart()
+        self.terminal("inflight_unknown", history + [u("second")])
+
+    def test_an_unexpected_error_after_dispatch_closes_the_backend(self):
+        history = self.converse("hello")
+
+        def bug(b):
+            raise RuntimeError("bug")
+        self.on_run = bug
+        self.assertEqual(self.refused(history + [u("second")])[0], 502)
+        self.on_run = None
+        self.assertTrue(self.backends[0].closed)
+        self.assertEqual(self.rows()[0]["state"], "FAILED_UNKNOWN")
+
+    def test_commit_write_failure_exposes_no_reply(self):
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                history = self.converse(f"hello {stream}")
+                real, calls = self.store.put, []
+
+                def second_fails(rec, **kw):
+                    calls.append(rec["state"])
+                    if rec["state"] == "COMMITTED":
+                        raise recovery.RecoveryError("write_failed")
+                    return real(rec, **kw)
+                with mock.patch.object(self.store, "put", side_effect=second_fails):
+                    if stream:
+                        raw = self.post(history + [u("second")], stream=True)
+                        self.assertIn("event: error", raw)
+                        self.assertNotIn("echo: second", raw)
+                        self.assertNotIn("content_block", raw)
+                    else:
+                        self.assertEqual(self.refused(history + [u("second")])[0], 502)
+                self.assertEqual(calls, ["RUNNING_UNKNOWN", "COMMITTED"])
+                self.assertTrue(self.backends[-1].closed)
+                self.assertEqual(self.reg.sessions, {})
+                self.assertEqual(self.rows()[-1]["state"], "FAILED_UNKNOWN")
+                self.assertEqual(self.refused(history + [u("second")])[0], 400)
+
+    def test_an_opening_whose_commit_fails_exposes_no_reply(self):
+        p = self.failing_store("put")
+        self.assertEqual(self.refused([u("hello")])[0], 502)
+        p.stop()
+        self.assertEqual((self.reg.sessions, self.rows()), ({}, []))
+        self.assertTrue(self.backends[0].closed)
+
+    def test_uncommitted_reply_is_not_replayed(self):
+        history = self.converse("hello")
+        real, at_commit, go = self.store.put, threading.Event(), threading.Event()
+
+        def slow(rec, **kw):
+            if rec["state"] == "COMMITTED":
+                at_commit.set()
+                go.wait(10)
+                raise recovery.RecoveryError("write_failed")
+            return real(rec, **kw)
+        with mock.patch.object(self.store, "put", side_effect=slow):
+            out = []
+            t = threading.Thread(target=lambda: out.append(self.refused(history + [u("second")])[0]))
+            t.start()
+            self.assertTrue(at_commit.wait(10))
+            try:
+                # The reply is in memory but not durable: a retry is told to come back, never handed it.
+                self.assertEqual(self.refused(history + [u("second")])[0], server.BUSY_STATUS)
+            finally:
+                go.set()
+                t.join(10)
+        self.assertEqual(out, [502])
+
+
+class BudgetTests(World):
+    def test_rebuild_budget_survives_restart(self):
+        history = self.converse("hello")
+        with mock.patch.object(server, "REBUILD_MAX", 2):
+            for i in range(2):
+                self.restart()
+                history.append(u(str(i)))
+                history.append({"role": "assistant", "content": self.post(history)["content"]})
+            self.assertEqual(self.lineages(), [(2, 0)])
+            self.restart()
+            status, msg, retry = self.refused(history + [u("x")])
+        self.assertEqual((status, retry), (400, "false"))
+        self.assertIn("rebuild limit (2 rebuilds)", msg)
+
+    def test_crash_pending_budget_is_charged(self):
+        history = self.converse("hello")
+        self.sql("UPDATE lineage SET pending=1")
+        self.restart()
+        self.assertEqual(self.lineages(), [(1, 0)])
+        self.post(history + [u("x")])
+        self.assertEqual(self.lineages(), [(2, 0)])
+
+    def test_budget_is_reserved_before_the_backend_starts(self):
+        history = self.converse("hello")
+        self.restart()
+        seen = []
+        self.on_create = lambda: seen.append(self.lineages())
+        self.post(history + [u("x")])
+        self.assertEqual((seen, self.lineages()), ([[(0, 1)]], [(1, 0)]))
+
+    def test_failed_start_releases_only_when_no_backend_started(self):
+        history = self.converse("hello")
+        self.restart()
+        for text, used in (("cannot start 'claude' as the headless Claude CLI: gone", 0),
+                           ("the headless CLI exited with code 1", 1)):
+            with self.subTest(text=text):
+                def boom():
+                    raise BridgeError(text)
+                self.on_create = boom
+                self.assertEqual(self.refused(history + [u("x")])[0], 502)
+                self.assertEqual(self.lineages(), [(used, 0)])
+                (rec,) = self.reg.recoverable.values()
+                self.assertEqual((rec.rebuild_budget.used, rec.rebuild_budget.pending), (used, 0))
+        self.on_create = None
+        self.post(history + [u("x")])                                        # the record itself was kept
+
+    def test_publication_write_failure_closes_the_new_backend_and_charges_it(self):
+        history = self.converse("hello")
+        self.restart()
+        p = self.failing_store("publish")
+        self.assertEqual(self.refused(history + [u("x")])[0], 503)
+        p.stop()
+        self.assertTrue(self.backends[-1].closed)
+        self.assertEqual(self.reg.sessions, {})
+        (rec,) = self.reg.recoverable.values()
+        self.assertEqual((rec.rebuild_budget.used, rec.rebuild_budget.pending), (1, 0))
+        self.assertEqual(self.sent, ["hello"])
+
+    def test_two_recoverers_start_one_backend(self):
+        history = self.converse("hello")
+        self.restart()
+        barrier, out = threading.Barrier(2), []
+
+        def go():
+            barrier.wait()
+            try:
+                out.append(self.post(history + [u("x")])["content"])
+            except urllib.error.HTTPError as exc:
+                out.append(exc.code)
+        ts = [threading.Thread(target=go) for _ in range(2)]
+        [t.start() for t in ts]
+        [t.join(20) for t in ts]
+        self.assertEqual(len(self.backends), 2)                              # the original and ONE replacement
+        self.assertEqual(len(self.sent), 2)                                  # one dispatch of the recovered turn
+        self.assertTrue(any(isinstance(o, list) for o in out), out)
+
+
+class StoreTests(World):
+    def path(self, *p):
+        return os.path.join(self.home, "recovery", "v1", *p)
+
+    def open_fails(self, code):
+        with self.assertLogs("cortados.provider", "ERROR") as logs:
+            with self.assertRaises(recovery.RecoveryError) as cm:
+                server.open_recovery()
+        self.assertEqual(cm.exception.code, code)
+        self.assertTrue(any(code in line for line in logs.output))
+
+    def test_second_provider_cannot_acquire_store(self):
+        self.open_fails("store_locked")
+        self.crash()
+        self.start()
+
+    def test_flag_off_writes_nothing(self):
+        history = self.converse("hello")
+        self.crash()
+        before = {p.name: p.read_bytes() for p in Path(self.path()).iterdir()}
+        for value in ("off", ""):
+            with mock.patch.dict(os.environ, {"CORTADOS_PROVIDER_RESTART_SURVIVAL": value}):
+                with mock.patch.object(recovery.Store, "open", side_effect=AssertionError("opened")):
+                    self.start()
+                    self.assertIsNone(self.store)
+                    self.terminal("no_writer", history + [u("x")])           # existing records are not read
+                    self.converse("other")
+                    self.crash()
+        self.assertEqual({p.name: p.read_bytes() for p in Path(self.path()).iterdir()}, before)
+        self.start()                                                         # ...and are there for a later flag-on start
+        self.post(history + [u("x")])
+
+    def test_flag_off_creates_no_directory(self):
+        self.crash()
+        shutil.rmtree(os.path.join(self.home, "recovery"))
+        with mock.patch.dict(os.environ):
+            del os.environ["CORTADOS_PROVIDER_RESTART_SURVIVAL"]
+            self.start()
+            self.converse("hello")
+            self.crash()
+        self.assertFalse(os.path.exists(os.path.join(self.home, "recovery")))
+
+    def test_bad_flag_value_is_refused(self):
+        with mock.patch.dict(os.environ, {"CORTADOS_PROVIDER_RESTART_SURVIVAL": "yes please"}):
+            with self.assertRaises(ValueError):
+                server.open_recovery()
+
+    def test_corrupt_store_is_refused_and_kept(self):
+        self.converse("hello")
+        self.crash()
+        for junk in (b"not a database at all, sorry" * 50, b""):
+            Path(self.path("state.sqlite")).write_bytes(junk)
+            self.open_fails("store_corrupt")
+            self.assertEqual(Path(self.path("state.sqlite")).read_bytes(), junk)
+
+    def test_unknown_schema_is_refused(self):
+        self.crash()
+        self.sql("PRAGMA user_version=99")
+        self.open_fails("store_schema")
+
+    def test_missing_database_is_not_recreated(self):
+        self.crash()
+        os.unlink(self.path("state.sqlite"))
+        self.open_fails("store_missing")
+        self.assertFalse(os.path.exists(self.path("state.sqlite")))
+
+    def test_unsafe_store_is_refused(self):
+        self.crash()
+        db, lock, real = self.path("state.sqlite"), self.path("provider.lock"), os.path.join(self.home, "elsewhere")
+        for p in (db, lock):
+            os.chmod(p, 0o644)
+            self.open_fails("store_unsafe")
+            os.chmod(p, 0o600)
+        for d in (self.path(), os.path.join(self.home, "recovery")):
+            os.chmod(d, 0o755)
+            self.open_fails("store_unsafe")
+            os.chmod(d, 0o700)
+        os.link(db, real)
+        self.open_fails("store_unsafe")
+        os.unlink(real)
+        for p in (db, lock, self.path()):
+            os.rename(p, real)
+            os.symlink(real, p)
+            self.open_fails("store_unsafe")
+            os.unlink(p)
+            os.rename(real, p)
+        os.symlink(real, self.path("state.sqlite-journal"))
+        self.open_fails("store_unsafe")
+        os.unlink(self.path("state.sqlite-journal"))
+        self.start()
+
+    def test_store_modes(self):
+        self.converse("hello")
+        self.assertEqual(stat.S_IMODE(os.stat(self.path()).st_mode), 0o700)
+        for p in Path(self.path()).iterdir():
+            self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o600, p)
+
+    def test_corrupt_record_is_terminal(self):
+        history = self.converse("hello")
+        self.sql("""UPDATE conversation SET binding='{"provider": "claude-cli", "model": "another"}'""")
+        self.crash()
+        with self.assertLogs("cortados.provider", "ERROR"):
+            self.start()
+        self.assertEqual(self.reg.recoverable, {})
+        self.terminal("recovery_corrupt", history + [u("x")])
+        self.assertEqual(len(self.rows()), 1)                                # kept, not replaced
+
+    def test_store_holds_no_request_or_reply_text(self):
+        self.post([u("SECRET-PROMPT please use tool")])
+        self.converse("SECRET-PROMPT")
+        raw = b"".join(p.read_bytes() for p in Path(self.path()).iterdir())
+        for secret in (b"SECRET", b"echo:", TOKEN.encode(), b"8c0f6a52", b"api_key", b"hard_rules", b"toolu_"):
+            self.assertNotIn(secret, raw)
+
+    def test_record_count_is_bounded(self):
+        with mock.patch.object(server, "RECOVERABLE_MAX", 2):
+            for i in range(4):
+                self.converse(f"m{i}", headers={"X-Claude-Code-Session-Id": f"c{i}"})
+            self.assertEqual(len(self.rows()), 4)                            # live ones are never evicted
+            self.restart()
+            self.assertEqual((len(self.rows()), len(self.reg.recoverable)), (2, 2))
+
+    def test_a_conversation_the_contract_excludes_is_never_recorded(self):
+        for path, s in (("no identity", {"X-Claude-Code-Session-Id": ""}),):
+            with self.subTest(path):
+                self.converse("hello", headers=s)
+                self.assertEqual(self.rows(), [])
+        self.assertFalse(self.reg._recordable(server.LocalSession(self.reg, model="m")))
+        self.assertFalse(self.reg._recordable(server.ApiSession(self.reg, model="m")))
+        self.assertFalse(self.reg._recordable(server.VendorSession(self.reg, model="m")))
+
+
+class Process:
+    """tests/fixtures/restart_provider.py as a child of this test; nothing else is ever signalled."""
+
+    def __init__(self, case, **env):
+        self.case, self.home, self.work = case, tempfile.mkdtemp(), Path(tempfile.mkdtemp())
+        case.addCleanup(shutil.rmtree, self.home, True)
+        case.addCleanup(shutil.rmtree, str(self.work), True)
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.port = s.getsockname()[1]
+        self.env = {**os.environ, "CORTADOS_HOME": self.home, "CORTADOS_PROVIDER_RESTART_SURVIVAL": "on",
+                    "CORTADOS_SCARCITY_REFRESH": "off", "CORTADOS_VENDOR_LANES_CONFIG": "/nonexistent", **env}
+        self.p = None
+        case.addCleanup(self.kill)
+        self.start()
+
+    def start(self):
+        self.p = subprocess.Popen([sys.executable, "-B", str(FIXTURE), str(self.port), str(self.work)], env=self.env,
+                                  stdout=subprocess.DEVNULL, stderr=open(self.work / "log", "a"))
+        end = time.time() + 30
+        while time.time() < end:
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{self.port}/health", timeout=2).read()
+                return
+            except OSError:
+                if self.p.poll() is not None:
+                    break
+                time.sleep(0.05)
+        self.case.fail("provider did not start: " + (self.work / "log").read_text()[-2000:])
+
+    def kill(self):
+        if self.p is not None and self.p.poll() is None:
+            self.p.kill()
+            self.p.wait(10)
+
+    def lines(self, name):
+        f = self.work / name
+        return f.read_text().splitlines() if f.exists() else []
+
+    def wait_dispatched(self, n):
+        end = time.time() + 20
+        while len(self.lines("dispatched")) < n:
+            self.case.assertLess(time.time(), end, "turn never dispatched")
+            time.sleep(0.02)
+
+    def post(self, wire, items, timeout=40, stream=False):
+        path, key, tools = (("/v1/messages", "messages", [READ]) if wire == "messages" else
+                            ("/v1/responses", "input", [READ_FN]))
+        ident = {"X-Claude-Code-Session-Id": "e2e"} if wire == "messages" else {"session-id": "e2e"}
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", method="POST", headers={
+            "content-type": "application/json", "authorization": f"Bearer {TOKEN}", "user-agent": "fake-child/1", **ident},
+            data=json.dumps({"model": "cortados", "tools": tools, key: items, "stream": stream,
+                             **({"instructions": "s"} if wire == "responses" else {})}).encode())
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read())
+
+    @staticmethod
+    def user(wire, text):
+        return u(text) if wire == "messages" else {"type": "message", "role": "user",
+                                                   "content": [{"type": "input_text", "text": text}]}
+
+    @staticmethod
+    def reply(wire, r):
+        return [{"role": "assistant", "content": r["content"]}] if wire == "messages" else r["output"]
+
+
+class Kill9Tests(unittest.TestCase):
+    def test_kill9_between_turns_child_finishes(self):
+        prov = Process(self)
+        history, effects = [u("please use tool")], 0
+        r = prov.post("messages", history)
+        for _ in range(2):                                                   # two tools, a SIGKILL before each answer
+            use = r["content"][0]
+            effects += 1                                                     # the child runs its tool exactly once
+            prov.p.kill()
+            prov.p.wait(10)
+            prov.start()
+            history += [{"role": "assistant", "content": r["content"]},
+                        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": use["id"], "content": "ok"}]
+                         + ([{"type": "text", "text": "use tool"}] if effects == 1 else [])}]
+            r = prov.post("messages", history)
+            if effects == 1 and r["content"][0]["type"] != "tool_use":
+                break
+        self.assertIn(r["content"][0]["type"], ("text", "tool_use"))
+        self.assertEqual(set(prov.lines("backends")), {"fake-model"})
+        self.assertEqual(len(prov.lines("backends")), 1 + effects)
+
+    def test_kill9_mid_turn_is_refused(self):
+        prov = Process(self)
+        history = [u("hello")]
+        history += Process.reply("messages", prov.post("messages", history)) + [u("block")]
+        err = []
+
+        def ask():
+            try:
+                prov.post("messages", history)
+            except Exception as exc:
+                err.append(type(exc).__name__)
+        t = threading.Thread(target=ask)
+        t.start()
+        prov.wait_dispatched(2)
+        prov.p.kill()
+        prov.p.wait(10)
+        t.join(20)
+        self.assertTrue(err)
+        prov.start()
+        for _ in range(2):                                                   # terminal, and stays so
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                prov.post("messages", history)
+            self.assertEqual((cm.exception.code, cm.exception.headers.get("x-should-retry")), (400, "false"))
+            self.assertIn("may already have run", cm.exception.read().decode())
+        self.assertEqual(len(prov.lines("backends")), 1)                     # no replacement backend
+        self.assertEqual(len(prov.lines("dispatched")), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
