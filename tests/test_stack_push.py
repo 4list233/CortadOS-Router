@@ -697,6 +697,31 @@ class PushOnPassTests(_Base):
                 finally:
                     git("config", "--local", "--unset-all", key, cwd=rec["repo_dir"])
 
+    def test_unparseable_clone_config_is_refused_and_settled_to_held(self):
+        d, rec = self.task()
+        self.commit(rec)
+        self.verdict(d, rec=rec)
+        common = git("rev-parse", "--git-common-dir", cwd=rec["repo_dir"]).strip()
+        config = os.path.join(rec["repo_dir"], common, "config")
+        with open(config) as f:
+            original = f.read()
+        try:
+            with open(config, "a") as f:
+                f.write("\n[unterminated\n")
+            out = self.assert_held_unpushed(d, rec, "skipped:git_config")
+            self.assertEqual(out["reason_code"], "clone_protection_failed", out)
+            self.assertIn("could not protect the clone", out["reason"])
+            self.assertIn("bad config", out["reason"])
+            self.assertFalse(os.path.exists(rec["path"]))
+            self.assertTrue(os.path.isdir(out["path"]))
+            self.assertEqual(os.path.dirname(out["path"]), os.path.join(self.root, "held"))
+            self.assertNotIn("settle_deferred", out)
+            self.assertEqual(ws.read_index(self.root)[rec["task_id"]]["state"], "held")
+            self.assertTrue(os.path.isfile(os.path.join(out["path"], "work.txt")))
+        finally:
+            with open(config, "w") as f:
+                f.write(original)
+
     # --- push URL provenance (#161 review round 3) -----------------------------------------------------------------
 
     def _attacker(self):
