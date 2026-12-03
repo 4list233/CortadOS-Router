@@ -20,6 +20,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import unittest.mock
 
 from cortados_router import connectors
 from cortados_router.broker import audit, paths
@@ -372,7 +373,9 @@ class PathsGuard(unittest.TestCase):
         for root, state in ((paths.ROOT_DIR, "/tmp/x"), ("/tmp/x", paths.STATE_DIR),
                             ("/private" + paths.ROOT_DIR, "/tmp/x"), (paths.ROOT_DIR.upper(), "/tmp/x"),
                             ("/tmp/../var/db/cortados-broker", "/tmp/x"),
-                            (os.path.expanduser("~/.config/cortados/broker"), "/tmp/x")):
+                            (os.path.expanduser("~/.config/cortados/broker"), "/tmp/x"),
+                            ("/var/run/cortados-broker-mint", "/tmp/x"), ("/var/run/cortados-broker-owner", "/tmp/x"),
+                            ("/var/run/cortados-broker-checkpoint/x", "/tmp/x")):
             with self.subTest(root=root, state=state), self.assertRaises(paths.PathsError):
                 paths.Layout(root, state)
         with self.assertRaises(paths.PathsError):
@@ -641,7 +644,59 @@ class Redaction(BrokerAuditBase):
         self.assertEqual(audit.EVENTS, frozenset(
             "audit_genesis token_minted token_revoked token_expired approval_requested approval_granted approval_denied "
             "approval_consumed approval_expired call_decision call_outcome secret_set secret_removed secret_outcome "
-            "broker_start broker_stop broker_recovered audit_rotated audit_retained audit_repaired".split()))
+            "broker_start broker_stop broker_recovered audit_rotated audit_retained audit_repaired "
+            "rule_suggested rule_accepted rule_used rule_removed rule_expired".split()))
+
+    def test_rule_records(self):
+        """Round 6, 5.6: every step of a narrow rule is recorded by id and target hash, never by value."""
+        self.init()
+        log = self.start()
+        rule = dict(rule_id=self.cid(1), server="slack", tool="post_message", call_hash=self.chash(1))
+        accepted = dict(rule, principal=OWNER, **self.approver())
+        log.append("rule_suggested", **rule)
+        log.append("rule_accepted", **accepted)
+        log.append("rule_used", task_id=TASK, call_id=self.cid(2), **rule)
+        log.append("rule_removed", principal=OWNER, **rule)
+        log.append("rule_expired", **rule)
+        call = dict(task_id=TASK, call_id=self.cid(2), server="slack", tool="post_message", call_hash=self.chash(1),
+                    decision="allowed")
+        self.assertEqual(log.append("call_decision", reason="rule", rule_id=self.cid(1), **call)["rule_id"], self.cid(1))
+        for event, fields in (("rule_accepted", rule),                              # nobody accepted it
+                              ("rule_accepted", dict(accepted, approving_principal="cortadosrunner")),
+                              ("rule_suggested", dict(rule, targets={"channel": "CANARY"})),
+                              ("call_decision", dict(call, reason="rule")),         # a rule with no id
+                              ("call_decision", dict(call, rule_id=self.cid(1))),   # an id with no rule
+                              ("call_decision", dict(call, decision="denied", reason="rule", rule_id=self.cid(1)))):
+            with self.subTest(event=event, fields=sorted(fields)), self.assertRaises(audit.AuditRecordInvalid):
+                log.append(event, **fields)
+        self.kill(log)
+        self.ends_ok()
+
+    def test_refused_requests_and_token_binding(self):
+        """6.4: a request refused at a listener has no task yet; every other decision still names its call."""
+        self.init()
+        log = self.start()
+        for reason in ("token_unknown", "listener_kind_mismatch", "peer_ip_mismatch", "host_header_refused",
+                       "origin_refused", "http_route_refused", "server_out_of_scope", "relay_stamp_mismatch"):
+            rec = log.append("call_decision", call_id=self.cid(3), decision="denied", reason=reason,
+                             peer_ip="100.101.102.103")
+            self.assertEqual((rec["task_id"], rec["peer_ip"]), (None, "100.101.102.103"))
+        bad = [dict(call_id=self.cid(3), decision=d, reason=r) for d, r in (
+            ("allowed", "token_unknown"), ("denied", "bot_read_only"), ("ask", "unknown_tool"))]
+        bad += [dict(call_id=self.cid(3), decision="denied", reason="token_unknown", peer_ip=ip)
+                for ip in ("CANARY", "100.101.102.103:8435", "::1%en0", 5)]
+        for fields in bad:
+            with self.subTest(fields), self.assertRaises(audit.AuditRecordInvalid):
+                log.append("call_decision", **fields)
+        mint = self.mint_fields(1)
+        log.append("token_minted", **dict(mint, listener="tailnet", peer_ip="100.101.102.103"))
+        log.append("token_minted", **dict(self.mint_fields(2), listener="relay"))
+        for extra in (dict(listener="tailnet"), dict(listener="relay", peer_ip="100.101.102.103"),
+                      dict(peer_ip="100.101.102.103"), dict(listener="lan")):
+            with self.subTest(extra), self.assertRaises(audit.AuditRecordInvalid):
+                log.append("token_minted", **dict(mint, **extra))
+        self.kill(log)
+        self.ends_ok()
 
     def test_ordinary_names_are_kept(self):
         for name in ("gmail", "task-list", "risk-report", "list_issues", "profile/api-key", "v2.search", "a" * 31):
@@ -760,6 +815,63 @@ class Chain(BrokerAuditBase):
         self.assertEqual(run("audit", "init", "--after-loss"), 0)
         # without an injected env the entry point is production, which refuses under unittest
         self.assertEqual(audit.main(["audit", "verify"], out=out), 1)
+
+    def test_offline_verify_principal_access(self):
+        """6.1: the root, no-argument, read-only offline verifier behind `cortados-broker-verify`."""
+        self.build("R")
+        os.mkdir(os.path.join(self.root, "archive"), 0o700)
+        out, opened, real = io.StringIO(), [], os.open
+
+        def spy(path, flags, *a, **kw):
+            opened.append((path, flags))
+            return real(path, flags, *a, **kw)
+
+        def run(*extra, env=self.env):
+            del opened[:]
+            out.seek(0)
+            out.truncate()
+            before = self.tree()
+            with unittest.mock.patch.object(audit.os, "open", spy):
+                code = audit.verify_main(["cortados-broker-verify"] + list(extra), env=env, out=out)
+                used = list(opened)
+            self.assertEqual(self.tree(), before)
+            opened[:] = used
+            return code, out.getvalue().strip()
+        self.fs.trace = []
+        code, text = run()
+        self.assertEqual(code, 0)
+        cp = self.checkpoint()
+        self.assertEqual(text, "audit verify: ok history=%s seq=0-%d segments=2" % (cp["history_id"], cp["seq"]))
+        allowed = {self.root, self.state, "audit", "archive", "audit.lock", "checkpoint.json", "audit.jsonl"}
+        self.assertEqual({p for p, _ in opened} - allowed, set(self.segments()))
+        for path, flags in opened:
+            self.assertTrue(flags & os.O_NOFOLLOW, path)
+            self.assertFalse(flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND), path)
+        self.assertEqual(self.fs.trace, [])
+        for extra in (("--help",), ("audit", "verify"), ("",)):
+            with self.subTest(extra):
+                self.assertEqual(run(*extra), (1, "audit refused: verify_args_refused"))
+                self.assertEqual(opened, [])
+        log = self.start()
+        self.assertEqual(run(), (1, "audit verify: audit_locked"))
+        self.kill(log)
+        # any principal but root and the broker cannot open the 0750 root:cortadosbroker directory
+        tried, real_open = [], self.fs.open
+
+        def deny(name, flags, *a, **kw):
+            tried.append(name)
+            raise PermissionError(errno.EACCES, "CANARY")
+        self.fs.open = deny
+        self.assertEqual(run(), (1, "audit verify: audit_unreadable"))
+        self.assertEqual(tried, [self.root])
+        self.fs.open = real_open
+        with unittest.mock.patch.dict(os.environ, {"PYTHONPATH": "/x", "AUDIT_DIR": "/x"}):
+            self.assertEqual(run()[0], 0)
+        self.edit(self.live, lambda d: d + b"x")
+        code, text = run()
+        self.assertEqual(code, 3)
+        self.assertTrue(text.startswith("audit verify: torn_tail history="), text)
+        self.assertEqual(run(env=None), (1, "audit refused: production_paths_refused"))
 
     def test_module_entry_is_closed(self):
         repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -1046,7 +1158,7 @@ class DirInvalid(BrokerAuditBase):
                 if not os.path.lexists(path):
                     continue
                 seen.add(label)
-                for kind in ("symlink", "owner", "mode"):
+                for kind in ("symlink", "owner:1", "owner:2", "owner:3", "mode"):
                     undo = self.spoil(path, mode, kind)
                     for actor in self.ACTORS:
                         with self.subTest(state=state, path=label, kind=kind, actor=actor):
@@ -1066,10 +1178,10 @@ class DirInvalid(BrokerAuditBase):
         if kind == "mode":
             os.chmod(path, mode | 0o002)
             return lambda: os.chmod(path, mode)
-        if kind == "owner":
+        if kind.startswith("owner:"):       # the owner uid, cortadosadmin and cortadosrunner in turn
             st = os.lstat(path)
             key = (st.st_dev, st.st_ino)
-            self.fs.fake_uid[key] = UID + 12345
+            self.fs.fake_uid[key] = UID + 12345 + int(kind[6:])
             return lambda: self.fs.fake_uid.pop(key)
         moved = os.path.join(self.tmp, "moved")
         os.rename(path, moved)

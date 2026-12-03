@@ -87,7 +87,7 @@ class ExecutorTests(unittest.TestCase):
 
     def test_search_result_foreign_repo_refused(self):
         self.executor.run = lambda *a, **k: b'{"items":[{"repository":{"full_name":"foreign/repo"}}]}'
-        with self.assertRaisesRegex(ExecutorError, "gh_read_repo_refused"):
+        with self.assertRaisesRegex(ExecutorError, "gh_read_repo_not_allowed"):
             self.executor.execute({"op":"search_code","repo":"test/repo","query":"hello"}, peer=123)
 
     def test_real_fake_process_bounded(self):

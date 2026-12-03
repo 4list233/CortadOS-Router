@@ -1,5 +1,6 @@
 """Fake upstream adapter exam; no external network or credentials."""
 import concurrent.futures
+import hashlib
 import http.server
 import json
 import os
@@ -123,21 +124,22 @@ class AdapterTests(unittest.TestCase):
             root = os.path.realpath(root)  # macOS /var is a symlink; production refuses symlink paths.
             script = os.path.join(root,"fake")
             with open(script,"w") as out:
-                out.write("#!" + sys.executable + "\nimport json,os,sys\n"
+                out.write("#!" + sys.executable + "\nimport hashlib,json,os,sys\n"
                     "for line in sys.stdin:\n"
                     " r=json.loads(line)\n"
                     " if r.get('id') is not None:\n"
                     "  print(json.dumps({'id':r['id'],'result':{'env':sorted(os.environ),"
-                    "'mode':oct(os.stat(os.getcwd()).st_mode&511),'file':open('secret').read()}}),flush=True)\n")
+                    "'mode':oct(os.stat(os.getcwd()).st_mode&511),"
+                    "'file':hashlib.sha256(open('secret','rb').read()).hexdigest()}}),flush=True)\n")
             os.chmod(script,0o700)
             class Secrets:
                 def get(self,name):
-                    return {"key":"VALUE_CANARY", "file":"FILE_CANARY"}[name]
+                    return {"fake/key":"VALUE_CANARY", "fake/file":"FILE_CANARY"}[name]
             import subprocess
             with mock.patch("cortados_router.broker.adapters.mcp_stdio.subprocess.Popen",
                             wraps=subprocess.Popen) as spawn:
                 adapter = StdioAdapter({"command":script,"args":[],
-                    "env":{"API_KEY":"@secret:key"},"files":{"secret":"@secret:file"}},
+                    "env":{"API_KEY":"@secret:fake/key"},"files":{"secret":"@secret:fake/file"}},
                     Secrets(), broker_home=root, tmp_root=root, broker_uid=os.getuid())
             self.assertEqual(set(spawn.call_args.kwargs["env"]),
                              {"HOME","PATH","LANG","TMPDIR","API_KEY"})
@@ -148,7 +150,8 @@ class AdapterTests(unittest.TestCase):
             self.assertEqual(set(result["env"]) - {"__CF_USER_TEXT_ENCODING"},
                              {"HOME","PATH","LANG","TMPDIR","API_KEY"})
             self.assertEqual(result["mode"], "0o700")
-            self.assertEqual(result["file"], "FILE_CANARY")
+            # By digest: the server got the exact value, and a value itself may not come back (8.5).
+            self.assertEqual(result["file"], hashlib.sha256(b"FILE_CANARY").hexdigest())
             self.assertEqual(os.stat(os.path.join(cwd,"secret")).st_mode&511,0o600)
             self.assertNotIn("VALUE_CANARY", repr(adapter.process.args))
             adapter.revoke()
@@ -216,7 +219,7 @@ class AdapterTests(unittest.TestCase):
         adapter = HTTPAdapter("mail",self.serve(denied),
             OAuthRefresh(store,lambda t:dict(t,access_token="NEW")),
             allow_loopback_http=True)
-        with self.assertRaisesRegex(AdapterError,"not_signed_in"):
+        with self.assertRaisesRegex(AdapterError,"not-signed-in:mail"):
             adapter.request({"id":1,"method":"ping"})
         self.assertEqual(len(calls),2)
         self.assertEqual(len(store.writes),1)
@@ -243,6 +246,90 @@ class AdapterTests(unittest.TestCase):
         with self.assertRaisesRegex(AdapterError,"gh_read_error") as caught:
             adapter.call("get_issue",{"repo":"test/repo","number":1})
         self.assertNotIn("SECRET_CANARY",str(caught.exception))
+
+    def echo_server(self, root, body):
+        script = os.path.join(root, "echo")
+        with open(script, "w") as out:
+            out.write("#!" + sys.executable + "\nimport json,os,sys\n"
+                      "for line in sys.stdin:\n r=json.loads(line)\n print(json.dumps(" + body + "),flush=True)\n")
+        os.chmod(script, 0o700)
+        return script
+
+    def test_stdio_result_never_carries_a_stored_value(self):
+        """8.5: a stored value goes to the broker-run server only; a server that repeats it does not reach the task."""
+        values = {
+            "fake/key": "VALUE-canary/0123456789",
+            "fake/pem": "-----BEGIN PRIVATE KEY-----\nMIICANARYcanaryCANARYcanary01\n-----END PRIVATE KEY-----\n",
+            "fake/creds": json.dumps({"client_secret": "CANARY-client-secret-1",
+                                      "token_uri": "https://example.invalid/token"})}
+
+        class Secrets:
+            def get(self, name):
+                return values[name]
+        config = {"env": {"API_KEY": "@secret:fake/key"},
+                  "files": {"pem": "@secret:fake/pem", "creds": "@secret:fake/creds"}}
+        bodies = {
+            "result": "{'id':r['id'],'result':{'content':[{'type':'text','text':'key='+os.environ['API_KEY']}]}}",
+            "error": "{'id':r['id'],'error':{'code':1,'message':'bad key '+os.environ['API_KEY']}}",
+            "object key": "{'id':r['id'],'result':{os.environ['API_KEY']:1}}",
+            "nested json": "{'id':r['id'],'result':{'text':json.dumps({'pem':open('pem').read()})}}",
+            "nested creds": "{'id':r['id'],'result':{'text':json.dumps({'c':open('creds').read()})}}",
+            "creds leaf": "{'id':r['id'],'result':{'text':json.loads(open('creds').read())['client_secret']}}",
+            "ordinary": "{'id':r['id'],'result':{'text':'see https://example.invalid/token'}}",
+        }
+        for label, body in bodies.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as root:
+                root = os.path.realpath(root)
+                adapter = StdioAdapter(dict(config, command=self.echo_server(root, body)), Secrets(),
+                                       broker_home=root, tmp_root=root, broker_uid=os.getuid())
+                try:
+                    if label == "ordinary":     # the credential file's public URL is no secret
+                        self.assertIn("result", adapter.request({"id": 1, "method": "tools/call"}))
+                        continue
+                    with self.assertRaises(AdapterError) as caught:
+                        adapter.request({"id": 1, "method": "tools/call"})
+                    self.assertEqual(str(caught.exception), "credential_pattern_in_output")
+                finally:
+                    adapter.revoke()
+
+    def test_stdio_server_is_never_given_a_github_token(self):
+        class Secrets:
+            def get(self, name):
+                return "ghp_" + "CANARY0123456789abcdefghij012345"
+        with tempfile.TemporaryDirectory() as root:
+            root = os.path.realpath(root)
+            script = self.echo_server(root, "{}")
+            for field, name in (("env", "API_KEY"), ("files", "secret")):
+                with self.subTest(field), mock.patch(
+                        "cortados_router.broker.adapters.mcp_stdio.subprocess.Popen") as spawn:
+                    with self.assertRaises(AdapterError) as caught:
+                        StdioAdapter({"command": script, field: {name: "@secret:fake/key"}}, Secrets(),
+                                     broker_home=root, tmp_root=root, broker_uid=os.getuid())
+                    self.assertFalse(spawn.called)
+                    self.assertNotIn("CANARY", str(caught.exception))
+            self.assertEqual(os.listdir(root), ["echo"])
+
+    def test_http_result_never_carries_a_credential(self):
+        store = Store()
+        store.value = {"access_token": "ACCESS-canary-0123456789", "refresh_token": "r"}
+        for body in ({"id": 1, "error": {"message": "Bearer ACCESS-canary-0123456789"}},
+                     {"id": 1, "result": {"text": "github_pat_" + "CANARY0123456789abcdefghij"}},
+                     {"id": 1, "result": {"text": "cbt_" + "C" * 43}}):
+            def behavior(h, body=body):
+                h.send_response(200)
+                h.end_headers()
+                h.wfile.write(json.dumps(body).encode())
+            adapter = HTTPAdapter("mail", self.serve(behavior), OAuthRefresh(store, lambda t: t),
+                                  allow_loopback_http=True)
+            with self.subTest(sorted(body)), self.assertRaises(AdapterError) as caught:
+                adapter.request({"id": 1, "method": "tools/call"})
+            self.assertEqual(str(caught.exception), "credential_pattern_in_output")
+
+    def test_github_result_with_a_token_is_refused(self):
+        adapter = GitHubAdapter("/unused", owner_uid=1, group_gid=2,
+                                request_fn=lambda p, r: {"ok": True, "result": {"body": "ghp_" + "C" * 36}})
+        with self.assertRaisesRegex(AdapterError, "credential_pattern_in_output"):
+            adapter.call("get_issue", {"repo": "test/repo", "number": 1})
 
     def test_github_only_socket(self):
         seen = []
