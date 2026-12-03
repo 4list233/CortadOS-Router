@@ -86,6 +86,19 @@ class VendorKillReasonTests(unittest.TestCase):
     setUp = test_vendor_sandbox.RunTests.setUp
     run_vendor = test_vendor_sandbox.RunTests.run_vendor
 
+    def test_reader_and_cleanup_do_not_signal_the_group_twice(self):
+        # Give the main-loop cleanup time to enter while the reader logs its kill.
+        import time
+        logger = mock.Mock()
+        logger.warning.side_effect = lambda *_: time.sleep(.05)
+        real_killpg = test_vendor_sandbox.s.os.killpg
+        with mock.patch.object(test_vendor_sandbox.s.logging, "getLogger", return_value=logger):
+            with mock.patch.object(test_vendor_sandbox.s.os, "killpg", wraps=real_killpg) as signal_group:
+                with self.assertRaises(test_vendor_sandbox.s.LaneError):
+                    self.run_vendor("cap", max_output_bytes=100)
+        self.assertEqual(signal_group.call_count, 1)
+        self.assertEqual(logger.warning.call_count, 1)
+
     def test_timeout_logs_both_signal_stages(self):
         with self.assertLogs("cortados_router.provider.vendor_sandbox", "WARNING") as logs:
             with self.assertRaises(test_vendor_sandbox.s.LaneError):

@@ -232,19 +232,21 @@ def run(argv, *, spec, env, timeout_s, refusal_patterns=(), stdin_text=None,
     total = 0
 
     killed = threading.Event()
+    signal_lock = threading.Lock()  # reader failure and main-loop cleanup must not race to signal the same group
     # stdout's first non-blank byte: '{' means a JSON result began, which refusal patterns never read (finding 1).
     stdout_json = [None]
 
     def kill(sig, reason):
-        if proc is not None and not killed.is_set():
-            try:
-                logging.getLogger(__name__).warning("vendor backend pid=%s: signal=%d reason=%s elapsed=%.3fs",
-                                                    proc.pid, sig, reason, time.monotonic() - started)
-                os.killpg(proc.pid, sig)
-                if sig == signal.SIGKILL:
+        with signal_lock:
+            if proc is not None and not killed.is_set():
+                try:
+                    logging.getLogger(__name__).warning("vendor backend pid=%s: signal=%d reason=%s elapsed=%.3fs",
+                                                        proc.pid, sig, reason, time.monotonic() - started)
+                    os.killpg(proc.pid, sig)
+                    if sig == signal.SIGKILL:
+                        killed.set()
+                except ProcessLookupError:
                     killed.set()
-            except ProcessLookupError:
-                killed.set()
 
     def reader(stream, index):
         nonlocal total
