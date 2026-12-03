@@ -30,6 +30,19 @@ Stateless vendor lanes: Messages-only wiring, default-off auto/pin switches and 
   longer: shim HTTP budget + 120 s abort budget + 120 s startup/scheduling slack, preventing CLI-synthesized
   tool errors before backend shutdown. Provider timeout settings support legacy `WANGCAI_*` aliases through
   `compat.getenv()`; resolved values are explicitly passed to the standalone shim.
+- Shim transport failures (post-mortem 2026-12-02). The rule is unchanged: a bridged call whose delivery is uncertain
+  ends the conversation; it is never repeated and never answered with a made-up result the model could continue on.
+  Only its timing changed. A `POST /bridge/call` whose `connect()` was refused or timed out (no request byte sent, so
+  no effect to repeat) is tried 3 times, 3 s and 6 s apart, each connect bounded at 10 s; so is the abort before the
+  SIGKILL, inside its own 120 s budget. Worst case 39 s before the abort and 39 s before the kill if every connect
+  times out (9 s each if refused). Any failure after `connect()`, a redirect, any other connect error and the last try
+  abort and kill as before, and the per-call deadline thread is unaffected. The listen backlog is 128.
+- Who killed a backend: the shim appends one JSON line (event, stage `connect` / `maybe-delivered` / `reply` /
+  `deadline` / `overflow`, error type, errno, HTTP status, attempts, elapsed, pids, 8-character session id; no text) to
+  `$CORTADOS_HOME/logs/mcp-shim.log` (0600, 1 MiB plus one `.1`) before it aborts (`call-failed-aborting`) and before
+  it kills (`kill-owner`), waiting at most 1 s for the disk. The provider log has `conversation <id>: closed
+  (reason=…, backend=…)`, and `cortados bridge <id>: backend closed (exit=…)`, with a warning when `close()` itself
+  had to SIGKILL. A `signal 9` with none of these lines (nor `did not read its input`, or a failed log write) points outside.
 - A conversation whose requests carry the `x-cortados-run-id` of a child task that has not ended (no `finished` /
   `cancelled` event in this host's `child-tasks.jsonl`; a run logged elsewhere counts as running) is reaped only after
   the effective tool window, not `IDLE_S` (#132 item 6 (b)): its child may sit out a long background job between turns.
