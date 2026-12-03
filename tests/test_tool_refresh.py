@@ -2,6 +2,7 @@
 import unittest
 import json
 import urllib.request
+import urllib.error
 from tests import test_provider as claude
 from tests import test_provider_codex as codex
 from tests.provider_fakes import setUpModule, tearDownModule  # noqa: F401
@@ -23,6 +24,11 @@ class RefreshTests(unittest.TestCase):
             reply = post({"tools": [read], "messages": history})
             old, = fixture.reg.sessions.values()
             budget = old.rebuild_budget
+            # Unchanged schemas keep the existing backend rather than replaying its history.
+            history += [{"role": "assistant", "content": reply["content"]},
+                        {"role": "user", "content": "hello again"}]
+            reply = post({"tools": [read], "messages": history})
+            self.assertIs(next(iter(fixture.reg.sessions.values())), old)
             for tools in ([dict(read, name="Late"), read], [dict(read, name="Late", description="updated")],
                           [dict(read, name="Late", input_schema={"type": "object"})]):
                 history += [{"role": "assistant", "content": reply["content"]},
@@ -40,6 +46,32 @@ class RefreshTests(unittest.TestCase):
                     {"type": "tool_result", "tool_use_id": use["id"], "content": "ok"}]}]
                 reply = post({"tools": tools, "messages": history})
                 old = new
+            # Reordering the same two schemas must not start yet another backend.
+            tools = [read, dict(read, name="Late")]
+            history += [{"role": "assistant", "content": reply["content"]},
+                        {"role": "user", "content": "hello"}]
+            reply = post({"tools": tools, "messages": history})
+            old, = fixture.reg.sessions.values()
+            use = reply["content"][-1]
+            self.assertEqual(use["type"], "tool_use")
+            history += [{"role": "assistant", "content": reply["content"]},
+                        {"role": "user", "content": [
+                            {"type": "tool_result", "tool_use_id": use["id"], "content": "ok"}]}]
+            reply = post({"tools": list(reversed(tools)), "messages": history})
+            self.assertIs(next(iter(fixture.reg.sessions.values())), old)
+            # Exercise the handler's fit refusal, not just the token estimator:
+            # oversized schemas must leave the healthy parent and budget untouched.
+            old.route = dict(old.route, context_length=100)
+            history += [{"role": "assistant", "content": reply["content"]},
+                        {"role": "user", "content": "next"}]
+            with self.assertRaises(urllib.error.HTTPError) as refused:
+                post({"tools": [dict(read, description="x" * 8000)], "messages": history})
+            self.assertEqual(refused.exception.code, 400)
+            self.assertEqual(refused.exception.headers["x-should-retry"], "false")
+            refused.exception.close()
+            self.assertIs(next(iter(fixture.reg.sessions.values())), old)
+            self.assertFalse(old._closed)
+            self.assertEqual((budget.used, budget.pending, fixture.reg._opening), (0, 0, 0))
         finally:
             fixture.tearDown()
 
