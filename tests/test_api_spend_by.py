@@ -1,5 +1,6 @@
 """Spend-by pacing uses fake grants, keys and ledgers only."""
 import copy
+from unittest import mock
 
 from tests.test_api_credits import Base, CONFIG, NOW, ts
 from cortados_router import api_credits as ac
@@ -32,6 +33,31 @@ class SpendBy(Base):
         self.assertIsNotNone(self.reserve(1, now))
         cutoff = ts(CONFIG["grants"][0]["expires"]) - ac.EXPIRY_MARGIN_S
         self.assertFalse(self.state(cutoff)["on"])
+
+    def test_real_window_drives_core_pace_before_and_after_target(self):
+        from tests.test_api_pacing import core
+
+        def pace(now):
+            used, end, window = ac.window_numbers(now, self.ledger)
+            sc = mock.Mock()
+            sc.current.return_value = {"lanes": {core.API_LANE: {
+                "fetched_at": now, "windows": [{"pool": "all", "window": "grant",
+                "used_pct": used, "reset_epoch": end, "window_s": window}]}}}
+            sc.reading_freshness.return_value = (True, False)
+            sc.recent_burn_rates.return_value = {(core.API_LANE, "grant"): 0.25}
+            with mock.patch.object(core, "_scarcity_module", return_value=sc):
+                return core.api_pace(now)
+
+        original = pace(NOW)
+        self.configure()
+        early = pace(NOW)
+        self.assertEqual(early["hours_left"], 72)
+        self.assertGreater(early["needed_pct_h"], original["needed_pct_h"])
+        self.assertGreater(early["share"], original["share"])
+        overdue = pace(ts("2026-11-26T15:00:00-05:00"))
+        self.assertEqual(overdue["hours_left"], 1)
+        self.assertEqual(overdue["needed_pct_h"], 100)
+        self.assertGreater(overdue["share"], 0.99)
 
     def test_invalid_deadline_fails_closed(self):
         for deadline in (None, "", "2026-11-25T15:00:00",

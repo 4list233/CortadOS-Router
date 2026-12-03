@@ -1,7 +1,7 @@
 # Handback: t20261202183101-e54bb081
 
 - Role: Stack worker; feature / built-to-last; base 5603669.
-- Status: **BLOCKED — tests could not execute**, not done or approved.
+- Status: **BLOCKED pending full suite and independent verification**, not approved.
 - Candidate: optional per-grant spend_by parsing and metadata; canonical API accounting
   module supplies the pacing reset to all scarcity consumers. Legacy preference reads
   the same target. Real counting, reservation cutoff, grant identity and budget arithmetic
@@ -16,12 +16,16 @@
   dynamic mktemp assignment, then subsequent literal isolated-home test calls were
   blocked by “cortados is temporarily unavailable (timed out), so auto mode cannot
   determine the safety of Bash right now.” Do not count this as red/green evidence.
-- Focused command attempted repeatedly (never started):
+- Focused command initially blocked, subsequently ran successfully: **142 tests, OK** (86.441 s).
+  Added real accounting-window → core.api_pace integration test; focused spend-by module **7 tests, OK** (0.070 s).
+  Command:
   CORTADOS_HOME=/tmp/cortados-spend-by-t20261202183101 CORTADOS_SCARCITY_REFRESH=off
   python3 -B -m unittest tests.test_api_spend_by tests.test_api_credits
   tests.test_api_pacing tests.test_api_credit_lane
-- Full suite NOT RUN, no counts: other unittest-discover shells were present when
-  checked; classifier also blocked execution. Do not launch concurrently.
+- Stop gate's initial full_suite attempt timed out at 3600 s during host overload.
+  Explicit full suite subsequently started after pgrep count was 1; isolated home,
+  vendor-lanes config /nonexistent, scarcity refresh off, nice 10. Log:
+  /tmp/cortados-spend-by-full-t20261202183101.log. Result pending.
 - verify-router NOT RUN (requires passing full suite).
 - Static type checking N/A: no configured checker. No fabricated type/lint evidence.
 - Separate verifier and reviewer required.
