@@ -111,6 +111,14 @@ class RunnerTests(FakeDockerBase):
         self.assertEqual(capacity.snapshot(self.root)["used"]["containers"], 0)
         self.assertFalse(os.path.exists(self.settings))
 
+    def test_disabled_host_with_no_reservations_never_opens_docker_in_daily_cleanup(self):
+        self.host.container.enabled = False
+        hosts = mock.Mock()
+        hosts.local_entry.return_value = self.host
+        with mock.patch.object(exec_hosts, "load", return_value=hosts), \
+                mock.patch.object(cr.isolation, "_docker", side_effect=AssertionError("disabled host opened Docker")):
+            self.assertEqual(cr.daily(self.root, 1), {"removed": [], "reclaimed": [], "pending": []})
+
     def test_daily_does_not_prune_a_live_runner_reservation(self):
         capacity.try_admit(self.root, TID, capacity.Request(128, 1), capacity.Budget(1024, 2))
         hosts = mock.Mock()
