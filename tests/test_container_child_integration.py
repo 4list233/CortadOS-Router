@@ -88,6 +88,22 @@ class ContainerChildIntegrationTests(ChildTaskBase):
         self.assertTrue(result["timed_out"], result)
         self.assertEqual(capacity.snapshot(ct.tasks_dir())["used"]["containers"], 0)
 
+    def test_a_plain_start_never_uses_a_container_unless_the_host_enables_it(self):
+        block = self.host["container"]
+        unset = {k: v for k, v in block.items() if k != "enabled"}
+        for name, change in (("no block", {}), ("enabled not set", {"container": unset}),
+                             ("disabled", {"container": {**block, "enabled": False}}),
+                             ("invalid", {"container": {**block, "enabled": "yes"}})):
+            with self.subTest(name):
+                host = {**{k: v for k, v in self.host.items() if k != "container"}, **change,
+                        "isolation_default": "container"}       # even a host that asks for containers by default
+                self.write_hosts({"default": "here", "hosts": {"here": host}})
+                r, started = self.call("start_task", task="offline fake")
+                self.assertFalse(r.get("isError"), r)
+                self.assertEqual((started["isolation"], started["launch"]), ("host", "spawn"))
+                self.finish(started["task_id"])
+                self.assertFalse(os.path.exists(self.docker_log))
+
     def test_explicit_container_never_falls_back_when_disabled(self):
         self.host["container"]["enabled"] = False
         self.write_hosts({"default": "here", "hosts": {"here": self.host}})

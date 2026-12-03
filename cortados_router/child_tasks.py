@@ -3214,6 +3214,8 @@ def _run_ended_alive(d: str):
     alive = _child_group_alive(d)
     if alive is True:
         rec = _read_json(os.path.join(d, "child.json"))
+        if rec is None:                         # a container task has no host process group: docker's answer stands
+            return alive
         start = rec.get("start")
         now_start = _proc_start(rec["pgid"])
         if isinstance(start, str) and isinstance(now_start, str) and now_start != start:
