@@ -20,6 +20,17 @@ The session's `--provider-url` and the Claude mod's explicit `providerUrl` remai
 overrides; leave them unset to use the shared file. Restart long-running clients
 after editing it. HTTPS uses each client's normal certificate verification.
 
+## Container image spike (stage 1)
+
+`cortados_router/container_images.py` owns the pure pin-table and `cortados.pins`
+label contract consumed by stage 2. The [image kit](integrations/container/README.md)
+contains the pinned Dockerfile, build/verify commands and synthetic containment spike;
+[owner setup](docs/runbooks/CONTAINER-HOST-SETUP.md) and the
+[measurement/evidence report](docs/runbooks/CONTAINER-SPIKE-REPORT.md) distinguish
+offline checks, the Air pilot's measurements (2026-12-03) and what is still pending. Docker is an owner prerequisite,
+not installed by this kit. This stage changes no task launcher: container routing stays
+off and the default stays host; no GitHub credentials or `gh` enter an image.
+
 ## Stateless vendor lanes
 
 Cursor (`cursor-cli`) **auto is ON on the Air** (owner decision 2026-12-02); Antigravity

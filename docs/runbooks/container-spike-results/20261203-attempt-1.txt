@@ -1,0 +1,63 @@
+Container stage 1 spike — Thu Dec  3 22:43:37 UTC 2026
+Client: Docker Engine - Community
+ Version:           29.10.1
+ API version:       1.57
+ Go version:        go1.27.4
+ Git commit:        c48360f
+ Built:             Tue Nov 24 19:50:07 2026
+ OS/Arch:           darwin/arm64
+ Context:           default
+
+Server: Docker Desktop 4.101.0 (247714)
+ Engine:
+  Version:          29.10.1
+  API version:      1.57 (minimum version 1.40)
+  Go version:       go1.27.4
+  Git commit:       54cd494
+  Built:            Tue Nov 24 19:44:25 2026
+  OS/Arch:          linux/arm64
+  Experimental:     false
+ containerd:
+  Version:          v2.4.2
+  GitCommit:        b7a25261e029d68978bbf290df0a62fc819b3c51
+ runc:
+  Version:          1.5.3
+  GitCommit:        v1.5.3-0-g46365c62
+ docker-init:
+  Version:          0.19.0
+  GitCommit:        de40ad0
+cortados-task verified: cortados.pins=e0405247f26a688561211b8210e37920765e0d93146ade759477309b075cc0f2
+id=sha256:735db724f3c0dc6c4ece0d75a09dcf663c429af45e08cd4136b223fac6fdffd2 digests=["cortados-task@sha256:735db724f3c0dc6c4ece0d75a09dcf663c429af45e08cd4136b223fac6fdffd2"]
+09e9d24a54ef338eb07a66466113e890ac0759fca7361717d3f2a73f66d5cc46
+7ee6707b857c875ddf3137127d7053f2b274478e084a1f6d502975fbb835d04d
+boot_seconds=-0.00022420800000000005
+  % Total    % Received % Xferd  Average Speed   Time    Time     Time  Current
+                                 Dload  Upload   Total   Spent    Left  Speed
+  0     0    0     0    0     0      0      0 --:--:-- --:--:-- --:--:--     0curl: (6) Could not resolve host: example.com
+fake-child stdout
+mount-check=PASS
+network-check=PASS
+orphan-started
+ready_seconds=8.154199999999955e-05
+Includes network timeout (up to 5s); boot measured separately from StartedAt below.
+created=2026-12-03T22:43:37.753641418Z started=2026-12-03T22:43:37.826177751Z
+[{"Type":"bind","Source":"/Users/4list/CortadOS/active/container-spike.MdefKC/task","Destination":"/Users/4list/CortadOS/active/container-spike.MdefKC/task","Mode":"","RW":true,"Propagation":"rprivate"},{"Type":"bind","Source":"/Users/4list/CortadOS/active/container-spike.MdefKC/workspace","Destination":"/Users/4list/CortadOS/active/container-spike.MdefKC/workspace","Mode":"","RW":true,"Propagation":"rprivate"}]
+named-bind-mounts=PASS
+mount_file_uid=501 gid=20
+CONTAINER ID   NAME                          CPU %     MEM USAGE / LIMIT   MEM %     NET I/O      BLOCK I/O   PIDS
+7ee6707b857c   cortados-spike-MdefKC-86082   0.00%     1.887MiB / 768MiB   0.25%     956B / 84B   0B / 0B     2
+10031104
+detached-orphan-alive=PASS
+internal-network=PASS
+cortados-spike-MdefKC-86082
+cortados-spike-MdefKC-86082
+Host ORPHAN scan (must be empty):
+
+All remaining containers (empty required on dedicated spike host):
+CONTAINER ID   IMAGE     COMMAND   CREATED   STATUS    PORTS     NAMES
+ORPHAN=PASS
+Results file: docs/runbooks/container-spike-results/20261203-attempt-1.txt
+
+cleanup remaining spike containers (any run; must be empty):
+CONTAINER ID   IMAGE     COMMAND   CREATED   STATUS    PORTS     NAMES
+spike_exit=0; synthetic artifacts retained at /Users/4list/CortadOS/active/container-spike.MdefKC
