@@ -80,6 +80,37 @@ class ContainerImagesTests(unittest.TestCase):
         self.assertIn('docker ps -a --filter label=cortados.spike=1', cleanup)
         self.assertIn('trap cleanup EXIT', text)
 
+    def test_cleanup_reports_docker_failures(self):
+        # Execute only the trap body against a shell function, never a Docker binary.
+        source = (ROOT / "scripts/container_spike.sh").read_text()
+        cleanup = "cleanup() {" + source.split("cleanup() {", 1)[1].split("\n}", 1)[0] + "\n}"
+        for failure in ("enumerate", "remove", "network", "remaining"):
+            fake = """
+docker() {
+  case "$*" in
+    "ps -aq --filter label=cortados.spike=1")
+      [ "$FAILURE" != enumerate ] || return 1
+      printf 'fake-id\\n' ;;
+    "rm -f fake-id") [ "$FAILURE" != remove ] ;;
+    "network rm fake-network") [ "$FAILURE" != network ] ;;
+    "ps -a --filter label=cortados.spike=1") return 0 ;;
+    *) return 99 ;;
+  esac
+}
+"""
+            command = "set -euo pipefail\n" + fake + cleanup + """
+network=fake-network
+scratch=/synthetic
+trap cleanup EXIT
+true
+"""
+            import os
+            with self.subTest(failure=failure):
+                result = subprocess.run(["bash", "-c", command],
+                                        env={**os.environ, "FAILURE": failure},
+                                        capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_scripts_and_dockerfile(self):
         for name in ("container_image.sh", "container_spike.sh"):
             script = ROOT / "scripts" / name
