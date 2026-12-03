@@ -1,4 +1,5 @@
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -57,14 +58,15 @@ class ContainerSuiteLauncherTests(unittest.TestCase):
             self.assertIn("--pids-limit", argv)
             self.assertIn("512", argv)
             self.assertTrue(any(item.startswith("--name=cortados-suite-") for item in argv))
-            self.assertIn("PATH=/usr/bin:/bin", argv)
+            self.assertIn("PATH=/opt/cortados/node/bin:/usr/bin:/bin", argv)
             self.assertIn("CORTADOS_HOME=/tmp/cortados-home", argv)
             self.assertNotIn("OPENAI_API_KEY", "\\n".join(argv))
             self.assertNotIn("ANTHROPIC_API_KEY", "\\n".join(argv))
             self.assertIn("CORTADOS_TASKS_DIR=/tmp/cortados-tasks", argv)
             self.assertIn("CORTADOS_SCARCITY_REFRESH=off", argv)
             self.assertIn("CORTADOS_VENDOR_LANES_CONFIG=/nonexistent", argv)
-            self.assertEqual(argv[-9:], ["python3", "-B", "-m", "unittest", "discover", "-s", "tests", "-t", "/workspace"])
+            self.assertEqual(argv[-4:-1], ["test-image", "-eu", "-c"])
+            self.assertTrue(argv[-1].endswith("exec python3 -B -m unittest discover -s tests -t /workspace"))
 
     def test_tmp_allows_suite_fake_executables(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -112,6 +114,53 @@ class ContainerSuiteLauncherTests(unittest.TestCase):
                 result = self._run(fake, log, "--image", image)
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertFalse(log.exists())
+
+    def _pinned_checkout(self, directory):
+        """Tiny stage-1 API fixture; no merge or changes to the real checkout."""
+        root = Path(directory) / "checkout"
+        (root / "scripts").mkdir(parents=True)
+        shutil.copy2(SCRIPT, root / "scripts/container_suite.sh")
+        package = root / "cortados_router"
+        package.mkdir()
+        (package / "__init__.py").write_text("")
+        (package / "container_images.py").write_text(
+            "def expected_label(image):\n"
+            "    assert image == 'cortados-task'\n"
+            "    return 'fixture-pins'\n"
+            "def load_table():\n"
+            "    return {'images': {'cortados-task': {'base': {'digest': "
+            "'sha256:' + 'a' * 64}}}}\n"
+        )
+        return root
+
+    def test_custom_image_cannot_bypass_pins_or_trigger_implicit_pull(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = self._pinned_checkout(directory)
+            fake, log = self._fake_docker(directory)
+            fake.write_text(
+                '#!/bin/sh\n'
+                'printf "%s\\n" "$@" >> "$FAKE_DOCKER_LOG"\n'
+                'if [ "$1" = image ]; then printf "wrong-pins\\n"; fi\n'
+            )
+            env = dict(os.environ, CORTADOS_DOCKER_BIN=str(fake), FAKE_DOCKER_LOG=str(log))
+            result = subprocess.run([str(root / "scripts/container_suite.sh"), "--image", "custom:tag"],
+                                    cwd=directory, env=env, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("pins mismatch", result.stderr)
+            self.assertNotIn("run", log.read_text().splitlines())
+
+    def test_pending_stage1_base_refuses_before_docker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = self._pinned_checkout(directory)
+            module = root / "cortados_router/container_images.py"
+            module.write_text(module.read_text().replace("'sha256:' + 'a' * 64", "'pending-first-build'"))
+            fake, log = self._fake_docker(directory)
+            env = dict(os.environ, CORTADOS_DOCKER_BIN=str(fake), FAKE_DOCKER_LOG=str(log))
+            result = subprocess.run([str(root / "scripts/container_suite.sh")], cwd=directory,
+                                    env=env, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("digest pending", result.stderr)
+            self.assertFalse(log.exists())
 
     def test_docker_failure_is_reported(self):
         with tempfile.TemporaryDirectory() as directory:
