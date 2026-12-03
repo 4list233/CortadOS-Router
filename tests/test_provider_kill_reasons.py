@@ -3,13 +3,12 @@ import subprocess
 import sys
 import tempfile
 import threading
-import types
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from cortados_router.provider import bridge, codex_bridge, search_lane
-from tests.test_vendor_sandbox import RunTests
+from tests import test_vendor_sandbox
 
 
 class KillReasonTests(unittest.TestCase):
@@ -30,6 +29,29 @@ class KillReasonTests(unittest.TestCase):
         self.assertRegex(text, r"elapsed=[0-9.]+s")
         self.assertNotIn("PRIVATE", text)
         proc.kill.assert_called_once()
+
+    def test_codex_blocked_write_has_its_conversation_id(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        s = object.__new__(codex_bridge.CodexSession)
+        s.id, s.proc = "codex-id", mock.Mock()
+        s.proc.stdin.write.side_effect = lambda _: release.wait(5)
+        with self.assertLogs(bridge.logger, "WARNING") as logs:
+            with self.assertRaises(bridge.BridgeError):
+                s._write("PRIVATE", .01)
+        self.assertIn("conversation codex-id", "\n".join(logs.output))
+        self.assertNotIn("PRIVATE", "\n".join(logs.output))
+
+    def test_search_failure_signals_log_their_reason(self):
+        for code, timeout, reason in [
+                ("import time; time.sleep(60)", .02, "deadline"),
+                ("print('x' * 1000)", 5, "output-too-large")]:
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as folder:
+                with mock.patch.object(search_lane, "STDOUT_CAP", 10):
+                    with self.assertLogs(search_lane.logger, "WARNING") as logs:
+                        with self.assertRaises(search_lane.SearchFailed):
+                            search_lane._run_cli([sys.executable, "-c", code], cwd=folder, env={}, timeout=timeout)
+                self.assertIn("reason=" + reason, "\n".join(logs.output))
 
     def test_codex_close_timeout_logs_before_killing(self):
         s = object.__new__(codex_bridge.CodexSession)
@@ -60,10 +82,21 @@ class KillReasonTests(unittest.TestCase):
         self.assertNotIn("PRIVATE", text)
 
 
-class VendorKillReasonTests(RunTests):
+class VendorKillReasonTests(unittest.TestCase):
+    setUp = test_vendor_sandbox.RunTests.setUp
+    run_vendor = test_vendor_sandbox.RunTests.run_vendor
+
+    def test_timeout_logs_both_signal_stages(self):
+        with self.assertLogs("cortados_router.provider.vendor_sandbox", "WARNING") as logs:
+            with self.assertRaises(test_vendor_sandbox.s.LaneError):
+                self.run_vendor("timeout", timeout_s=1, args=[str(self.root / "pids")])
+        text = "\n".join(logs.output)
+        self.assertIn("signal=15 reason=timeout", text)
+        self.assertIn("signal=9 reason=timeout", text)
+
     def test_output_cap_signal_logs_metadata(self):
         with self.assertLogs("cortados_router.provider.vendor_sandbox", "WARNING") as logs:
-            with self.assertRaises(Exception) as error:
+            with self.assertRaises(test_vendor_sandbox.s.LaneError) as error:
                 self.run_vendor("cap", max_output_bytes=100)
         self.assertEqual(error.exception.kind, "bad-output")
         text = "\n".join(logs.output)

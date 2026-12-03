@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import os
+import logging
 import shutil
 import signal
 import subprocess
@@ -234,9 +235,11 @@ def run(argv, *, spec, env, timeout_s, refusal_patterns=(), stdin_text=None,
     # stdout's first non-blank byte: '{' means a JSON result began, which refusal patterns never read (finding 1).
     stdout_json = [None]
 
-    def kill(sig):
+    def kill(sig, reason):
         if proc is not None and not killed.is_set():
             try:
+                logging.getLogger(__name__).warning("vendor backend pid=%s: signal=%d reason=%s elapsed=%.3fs",
+                                                    proc.pid, sig, reason, time.monotonic() - started)
                 os.killpg(proc.pid, sig)
                 if sig == signal.SIGKILL:
                     killed.set()
@@ -272,7 +275,7 @@ def run(argv, *, spec, env, timeout_s, refusal_patterns=(), stdin_text=None,
                         if not failure:
                             failure.append(kind)
                         failed.set()
-                        kill(signal.SIGKILL)
+                        kill(signal.SIGKILL, kind)
                         break
         except OSError:
             with lock:
@@ -328,10 +331,10 @@ def run(argv, *, spec, env, timeout_s, refusal_patterns=(), stdin_text=None,
             if failed.is_set():
                 raise LaneError(failure[0])
             if time.monotonic() - started >= timeout_s:
-                kill(signal.SIGTERM)
+                kill(signal.SIGTERM, 'timeout')
                 # The leader can exit before its descendants: grace applies to the group.
                 time.sleep(2)
-                kill(signal.SIGKILL)
+                kill(signal.SIGKILL, 'timeout')
                 raise LaneError('timeout')
             failed.wait(0.01)
         if failure:
@@ -344,7 +347,7 @@ def run(argv, *, spec, env, timeout_s, refusal_patterns=(), stdin_text=None,
         error = exc
         raise
     finally:
-        kill(signal.SIGKILL)
+        kill(signal.SIGKILL, 'exception-cleanup' if error is not None else 'cleanup')
         if proc is not None:
             proc.wait()
         for thread in threads:

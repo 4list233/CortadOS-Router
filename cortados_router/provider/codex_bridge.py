@@ -353,7 +353,7 @@ class CodexSession:
             raise self._fatal
 
     def _write(self, line: str, timeout: float) -> None:
-        write_line(self.proc, line, timeout, "codex app-server")
+        write_line(self.proc, line, timeout, "codex app-server", conversation_id=self.id)
 
     def _notify(self, method: str, params: dict[str, Any] | None = None) -> None:
         msg: dict[str, Any] = {"method": method}
@@ -872,6 +872,7 @@ class CodexSession:
 
     # ------------------------------------------------------------------ lifecycle
     def close(self) -> None:
+        started = time.monotonic()
         try:
             if self.proc.poll() is None:
                 if self.thread_id:
@@ -887,6 +888,8 @@ class CodexSession:
                 try:
                     self.proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
+                    logger.warning("codex conversation %s: backend SIGKILL reason=close-timeout elapsed=%.3fs",
+                                   self.id[:8], time.monotonic() - started)
                     self.proc.kill()
                     self.proc.wait(timeout=5)
         finally:

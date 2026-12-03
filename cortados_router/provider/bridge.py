@@ -131,10 +131,11 @@ class ToolWaitExpired(BridgeError):
     """The client did not return a tool result inside its post-reply window."""
 
 
-def write_line(proc: subprocess.Popen, line: str, timeout: float, who: str) -> None:
+def write_line(proc: subprocess.Popen, line: str, timeout: float, who: str, *, conversation_id: str) -> None:
     """Write one line to a child's stdin under a deadline. A child that stops reading stdin would block the write
     forever once the pipe buffer fills, so the write runs on its own thread and the child is killed if it misses the
     deadline. The one owner of that rule for both bridges (the Claude CLI and the Codex app-server)."""
+    started = time.monotonic()
     failed: list[BaseException] = []
 
     def write():
@@ -148,6 +149,8 @@ def write_line(proc: subprocess.Popen, line: str, timeout: float, who: str) -> N
     writer.start()
     writer.join(max(timeout, 0))
     if writer.is_alive():
+        logger.warning("conversation %s: backend SIGKILL reason=input-write-timeout elapsed=%.3fs",
+                       conversation_id[:8], time.monotonic() - started)
         proc.kill()
         raise BridgeError(f"{who} did not read its input within {timeout:.0f}s; killed")
     if failed:
@@ -264,7 +267,7 @@ class BridgeSession:
         """Write one user message, under write_line's deadline rule."""
         self.last_used = time.time()
         write_line(self.proc, json.dumps({"type": "user", "message": {"role": "user", "content": content}}) + "\n",
-                   timeout, "the headless CLI")
+                   timeout, "the headless CLI", conversation_id=self.id)
 
     # ------------------------------------------------------------------ shim side
     def wait_result(self, tool_use_id: str, timeout: float) -> dict[str, Any]:
