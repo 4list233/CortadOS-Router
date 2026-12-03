@@ -67,6 +67,20 @@ Stateless vendor lanes: Messages-only wiring, default-off auto/pin switches and 
 - `CORTADOS_PROVIDER_TURN_TIMEOUT_S` (1800 s): bounds one backend model turn, not execution of client tools.
   Streaming turns already send Anthropic `ping` SSE events every 10 s. Non-streaming clients must allow the whole
   backend turn in their own read timeout. Socket reads/writes are bounded at 120 s to release stalled connections.
+- `CORTADOS_PROVIDER_RESTART_SURVIVAL` (`off`; `on` turns it on, any other value refuses to start): #107 slice 1, the
+  contract at the top of docs/RESTART-SURVIVAL-107.md. `on`: a CLI or Codex conversation whose last reply was recorded
+  as committed, and whose client holds that reply, is rebuilt on its frozen route after a provider restart (the
+  compaction-rebuild path, one rebuild of the lineage's `REBUILD_MAX`). Every later turn is recorded before it is sent
+  and its reply before it is shown, as metadata only, in `$CORTADOS_HOME/recovery/v1/` (dir 0700, files 0600, `provider/recovery.py`);
+  one provider process holds its lock, taken before listening. A corrupt, unsafe, missing or unknown-schema store
+  refuses the start and is never replaced. Returns that cannot be continued safely are a terminal 400 (`lost_reply`,
+  `inflight_unknown`, `recovery_corrupt`, `ambiguous_writer`, `no_writer`). SIGTERM drains: new requests get a 503 with
+  `Retry-After: 1`, admitted turns run to their existing turn deadline, then the backends are retired. launchd's own
+  `ExitTimeOut` (20 s by default) SIGKILLs a longer drain: set it to at least the turn timeout before turning this on.
+  **Not promised:** first turns, a lost reply, a turn in flight at a SIGKILL, the local / API-credit / vendor lanes,
+  orphan-backend cleanup. **No per-run isolation:** whoever holds the shared bearer and a conversation's identity headers
+  and last reply can continue it after a restart, the same trust as without one. `off` takes no lock and neither reads
+  nor writes the store; records from an earlier `on` start are left as they are.
 
 ## How the bridge works (verified 2026-10-20, Claude Code 2.1.304)
 
