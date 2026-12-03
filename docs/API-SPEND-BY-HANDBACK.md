@@ -1,7 +1,7 @@
 # Handback: t20261202183101-e54bb081
 
 - Role: Stack worker; feature / built-to-last; base 5603669.
-- Status: **BLOCKED pending full suite and independent verification**, not approved.
+- Status: **BLOCKED — full suite has one failure; independent verification/review required**, not approved.
 - Candidate: optional per-grant spend_by parsing and metadata; canonical API accounting
   module supplies the pacing reset to all scarcity consumers. Legacy preference reads
   the same target. Real counting, reservation cutoff, grant identity and budget arithmetic
@@ -25,8 +25,19 @@
 - Stop gate's initial full_suite attempt timed out at 3600 s during host overload.
   Explicit full suite subsequently started after pgrep count was 1; isolated home,
   vendor-lanes config /nonexistent, scarcity refresh off, nice 10. Log:
-  /tmp/cortados-spend-by-full-t20261202183101.log. Result pending.
-- verify-router NOT RUN (requires passing full suite).
+  /tmp/cortados-spend-by-full-t20261202183101.log.
+  **5739 run, 17 skipped, 1 failure**, 3531.048 s, exit 1 (5722 executed,
+  5721 passed). Failure: tests.test_provider_local_index.IndexEndToEndTests.
+  test_think_variant_turn_reaches_the_node_with_thinking_enabled, line 561:
+  local_lane._inflight was {'pro': 1}, expected {}. Immediate isolated rerun:
+  **1 test, OK**, 1.015 s. This does not erase the full-suite failure.
+  The brief's known unsafe_clone_config failure did not occur.
+  Suite production code matches c0a9f6d; subsequently added integration test in
+  4ced5ae was verified separately (7 tests OK), while suite discovery had already
+  occurred. No production code changed during the run.
+- verify-router NOT RUN (requires passing full suite); new entrypoint scenario is
+  also a dependency: worker brief forbids writes to .claude paths, so the protected
+  verify.py was not edited. Accounting → core.api_pace is covered by the added fake test.
 - Static type checking N/A: no configured checker. No fabricated type/lint evidence.
 - Separate verifier and reviewer required.
 
