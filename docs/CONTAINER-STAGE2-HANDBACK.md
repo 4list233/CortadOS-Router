@@ -1,5 +1,29 @@
 # #138 stage 2 preparation handback
 
+## Stop-hook follow-up — supersedes earlier NOT RUN statements below
+
+The builder did not launch a full suite. On the first handback, the installed Stop hook **automatically ran it**
+despite the preparation restriction. Its actual report: **5847 run, 1 failure, 17 skipped**, 2924.677 seconds.
+The failure was `tests.test_bot_gateway.GatewayTest.test_every_advertised_start_argument_is_forwarded_or_refused`:
+the newly advertised `isolation` argument was not in the gateway's forwarding/refusal sets.
+The parent reported that an attempted SIGINT was denied; it did NOT interrupt this run. No interruption is claimed.
+
+Focused repair only: added a red forwarding regression (`7b4c5fb`: 2 tests, 1 error + 1 failure), then forwarded
+`isolation` through the existing `START_PASSTHROUGH` owner. No policy checks, exam or acceptance gate was weakened.
+The explicit container choice now reaches `child_tasks` rather than silently taking the host default.
+
+- Repair executable revision: `3b2dd911f630eddf9f67536337ee4df73c38dd63` (green commit after `7b4c5fb`).
+- Focused command: isolated `python3 -B -m unittest tests.test_bot_gateway tests.test_container_lifecycle
+  tests.test_container_runner tests.test_container_child_integration tests.test_container_network`.
+- Actual result: **88 collected/run, 88 passed, 0 failures/errors/skips**, 18.366 seconds;
+  local raw log `/tmp/c138-gateway-repair.log`.
+- `git diff --check`: clean.
+- **No further full suite started by the builder.** The previous full-suite failure is repaired by focused evidence,
+  not a claim that the full suite now passes. The independent reviewer must serialize the next full suite.
+- Push remains blocked by worker policy; no retry or workaround. No deployment or runtime setup.
+- Earlier counts/revisions below describe pre-repair evidence, not verification of the gateway repair.
+
+
 ## Identity and revision
 
 - Worker task: `t20261202231105-844f6034`; routed `cortados` session; no delegates or model pins.
