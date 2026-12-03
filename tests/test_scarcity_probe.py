@@ -146,6 +146,39 @@ class RetryTests(Base):
         rec, cap = self.cursor(["Included 12% used", CURSOR])
         self.assertEqual(cap.call_count, 2)
 
+    def test_cursor_requires_marker_all_pools_and_valid_reset(self):
+        partials = [
+            "Included 12% used\nAuto 10% used",
+            CURSOR.replace("Esc to close", ""),
+            CURSOR.replace("Included 12% used", ""),
+            CURSOR.replace("Auto 10% used", ""),
+            CURSOR.replace("API 20% used", ""),
+            CURSOR.replace("Resets Dec 28", ""),
+            CURSOR.replace("Resets Dec 28", "Resets Feb 31"),
+            CURSOR.replace("API 20% used", "API 120% used"),
+        ]
+        for partial in partials:
+            with self.subTest(screen=partial):
+                rec, cap = self.cursor([partial, CURSOR])
+                self.assertEqual((cap.call_count, rec["attempts"]), (2, 2))
+                self.assertTrue(all(w["reset_epoch"] for w in rec["windows"]))
+
+    def test_cursor_partial_failure_keeps_previous_reading(self):
+        previous = {"fetched_at": time.time(), "windows": sc.parse_cursor_usage(CURSOR),
+                    "error": "previous failure", "failures": 1}
+        sc.CACHE.write_text(json.dumps({"lanes": {"cursor": previous}}))
+        with mock.patch.object(sc, "tui_capture", return_value="Included 12% used\nAuto 10% used") as cap, \
+             mock.patch.object(sc, "SAMPLERS", {"cursor": sc._cursor}), \
+             mock.patch.object(sc, "_plans", return_value={}), \
+             mock.patch.object(sc, "_learn_unit_costs"), \
+             mock.patch.object(sc._reaper, "sweep_stale", return_value={}):
+            lane = sc.sample(force=True, only=["cursor"], serial=True)["lanes"]["cursor"]
+        self.assertEqual(cap.call_count, 2)
+        self.assertEqual(lane["windows"], previous["windows"])
+        self.assertEqual(lane["fetched_at"], previous["fetched_at"])
+        self.assertEqual(lane["error_kind"], "partial-reading")
+        self.assertEqual(lane["failures"], 2)
+
     def test_no_retry_when_the_total_time_is_spent(self):
         with mock.patch.object(sc, "PROBE_TIMEOUT_S", {**sc.PROBE_TIMEOUT_S, "cursor": 1}), \
              mock.patch.object(sc, "tui_capture", return_value="Loading") as cap:
@@ -254,9 +287,14 @@ class BackoffTests(Base):
             sc.sample(only=["codex"], serial=True)
             probe.assert_called_once()
 
-    def test_every_lane_polls_at_or_above_its_floor(self):
-        self.assertEqual({k: sc.POLL_INTERVAL[k] for k in ("claude", "codex", "cursor", "antigravity", "anthropic-api")},
-                         {"claude": 960, "codex": 960, "cursor": 2100, "antigravity": 2100, "anthropic-api": 300})
+    def test_owner_polling_cadences(self):
+        expected = {"claude": 1200, "codex": 1200, "cursor": 2100,
+                    "antigravity": 2100, "anthropic-api": 300}
+        budgets = json.loads((Path(__file__).resolve().parents[1] / "tables/budgets.json").read_text())["lanes"]
+        self.assertEqual({k: budgets[k]["poll_interval_s"] for k in expected}, expected)
+        self.assertEqual({k: sc.POLL_DEFAULTS[k] for k in expected}, expected)
+        self.assertEqual({k: sc.poll_interval_s(k) for k in expected}, expected)
+        self.assertEqual(sc.poll_interval_s("claude#b"), 1200)
 
 
 if __name__ == "__main__":
