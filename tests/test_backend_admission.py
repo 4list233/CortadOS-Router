@@ -97,6 +97,28 @@ class RegistryBase(unittest.TestCase):
 
 
 class CountingTests(RegistryBase):
+    def test_orphaned_tracked_helper_keeps_backend_charged(self):
+        # The watcher recorded a helper before its root exited. Its reparenting must
+        # not free admission; only a later observation proving its exit can do that.
+        with mock.patch.object(threading.Thread, "start"):
+            with run_procs.scope(self.reg, RUN):
+                s = self.open()
+        entry = self.reg._run_procs[RUN][0]
+        s.proc.pid = 101
+        entry.observe({101: (1, "root"), 102: (101, "helper")})
+        s.proc.rc = 0
+        self.reg.sessions.pop(s.id)
+        entry.observe({102: (1, "helper")})
+        self.assertEqual(self.view()["mb"], CLAUDE)
+        self.assertTrue(s.admitted.running())
+        # A failed process-table read keeps the last known helper charged.
+        with mock.patch.object(run_procs, "_table", return_value=None):
+            run_procs.observe([entry])
+        self.assertEqual(self.view()["mb"], CLAUDE)
+        # Reused helper pid is not the old process.
+        entry.observe({102: (1, "another process")})
+        self.assertEqual(self.view()["mb"], 0)
+
     def test_kinds_and_weights(self):
         self.open()
         self.open("codex-cli")
