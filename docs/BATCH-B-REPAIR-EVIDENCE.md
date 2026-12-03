@@ -101,3 +101,52 @@ stall without its logs. Unittest reported 3,001.970 seconds; observed process el
 The orchestrator should track the import-time HoldPoolTests fixture expiry and the pre-existing scarcity
 writer-attribution ambiguity. This worker did not edit #60 or create issues. Independent verification and
 review remain required; no approval or successful stop-gate result is claimed.
+
+# Fix round 2 — t20261203132442-cd568257
+
+Role: Stack worker (self-report, not independent approval). Review t20261203111129-2873446a: REQUEST_CHANGES.
+Starting head `9496329`. No merge, deploy or live configuration.
+
+| finding | root cause | red | green |
+|---|---|---|---|
+| 1 (P1) marker write failure finalized an unreaped child | `child_tasks._run`: the `unreaped.json` write came before the reap loop, inside the runner's outer `except OSError` | `d2f9b48` (4 of 6 fail) | `ee052c8` |
+| 2 (P1) no tree without `x-cortados-run-id` | `run_procs.track` reached `Registry.track_process` only inside a run scope | `2963ae6` (3 fail) | `9409b91` |
+| 3 (P2) exited helpers still counted | `admission.Backend.running` trusted the watcher's cached observation | `b0c5b81` (7 fail) | `cba399d` |
+
+1. The marker write is inside the reap loop and cannot raise (`_mark_unreaped`): retried until it succeeds, logged once
+   (`task_unreaped_marker_failed`, `unreaped_marker_error` in the result). A stop attempt that raises (the same hole:
+   it also reached finalization) is retried too (`_try_stop_group`). The settle's hold no longer depends on the marker:
+   the runner passes `unreaped` to `_settle_workspace`.
+2. `admission.Backend` knows its registry; `track` falls back to it outside a run scope. `_run_procs` stays run-keyed, so
+   run-ended release and recovery are unchanged; the watcher also looks under the admission records' trees.
+   A root pid of 0 or 1 (a stand-in) has no descendants: its tree would be the whole machine.
+3. `Tracked.alive` re-checks each remembered helper: `os.kill(pid, 0)`, then its start time by `proc_pidinfo` (macOS,
+   about 3 microseconds, measured; stdlib ctypes) against the one `ps` gave. `ps` now runs with `TZ=UTC` so both spell it
+   alike in any zone. Unknown (another user's process, another OS) counts as running. A zombie is gone.
+   A pgid check was not used: a live helper that calls setsid would stop counting.
+   Reproduced before the change: the named test in `tests.test_provider.ReapedRecoveryTests`, HTTP 503 (21 run, 1 error).
+
+`[BOUNDED]` choices:
+- `HELPER_EXIT_S` 5 s: a truly live MCP shim still exits after its root does, so the re-check alone would leave a race
+  for the same false 503. The wait is outside the registry lock, only after a retirement, only once the root is gone.
+- `task_` event names: the usage view takes a task's last event as its lifecycle step and skips that prefix.
+- Every provider with a resident backend now keeps the watcher's `ps` (one per 0.5 s for a backend's first 15 s, then per
+  5 s, for all backends together); before, only while a child run had one.
+- A helper that a main session's backend leaves behind and that never exits keeps that backend's weight: the review asked
+  for exactly this, and no run end will end it.
+
+## Verification
+
+Throwaway `CORTADOS_HOME`, `CORTADOS_SCARCITY_REFRESH=off`, `CORTADOS_VENDOR_LANES_CONFIG=/nonexistent`, system Python
+3.9.6, on code head `cba399d`.
+
+- `core.py table`: `table v 25 ok`. `git diff --check`: clean. `tracker_check.py`: clean.
+- `tests.test_backend_admission tests.test_run_ended tests.test_quota_move_admission tests.test_provider
+  tests.test_child_tasks tests.test_stack_push tests.test_nested_tasks tests.test_provider_codex
+  tests.test_provider_routing tests.test_live`: 1171 run, OK, 754.6 s.
+- `tests.test_vendor_sandbox tests.test_vendor_lane_driver tests.test_provider_kill_reasons tests.test_provider_accounts
+  tests.test_provider_responses tests.test_usage tests.test_task_watch tests.test_task_admission`: 229 run, OK.
+- `ReapedRecoveryTests.test_completed_remote_tasks_at_capacity_make_room_and_stay_recoverable`: passes in the first set
+  and 8 of 8 repeats.
+- Full suite and `verify-router`: NOT RUN here (the brief gives the suite to an independent verifier). No static type
+  checker is configured.

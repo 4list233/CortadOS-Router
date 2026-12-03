@@ -26,9 +26,13 @@ Measured in the post-mortem, section 4: Claude 244 + shim 11, Codex 103 (RSS, so
   turns out local gives it back then. So at a full cap a conversation that would have been routed local is refused
   too, as before this change.
 - **Closing**: a backend that left the registry (dropped, reaped, retired, failed, run ended) keeps its count and weight
-  until its process is gone (`Popen.poll`), not until `close()` was called. Every spawn site already reports its process
-  (`run_procs.track`); admission reads the same call. The process watched is the backend's root; its helpers are run
-  teardown's job (docs/RUN-ENDED.md).
+  until its process tree is gone, not until `close()` was called. Every spawn site already reports its process
+  (`run_procs.track`); admission reads the same call. The tree of every backend is watched, in a run or not (a run's end
+  still ends only that run's processes, docs/RUN-ENDED.md). Every count checks each remembered helper again (pid there,
+  same start time; system calls only, no `ps` under the lock), so one that exited since the watcher's last look is not
+  counted. What cannot be told counts. A helper that was started and orphaned between two looks is not found.
+- **Retired for room**: an admission waits up to `HELPER_EXIT_S` (5 s) after the retired root's exit for its helpers (an
+  MCP shim ends moments after its CLI); one that stays is counted and the opening refused.
 - **Rebuild overlap**: old and new backend are both counted.
 
 ## The cap: what 128 means
