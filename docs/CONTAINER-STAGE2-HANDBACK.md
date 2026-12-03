@@ -11,7 +11,8 @@
   `9592ab74b93192a6193a2182f344518be9e015bb`; selectively adopted, **no merge**.
 - Self-reported status: **offline lifecycle implemented; BLOCKED for full PRD acceptance/live pilot**.
   Full regression and independent review belong to the serialized reviewer, not this builder.
-- Final revision and fresh focused-test receipt: appended below after freezing the candidate.
+- Frozen executable/test candidate: `0d331d511c44ae68936fa2ab6b9395f2f213b0cf`; subsequent handback-only commit does not change executable/test inputs.
+- Final focused-test receipt: appended below after the serialized run.
 
 ## What changed / reuse disposition
 
@@ -40,7 +41,7 @@ was used in verification.
 |---|---|
 | Spec / QA-01 | Read saved 2a commits and docs, AGENTS/CLAUDE, engineering standard 00/01 (located under `CortadOS/repos/Ai-Coding-std-workflow/standards`) and Stack lifecycle (located at `CortadOS/repos/cortados-stack/pack/LIFECYCLE.md`). Scope is offline preparation, not integration acceptance. |
 | Red-first | `8717eb4`: 5 tests, 2 failures + 3 errors (missing isolation argument, module and schema; schema attribute typo corrected in green commit). `c0e3e5d`: green lifecycle implementation. |
-| Additional red-first boundary | `bb4815a`: 4 errors, missing network validator; `49d910c`: green internal-network boundary. No network provisioning performed. |
+| Additional red-first boundaries | `bb4815a`: 4 errors, missing network validator; `49d910c`: green internal-network boundary. `6ad42c3`: 1 failure, disabled empty host opened Docker during daily cleanup; `0d331d5`: green (12 runner tests OK). No network provisioning performed. |
 | Component / QA-03, QA-05 | Container/primitives focused run: 120 tests OK before the final recovery regression; final combined run recorded below. Four end-to-end fake-container tests exercise actual runner wiring, not mocked runner launch. |
 | Existing regression | First broad focused run: 471 run, 5 failures, 5 skips. All failures were the newly adopted admission lock's persistent filename versus old empty-root assertions. Adopted the dependency's lock-aware assertions (strictly checking no task/launch files leaked). Failed cases rerun: 5 OK. Broad rerun: 471 run, OK, 5 skips, 412.597 seconds. |
 | Diff/static / QA-02 | `git diff --check` clean; AST parse receipt below. No static type checker configured: N/A, not type-check evidence. |
@@ -52,7 +53,9 @@ was used in verification.
 | verify-router skill | **NOT RUN**: prerequisite full-suite pass is intentionally absent. Reviewer should follow it after their full suite. |
 
 Raw local preparation logs: `/tmp/c138-focused.log` (initial broad failure),
-`/tmp/c138-focused-final.log` (471 OK, 5 skips); final pinned run log/receipt below.
+`/tmp/c138-focused-final.log` (471 OK, 5 skips), `/tmp/c138-pinned-focused.log` (592 OK, 5 skips;
+started at `44e6b35` before the final two-line disabled-host fix), `/tmp/c138-final-container.log`
+(122 OK at `0d331d5`); final fresh union receipt below.
 These are local evidence paths, not committed secret-bearing transcripts.
 
 ## Choices, deviations and risks
@@ -104,4 +107,26 @@ These are local evidence paths, not committed secret-bearing transcripts.
 
 ## Final preparation receipt
 
-Pending final focused run on frozen candidate. This placeholder is not acceptance evidence.
+- Frozen executable/test revision: `0d331d511c44ae68936fa2ab6b9395f2f213b0cf`.
+- Fresh component run at that revision: **122 collected/run, 122 passed, 0 failures/errors/skips**, 13.325 seconds;
+  raw local log `/tmp/c138-final-container.log`.
+- AST parse: **10 changed/new Python files OK**. No configured static type checker: **N/A**, not a type-check pass.
+- Whole-branch whitespace check against saved base: **clean**. Table check: **table v 25 ok**.
+- The final union is serialized after the prior focused process, with the same isolated environment:
+
+```sh
+CORTADOS_HOME=/tmp/c138-home.xGHdJe \
+CORTADOS_TASKS_DIR=/tmp/c138-tasks.J9z9lq \
+CORTADOS_SCARCITY_REFRESH=off python3 -B -m unittest \
+  tests.test_container_child_integration tests.test_container_runner \
+  tests.test_container_lifecycle tests.test_container_network \
+  tests.test_isolation tests.test_container_capacity tests.test_exec_hosts \
+  tests.test_child_tasks tests.test_task_watch tests.test_nested_tasks \
+  tests.test_review_avoid tests.test_stack tests.test_stack_push
+```
+
+- Independent loader count: **593 test identities across 13 focused modules**.
+- Final union execution: **593 collected / 593 accounted for; 588 executed and passed, 5 skipped; 0 failures, 0 errors; exit 0**, 404.713 seconds. Raw local log `/tmp/c138-head-0d331d5-focused.log`. This is focused verification, not the full regression suite.
+- Final handback commit is documentation-only; executable/test/table diff from the tested revision must be empty.
+- **Push BLOCKED** by the installed Stack worker policy (`custom.cstack-outward-git/git-push`: workers do not push). The owner explicitly authorized the assigned-branch push, but the tool refused it before execution. No retry, workaround, peer push request, merge, deploy or issue/comment write was attempted. Work is committed locally for handback; no remote-head update is claimed.
+- **Full suite NOT RUN; independent reviewer acceptance remains BLOCKED.** No live pilot or deployment is claimed.
