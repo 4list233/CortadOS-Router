@@ -181,7 +181,11 @@ into the handback / PR. Codex and Cursor: read that file and follow it the same 
   branches — named `task/t<task id>` or recorded for the clone in the workspace index `<root>/index.jsonl`, any state —
   are exempt from the unmerged-branch finding and shown as a count in the header line, never silently; a missing index
   exempts nothing, a malformed one warns and exempts nothing. Exit 0 clean, 1 drift, 2 the check could not run; a
-  failed check is never a clean result. Tests: `tests/test_tracker_check.py` (fakes only, no GitHub call).
+  failed check is never a clean result. With non-empty `CSTACK_GATE_BRANCH` (#184), finding (b) checks only
+  that branch; merged open issues (a) and Live status age (c) remain visible as non-blocking warnings, because
+  global drift is not the worker's doing. Empty/unset (including detached HEAD) keeps the global behavior.
+  Read/parse failures still exit 2. Bare branch names followed by prose punctuation `, ; . ) :` count as mentions.
+  Tests: `tests/test_tracker_check.py` (fakes only, no GitHub call).
 
 ## Standards for every task
 Owner rule 2026-11-28: every build task follows the owner's engineering standard
