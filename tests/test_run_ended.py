@@ -24,7 +24,7 @@ os.environ.setdefault("CORTADOS_SCARCITY_REFRESH", "off")
 
 from cortados_router import child_tasks as ct
 from cortados_router import live_heartbeat, run_ended
-from cortados_router.provider import clients, run_procs, search_lane, server, vendor_sandbox
+from cortados_router.provider import clients, live, run_procs, search_lane, server, vendor_sandbox
 from cortados_router.provider.bridge import BridgeError
 from tests import test_child_tasks as tct
 from tests import test_provider as tp
@@ -75,6 +75,16 @@ class ProviderBase(tp.EndpointHarness):
             {"name": "studio", "token_sha256": clients.token_digest(BEAT_TOKEN), "scopes": ["live:heartbeat"]},
             {"name": "claw3d", "token_sha256": clients.token_digest(OFFICE_TOKEN), "scopes": ["office:read"]}]}))
         self.reg.clients = clients.ClientTokens(path=cf, owner_token=TOKEN)
+        self.reg.live = live.HeartbeatBoard()                           # no bindings file shared between tests
+        self.ran_on("ender", RUN)                                       # the client's own name is its host
+
+    def ran_on(self, host, *runs):
+        """`host`'s heartbeat reports these runs as its own."""
+        now = time.time()
+        hb, bad = live.validate_heartbeat({"host": host, "jobs": [], "tasks": {"items": [
+            {"task_id": r, "state": "running", "started_at": now - 60} for r in runs]}}, now)
+        self.assertIsNone(bad)
+        self.reg.live.post(hb, now)
 
     def request(self, method, path, token=TOKEN, body=None, raw=None, headers=None):
         h = {"content-type": "application/json", **(headers or {})}
@@ -478,11 +488,104 @@ class EndpointTests(ProviderBase):
         self.assertEqual(server.endpoint_id(server.RUN_ENDED_PATH), "run_ended")
 
 
+class HostBindingTests(ProviderBase):
+    """Owner decision 2026-12-03: a run:ended client ends only the runs that ran on its own host."""
+
+    def setUp(self):
+        super().setUp()
+        cf = Path(self.scratch) / "bound.json"
+        cf.write_text(json.dumps({"version": 1, "clients": [
+            {"name": "beat", "token_sha256": clients.token_digest(ENDED_TOKEN), "host": "studio",
+             "scopes": ["live:heartbeat", "run:ended"]}]}))
+        self.reg.clients = clients.ClientTokens(path=cf, owner_token=TOKEN)
+
+    def post(self, run, token=ENDED_TOKEN):
+        code, raw, headers = self.request("POST", server.RUN_ENDED_PATH, token, {"run_id": run})
+        return code, raw, headers.get("x-should-retry")
+
+    def refused(self, run, retry):
+        with self.assertLogs("cortados.provider", "INFO") as logs:
+            code, raw, hint = self.post(run)
+        self.assertEqual((code, hint), (403, retry), raw)
+        self.assertIn("permission_error", raw)
+        self.assertTrue(any("run ended: refused" in m and "beat" in m and "studio" in m for m in logs.output),
+                        logs.output)
+        self.assertFalse(self.reg.run_is_ended(run))
+
+    def log(self, *events):
+        home = tempfile.mkdtemp(dir=self.scratch)
+        Path(home, "child-tasks.jsonl").write_text("".join(json.dumps(
+            {"ts": time.time(), "event": "started", "task_id": t, "host": h}) + "\n" for t, h in events))
+        e = mock.patch.dict(os.environ, {"CORTADOS_HOME": home})
+        e.start()
+        self.addCleanup(e.stop)
+
+    def stub(self, tid, text):
+        d = os.path.join(os.environ["CORTADOS_TASKS_DIR"], tid)
+        os.makedirs(d, mode=0o700)
+        self.addCleanup(shutil.rmtree, d, True)
+        Path(d, "remote.json").write_text(text)
+
+    def test_another_hosts_run_is_refused_and_untouched(self):
+        self.ran_on("air", OTHER)
+        self.ran_on("studio", WORKER)
+        self.ask(OTHER, "c")
+        self.refused(OTHER, None)
+        self.assertEqual(len(self.of_run(OTHER)), 1)
+        self.assertEqual(self.ask(OTHER, "c2")[0], 200)                 # its later requests still run
+        self.assertEqual(self.end(WORKER)["repeat"], False)             # the host's own run
+        self.assertEqual(self.end(WORKER)["repeat"], True)
+
+    def test_a_run_with_no_recorded_host_is_refused_for_now(self):
+        self.ask(OTHER, "c")
+        self.refused(OTHER, "true")                                     # e.g. it ended before its first heartbeat
+        self.assertEqual(len(self.of_run(OTHER)), 1)
+        self.ran_on("studio", OTHER)
+        self.assertEqual(self.end(OTHER)["closed"], 1)
+
+    def test_the_providers_own_task_log_decides_before_a_heartbeat(self):
+        self.log((OTHER, "air"), (WORKER, "studio"))
+        self.ran_on("studio", OTHER)                                    # a claim on a run of the provider's own log
+        self.refused(OTHER, None)
+        self.assertEqual(self.post(WORKER)[0], 200)
+
+    def test_two_hosts_in_the_providers_own_records_refuse(self):
+        self.log((OTHER, "air"), (OTHER, "studio"))
+        self.refused(OTHER, None)
+
+    def test_the_providers_own_remote_stub_is_a_record(self):
+        self.stub(OTHER, json.dumps({"host": "air", "created_at": time.time()}))
+        self.ran_on("studio", OTHER)
+        self.refused(OTHER, None)
+        self.stub(WORKER, json.dumps({"host": "studio", "created_at": time.time()}))
+        self.assertEqual(self.post(WORKER)[0], 200)
+
+    def test_an_unreadable_record_refuses_for_now(self):
+        self.stub(OTHER, "{")
+        self.ran_on("studio", OTHER, RUN)
+        self.refused(OTHER, "true")
+        with mock.patch.object(server.office, "read_child_events", side_effect=OSError("x")):
+            self.refused(RUN, "true")
+
+    def test_a_device_header_is_no_record(self):
+        """The header is the client's word (RunRecords: it never authorizes anything)."""
+        body = {"model": "cortados", "tools": [READ], "messages": [{"role": "user", "content": "hi"}]}
+        self.assertEqual(self.request("POST", "/v1/messages", TOKEN, body, headers={
+            "x-cortados-run-id": OTHER, "x-cortados-device": "studio", "X-Claude-Code-Session-Id": "c",
+            "User-Agent": "claude-cli/2.1.304 (external, cli)"})[0], 200)
+        self.refused(OTHER, "true")
+
+    def test_the_owner_token_ends_any_run(self):
+        self.ran_on("air", OTHER)
+        self.assertEqual(self.post(OTHER, TOKEN)[0], 200)
+        self.assertEqual(self.post("some-unknown-run", TOKEN)[0], 200)
+
+
 class FakeProvider:
     """Answers POST runs/ended from `codes` (the last repeats) and records (path, bearer, body)."""
 
     def __init__(self, *codes):
-        self.codes, self.got = list(codes), []
+        self.codes, self.got, self.refusal_headers = list(codes), [], {}
         outer = self
 
         class H(http.server.BaseHTTPRequestHandler):
@@ -493,6 +596,8 @@ class FakeProvider:
                 self.send_response(code)
                 if code in (301, 302, 307):
                     self.send_header("location", "/stolen")
+                for k, v in (outer.refusal_headers if code == 403 else {}).items():
+                    self.send_header(k, v)
                 self.send_header("content-length", "2")
                 self.end_headers()
                 self.wfile.write(b"{}")
@@ -646,6 +751,15 @@ class SenderTests(SenderBase):
                 self.assertEqual((w["state"], w["run_ended"]), ("succeeded", word))
                 self.finish(tid)
                 self.assertEqual([p for p, _, _ in fp.got], [server.RUN_ENDED_PATH])   # no redirect followed
+
+    def test_a_host_the_provider_has_not_recorded_yet_is_retried(self):
+        fp = self.provider(403, 200)
+        fp.refusal_headers = {"x-should-retry": "true"}
+        tid = self.start()
+        self.finish(tid)
+        self.finish(tid)
+        self.assertEqual(run_ended.state(self.dir(tid)), "sent")
+        self.assertEqual(fp.runs(), [tid, tid])
 
     def test_no_token_or_config_is_harmless_and_said(self):
         self.assertEqual(self.finish(self.start())["run_ended"], "no_token")   # no heartbeat config at all

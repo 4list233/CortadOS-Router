@@ -36,11 +36,16 @@ class RunEndedScopeTests(unittest.TestCase):
         self.assertEqual(c.host, "studio")
         self.assertTrue(c.allows("POST", ENDED) and c.allows("POST", clients.LIVE_HEARTBEAT_PATH))
 
-    def test_alone_it_has_no_host_and_takes_none(self):
+    def test_alone_it_is_bound_to_a_host_too(self):
+        """Owner decision 2026-12-03: it ends only its own host's runs."""
+        (_, c), = clients.parse(doc(scopes=["run:ended"], host="air"))
+        self.assertEqual(c.host, "air")
         (_, c), = clients.parse(doc(scopes=["run:ended"]))
-        self.assertIsNone(c.host)
-        with self.assertRaises(clients.ClientsError):
-            clients.parse(doc(scopes=["run:ended"], host="studio"))
+        self.assertEqual(c.host, "studio")                  # its name, as for a heartbeat client
+        for bad in (dict(name="9_x", scopes=["run:ended"]), dict(scopes=["run:ended"], host="Not A Host"),
+                    dict(scopes=["office:read"], host="studio")):
+            with self.assertRaises(clients.ClientsError):
+                clients.parse(doc(**bad))
 
     def test_a_misspelled_scope_still_loads_no_client(self):
         with tempfile.TemporaryDirectory() as t:
