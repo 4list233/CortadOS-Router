@@ -55,8 +55,9 @@ with an error naming the variable. Values 1 to 3 used to start.
 ## Order of admission for a new backend
 
 1. Free-memory floor (below). 2. Fits: admitted. 3. Pressure retirement (existing): idle, recoverable conversations, longest idle
-first, until it fits. 4. For a **child run's** opening only: tool-waiting conversations idle at least
-`PRESSURE_MIN_IDLE_S` (120 s). 5. Refused. The retired backends are closed before the opening proceeds; if one will not
+first, until it fits. 4. For a **child run's** opening only: conversations idle at least
+`PRESSURE_MIN_IDLE_S` (120 s) that wait on a tool result, or have no rebuild left. 5. Refused. Nothing is retired when
+even all of it would not make room. The retired backends are closed before the opening proceeds; if one will not
 die, the opening is refused, so retirement never adds a resident.
 
 ### Parents and workers

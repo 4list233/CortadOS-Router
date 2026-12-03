@@ -112,7 +112,7 @@ class CountingTests(RegistryBase):
     def test_local_and_api_bindings_are_not_counted(self):
         with cap(4):
             for _ in range(6):
-                self.open("local:pro", local={"node": {}, "model": {}})
+                self.open(server.local_lane.LANE_PREFIX + "pro", local={"node": {}, "model": {}})
                 self.open(server.routing.API_PROVIDER)
             self.assertEqual((self.view()["conversations"], self.view()["mb"], self.reg._opening), (0, 0, 0))
             self.assertEqual(len(self.reg.sessions), 12)
@@ -285,6 +285,27 @@ class RetirementTests(RegistryBase):
                         self.assertLessEqual(self.view()["conversations"], n)
                 for s in list(self.reg.sessions.values()):
                     self.reg.drop(s)
+
+    def test_an_idle_parent_without_a_rebuild_left_makes_room_for_a_worker_only(self):
+        with cap(4):
+            ps = [self.open(conv=f"p{i}", idle=300 - i) for i in range(4)]
+            for p in ps:
+                p.rebuild_budget.used = server.REBUILD_MAX
+            with self.refused():
+                self.open(conv="main")
+            with run_procs.scope(self.reg, RUN):
+                self.open(conv="w")
+            self.assertTrue(self.reg.recoverable[ps[0].id].free)
+
+    def test_nothing_is_retired_when_it_could_not_make_room(self):
+        with cap(4):
+            idle = self.open(conv="idle", idle=600)
+            for _ in range(3):
+                self.reg.reserve_transient()
+            self.reg.reserve_transient(side=True)
+            with mock.patch.object(admission, "SLOT_MB", 2 * admission.SLOT_MB), cap(1), self.refused():
+                self.open(conv="new")
+            self.assertEqual(idle.closes, 0)
 
     def test_a_recently_waiting_parent_is_kept(self):
         with cap(4), run_procs.scope(self.reg, RUN):
@@ -507,12 +528,13 @@ class EndpointBase(tp.EndpointHarness):
         except urllib.error.HTTPError as e:
             return e.code, e.read().decode(), e.headers
 
-    def ask(self, text="hello", conv="c", run=None, tools=True, model="cortados", **body):
+    def ask(self, text="hello", conv="c", run=None, tools=True, model="cortados", headers=None, **body):
         h = {"X-Claude-Code-Session-Id": conv, "User-Agent": "claude-cli/2.1.304 (external, cli)"}
         if run:
             h["x-cortados-run-id"] = run
         return self.request({"model": model, "messages": [{"role": "user", "content": text}],
-                             **({"tools": [READ]} if tools else {}), **body}, **h)
+                             **({"tools": tools if isinstance(tools, list) else [READ]} if tools else {}), **body},
+                            **h, **(headers or {}))
 
     def fill(self, n):
         for i in range(n):
@@ -566,7 +588,7 @@ class EndpointTests(EndpointBase):
             self.assertEqual(self.ask(conv="m", tools=False, model="claude-haiku-5-5")[0], 503)      # no run
             self.assertEqual(self.ask(run=RUN, conv="o", tools=False)[0], 503)                       # not a side query
             web = {"type": "web_search_20250305", "name": "web_search"}
-            self.assertEqual(self.ask(run=RUN, conv="w", tools=False, model="claude-haiku-5-5", **{"tools": [web]})[0], 503)
+            self.assertEqual(self.ask(run=RUN, conv="w", tools=[web], model="claude-haiku-5-5")[0], 503)
 
     def test_a_continuation_at_a_full_cap_and_low_memory_is_served(self):
         with cap(2):
@@ -618,7 +640,8 @@ class EndpointTests(EndpointBase):
         def run(*a, **kw):
             mbs.append(self.mb())
             return search_lane.SearchResult("found", {})
-        ask = lambda: self.ask("Perform a web search for the query: x", tools=False, **{"tools": web})  # noqa: E731
+        ask = lambda: self.ask("Perform a web search for the query: x", tools=web,  # noqa: E731
+                               headers={"x-cortados-min-left-pct": "10"})
         with mock.patch.object(search_lane, "login", return_value=login), \
                 mock.patch.object(search_lane, "run", side_effect=run) as m, \
                 mock.patch("cortados_router.usage_ledger.record_async"):
@@ -631,6 +654,7 @@ class EndpointTests(EndpointBase):
             with cap(2):
                 self.fill(2)
                 m.reset_mock()
+                floors.clear()
                 code, _, h = ask()
                 self.assertEqual((code, h["Retry-After"], m.call_count, floors),
                                  (503, str(admission.RETRY_AFTER_S), 0, []))

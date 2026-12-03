@@ -208,7 +208,7 @@ class BridgeSession:
                 self._stderr.close()
             shutil.rmtree(self.dir, ignore_errors=True)
             raise BridgeError(f"cannot start {prefix[0]!r} as the headless Claude CLI: {exc}") from exc
-        run_procs.track(self.proc)                      # ended with its run, published or not (docs/RUN-ENDED.md)
+        run_procs.track(self.proc, "claude")            # ended with its run, published or not (docs/RUN-ENDED.md)
         threading.Thread(target=self._read_stdout, daemon=True, name=f"cortados-bridge-{self.id[:8]}").start()
 
     # ------------------------------------------------------------------ CLI side

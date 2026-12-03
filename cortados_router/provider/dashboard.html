@@ -1026,6 +1026,15 @@ function renderLive(d) {
   if (d.api_credit) { const a = d.api_credit; add(ov, tile("API credit", a.on ? (isNum(a.pct_used) ? a.pct_used.toFixed(0) + "% used" : "on") : "off",
     a.on ? join([a.alert_level ? "alert " + a.alert_level + "%" : null, a.grant && isNum(a.grant.expires_in_h) ? "expires in " + (a.grant.expires_in_h / 24).toFixed(1) + " d" : null]) : (a.reason || ""),
     !a.on || a.alert_level >= 80 ? "warn" : null)); }
+  if (d.admission && isNum(d.admission.cap)) { const a = d.admission, r = a.refused || {}, m = a.memory || {};
+    const no = (r.capacity || 0) + (r.memory || 0) + (r.overlap || 0) + (r.side_lane || 0);
+    add(ov, tile("Backends", (isNum(a.conversations) ? a.conversations : "?") + " / " + a.cap,
+      join([(isNum(a.mb) ? a.mb : "?") + " of " + a.limit_mb + " MB", a.tool_waiting ? a.tool_waiting + " waiting on tools" : null,
+        a.opening ? a.opening + " opening" : null, a.closing ? a.closing + " closing" : null,
+        a.side_lane && a.side_lane.in_use ? "side lane " + a.side_lane.in_use + "/" + a.side_lane.slots : null,
+        no ? no + " refused since " + new Date(a.refused_since * 1000).toLocaleTimeString() : null,
+        m.state === "low" ? "memory low" : m.state === "unknown" ? "memory unknown" : null]),
+      m.state === "low" ? "warn" : null)); }
   add(ov, tile("Host heartbeats", (o.hosts_with_heartbeat || 0) + " / " + hosts.length,
     hosts.filter(h => h.heartbeat_state === "none").map(h => h.name).join(", ") ? "none yet: " + hosts.filter(h => h.heartbeat_state === "none").map(h => h.name).join(", ") : "all reporting"));
   add(box, ov);

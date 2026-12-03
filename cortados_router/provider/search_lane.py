@@ -211,7 +211,7 @@ def _run_cli(cmd: list[str], *, cwd: str, env: dict[str, str], timeout: float) -
                              stderr=subprocess.PIPE, start_new_session=True)
     except OSError as exc:
         raise SearchFailed("start_failed", str(exc)) from None
-    run_procs.track(p)                              # ended with its run (docs/RUN-ENDED.md)
+    run_procs.track(p, "search")                    # ended with its run (docs/RUN-ENDED.md)
     deadline = time.monotonic() + timeout
     bufs = {"stdout": bytearray(), "stderr": bytearray()}
     caps = {"stdout": STDOUT_CAP, "stderr": STDERR_CAP}

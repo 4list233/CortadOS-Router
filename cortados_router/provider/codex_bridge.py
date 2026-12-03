@@ -231,7 +231,7 @@ class CodexSession:
             if isinstance(exc, BridgeError):
                 raise
             raise BridgeError(f"cannot start {prefix[0]!r} as codex app-server: {exc}") from exc
-        run_procs.track(self.proc)                      # ended with its run, the handshake included (docs/RUN-ENDED.md)
+        run_procs.track(self.proc, "codex")             # ended with its run, the handshake included (docs/RUN-ENDED.md)
         threading.Thread(target=self._read_stdout, daemon=True, name=f"cortados-codex-{self.id[:8]}").start()
         try:
             self._handshake(system, tools, model)

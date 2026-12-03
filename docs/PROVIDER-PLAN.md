@@ -63,7 +63,10 @@ Stateless vendor lanes: Messages-only wiring, default-off auto/pin switches and 
   returns are rebuilt as above. Only when none qualifies is it a 503. Tool waits, running turns, identity-less
   conversations and those whose lineage used its rebuilds (or with `REBUILD_MAX` 0) are never evicted: their return
   would be the terminal rebuild-limit 400. A request that found a conversation just before it was retired gets the
-  closed-while-waiting 409; its identical retry recovers it. Log line: `closing idle conversation <id> under capacity pressure (...)`.
+  closed-while-waiting 409; its identical retry recovers it. Since `docs/BACKEND-ADMISSION.md` the cap also bounds the
+  weight of every resident backend (one-shots, searches, vendor turns, closing ones), a child run's opening may as a
+  last step retire a conversation that waits on a tool result (recovered without using a rebuild), a refusal carries
+  `Retry-After`, and a value below 4 stops the provider at startup. Log line: `closing idle conversation <id> under capacity pressure (...)`.
 - `CORTADOS_PROVIDER_TURN_TIMEOUT_S` (1800 s): bounds one backend model turn, not execution of client tools.
   Streaming turns already send Anthropic `ping` SSE events every 10 s. Non-streaming clients must allow the whole
   backend turn in their own read timeout. Socket reads/writes are bounded at 120 s to release stalled connections.

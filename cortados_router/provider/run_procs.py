@@ -42,9 +42,27 @@ def current(registry: Any) -> str | None:
     return value[1] if value is not None and value[0] is registry else None
 
 
-def track(proc: Any) -> None:
+@contextlib.contextmanager
+def holding(backend: Any) -> Iterator[None]:
+    """The processes this thread starts are those of `backend` (admission.Backend, docs/BACKEND-ADMISSION.md)."""
+    before = getattr(_current, "backend", None)
+    _current.backend = backend
+    try:
+        yield
+    finally:
+        _current.backend = before
+
+
+def held_backend() -> Any:
+    return getattr(_current, "backend", None)
+
+
+def track(proc: Any, kind: str | None = None) -> None:
     """A backend process was started on this thread. One of a run that already ended is ended at once; its starter then
-    sees it exit, as after any crash."""
+    sees it exit, as after any crash. `kind`: its admission weight class (admission.WEIGHTS_MB)."""
+    backend = held_backend()
+    if backend is not None:
+        backend.attach(proc, kind)
     value = getattr(_current, "value", None)
     if value is not None:
         value[0].track_process(value[1], proc)

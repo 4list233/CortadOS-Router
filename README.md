@@ -1655,6 +1655,11 @@ client token with the `run:ended` scope, which opens nothing else): the provider
 60 s and refuses its later requests. `child_tasks.py` sends it with the host's heartbeat token once the child's process
 group is gone, and `task_status` says how it went (`run_ended`). Contract and rollout: docs/RUN-ENDED.md.
 
+Backend admission (docs/BACKEND-ADMISSION.md): `CORTADOS_PROVIDER_MAX_SESSIONS` (default 128, minimum 4) bounds held
+conversations and, at 255 MB each, the weight of every resident backend; `CORTADOS_PROVIDER_MIN_FREE_MB` (default 0, off)
+refuses new backends below that much available memory. A refusal is a 503 with `Retry-After`; child runs' tool-less
+permission-classifier queries have 8 reserved slots. `GET /v1/cortados/live` shows it all as `admission`.
+
 **The heartbeat sender** (`cortados_router/live_heartbeat.py`, stdlib) runs on each host every 60 s from a LaunchAgent.
 It reports the configured launchd jobs from `launchctl print gui/<uid>/<label>` (running / ok / idle / failed / stopped,
 "pid up, 3 runs, last exit 0"), this machine's hardware (`hardware.sample()` plus the home volume's free %), and on the
