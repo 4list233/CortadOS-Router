@@ -35,6 +35,37 @@ class FullMeterTests(unittest.TestCase):
             why, _ = floor.block(core, cand, "opus", 5, {"claude": raw}, now=NOW)
         self.assertIsNone(why)
 
+    def test_floor_missing_figure_is_not_owner_action(self):
+        raw = reading(100)
+        raw["windows"][0].update(window="week", headroom_pct="invalid")
+        cand = {"lane": "claude", "provider": "claude-cli"}
+        with patch.object(mr, "load_config", return_value=CFG), \
+                patch.object(floor, "_identity_unproven", return_value=None):
+            why, _ = floor.block(core, cand, "opus", 5, {"claude": raw}, now=NOW)
+        self.assertIn("no usage figure", why)
+        self.assertNotIn("owner action", why)
+
+    def test_floor_stale_pool_cannot_use_reset_credit(self):
+        raw = reading(20)
+        raw["windows"][0]["window"] = "week"
+        carried = {**reading(100)["windows"][0], "window": "week (fable)",
+                   "pool": "fable", "stale": True}
+        raw["windows"].append(carried)
+        cfg = {**CFG, "claude:fable": CFG["claude:all"]}
+        cand = {"lane": "claude", "provider": "claude-cli"}
+        with patch.object(mr, "load_config", return_value=cfg), \
+                patch.object(floor, "_identity_unproven", return_value=None):
+            why, _ = floor.block(core, cand, "fable", 5, {"claude": raw}, now=NOW)
+        self.assertIn("carried-forward reading", why)
+        self.assertNotIn("owner action", why)
+
+    def test_projection_stale_meter_never_requests_owner_reset(self):
+        raw = reading(100)
+        raw["windows"][0]["stale"] = True
+        with patch.object(mr, "load_config", return_value=CFG):
+            view = mr.project("claude", raw, NOW)
+        self.assertIsNone(view["windows"][0].get("manual_reset_status"))
+
     def test_outcome_door_does_not_stop_on_projection_or_reservations(self):
         import sys
         from pathlib import Path
