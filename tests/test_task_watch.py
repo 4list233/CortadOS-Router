@@ -31,8 +31,32 @@ class WatchTests(ChildTaskBase):
     def start_sleeping(self, **kw):
         os.environ["FAKE_CLAUDE_MODE"] = "sleep"
         tid = self.start(**kw)
-        self.assertTrue(_wait_file(os.path.join(kw.get("cwd", self.work), "fake-argv.json")))
+        self.wait_ready(tid, kw.get("cwd", self.work))
         return tid
+
+    def test_startup_time_is_not_a_readiness_deadline(self):
+        # Delay the real fake at a FIFO; the parent clock advances beyond the old
+        # startup budget before its second poll releases the fake.
+        import threading
+        gate = os.path.join(self.tmp, "startup.fifo")
+        os.mkfifo(gate)
+        os.environ["FAKE_START_GATE"] = gate
+        ticks = {"n": 0}
+        real_sleep = time.sleep
+
+        def poll(_):
+            ticks["n"] += 1
+            if ticks["n"] == 2:
+                writer = threading.Thread(target=lambda: open(gate, "w").close(), daemon=True)
+                writer.start()
+                self.addCleanup(writer.join, 10)
+            real_sleep(0.05)
+
+        tid = self.start()
+        with mock.patch("time.time", side_effect=lambda: 1000 + ticks["n"] * 20), \
+             mock.patch("time.sleep", side_effect=poll):
+            self.wait_ready(tid)
+        self.assertGreaterEqual(ticks["n"], 2)
 
     # ---- outcomes
     def test_success_exits_0_with_one_metadata_line_and_no_result_text(self):

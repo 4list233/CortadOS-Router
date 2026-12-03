@@ -71,6 +71,9 @@ FAKE = textwrap.dedent('''\
     import json, os, signal, subprocess, sys, time
     sys.path.insert(0, {fixture_dir!r})
     from fake_output import atomic_output
+    if os.environ.get("FAKE_START_GATE"):
+        with open(os.environ["FAKE_START_GATE"]) as gate:
+            gate.read()
     prompt = sys.stdin.read()
     mode = os.environ.get("FAKE_CLAUDE_MODE", "ok")
     with atomic_output(os.path.join(os.getcwd(), "fake-argv.json")) as f:
@@ -472,6 +475,9 @@ class ChildTaskBase(unittest.TestCase):
         r, out = self.call("start_task", task=kw.pop("task", "hello"), cwd=kw.pop("cwd", self.work), **kw)
         self.assertFalse(r.get("isError"), r)
         return out["task_id"]
+
+    def wait_ready(self, tid, cwd=None):
+        self.assertTrue(_wait_file(os.path.join(cwd or self.work, "fake-argv.json")))
 
     def _air(self, transport=None, caps=True):
         """Configure host 'air' as another machine. Its side (HOME, tasks dir, state, hosts file, token, provider URL)
