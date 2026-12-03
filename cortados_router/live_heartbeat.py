@@ -532,7 +532,19 @@ def post(url: str, token: str, raw: bytes, opener: Callable[..., Any] = urllib.r
         return 0, type(exc).__name__
 
 
-def main(argv: list[str] | None = None, *, run: Callable[..., Any] = subprocess.run,
+def main(argv: list[str] | None = None, **kw: Any) -> int:
+    """One heartbeat (_heartbeat), then this host's owed run-ended signals (docs/RUN-ENDED.md): after it, so recovering a
+    crashed task cannot hold the heartbeat up, and whether or not the heartbeat itself could be posted."""
+    args = sys.argv[1:] if argv is None else list(argv)
+    try:
+        return _heartbeat(args, **kw)
+    finally:
+        if not {"--dry-run", "--check", "-h", "--help"} & set(args):
+            from cortados_router import child_tasks
+            child_tasks.flush_run_ended()
+
+
+def _heartbeat(argv: list[str], *, run: Callable[..., Any] = subprocess.run,
          sample: Callable[[], dict[str, Any]] | None = None, fetch: Callable[[str], bytes] | None = None,
          opener: Callable[..., Any] = urllib.request.urlopen, disk_usage: Callable[[str], Any] = shutil.disk_usage,
          scan: Callable[..., dict[str, Any]] | None = None, salt: Callable[[], str | None] | None = None,
@@ -549,10 +561,6 @@ def main(argv: list[str] | None = None, *, run: Callable[..., Any] = subprocess.
             provider_url(cfg), read_token(cfg["token_file"])
             print(f"live_heartbeat: config ok for host {cfg['host']} ({len(cfg['jobs'])} jobs)")
             return 0
-        if not a.dry_run:
-            # First, so neither a slow sample nor a failed post holds it up: this host's owed run-ended signals.
-            from cortados_router import child_tasks
-            child_tasks.flush_run_ended()
         body = build(cfg, run=run, sample=sample, fetch=fetch, disk_usage=disk_usage, scan=scan, salt=salt,
                      task_events=task_events, peek=peek)
         body, raw = check_fit(body)

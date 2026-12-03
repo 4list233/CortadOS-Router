@@ -248,6 +248,63 @@ class ReleaseTests(ProviderBase):
             run_procs.track(p)
         self.assertTrue(until(lambda: p.poll() is not None))
 
+    # --- helpers that outlive their CLI (review P1-1)
+    def crashed_cli(self):
+        """A tracked CLI of RUN whose helper left its session; (root Popen, helper pid), the root still running."""
+        p = subprocess.Popen(self.stubborn(), stdin=subprocess.DEVNULL)
+        self.addCleanup(lambda: p.poll() is None and p.kill())
+        with run_procs.scope(self.reg, RUN):
+            run_procs.track(p)
+        pids = self.stubborn_pids()
+        (helper,) = [x for x in pids if x != p.pid]
+        self.assertTrue(until(lambda: helper in self.reg.tracked_helpers(RUN)))   # seen while the root lives
+        return p, helper
+
+    def test_a_helper_whose_cli_crashed_first_still_ends_with_the_run(self):
+        p, helper = self.crashed_cli()
+        p.kill()
+        p.wait()
+        other = subprocess.Popen(["/bin/sleep", "0"])                   # another track() call prunes finished entries
+        other.wait()
+        with run_procs.scope(self.reg, OTHER):
+            run_procs.track(other)
+        self.reg.reap(server.IDLE_S)
+        self.assertTrue(alive(helper))
+        self.assertEqual(self.end()["processes"], 1)
+        self.assertTrue(until(lambda: not alive(helper)))
+        self.assertTrue(until(lambda: not self.reg.releasing()))
+
+    def test_a_conversation_whose_cli_crashed_leaves_no_helper(self):
+        self.reg.claude_bin = self.stubborn()
+        busy, _ = self.ask_bg(RUN, "crash")
+        root, helper = self.stubborn_pids()
+        self.assertTrue(until(lambda: helper in self.reg.tracked_helpers(RUN)))
+        os.kill(root, signal.SIGKILL)
+        busy.join(20)
+        self.assertEqual(self.of_run(RUN), [])                          # _backend_exited / fail removed it long ago
+        self.end()
+        self.assertTrue(until(lambda: not alive(helper)))
+
+    def test_a_remembered_pid_that_is_another_process_now_is_never_signalled(self):
+        p, helper = self.crashed_cli()
+        p.kill()
+        p.wait()
+        bystander = subprocess.Popen(["/bin/sleep", "60"])
+        self.addCleanup(lambda: (bystander.kill(), bystander.wait()))
+        (entry,) = self.reg._run_procs[RUN]
+        with entry.lock:
+            entry.seen[bystander.pid] = "Thu Jan  1 00:00:00 1970"      # the pid was reused since
+        self.end()
+        self.assertTrue(until(lambda: not alive(helper) and not self.reg.releasing()))
+        self.assertIsNone(bystander.poll())
+
+    def test_the_watch_ends_and_forgets_when_nothing_is_left(self):
+        p = subprocess.Popen(["/bin/sleep", "0.5"])
+        with run_procs.scope(self.reg, RUN):
+            run_procs.track(p)
+        self.assertTrue(until(lambda: self.reg._run_procs == {}))       # no track() call needed to forget it
+        self.assertTrue(until(lambda: not self.reg._watching))
+
     def test_vendor_processes_are_tracked(self):
         self.assertIn("run_procs.track(proc)", Path(vendor_sandbox.__file__).read_text())
 
@@ -631,35 +688,91 @@ class SenderTests(SenderBase):
         self.assertEqual(ct.flush_run_ended(), {"sent": 2})
         self.assertEqual(sorted(fp.runs()), sorted([tid, tid2]))
         self.assertEqual(ct.flush_run_ended(), {})
-        self.assertFalse(os.path.exists(os.path.join(d, "result.json")))   # it only signals; _recover records
+        self.assertTrue(os.path.exists(os.path.join(d, "result.json")))   # recovered (review P1-2)
 
-    def test_the_heartbeat_command_runs_the_flush(self):
-        self.provider()
-        for posted in ((200, ""), (0, "URLError")):                     # also when its own post failed
-            with mock.patch.object(ct, "flush_run_ended", return_value={}) as f, \
-                    mock.patch.object(live_heartbeat, "build", return_value={}), \
-                    mock.patch.object(live_heartbeat, "check_fit", side_effect=lambda b: (b, b"{}")), \
-                    mock.patch.object(live_heartbeat, "post", return_value=posted):
-                live_heartbeat.main([])
-            f.assert_called_once()
-
-    def test_nothing_is_sent_while_the_group_lives_or_the_runner_holds_its_lock(self):
-        fp = self.provider()
+    def live_child(self, start=None):
         p = subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
-        self.addCleanup(lambda: (p.kill(), p.wait()))
-        tid, d = self.crashed(pgid=p.pid)
-        ct.flush_run_ended()
-        self.assertEqual(run_ended.begin(d, lane=None, alive=lambda: ct._child_group_alive(d)), "still_running")
-        self.assertEqual(run_ended.retry(d, alive=lambda: None), "still_running")   # unknown is not gone
+        threading.Thread(target=p.wait, daemon=True).start()             # reaped at once, as launchd reaps an orphan
+        self.addCleanup(lambda: p.poll() is None and p.kill())
+        tid, d = self.crashed("abcdef01", pgid=p.pid)
+        Path(d, "child.json").write_text(json.dumps({"pgid": p.pid, "pid": p.pid,
+                                                     "start": start or ct._proc_start(p.pid)}))
+        return p, tid, d
+
+    def test_the_flush_stops_a_dead_runners_live_group_and_only_then_signals(self):
+        fp = self.provider()                                            # review P1-2
+        p, tid, d = self.live_child()
+        order, real = [], run_ended._post
+        with mock.patch.object(run_ended, "_post", lambda r: order.append(p.poll()) or real(r)):
+            self.assertEqual(ct.flush_run_ended(), {"sent": 1})
+        self.assertEqual(fp.runs(), [tid])
+        self.assertEqual(order, [-signal.SIGTERM])                      # gone before the post
+        self.assertEqual(self.result(tid)["child_cleanup"], "child group stopped")
+
+    def test_the_flush_sends_nothing_when_the_group_cannot_be_stopped(self):
+        fp = self.provider()
+        p, tid, d = self.live_child()
+        with mock.patch.object(ct, "_stop_recorded_child", return_value="start time unknown (ps failed)"), \
+                mock.patch.object(ct, "RUN_ENDED_GONE_WAIT_S", 0.2):
+            self.assertEqual(ct.flush_run_ended(), {"still_running": 1})
         self.assertEqual(fp.got, [])
         p.kill()
-        p.wait()
+        self.assertTrue(until(lambda: p.poll() is not None))
         self.assertEqual(ct.flush_run_ended(), {"sent": 1})
-        _, d2 = self.crashed("88888888")
-        with open(os.path.join(d2, "runner.lock"), "r+") as lk:
+        self.assertEqual(fp.runs(), [tid])
+
+    def test_a_group_id_reused_by_another_process_counts_as_gone(self):
+        fp = self.provider()
+        p, tid, d = self.live_child(start="Thu Jan  1 00:00:00 1970")
+        self.assertEqual(ct.flush_run_ended(), {"sent": 1})
+        self.assertIsNone(p.poll())                                     # and that process is left alone
+
+    def test_the_flush_leaves_a_live_runner_and_its_child_alone(self):
+        fp = self.provider()
+        p, tid, d = self.live_child()
+        with open(os.path.join(d, "runner.lock"), "r+") as lk:
             fcntl.flock(lk, fcntl.LOCK_EX)
             self.assertEqual(ct.flush_run_ended(), {})
+        self.assertEqual((fp.got, p.poll(), os.path.exists(os.path.join(d, "result.json"))), ([], None, False))
+
+    def test_nothing_is_sent_while_the_group_is_not_known_gone(self):
+        fp = self.provider()
+        _, d = self.crashed()
+        for a in (True, None):
+            self.assertEqual(run_ended.begin(d, lane=None, alive=lambda a=a: a), "still_running")
+            self.assertEqual(run_ended.retry(d, alive=lambda a=a: a), "still_running")
+        self.assertEqual(fp.got, [])
+
+    def test_a_lost_first_marker_is_recovered_from_the_result(self):
+        self.configure("http://127.0.0.1:9")                            # review P2-3
+        tid = self.start()
+        self.finish(tid)
+        os.unlink(os.path.join(self.dir(tid), run_ended.FILE))          # as if its write had failed (ENOSPC)
+        self.assertEqual(self.result(tid)["run_ended"], "owed")
+        fp = self.provider()
+        self.assertEqual(ct.flush_run_ended(), {"sent": 1})
+        self.assertEqual(ct.flush_run_ended(), {})
+        self.assertEqual(self.finish(tid)["run_ended"], "sent")
         self.assertEqual(fp.runs(), [tid])
+
+    def test_a_marker_that_cannot_be_written_still_posts_and_stays_owed(self):
+        fp = self.provider(503, 200)
+        tid, d = self.crashed()
+        with mock.patch.object(run_ended, "_write", side_effect=OSError("full")):
+            w = ct.status(tid)                                          # _recover begins; nothing can be recorded
+        self.assertEqual((w["run_ended"], self.result(tid)["run_ended"]), ("owed", "owed"))
+        run_ended.reset_backoff()
+        self.assertEqual(ct.flush_run_ended(), {"sent": 1})
+        self.assertEqual(fp.runs(), [tid, tid])
+
+    def test_a_finished_task_from_before_this_feature_is_never_signalled(self):
+        fp = self.provider()
+        tid, d = self.crashed()
+        Path(d, "result.json").write_text(json.dumps({"exit_code": 0, "ended_at": time.time()}))
+        ct.status(tid)
+        ct.flush_run_ended()
+        self.call("list_tasks")
+        self.assertEqual(fp.got, [])
 
     def test_a_record_the_child_wrote_does_not_suppress_the_signal(self):
         fp = self.provider()

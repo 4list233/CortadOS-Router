@@ -157,10 +157,19 @@ def begin(d: str, *, lane: Any, alive: Alive) -> str:
     return _save(d, "owed" if alive() is False else "still_running", rec)
 
 
-def retry(d: str, *, alive: Alive) -> str | None:
+def pending(d: str, fallback: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """The owed record, or None. `fallback`: the result record of a task whose run-ended.json is missing (its write
+    failed): result.json's own `run_ended` then says it is owed. A result from before this feature has none: not owed."""
+    rec = _read(d)
+    if rec is None and isinstance(fallback, dict) and fallback.get("run_ended") in PENDING:
+        rec = {"state": fallback["run_ended"], "first_at": fallback.get("ended_at"), "attempts": 0}
+    return rec if rec is not None and rec["state"] in PENDING else None
+
+
+def retry(d: str, *, alive: Alive, fallback: dict[str, Any] | None = None) -> str | None:
     """Post an owed signal once, if it is due and the child's group is gone. Returns the state afterwards (None: no
     record). Cheap when nothing is owed. Never raises."""
-    rec = _read(d)
+    rec = pending(d, fallback) or _read(d)
     if rec is None or rec["state"] not in PENDING:
         return rec["state"] if rec else None
     now = time.time()
@@ -179,7 +188,7 @@ def retry(d: str, *, alive: Alive) -> str | None:
                  last_at=time.time())
 
 
-def linger(d: str, *, alive: Alive) -> None:
+def linger(d: str, *, alive: Alive, fallback: dict[str, Any] | None = None) -> None:
     """The runner, after it published the result and released its lock: keep trying an owed signal for RUNNER_RETRY_S, so
     a transient failure converges within 60 s even when nobody asks for the task."""
     try:
@@ -187,7 +196,7 @@ def linger(d: str, *, alive: Alive) -> None:
     except ValueError:
         total = RUNNER_RETRY_S
     end, i = time.monotonic() + total, 0
-    while state(d) in PENDING:
+    while pending(d, fallback) is not None:
         delay = RUNNER_DELAYS_S[min(i, len(RUNNER_DELAYS_S) - 1)]
         if time.monotonic() + delay > end:
             return
@@ -197,5 +206,6 @@ def linger(d: str, *, alive: Alive) -> None:
         if rec is not None:
             rec.pop("last_at", None)                    # its own schedule, not the status callers' spacing
             _save(d, rec["state"], rec)
-        retry(d, alive=alive)
+        if retry(d, alive=alive, fallback=fallback) not in PENDING:
+            return
         i += 1
