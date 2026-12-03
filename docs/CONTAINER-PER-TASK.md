@@ -1,9 +1,12 @@
-# A Docker container per child task: stage 2, part a
+# A Docker container per child task: stage 2
 
-Status 2026-12-01: **building blocks only, switched off.** This is stage 2a of
-`docs/PRD-HYBRID-HARNESS-CONTAINERS.md` (branch `prd-hybrid-harness-containers`). Nothing calls these modules yet:
-part b (a later worker) wires them into `child_tasks.py` and `subagent_mcp.py`. **No live run happened**: Docker is not
-installed on the Air yet (stage 0, an owner action). Every test runs against `tests/fixtures/fake-docker`.
+Status 2026-12-02: **offline lifecycle wiring built, switched off; not live-ready.**
+Stage 2a primitives now have a stage 2b adapter in `container_runner.py`, called by
+`child_tasks.py` and exposed through `subagent_mcp.py`'s `isolation` argument.
+**No live Docker/vendor run happened.** Every Docker test uses `tests/fixtures/fake-docker`.
+The serialized full suite and independent reviewer remain required; see
+[stage 2 handback](CONTAINER-STAGE2-HANDBACK.md) for evidence and explicit remaining scope.
+Stage 3's network/provider relay and stage 4's Linux Stack integration are not built here.
 
 Owner decisions of 2026-12-01 that replace the PRD's older text, and that this code follows:
 
@@ -221,7 +224,49 @@ anything else (`/usr/local/bin/docker`, a bare `docker`, a script in a temp dir)
 `tests/test_isolation.py` (`DockerBinTests`). The fake records each argv to `$FAKE_DOCKER_LOG` and answers from
 `$FAKE_DOCKER_STATE` (format in its docstring).
 
-## Open for part b and the owner
+## Stage 2b adapter and boundaries
+
+- `start_task(isolation="host"|"container")`, MCP schema and remote start carry the choice. Absent choice uses
+  `Host.default_isolation()`; disabled/invalid container blocks still default to host. An explicit container request
+  refuses before a runner is spawned if disabled, incompatible, over budget, runtime/pins unavailable, or the
+  pre-provisioned `cortados-tasks` network is not internal with the configured single subnet. It never falls back.
+- `task_admission.guard`, selectively adopted from `origin/feat-host-toggle-cap` at `9592ab74`, owns the one host
+  session cap for BOTH launch kinds. Example limits: Air 8, Pro 2, Studio 1. No live config was edited.
+  Queued container runners consume a session slot. The separate capacity ledger accounts only memory/CPU/IP.
+- The runner prepares the workspace on the host, validates again, records the request/pins, waits FIFO, checks cancel
+  again, filters env, writes the env file, and launches the image's `claude` (not the host executable).
+  Its execution deadline begins at Docker Popen, after admission. Status exposes `queued` / `queued_s`.
+- Cancel/timeout stop then kill by container NAME. CLI termination alone never proves container absence. Normal exit,
+  failed Popen and runner recovery all release with a confirmed-gone check once a run was attempted.
+  Unknown cleanup retains the memory/CPU/IP reservation, host session slot, settings, active workspace and raw logs.
+  The runner leaves no terminal result; later status/recovery retries cleanup under `runner.lock`.
+  `container-result.json` preserves timeout/cancel metadata for that recovery.
+- `--container-init <taskdir> -- <argv>` forwards TERM/INT to the agent group and reaps adopted children.
+  Only PID 1's init command is an ancestry marker; a claim env alone still cannot manufacture depth 0.
+- Export carries `launch: container`, `isolation`, `harness: claude`, image pins, request and admitted IP index.
+  Settings and env files are removed after confirmed cleanup. The daily archive command prunes stale labelled
+  containers using the existing 14-day task retention, excluding live/unknown runner reservations, then reclaims.
+- New fixed refusals: `container_incompatible` (chrome/connectors/delegate), `container_stack_unavailable`
+  (stage 4 not built), `egress_unavailable` (network missing/unverified). Timeout records `container_timeout`.
+
+### Explicit remaining scope / live blockers
+
+This is NOT full PRD stage 2 acceptance or a deployment approval.
+
+1. Stage 3 must provision the internal network and provider/egress relay; this adapter only verifies the network.
+   Provider URLs/host loopback are not translated yet, so the Air's `127.0.0.1:8432` cannot serve a real container.
+2. Stack container tasks fail closed pending stage 4. Native harnesses and connectors remain later stages.
+3. Existing routed settings carry the provider credential, per the stage 2a handoff below. Per-task scoped token
+   issuance/revocation from the PRD is not implemented by this adapter; resolve that before a live enabled pilot.
+   No GitHub/cloud credential is copied into the env file or settings env.
+4. Docker `--rm` may remove inspect state before the runner reads it. OOM is classified when state is observable;
+   robust OOM evidence across that race is unfinished (nonzero exit still fails, never becomes success).
+5. Image UID 1000 versus the execution host's private 0700/0600 bind mounts, Linux hook execution, actual
+   PID-namespace orphan termination, timing/RSS and the real watcher path still need the authorized owner pilot.
+   Never weaken credential-file modes to make the live pilot pass.
+6. No full suite or independent review has run in this preparation task. No runtime was installed/started or enabled.
+
+## Settings handoff from stage 2a
 
 - `ANTHROPIC_CUSTOM_HEADERS` is newline-separated and a docker env file cannot hold a newline
   (`env_value_refused`); the provider token (`ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY`) is a refused name. Part b

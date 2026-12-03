@@ -1,0 +1,107 @@
+# #138 stage 2 preparation handback
+
+## Identity and revision
+
+- Worker task: `t20261202231105-844f6034`; routed `cortados` session; no delegates or model pins.
+- Stack: 0.2.0, feature / built-to-last, digest
+  `105621741f548d5871ebdb494f6624e16cd802bfca3689c7a77b5249c5da8ea9`.
+- Assigned branch: `wip-138-stage2`.
+- Saved base: `a8e4e105759dfd913bd5ab9c8424b09e8d00607d`.
+- Canonical admission dependency read at `origin/feat-host-toggle-cap` =
+  `9592ab74b93192a6193a2182f344518be9e015bb`; selectively adopted, **no merge**.
+- Self-reported status: **offline lifecycle implemented; BLOCKED for full PRD acceptance/live pilot**.
+  Full regression and independent review belong to the serialized reviewer, not this builder.
+- Final revision and fresh focused-test receipt: appended below after freezing the candidate.
+
+## What changed / reuse disposition
+
+Adopted `task_admission.guard` and validated host fields, not a competing session cap.
+Both host and container launches use its task-record-based admission lock. Example caps are Air 8 / Pro 2 /
+Studio 1; no real host config changed. Existing container memory/CPU/IP capacity remains a separate resource ledger.
+
+Extended `child_tasks` / `subagent_mcp` with the isolation argument, remote capability/field, run branch,
+PID-1 ancestry marker, recovery, status/event/export metadata and daily cleanup. Built the small
+`container_runner` adapter over the existing `isolation` and `container_capacity` owners; no additional runtime
+dependency, Docker API client, slot ledger, merge or deployment.
+
+Fake-only integration covers MCP launch → real detached runner → fake Docker → terminal status, archive/export,
+watch exit 0; cancel → stop/kill by name → resource release → watch exit 1; and execution timeout.
+Recovery retains resources/settings/workspace while Docker absence is unknown, then releases after confirmed removal.
+A runner stopped before admission no longer waits forever for an already absent reservation.
+Queued time does not spend the execution deadline. Pending cleanup preserves timeout/cancel metadata.
+
+## Evidence and gate accounting
+
+Commands use throwaway home/tasks roots and `CORTADOS_SCARCITY_REFRESH=off`. No live router/scarcity state,
+vendor subscription session, real Docker daemon, runtime install/start, terms acceptance or secret credential
+was used in verification.
+
+| Gate | Actual evidence / status |
+|---|---|
+| Spec / QA-01 | Read saved 2a commits and docs, AGENTS/CLAUDE, engineering standard 00/01 (located under `CortadOS/repos/Ai-Coding-std-workflow/standards`) and Stack lifecycle (located at `CortadOS/repos/cortados-stack/pack/LIFECYCLE.md`). Scope is offline preparation, not integration acceptance. |
+| Red-first | `8717eb4`: 5 tests, 2 failures + 3 errors (missing isolation argument, module and schema; schema attribute typo corrected in green commit). `c0e3e5d`: green lifecycle implementation. |
+| Additional red-first boundary | `bb4815a`: 4 errors, missing network validator; `49d910c`: green internal-network boundary. No network provisioning performed. |
+| Component / QA-03, QA-05 | Container/primitives focused run: 120 tests OK before the final recovery regression; final combined run recorded below. Four end-to-end fake-container tests exercise actual runner wiring, not mocked runner launch. |
+| Existing regression | First broad focused run: 471 run, 5 failures, 5 skips. All failures were the newly adopted admission lock's persistent filename versus old empty-root assertions. Adopted the dependency's lock-aware assertions (strictly checking no task/launch files leaked). Failed cases rerun: 5 OK. Broad rerun: 471 run, OK, 5 skips, 412.597 seconds. |
+| Diff/static / QA-02 | `git diff --check` clean; AST parse receipt below. No static type checker configured: N/A, not type-check evidence. |
+| Router table | Throwaway-state `python3 -B cortados_router/core.py table`: `table v 25 ok`. No scorer or quota refresh. |
+| Tracker | Start check at saved base: clean, Live status 2026-12-02, no drift findings. No #60/issue/comment edits. #184 was tracker-only authorization; no related code change. |
+| Full regression / QA-04 | **NOT RUN by explicit preparation instruction**; independent serialized reviewer must run the full suite on the pushed head. No claim of full-suite pass. |
+| Independent review / QA-08 | **NOT RUN**; no delegation allowed. Builder does not approve this candidate. |
+| Live / QA-06, QA-07, QA-09 | **BLOCKED / NOT RUN**. Fake Docker proves local contracts, not Docker/provider/UID compatibility, performance, RSS or real PID-namespace isolation. |
+| verify-router skill | **NOT RUN**: prerequisite full-suite pass is intentionally absent. Reviewer should follow it after their full suite. |
+
+Raw local preparation logs: `/tmp/c138-focused.log` (initial broad failure),
+`/tmp/c138-focused-final.log` (471 OK, 5 skips); final pinned run log/receipt below.
+These are local evidence paths, not committed secret-bearing transcripts.
+
+## Choices, deviations and risks
+
+- [BOUNDED] Existing module owners retained: every Docker subprocess remains in `isolation` (the adapter's attached
+  run uses its command/env seam); request admission remains `container_capacity`; session cap remains `task_admission`.
+  `child_tasks.py` is existing oversized debt; wiring is call-site/branch work, not a wholesale module transplant.
+- [BOUNDED] Explicitly refuse chrome/connectors/delegate for containers; refuse Stack until stage 4's Linux hook
+  contract is built. Require an already provisioned, inspected internal single-subnet network, never a named
+  external network or an automatic unrestricted bridge fallback.
+- [BOUNDED] Daily stale-label cleanup uses existing 14-day task retention and excludes live/unknown runner
+  reservations before reclaim. Unknown absence never frees an address, resource reservation or host session slot.
+- [FIXED] No full suite during preparation, no independent self-approval, no live setup, no issues/comments, no
+  #60 edit, no merge/deploy, no delegation or pin. Commit/push only on the assigned saved branch.
+- Incomplete PRD scope: stage 3's network/proxy/provider URL relay, per-task scoped provider credential issuance and
+  revocation, stage 4 Stack containers, robust OOM evidence across `--rm`'s inspect race, real UID/mount access and
+  Linux hook compatibility, performance/RSS/real orphan and watcher evidence. The adapter uses existing routed
+  settings' provider credential as the 2a handoff prescribed; that is **not** a scoped-token implementation.
+- OOM is classified if inspect state survives; otherwise nonzero Docker exit fails the run without a fabricated OOM
+  diagnosis. This limitation is not silently marked complete.
+- No GitHub credential is inserted into container env or settings env. No host login/config/home, Docker socket,
+  broad home mount or push credential is mounted. The task-local home is private; mode weakening is not a workaround.
+- Full-suite behavior outside the focused modules remains unverified. Production files changed during the earlier
+  broad pass; the final pinned run below is the fresh focused evidence.
+
+## Owner live pilot checklist — NOT executed, NOT authorization to enable
+
+1. Have the separate reviewer serialize full regression and independent review at the pushed head; run the
+   repository verify-router skill afterwards. Resolve findings before integration. No merge approval is implied.
+2. Complete the missing provider relay + scoped-token lifecycle and OOM evidence contract before enabling real
+   routed containers. Complete stage 4 separately before requesting a Stack container.
+3. Owner alone installs/accepts Docker Desktop terms and configures Air VM 8 GiB / 7 vCPU, private file sharing and
+   pinned image; follow `docs/runbooks/CONTAINER-HOST-SETUP.md`. This task did none of these.
+4. Verify image pins and that UID 1000 can read/write the intended identical-path mounts while task dirs/settings
+   remain 0700/0600; verify Linux hook interpreters and task-local HOME. Never expose the owner's home/login or loosen
+   credential modes to bypass a UID problem.
+5. Provision/verify internal `cortados-tasks` network and allowlisted egress/provider relay. Prove GitHub and arbitrary
+   internet access are denied; no Docker socket, `gh` config, PAT, SSH agent or cloud key enters the container.
+6. Keep `isolation_default: host`; retain Air 8 / Pro 2 / Studio 1 session caps. Only after readiness review, owner
+   explicitly enables the Air's container switch for opt-in, non-Stack throwaway tasks.
+7. Run a trivial opt-in task; record pins, request/caps/IP, status/export, archive outcome and watcher exit 0. Check
+   provider receives it through the relay, not host loopback. Measure boot/RSS/turn latency and host-side bridges.
+8. Cancel an active task containing detached/setsid descendants. Prove container and descendants gone, ledger/IP and
+   host slot released, watcher exit 1. Repeat with execution timeout and queue cancellation.
+9. Kill the host runner mid-task; verify by-name recovery, unknown-daemon retention, then confirmed-gone release
+   after restoration. Verify no workspace settlement/log redaction while the container can still write.
+10. Exercise FIFO/no backfill, no overcommit, OOM reporting, stale cleanup and switch-off behavior. Keep all live
+    evidence separate from fake receipts; do not widen defaults or hosts without a subsequent owner decision.
+
+## Final preparation receipt
+
+Pending final focused run on frozen candidate. This placeholder is not acceptance evidence.

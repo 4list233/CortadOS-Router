@@ -21,6 +21,12 @@ class ContainerNetworkTests(FakeDockerBase):
         with self.assertRaisesRegex(isolation.IsolationError, "egress_unavailable"):
             isolation.network_ready(self.cfg)
 
+    def test_malformed_network_refuses_with_fixed_reason(self):
+        for network in (None, [], {"Internal": True, "IPAM": []}, {"Internal": True, "IPAM": {"Config": "bad"}}):
+            self.set_state(network=network)
+            with self.assertRaisesRegex(isolation.IsolationError, "egress_unavailable"):
+                isolation.network_ready(self.cfg)
+
     def test_unavailable_network_refused(self):
         self.set_state(down=True)
         with self.assertRaises(isolation.IsolationError):

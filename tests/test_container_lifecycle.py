@@ -46,6 +46,16 @@ class ContainerLifecycleTests(unittest.TestCase):
                 terminate.assert_called_once_with(isolation.container_name(TID), 0, block)
             self.assertEqual(capacity.snapshot(root)["used"]["containers"], 0)
 
+    def test_recovery_before_admission_does_not_hold_host_slot_forever(self):
+        from cortados_router import container_runner
+        with tempfile.TemporaryDirectory() as root:
+            d = os.path.join(root, TID)
+            os.mkdir(d)
+            with mock.patch.object(container_runner, "host_for", return_value=mock.Mock(container=mock.Mock())), \
+                    mock.patch.object(isolation, "terminate", return_value="gone"), \
+                    mock.patch.object(isolation, "exists", return_value=False):
+                self.assertTrue(container_runner.cleanup(d, {"host": "air"}, 0)["released"])
+
     def test_unknown_docker_keeps_reservation(self):
         from cortados_router import container_runner
         with tempfile.TemporaryDirectory() as root:

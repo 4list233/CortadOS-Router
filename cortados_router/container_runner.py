@@ -27,12 +27,18 @@ def validate(host, *, chrome=False, connectors=None, delegate=False, cwd=None, s
         raise isolation.IsolationError("container_incompatible", "chrome, connectors and delegate require host isolation")
     if stack_req:
         raise isolation.IsolationError("container_stack_unavailable", "Stack's Linux hooks are stage 4; use host isolation")
+    if not host.root or not host.router:
+        raise isolation.IsolationError("mount_outside_root", "container host needs root and router paths")
     if cwd:
         isolation._within(isolation._clean(cwd, "cwd"), os.path.join(host.root, "active"), "cwd", strict=False)
-    request = capacity.request_for(block, "claude")
-    budget = capacity.budget_for(block)
+    try:
+        request = capacity.request_for(block, "claude")
+        budget = capacity.budget_for(block)
+    except capacity.CapacityError as exc:
+        raise isolation.IsolationError(exc.reason, exc.detail) from None
     if request.memory_mib > budget.memory_mib or request.cpus > budget.cpus:
-        raise isolation.IsolationError("resources_exceed_host", "claude request exceeds the configured host budget")
+        raise isolation.IsolationError("resources_exceed_host",
+            f"request {request.memory_mib} MiB/{request.cpus:g} CPUs; budget {budget.memory_mib} MiB/{budget.cpus:g} CPUs")
     if host.is_local():
         isolation.version(block)
         isolation.image_pins_ok(IMAGE, block)
@@ -107,7 +113,7 @@ def _settings(d, argv, host):
                 command = hook.get("command")
                 if isinstance(command, str):
                     words = shlex.split(command)
-                    if words and words[0] == sys.executable:
+                    if words and words[0] in (sys.executable, os.path.realpath(sys.executable)):
                         words[0] = "/usr/bin/python3"
                         hook["command"] = shlex.join(words)
     _write_json(path, settings)
@@ -123,6 +129,11 @@ def run(d, spec, flag, holder, stdin, stdout, stderr, result):
     request = capacity.request_for(block, "claude")
     gone = isolation.container_gone_check(block)
     stopped = lambda: flag["pre"] or flag["term"] or os.path.exists(os.path.join(d, "cancelled"))
+    from cortados_router.container_images import expected_label
+    record = {"image": IMAGE, "image_pins": expected_label(IMAGE),
+              "request": {"key": "claude", "memory_mib": request.memory_mib, "cpus": request.cpus},
+              "name": isolation.container_name(tid)}
+    _write_meta(d, {"container": record})
     admitted = None
     attempted = False
     proc = None
@@ -157,8 +168,7 @@ def run(d, spec, flag, holder, stdin, stdout, stderr, result):
                                     spec["cwd"], d, workspace, host.router, root, host.root, argv, repo_dir=repo)
         command = isolation.run_command(block, run_spec)  # validates all mounts before publishing env
         isolation.write_env_file(run_spec.env_file, env)
-        record = {"request": {"key": "claude", "memory_mib": request.memory_mib, "cpus": request.cpus},
-                  "ip_index": admitted.ip_index, "name": isolation.container_name(tid)}
+        record["ip_index"] = admitted.ip_index
         _write_meta(d, {"phase": "running", "container": record})
         if stopped():
             result.update(cancelled=True, error="queue_cancelled")
@@ -211,6 +221,19 @@ def run(d, spec, flag, holder, stdin, stdout, stderr, result):
             os.unlink(os.path.join(d, isolation.ENV_FILE_NAME))
         except FileNotFoundError:
             pass
+
+
+def daily(root, max_age_s):
+    """Daily label prune then ledger reclaim; disabled hosts still clean old runs."""
+    host = exec_hosts.load().local_entry()
+    if host is None or host.container is None:
+        return {"removed": [], "reclaimed": [], "pending": []}
+    snap = capacity.snapshot(root)  # corrupt state refuses before deleting any container
+    protected = {isolation.container_name(tid) for tid, row in snap["reservations"].items()
+                 if row["runner"] != "gone"}
+    removed = isolation.prune(isolation.TASK_LABEL, max_age_s, host.container, exclude=protected)
+    reclaimed = capacity.reclaim(root, isolation.container_gone_check(host.container))
+    return {"removed": removed, **reclaimed}
 
 
 def init(d, argv):

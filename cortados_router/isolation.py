@@ -38,7 +38,8 @@ ENV_NAME_REFUSED = "env_name_refused"
 ENV_VALUE_REFUSED = "env_value_refused"
 REASONS = (CONTAINER_DISABLED, CONTAINER_CONFIG_INVALID, CONTAINER_RUNTIME_UNAVAILABLE, IMAGE_MISSING,
            IMAGE_PINS_MISMATCH, RESOURCES_EXCEED_HOST, QUEUE_TIMEOUT, QUEUE_CANCELLED, CAPACITY_LEDGER_CORRUPT,
-           REQUEST_UNKNOWN, MOUNT_OUTSIDE_ROOT, ENV_NAME_REFUSED, ENV_VALUE_REFUSED, RECLAIM_PENDING)
+           REQUEST_UNKNOWN, MOUNT_OUTSIDE_ROOT, ENV_NAME_REFUSED, ENV_VALUE_REFUSED, RECLAIM_PENDING,
+           "container_incompatible", "container_stack_unavailable", "egress_unavailable")
 
 DOCKER_BIN_ENV = "CORTADOS_DOCKER_BIN"
 # Docker Engine majors this code was written against (the CLI flags used here exist in all of them). Docker Desktop
@@ -210,16 +211,14 @@ def network_ready(block, name="cortados-tasks") -> bool:
         network = json.loads(out) if rc == 0 else None
     except ValueError:
         network = None
-    if (not isinstance(network, dict) or network.get("Internal") is not True
-            or not isinstance(network.get("IPAM"), dict)
-            or network["IPAM"].get("Config") != [{"Subnet": block.subnet}]):
-        # Docker may add Gateway/IPRange fields; compare only the subnet while
-        # requiring a single IPv4 address pool (no unaccounted second network).
-        pools = (network.get("IPAM") or {}).get("Config") if isinstance(network, dict) else None
-        if not (isinstance(network, dict) and network.get("Internal") is True
-                and isinstance(pools, list) and len(pools) == 1 and isinstance(pools[0], dict)
-                and pools[0].get("Subnet") == block.subnet):
-            raise IsolationError("egress_unavailable", "internal cortados-tasks network with configured subnet required")
+    ipam = network.get("IPAM") if isinstance(network, dict) else None
+    pools = ipam.get("Config") if isinstance(ipam, dict) else None
+    # Docker adds Gateway/IPRange fields: compare only the subnet, but require
+    # one address pool (no unaccounted IPv6 or second subnet).
+    if not (isinstance(network, dict) and network.get("Internal") is True
+            and isinstance(pools, list) and len(pools) == 1 and isinstance(pools[0], dict)
+            and pools[0].get("Subnet") == block.subnet):
+        raise IsolationError("egress_unavailable", "internal cortados-tasks network with configured subnet required")
     return True
 
 
@@ -527,13 +526,15 @@ def _created_epoch(s):
     return float(calendar.timegm(tuple(int(x) for x in m.groups())))
 
 
-def prune(label: str, older_than_s: float, block=None, now=None) -> list:
+def prune(label: str, older_than_s: float, block=None, now=None, exclude=()) -> list:
     """Remove (`docker rm -f`) every container carrying `label` created more than `older_than_s` ago; the daily cleanup
     uses it with TASK_LABEL and the task cap. A container whose creation time cannot be read is left alone. Returns the
     removed names."""
     now = time.time() if now is None else now
     removed = []
     for name in list_by_label(label, block):
+        if name in exclude:
+            continue  # a live/unknown runner still owns this reservation
         rc, out, _err = _docker(block, ["container", "inspect", "--format", "{{json .Created}}", name], CALL_TIMEOUT_S)
         try:
             created = _created_epoch(json.loads(out.strip())) if rc == 0 else None

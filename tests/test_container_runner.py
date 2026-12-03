@@ -82,6 +82,44 @@ class RunnerTests(FakeDockerBase):
             self.run_fake()
         self.assertFalse(any(a[0] == "run" for a in self.calls()))
 
+    def test_popen_failure_releases_only_after_name_is_confirmed_absent(self):
+        import subprocess
+        real = subprocess.Popen
+        def launch(argv, **kw):
+            if len(argv) > 1 and argv[1] == "run":
+                raise OSError("fake exec failed")
+            return real(argv, **kw)
+        with mock.patch.object(cr.subprocess, "Popen", side_effect=launch):
+            with self.assertRaises(OSError):
+                self.run_fake()
+        self.assertEqual(capacity.snapshot(self.root)["used"]["containers"], 0)
+
+    def test_recovery_uses_real_fake_docker_and_retains_capacity_when_unknown(self):
+        from cortados_router import child_tasks as ct
+        name = "cortados-" + TID
+        capacity.try_admit(self.root, TID, capacity.Request(128, 1), capacity.Budget(1024, 2))
+        self.set_state(down=True, containers={name: {"State": {"Running": True}}})
+        with mock.patch.object(ct, "_settle_workspace") as settle:
+            self.assertIsNone(ct._recover(self.d, {"host": "air", "isolation": "container", "started_at": 0}))
+            settle.assert_not_called()
+        self.assertEqual(capacity.snapshot(self.root)["used"]["containers"], 1)
+        self.assertTrue(os.path.exists(self.settings))
+        self.set_state(containers={name: {"State": {"Running": True}}}, stubborn=[name])
+        with mock.patch.object(ct, "_settle_workspace", return_value=None):
+            result = ct._recover(self.d, {"host": "air", "isolation": "container", "started_at": 0})
+        self.assertEqual(result["container_cleanup"]["termination"], "killed")
+        self.assertEqual(capacity.snapshot(self.root)["used"]["containers"], 0)
+        self.assertFalse(os.path.exists(self.settings))
+
+    def test_daily_does_not_prune_a_live_runner_reservation(self):
+        capacity.try_admit(self.root, TID, capacity.Request(128, 1), capacity.Budget(1024, 2))
+        hosts = mock.Mock()
+        hosts.local_entry.return_value = self.host
+        with mock.patch.object(exec_hosts, "load", return_value=hosts), \
+                mock.patch.object(cr.isolation, "prune", return_value=[]) as prune:
+            cr.daily(self.root, 1)
+        self.assertIn("cortados-" + TID, prune.call_args.kwargs["exclude"])
+
     def test_init_is_ancestry_marker_even_pid_one(self):
         from cortados_router import child_tasks as ct
         table = {23: (1, "mcp"), 1: (0, "python3 child_tasks.py --container-init " + self.d + " -- claude -p")}

@@ -795,6 +795,13 @@ the provider answers the switch with the 502 above; the CLI on the Pro keeps wor
 
 ## Delegating whole tasks from the Claude app
 
+**Container preparation (#138, disabled by default):** `start_task` accepts `isolation: "host"|"container"`.
+The offline lifecycle uses `container_runner.py` → `isolation.py` / `container_capacity.py`; both launch kinds share
+`task_admission.guard` (example Air 8 / Pro 2 / Studio 1). Explicit containers fail closed, never host fallback.
+This is **not live-ready**: network/provider relay, scoped credentials and Linux Stack seams remain blocked/later-stage.
+See [container contract and remaining scope](docs/CONTAINER-PER-TASK.md) and
+[stage 2 handback](docs/CONTAINER-STAGE2-HANDBACK.md). No live config or isolation default was flipped.
+
 **No model pins unless the owner names the model (#170).** Otherwise S1 chooses the difficulty band and scarcity
 chooses across all vendors. `orchestrator` pins are permitted only at depth 0; a sub-orchestrator's workers use
 unset/`cortados`. The same restriction applies to `route_task.model`. Use `review_of`/`exclude_models` for reviewer

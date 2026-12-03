@@ -1794,7 +1794,7 @@ def _ancestor_run_dir(pid=None, table=None):
     while cur and cur >= 1 and cur not in seen and len(seen) < 256:
         seen.add(cur)
         ppid, cmd = table.get(cur, (0, ""))
-        m = RUNNER_CMD_RE.search(cmd.rstrip()) or INIT_CMD_RE.search(cmd.rstrip())
+        m = RUNNER_CMD_RE.search(cmd.rstrip()) or (INIT_CMD_RE.search(cmd.rstrip()) if cur == 1 else None)
         if m and (ANCESTRY_SCOPE != "tasks_dir" or os.path.dirname(m.group(1)) == root):
             return m.group(1)
         cur = ppid
@@ -2142,6 +2142,10 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
         raise TaskError("host must be the name of a configured execution host, or 'here' for this machine")
     target = _resolve_host(host)
     isolation = isolation or target.default_isolation()
+    if requested_id and target.is_local():
+        existing = os.path.join(_private_root(), requested_id)
+        if os.path.isdir(existing):
+            return _duplicate_start(existing, requested_id, target, depth, delegate)
     if isolation == "container":
         try:
             container_runner.validate(target, chrome=chrome, connectors=connectors, delegate=delegate, cwd=cwd,
@@ -2511,7 +2515,7 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
     if runner is not None:
         _REAP[task_id] = runner
     out = {"task_id": task_id, "state": "running", "dir": d, "permission_mode": permission_mode, "host": target.name,
-           "launch": "launchd" if launchd else "spawn", "watch_command": watch_command(task_id),
+           "launch": meta["launch"], "isolation": isolation, "watch_command": watch_command(task_id),
            # the orchestrator the task is recorded under (an Office tag, "grokbot" or None): the pulse pane of the session
            # that called start_task reads it from this result, so a task recorded under the tag the cortados-route
            # server started with (before a /clear or a resume) is still found by that session (#127)
@@ -2886,6 +2890,8 @@ def _add_child_directive(cmd: list, directive: str = CHILD_DIRECTIVE) -> None:
 
 def _event_fields(meta: dict) -> dict:
     out = {k: meta.get(k) for k in ("task_id", "cwd", "orchestrator", "permission_mode", "chrome")}
+    if meta.get("isolation") == "container":
+        out.update(isolation="container", launch="container", harness="claude")
     if meta.get("client"):
         out["client"] = meta["client"]
     if meta.get("lane"):
@@ -3057,6 +3063,11 @@ def _recover(d: str, meta: dict):
         else:
             child = _stop_recorded_child(d, RECOVERY_GRACE_S)
         removed = _remove_settings(d)
+        if meta.get("isolation") == "container":
+            try:
+                os.unlink(os.path.join(d, container_isolation.ENV_FILE_NAME))
+            except FileNotFoundError:
+                pass
         if os.path.exists(os.path.join(d, "cancelled")):
             res = {"cancelled": True, "settings_removed": removed, "ended_at": time.time(),
                    "error": "cancelled before the runner recorded a result; no child output"}
@@ -3067,6 +3078,14 @@ def _recover(d: str, meta: dict):
         else:
             res = {"error": "the runner exited without recording a result (killed or crashed); see runner.log",
                    "settings_removed": removed, "ended_at": time.time()}
+        if meta.get("isolation") == "container":
+            pending = _read_json(os.path.join(d, "container-result.json")) or {}
+            for key in ("exit_code", "timed_out", "cancelled", "container"):
+                if key in pending:
+                    res[key] = pending[key]
+            if pending.get("timed_out"):
+                res["error"] = "container_timeout (cleanup completed during recovery)"
+            res["container_cleanup"] = cleanup
         res["child_cleanup"] = child
         if meta.get("delegate"):
             _children_report(d, res)            # a failed sub-orchestrator: its workers are cancelled (owner default)
@@ -5910,6 +5929,8 @@ def _run(d: str, lock_fd=None) -> int:
     except _QueueTimeout:
         result["error"] = (f"waited {CHROME_QUEUE_MAX_S} s for the host's Chrome (another browser task held it the whole "
                            "time) and gave up; the child was never started")
+    except (container_isolation.IsolationError, container_runner.capacity.CapacityError) as exc:
+        result["error"] = exc.reason
     except (workspaces.WorkspaceError, TaskError) as exc:
         result["error"] = f"could not prepare the task on this host: {exc}"
     except (OSError, subprocess.SubprocessError) as exc:   # SubprocessError: e.g. preexec_fn failed in the child
@@ -5924,6 +5945,7 @@ def _run(d: str, lock_fd=None) -> int:
     if result.get("container_cleanup") and not result["container_cleanup"]["released"]:
         # No result yet: recovery must prove the container gone before redacting live
         # logs, removing credentials, settling paths, or freeing the host session slot.
+        _write_json(os.path.join(d, "container-result.json"), result)
         return 1
     # Redact the child's stored output with the exact launch credentials while the runner still has them: a later
     # status call only knows the token file as it is THEN (it may have been replaced or removed).
@@ -6192,6 +6214,11 @@ def cleanup_main(argv: list) -> int:
             return 2
         root = me.root
     report = workspaces.cleanup_archive(root)
+    try:
+        report["containers"] = container_runner.daily(_private_root(), PRUNE_AGE_S)
+    except (exec_hosts.HostError, container_isolation.IsolationError,
+            container_runner.capacity.CapacityError, TaskError, OSError) as exc:
+        report["errors"].append(f"container cleanup failed: {type(exc).__name__}")
     try:
         report["unconfirmed_starts"] = reconcile_unconfirmed()
     except TaskError as exc:                    # the tasks dir itself is unusable: reported, the archive pass stands
