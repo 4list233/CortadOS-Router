@@ -303,6 +303,10 @@ class HoldPoolTests(unittest.TestCase):
         p = patch.dict("os.environ", {"CORTADOS_SCARCITY_REFRESH": "off", "CORTADOS_LOCAL_RESOURCES_CONFIG": ""})
         p.start()
         self.addCleanup(p.stop)
+        # PAST and FUTURE date from this module's import; a full suite can reach these cases more than an hour later.
+        p = patch.object(sc.time, "time", return_value=NOW)
+        p.start()
+        self.addCleanup(p.stop)
 
     def publish(self, lane, windows, **extra):
         """A failed try (tried_at > fetched_at) over the last good reading `finish` would have written for `windows`."""
