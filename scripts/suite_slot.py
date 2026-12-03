@@ -43,7 +43,8 @@ group or session waits for itself: use --max-wait there.
 GATE. With CSTACK_STEP_WAIT_FILE set, {"state":"waiting"|"running","at":<time.time()>} lines are appended to that existing
 file; a failed write is reported on stderr and the run goes on. The variable is removed from COMMAND's environment.
 
-Waiting has no limit unless --max-wait is given (then exit 75). [ESCALATE] whether a default limit is wanted is the owner's.
+Waiting defaults to 4 h (owner decision 2026-12-03), so a busy host cannot hang a waiter indefinitely.
+CORTADOS_SUITE_SLOT_MAX_WAIT configures seconds; --max-wait overrides it. Timeout exits 75.
 Exit codes of its own: 2 usage, 75 --max-wait, 125 the slot could not be used (COMMAND did not run), 126/127 COMMAND could
 not be started, 128+n signal n.
 """
@@ -661,7 +662,8 @@ def cmd_run(args) -> int:
         return 128 + exc.sig
     except TimedOut:
         owner = read_json(slot.dirfd, OWNER)[0]
-        say(f"gave up after --max-wait {args.max_wait:g} s; {describe(owner)}")
+        duration = "4 h" if args.max_wait == 14400 else f"{args.max_wait:g} s"
+        say(f"suite slot busy after {duration}; {describe(owner)}")
         return EX_TEMPFAIL
     finally:
         slot.abandon()
@@ -704,7 +706,8 @@ def main(argv=None) -> int:
     run = sub.add_parser("run", usage="suite_slot.py run [--label TEXT] [--max-wait SECONDS] [--grace SECONDS] "
                                       "-- COMMAND...")
     run.add_argument("--label")
-    run.add_argument("--max-wait", type=seconds, help="exit 75 after this long (default: wait without limit)")
+    run.add_argument("--max-wait", type=seconds, default=os.environ.get("CORTADOS_SUITE_SLOT_MAX_WAIT", "14400"),
+                     help="exit 75 after this many seconds (env CORTADOS_SUITE_SLOT_MAX_WAIT; default 14400 / 4 h)")
     run.add_argument("--grace", type=seconds, default=GRACE_S, help="seconds from SIGTERM to SIGKILL (default 10)")
     run.add_argument("command", nargs=argparse.REMAINDER)
     sub.add_parser("status")

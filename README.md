@@ -1235,8 +1235,11 @@ limit, and `pgrep` wait loops matched their own shells. `suite_slot.py status` p
   throwaway `CORTADOS_HOME` or `HOME` cannot make a second slot; `CORTADOS_SUITE_SLOT_DIR` is for tests only). Folder 0700,
   files 0600, no symlinks, else exit 125 and nothing runs. Never delete its files by hand: a run refuses a replaced lock.
   `owner.json` never decides who holds the slot; with the lock free, status calls it `stale`.
-- **Queue:** first come, first served; a waiter holds a flock on its ticket, so a dead waiter is skipped. No wait limit
-  unless `--max-wait` (exit 75 with the owner). `[ESCALATE]`: any default limit is the owner's decision.
+- **Queue:** first come, first served; a waiter holds a flock on its ticket, so a dead waiter is skipped. Waiting defaults
+  to **4 h (14400 s)** (owner decision 2026-12-03), preventing indefinite waits on a busy host. Configure seconds with
+  `CORTADOS_SUITE_SLOT_MAX_WAIT`; `--max-wait SECONDS` takes precedence. Values must be finite and non-negative.
+  Timeout exits 75 without running the command, reporting `suite slot busy after 4 h` (or the configured seconds)
+  and the owner. This wait limit does not shorten a running suite or its fail-closed process cleanup.
 - **End:** TERM/INT to the wrapper goes to the command's group; what is left gets SIGKILL after `--grace` (10 s). The same
   clean-up ends leftovers of a finished command (its exit code stands). A guard process ends the group if the wrapper is
   SIGKILLed. A process that left the group (its own session) neither holds the slot nor is ended. Killing wrapper and
