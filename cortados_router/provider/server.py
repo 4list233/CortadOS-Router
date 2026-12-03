@@ -1362,6 +1362,73 @@ class Registry:
         with self._lock:
             self._opening -= 1
 
+    def _reserve_replacement(self, old) -> list | None:
+        """Reserve the opening of a one-for-one replacement of the live `old`: both backends are resident (and counted)
+        until the old one is gone. At a full cap at most OVERLAP_MAX are over it, until their excess processes exit; one
+        more is refused, `old` untouched. The overlap charge, whose owner appends the new backend and drops the leading
+        None when its replacement is done, or None when the opening fits."""
+        overlap = None
+        with self._lock:
+            over = not ((isinstance(old, LocalSession) and not isinstance(old, VendorSession)) or self._fits_locked(True))
+            full = over and self._overlaps_locked() >= admission.OVERLAP_MAX
+            if not full:
+                self._opening += 1
+                if over:
+                    overlap = [None, getattr(old, "admitted", None)]
+                    self._overlap_charges.append(overlap)
+        if full:
+            raise self._refuse("overlap")
+        return overlap
+
+    @contextlib.contextmanager
+    def moving(self, old, *, one_shot: bool):
+        """A quota move of `old` (quota_move.move), which runs on the turn's worker thread: what starts inside belongs to
+        old's run (docs/RUN-ENDED.md) and is one admitted backend (docs/BACKEND-ADMISSION.md), a replacement as a
+        rebuild's or, for a one-shot, a transient of the same lane. Yields that backend; a replacement that publish_move
+        did not bind gives its opening back here. The memory floor does not apply to a conversation that moves."""
+        run_id = getattr(old, "run_id", None)
+        if run_id and self.run_is_ended(run_id):
+            raise RunEnded(RUN_ENDED_MESSAGE)           # before routing, so before any quota
+        with run_procs.scope(self, run_id):
+            if one_shot:
+                b = self.reserve_transient(side=bool(getattr(getattr(old, "admitted", None), "side", False)), memory=False)
+                try:
+                    with run_procs.holding(b):
+                        yield b
+                finally:
+                    self.release_transient(b)
+                return
+            overlap = self._reserve_replacement(old)
+            b = admission.Backend(conversation=True, opening=True)
+            with self._lock:
+                self._backends.append(b)
+                if overlap is not None:
+                    overlap.append(b)
+            try:
+                with run_procs.holding(b):
+                    yield b
+            finally:
+                with self._lock:
+                    if b.opening:
+                        b.opening = False
+                        self._opening -= 1
+                    if overlap is not None:             # done; charged on while an excess process lives
+                        overlap[:] = [x for x in overlap if isinstance(x, admission.Backend)]
+
+    def publish_move(self, old, new) -> bool:
+        """Bind `new` in old's place, its reservation consumed; False when `old` is no longer bound or its run ended."""
+        with self._lock:
+            if self.sessions.get(old.id) is not old or self._run_ended_locked(getattr(old, "run_id", None)):
+                return False
+            del self.sessions[old.id]
+            self.sessions[new.id] = new
+            self._opening -= 1
+            new.admitted.opening = False
+        if hasattr(new, "set_exit_handler"):
+            new.set_exit_handler(self._backend_exited)
+        logger.info("conversation %s: closed (reason=quota_move, moved to %s)", str(old.id)[:8], str(new.id)[:8])
+        return True
+
     def rebind_local(self, old, turn: anthropic_wire.ClientTurn, route: dict):
         """Bind a conversation whose opening turn a cloud model refused to the local route the refusal fallback chose:
         a LocalSession (continued by the same reply fingerprints, so the client's next turn finds it) takes the old
@@ -1962,20 +2029,7 @@ class Registry:
             if route and getattr(old, "codex_login", None):
                 route = {**route, "codex_home": old.codex_login}   # the login the conversation already runs on
             if superseded and not recovered:
-                # One-for-one replacement: both backends are resident (and counted) until the old one is gone. At a full
-                # cap at most OVERLAP_MAX are over it, until their excess processes exit; one more is refused, `old`
-                # untouched.
-                with self._lock:
-                    over = not ((isinstance(old, LocalSession) and not isinstance(old, VendorSession))
-                                or self._fits_locked(True))
-                    full = over and self._overlaps_locked() >= admission.OVERLAP_MAX
-                    if not full:
-                        self._opening += 1
-                        if over:
-                            overlap = [None, getattr(old, "admitted", None)]
-                            self._overlap_charges.append(overlap)
-                if full:
-                    raise self._refuse("overlap")
+                overlap = self._reserve_replacement(old)
             else:
                 self.reserve_opening(memory=False)   # a branch or a recovery is one more conversation: UnservedProvider
             try:

@@ -105,53 +105,49 @@ def move(reg, old, turn, body, wire, error, *, choose, timeout, one_shot):
             raise QuotaUnavailable("subscription quota fallback timed out; retry")
         return remaining
     try:
-        before = ((old.route or {}).get("route") or {}).get("chosen") or {}
-        with manual_resets.without_lanes(*[l for l in (before.get("lane"),) if l]):
-            route = choose()
-        after = ((route.get("route") or {}).get("chosen") or {})
-        if (route.get("error") or after.get("lane") == before.get("lane")
-                or str(route.get("provider", "")).split("#")[0] not in ("claude-cli", "codex-cli")):
-            raise QuotaUnavailable(prompt + "no permitted subscription fallback")
-        seed = anthropic_wire.rebuild_transcript(wire.history_messages(body))
-        new = reg._new(turn, keep=not one_shot, route=route, scope=getattr(old, "scope", None),
-                       wire_path=getattr(old, "wire_path", None), client=getattr(old, "client", None))
-        new.lock.acquire()
-        try:
-            new.history = list(old.history)
-            new.rebuild_budget = getattr(old, "rebuild_budget", new.rebuild_budget)
-            for name in ("run_id", "run_since", "office_worker", "min_left_pct"):
-                if hasattr(old, name):
-                    setattr(new, name, getattr(old, name))
-            new.send_user(anthropic_wire.rebuild_content(seed, turn), timeout=left())
-            result = new.run_turn(left())
-            if not one_shot:
-                with reg._lock:
-                    if reg.sessions.get(old.id) is not old:
-                        raise QuotaUnavailable("quota fallback lost its conversation binding; retry")
-                    reg.sessions.pop(old.id)
-                    reg.sessions[new.id] = new
-                if hasattr(new, "set_exit_handler"):
-                    new.set_exit_handler(reg._backend_exited)
-            if one_shot:
-                try:
-                    new.close()
-                except Exception as exc:
-                    logger.warning("quota fallback teardown failed: %s", type(exc).__name__)
+        # Admitted and in the run's scope from before routing: an ended run or a full cap starts and reserves nothing.
+        with reg.moving(old, one_shot=one_shot):
+            before = ((old.route or {}).get("route") or {}).get("chosen") or {}
+            with manual_resets.without_lanes(*[l for l in (before.get("lane"),) if l]):
+                route = choose()
+            after = ((route.get("route") or {}).get("chosen") or {})
+            if (route.get("error") or after.get("lane") == before.get("lane")
+                    or str(route.get("provider", "")).split("#")[0] not in ("claude-cli", "codex-cli")):
+                raise QuotaUnavailable(prompt + "no permitted subscription fallback")
+            seed = anthropic_wire.rebuild_transcript(wire.history_messages(body))
+            new = reg._new(turn, keep=not one_shot, route=route, scope=getattr(old, "scope", None),
+                           wire_path=getattr(old, "wire_path", None), client=getattr(old, "client", None))
+            new.lock.acquire()
             try:
-                old.close()
-            except Exception as exc:
-                logger.warning("quota fallback old backend teardown failed: %s", type(exc).__name__)
-            if route.get("route_id") and getattr(reg, "route_note", None):
+                new.history = list(old.history)
+                new.rebuild_budget = getattr(old, "rebuild_budget", new.rebuild_budget)
+                for name in ("run_id", "run_since", "office_worker", "min_left_pct"):
+                    if hasattr(old, name):
+                        setattr(new, name, getattr(old, name))
+                new.send_user(anthropic_wire.rebuild_content(seed, turn), timeout=left())
+                result = new.run_turn(left())
+                if not one_shot and not reg.publish_move(old, new):
+                    raise QuotaUnavailable("quota fallback lost its conversation binding; retry")
+                if one_shot:
+                    try:
+                        new.close()
+                    except Exception as exc:
+                        logger.warning("quota fallback teardown failed: %s", type(exc).__name__)
                 try:
-                    reg.route_note(route["route_id"], "vendor usage limit reached; " + prompt +
-                                   "conversation moved with history to another subscription lane")
+                    old.close()
                 except Exception as exc:
-                    logger.warning("quota fallback route note failed: %s", type(exc).__name__)
-            return new, result
-        except BaseException:
-            new.lock.release()
-            new.close()
-            raise
+                    logger.warning("quota fallback old backend teardown failed: %s", type(exc).__name__)
+                if route.get("route_id") and getattr(reg, "route_note", None):
+                    try:
+                        reg.route_note(route["route_id"], "vendor usage limit reached; " + prompt +
+                                       "conversation moved with history to another subscription lane")
+                    except Exception as exc:
+                        logger.warning("quota fallback route note failed: %s", type(exc).__name__)
+                return new, result
+            except BaseException:
+                new.lock.release()
+                new.close()
+                raise
     except QuotaUnavailable:
         raise
     except Exception as exc:
