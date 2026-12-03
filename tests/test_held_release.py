@@ -112,6 +112,22 @@ class HeldReleaseTests(_Base):
         self.assertEqual(ws.cleanup_archive(self.root, in_use=free)["released"], [])
         self.assertEqual((self.state(), os.path.isdir(held["path"])), ("held", True))
 
+    def test_a_deferred_settle_of_an_unreaped_incident_is_held_not_archived(self):
+        # cleanup.lock was busy when the runner settled: the next cleanup must keep the same hold, published or not.
+        rec = self.prepare(TID, repo=self.origin)
+        d = os.path.join(self.tmp, "tasks", TID)
+        os.makedirs(d)
+        ct._write_json(os.path.join(d, ct.WORKSPACE_FILE), rec)
+        ct._write_json(os.path.join(d, "cmd.json"), {"workspace_root": self.root})
+        with mock.patch.object(ws, "_cleanup_lock", side_effect=ws.CleanupBusyError("busy")):
+            deferred = ct._settle_workspace(d, unreaped=True)
+        self.assertEqual((deferred["state"], deferred["settle_deferred"]), ("active", True))
+        self.assertEqual(ws.cleanup_archive(self.root, in_use=free)["settled"], [TID])
+        done = ws.read_index(self.root)[TID]
+        self.assertEqual((done["state"], done["reason_code"]), ("held", "writers_running"))
+        self.assertTrue(done["unreaped"])
+        self.assertTrue(os.path.isdir(os.path.join(self.root, "held", TID)))
+
     def test_a_record_naming_another_path_or_a_symlink_is_left_alone(self):
         rec = self.held()
         other = os.path.join(self.tmp, "elsewhere")
