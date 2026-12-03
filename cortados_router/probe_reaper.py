@@ -18,7 +18,8 @@ few milliseconds between that ps and kill(2) (macOS has no pidfd, so check and s
 one-second resolution (a pid reissued within the same second as the original's start would look the same; the kernel
 hands pids out in sequence, so that needs a whole wrap of the pid space in that second). A check that cannot be made
 signals nobody; it is retried CHECK_TRIES times and then reported (reap's return value, stderr), and the probe folder is
-kept with a LEFTOVER_RECORD, so sweep_stale tries those same processes again.
+kept with a LEFTOVER_RECORD, so sweep_stale tries those same processes again. When the first listing of the CLI's helpers
+fails every time there is nothing to record: a helper that also left the group and the folder is then reported, not ended.
 """
 from __future__ import annotations
 

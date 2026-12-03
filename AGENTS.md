@@ -136,8 +136,8 @@ is the long form.
 - Provider tests alone (fakes only; no vendor CLI is opened):
   `python3 -B -m unittest tests.test_provider tests.test_provider_codex tests.test_provider_responses tests.test_provider_routing tests.test_responses_wire`
   Stop a suite only by the pid you started (or your tool's own task stop), never by a command-line pattern (`pkill -f
-  "unittest discover"`, `killall`, `kill $(pgrep …)`): a pattern also ends every other session's suite on the host, which
-  Claude Code reports there as exit 144 (#110, README "Kills are scoped to owned process groups").
+  "unittest discover"`, `killall`, `kill $(pgrep …)`): a pattern also ends every other session's suite on the host
+  (#110, README "Kills are scoped to owned process groups").
 - Table check: `python3 -B cortados_router/core.py table` → `table v <N> ok`
 - Provider endpoint with both backends (every conversation spends subscription quota: start it only when asked):
   `CORTADOS_PROVIDER_TOKEN=<token> python3 -B -m cortados_router.provider.server [--port 8432] [--claude-bin claude] [--codex-bin codex] [--codex-home <dir>] [--fixed-model <claude model>]`

@@ -36,12 +36,18 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 THIS_FILE = Path(__file__).resolve()
 
-# Every path of the suite that signals real processes (os.kill / os.killpg on live pids), by module or class.
+# A representative of each kill path of the suite that reaches real processes (by ps / lsof listing, pid file or group
+# id). Not every signalling test: test_child_tasks, test_s1_nightly and test_router_overnight whole take about 15 min.
 DEFAULT_MODULES = (
     "tests.test_router_probe_reaper",                     # descendants(), killpg, kill by cwd in the probe folder
     "tests.test_studio_capacity.GateMainProcessTests",    # the training gate's group stop (real processes)
     "tests.test_studio_capacity.StopRequestReentrancyTests",
     "tests.test_task_watch",                              # real runners stopping fake claude's group
+    "tests.test_child_tasks.ChildTaskTests.test_cancel_kills_stubborn_child_and_grandchild",     # TERM, then KILL
+    "tests.test_child_tasks.ChildTaskTests.test_group_survivor_reaped_after_crash",              # a recorded group
+    "tests.test_s1_outcome.ContainmentTests",             # kill by env token, by lsof of the workspace, killpg after reap
+    "tests.test_s1_nightly.NightlyEndToEnd.test_stop_continues_a_sigstopped_run_so_it_gets_its_grace_period",  # pid file
+    "tests.test_s1_nightly.NightlyEndToEnd.test_supervisor_term_leaves_no_stop_flag_and_stop_still_prevents_relaunch",
 )
 LANE_TIMEOUT_S = float(os.environ.get("CORTADOS_TEST_CONCURRENT_TIMEOUT_S") or 1500)
 # The decoy argv of the canary: what `ps` shows for a suite run, so a kill by command-line pattern hits it.

@@ -1160,13 +1160,12 @@ and duration, `cancelled`) is also appended as one JSON line to `$CORTADOS_HOME/
 secret.
 
 **Kills are scoped to owned process groups (#110).** Several sessions on one host each run child tasks, probes and
-test suites at once, so every kill the router sends must reach only processes it provably owns: a process group it
-created with `start_new_session` and still holds the live `Popen` for (an unreaped leader keeps its pid and group id,
-so neither can have been reissued), or a recorded group whose leader still carries the recorded start time
+test suites at once, so the rule for every kill is: only processes the killer owns, i.e. a process group it created with
+`start_new_session` (its id cannot be reissued while the leader is unreaped or the group has members), or a recorded
+group whose leader still carries the recorded start time
 (`child_tasks._stop_recorded_child`, `s1/overnight.group_is_ours`); `child_tasks._killpg` refuses group id 0 (the
-caller's own group), 1 and negatives outright. Never by command-line pattern. The usage-probe reaper
-(`probe_reaper.reap`, `sweep_stale`) is the one place that walks the process table: every individual pid it signals from
-a listing goes through `_signal_verified`, which re-reads start times right before the signal (SIGTERM, SIGKILL and the
+caller's own group), 1 and negatives outright. Never by command-line pattern (known exceptions below). In the usage-probe
+reaper (`probe_reaper.reap`, `sweep_stale`) every individual pid signalled from a listing goes through `_signal_verified`, which re-reads start times right before the signal (SIGTERM, SIGKILL and the
 kill by working directory inside the probe's own private folder) and skips a pid that was reissued meanwhile. A check that
 cannot be made signals nobody, is retried, and is reported; the folder then keeps a record and the next stale sweep ends
 those same processes. Residual limits (the moment between check and signal, `lstart`'s one second) are in its docstring.
@@ -1174,18 +1173,21 @@ those same processes. Residual limits (the moment between check and signal, `lst
 **#110 is PARTIAL: its killer is not proven.** The report (full-suite runs on the Air dying with "exit 144" and no
 unittest summary, 2026-11-13) was not reproduced from the suite: `tests/test_concurrent_suites.py` runs two lanes of the
 process-signalling modules, each in its own process group with a canary whose command line reads like the suite, and both
-finish untouched. What was established on 2026-12-02 (Claude Code 2.1.334, on the Pro):
-- 144 is not signal 16. Claude Code reports a background shell ended by **SIGTERM** as `failed with exit code 144`; a
-  command at its background time limit is reported as `killed … background time limit` instead, so the time limit, which
-  this section used to suggest, does not explain the report.
-- Agent sessions on that host ran `pkill -f "unittest discover -s tests -t ."` just before starting their own suite
-  (recorded 2026-11-02T21:46:59Z, with a "Run focused and full suites" command reported as 144 at 21:47:01Z; and again
-  2026-12-02T20:11:44Z). `pkill -f` also matches the shell whose command line holds the pattern, in every session of the
-  user. That is the reported symptom, including that a run started with another command line survived. No record of the
-  Air's 2026-11-13 runs was available, so this is the leading explanation, not a demonstrated cause.
+finish untouched. The kill paths the suites reach were re-read on 2026-12-02; none could be shown to reach another run.
+Left open, none demonstrated as the cause:
+- `s1/nightly.sh --stop` with no live run in its pid file falls back to a host-wide `pkill -f "mlx_lm lora"`. The suite's
+  `--stop` tests start from a live run, and a suite's own command line does not match. The pid-file stop itself has no
+  start-time check.
+- `child_tasks._stop_group` and `studio_capacity._stop_group` may signal a group up to one poll (0.1 s / 0.05 s) after it
+  was last seen alive with its leader already reaped; `s1/outcome/containment.py` signals pids from one `ps` / `lsof`
+  listing, and the group after its leader was reaped. To reach a stranger, the host would have to run through the whole
+  pid space (about 100,000 processes) inside that window, so no real-process red test was written for them.
+- An agent session that stops suites by pattern (`pkill -f "unittest discover"`) ends every session's suite, and any shell
+  whose command line holds the pattern. An earlier worker reported such commands; nothing in this repository shows one ran
+  on 2026-11-13, or which signal "exit 144" stands for there.
 
-A code change cannot stop an agent's own `pkill`. So: stop a suite by the pid you started (or the tool's own task stop),
-never with `pkill`/`killall`/`kill $(pgrep …)` on a pattern.
+No code here can stop such a `pkill`. So: stop a suite by the pid you started (or the tool's own task stop), never with
+`pkill`/`killall`/`kill $(pgrep …)` on a pattern.
 
 ### Nested tasks: sub-orchestrators (one more layer)
 
