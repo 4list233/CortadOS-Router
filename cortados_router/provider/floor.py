@@ -133,17 +133,18 @@ def block(core, cand: dict[str, Any], model: str, floor: float, readings: dict |
     for w in relevant:
         left = _left(w)
         credit = w.get("manual_resets_remaining", 0) > 0
-        if credit and (left is None or left <= 0 or reading.get("vendor_exhausted")):
-            return f"{w.get('window')}: reset available: owner action", []
-        effective_floor = 0 if credit else floor
         if w.get("stale"):
             # A carried-forward reading is still a known figure: known low, or no figure at all, holds (Codex review
             # r3); only a pool with no reading whatever is bounded by the general windows alone.
-            if left is None or left < effective_floor:
+            if left is None or left < floor:
                 return f"{w.get('window')}: carried-forward reading {'has no figure' if left is None else f'{left:.0f}% left'}; held under {tag}", []
             continue
         if left is None:
             return f"{w.get('window')}: no usage figure to check {tag}", []
+        # A reset is an owner action only on a current, readable meter; unknown
+        # and carried-forward readings retain their fail-closed checks above.
+        if credit and (left <= 0 or reading.get("vendor_exhausted")):
+            return f"{w.get('window')}: reset available: owner action", []
         per_call = assumed_pct_per_call(lane) * POOL_CAP_SCALE.get(w.get("pool") or "all", 1.0)
         n = reserved.get(_key(lane, w), 0)
         if not credit and left - (n + extra) * per_call < floor:

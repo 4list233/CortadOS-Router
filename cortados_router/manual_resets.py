@@ -159,7 +159,9 @@ def project(lane: str, rec: dict, now: float) -> dict:
         span = (reset - fetched) / max(.000001, 1 - elapsed / 100)
         paced = window_view(w["window"], effective, reset, span, fetched)
         blocked = used >= stop_pct({"manual_resets_remaining": remaining}, 99) or bool(rec.get("vendor_exhausted"))
-        waiting = blocked and remaining > 0
+        # A carried-forward meter can hold spending, but cannot justify asking
+        # the owner to spend a reset without a current vendor observation.
+        waiting = blocked and remaining > 0 and not w.get("stale")
         windows.append({**w, "pacing_used_pct": effective, "capacity_factor": factor,
                         "manual_resets_remaining": remaining,
                         "manual_reset_status": STATUS if waiting else None,
