@@ -42,6 +42,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import tempfile
 import sys
 import threading
@@ -1035,7 +1036,7 @@ class Registry:
         # below does anything), and the previous process's records that are only ever refused, never rebuilt from.
         self.recovery: "recovery.Store | None" = None
         self.survivors: "list[SurvivingRecord]" = []
-        self.draining = False                       # a stop has begun (ProviderServer.drain)
+        self.stopping = False                       # serve() is closing the conversations for good (#107)
 
     # ------------------------------------------------------------------ restart survival (#107, flag on only)
     def attach_recovery(self, store: "recovery.Store | None") -> None:
@@ -1125,7 +1126,7 @@ class Registry:
     def _record_end(self, s, *, failed: bool = False) -> None:
         """`s` is about to leave the registry for good (Store.end). Not while the process is stopping: its conversations
         are exactly what the next start recovers."""
-        if self.recovery is not None and not self.draining:
+        if self.recovery is not None and not self.stopping:
             self.recovery.end(str(s.id), failed=failed)
 
     def _survivor_refusal(self, turn, scope: str, wire_path: str, window: Any) -> str | None:
@@ -3164,6 +3165,29 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(400, "invalid_request_error", "body is not JSON", w, reason="body is not JSON")
         except ValueError as exc:                       # JSON, but not an object
             return self._error(400, "invalid_request_error", str(exc), w)
+        if path in WIRES or path == "/v1/messages/count_tokens":
+            # #107: admitted until it is answered (a SIGTERM drain waits for it), or told to come back after the restart.
+            # The body is already read, so closing the connection cannot reset it before the client has the answer.
+            if not self.server.admit(self):
+                self.close_connection = True
+                return self._error(503, "overloaded_error", "cortados: the provider is restarting; retry shortly", w,
+                                   reason="the provider is restarting", headers={"Retry-After": "1"})
+            try:
+                return self._admitted_post(path, body, w)
+            finally:
+                self.server.release(self)
+        if path == OFFICE_HEARTBEAT_PATH:
+            hb, bad = office.validate_heartbeat(body)
+            if hb is None:
+                return self._error(400, "invalid_request_error", f"cortados: heartbeat field {bad} is invalid",
+                                   reason="the heartbeat is malformed")
+            return self._json(200, self.server.registry.office.heartbeat(hb))
+        if path == BOUNDARY_CHECK_PATH:
+            return self._boundary_check(body)
+        self._error(404, "not_found_error", path)
+
+    def _admitted_post(self, path: str, body: dict[str, Any], w: Wire) -> None:
+        """An authenticated, admitted POST on a client wire or count_tokens."""
         if path in WIRES:
             if not self._run_id()[1]:                   # checked before any routing or spend, like the exclude header
                 return self._error(400, "invalid_request_error", _RUN_ID_BAD, w, reason=_RUN_ID_BAD)
@@ -3175,18 +3199,8 @@ class Handler(BaseHTTPRequestHandler):
             if w is ANTHROPIC and self._run_id()[0] and routing.side_query_model(body):
                 return self._child_side_query(body, w)
             return self._messages(body, w)
-        if path == OFFICE_HEARTBEAT_PATH:
-            hb, bad = office.validate_heartbeat(body)
-            if hb is None:
-                return self._error(400, "invalid_request_error", f"cortados: heartbeat field {bad} is invalid",
-                                   reason="the heartbeat is malformed")
-            return self._json(200, self.server.registry.office.heartbeat(hb))
-        if path == BOUNDARY_CHECK_PATH:
-            return self._boundary_check(body)
-        if path == "/v1/messages/count_tokens":
-            # Estimate only (chars / 4): the CLI behind cortados counts its own tokens and exposes no counter.
-            return self._json(200, {"input_tokens": len(json.dumps(body)) // 4})
-        self._error(404, "not_found_error", path)
+        # count_tokens: an estimate only (chars / 4); the CLI behind cortados counts its own tokens, exposes no counter.
+        return self._json(200, {"input_tokens": len(json.dumps(body)) // 4})
 
     def _boundary_hook(self) -> bool:
         """Whether this request's client runs the boundary hook (effect_boundary.HOOK_HEADER: exactly "1")."""
@@ -4785,6 +4799,7 @@ class Handler(BaseHTTPRequestHandler):
         def work():
             # One deadline covers waiting for the session, writing to the CLI and reading its reply.
             deadline = time.time() + TURN_TIMEOUT_S
+            self.server.admit_until(self, deadline)     # a drain waits for this deadline (#107)
             if not session.lock.acquire(timeout=TURN_TIMEOUT_S):
                 # Request-local: another request owns the session and is still running its turn. Closing, dropping
                 # or tombstoning here would kill that live backend (or overwrite its real failure diagnostic), so
@@ -5418,6 +5433,9 @@ class ProviderServer(ThreadingHTTPServer):
             self.registry = registry
             self.login_slots = threading.BoundedSemaphore(LOGIN_MAX_CONCURRENT)   # POST /dashboard/login (_dashboard_login)
             self._live_memo = live.Memo()                # GET /v1/cortados/live (live_body)
+            self._admission = threading.Condition()      # guards the two below (#107 slice 1b)
+            self._admitted: dict[Any, float] = {}        # each admitted request (its Handler) -> its turn's deadline
+            self._draining = False
             # The usage ledger's writer starts with the endpoint, never from a request (record_async only queues).
             from cortados_router import usage_ledger
             if not usage_ledger.start():
@@ -5426,6 +5444,64 @@ class ProviderServer(ThreadingHTTPServer):
             # The superclass already bound/listened. Release the port even if a caller retains our traceback.
             self.server_close()
             raise
+
+    # ------------------------------------------------------------------ drain (#107 slice 1b)
+    def admit(self, request: Any) -> bool:
+        """Count `request` in until release(); False once a drain began. Its deadline is a turn's, set exactly when the
+        turn starts (admit_until)."""
+        with self._admission:
+            if self._draining:
+                return False
+            self._admitted[request] = time.time() + TURN_TIMEOUT_S
+            return True
+
+    def admit_until(self, request: Any, deadline: float) -> None:
+        with self._admission:
+            if request in self._admitted:
+                self._admitted[request] = deadline
+                self._admission.notify_all()
+
+    def release(self, request: Any) -> None:
+        with self._admission:
+            self._admitted.pop(request, None)
+            self._admission.notify_all()
+
+    def drain(self) -> None:
+        """Admit nothing more, wait until every admitted request was answered or is past its turn's deadline (no limit
+        of its own), then stop serving: serve() retires the backends. Bridge calls, views and the admitted clients are
+        served meanwhile."""
+        with self._admission:
+            self._draining = True
+            logger.warning("SIGTERM: draining; %d admitted request(s) may finish their turns (up to %.0fs)",
+                           len(self._admitted), max([0.0, *(d - time.time() for d in self._admitted.values())]))
+            while self._admitted:
+                left = max(self._admitted.values()) - time.time()
+                if left <= 0:
+                    break
+                self._admission.wait(left)
+            if self._admitted:
+                logger.error("drain: %d request(s) are past their turn deadline; stopping without them",
+                             len(self._admitted))
+            else:
+                logger.warning("drain: complete")
+        self.shutdown()
+
+    def drain_on_sigterm(self) -> None:
+        """Main thread only, before serve_forever. The handler only writes one byte to a pipe: a Python signal handler
+        runs between two bytecodes of the serving thread, so it may not take a lock or start a thread."""
+        r, w = os.pipe()
+        os.set_blocking(w, False)
+
+        def on_term(_signum, _frame):
+            with contextlib.suppress(BlockingIOError):   # a full pipe: the drain was asked for long ago
+                os.write(w, b"x")
+
+        def wait():
+            os.read(r, 1)                               # one drain; later SIGTERMs change nothing
+            self.drain()
+
+        threading.Thread(target=wait, daemon=True, name="cortados-provider-drain").start()
+        signal.signal(signal.SIGTERM, on_term)
 
     def office_view(self, registry: Registry) -> dict[str, Any]:
         """GET /v1/cortados/office (provider/office.py): the board plus the child-task log. Tests replace it."""
@@ -5615,10 +5691,12 @@ def serve(host: str, port: int, token: str, *, claude_bin: str, codex_bin: str, 
     logger.info("cortados provider on http://%s:%d (model %s, %s)", host, port, wire.MODEL_ID,
                 f"fixed to claude CLI {fixed_model}, no routing" if fixed_model else "routed by S1")
     try:
+        if store is not None:                           # flag off: SIGTERM ends the process as it always did
+            httpd.drain_on_sigterm()
         httpd.serve_forever()
     finally:
         if store is not None:                           # what is recorded now is what the next start recovers
-            registry.draining = True
+            registry.stopping = True
             store.freeze()
         for s in list(registry.sessions.values()):
             registry.drop(s)                                # each drop enqueues that conversation's shadow decisions
