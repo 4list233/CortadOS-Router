@@ -38,6 +38,40 @@ while True:
 CURSOR = "Included 12% used\r\nAuto 10% used\r\nAPI 20% used\r\nResets Dec 28\r\nEsc to close"
 CLAUDE = "Current week (all models) 40% used Resets Dec 8 at 3pm (America/Toronto)"
 
+FIXTURES = Path(__file__).parent / "fixtures" / "usage-ready"
+# The workspace-trust menu as Claude Code 2.1.336 behaves: raw mode, "No, exit" above "Yes", Down moves the selector,
+# Enter acts on it (No: the CLI quits). On Yes it shows the composer and, after that, whatever `after` holds.
+FAKE_TRUST = r"""
+import os, sys, time, tty, termios
+log = open(sys.argv[1], "ab", 0)
+trust, composer, after, answer = (open(p, "rb").read() for p in sys.argv[2:6])
+delay, yes = float(sys.argv[6]), sys.argv[7] == "yes"
+tty.setraw(0, termios.TCSAFLUSH)
+os.write(1, b"Starting")
+time.sleep(delay)
+os.write(1, trust)
+data, trusted = b"", False
+while True:
+    d = os.read(0, 1024)
+    if not d: break
+    log.write(d)
+    data += d.replace(b"\x1b[?62;c", b"")
+    if not trusted and b"\x1b[B" in data:
+        yes, data = True, data.replace(b"\x1b[B", b"", 1)
+        os.write(1, b"\x1b[2J\x1b[H\x1b[4GNo,\x1b[8Gexit\r\n\x1b[2G\xe2\x9d\xaf\x1b[4GYes,\x1b[9GI\x1b[11Gtrust\x1b[17Gthis\x1b[22Gfolder\r\n"
+                    b"\x1b[2GEnter\x1b[8Gto\x1b[11Gconfirm\r\n")
+    if b"\r" in data:
+        data = data.split(b"\r", 1)[1]
+        if trusted:
+            os.write(1, answer)
+        elif yes:
+            trusted = True
+            os.write(1, composer + after)
+        else:
+            os.write(1, b"Claude Code didn't start because this folder isn't trusted\r\n")
+            break
+"""
+
 
 class Base(unittest.TestCase):
     def setUp(self):
@@ -56,6 +90,84 @@ class Base(unittest.TestCase):
 
 
 class CaptureTests(Base):
+    def real_boot(self, lane, dialog=False):
+        screen = (Path(__file__).parent / "fixtures" / "usage-ready" / (lane + ".ansi")).read_bytes().decode("utf-8")
+        from tests.test_router_usage_capture import codex_screen
+        argv = self.argv(banner=screen, pieces=(CLAUDE if lane == "claude" else codex_screen(99),))
+        original = sc.tui_capture
+        def capture(args, command, done, env, **kw):
+            kw.update(boot_s=2, run_s=2)
+            if dialog:
+                args = self.argv(banner=screen + "\r\nEnter to confirm\r\n", pieces=())
+            return original(argv if not dialog else args, command, done, dict(os.environ), **kw)
+        with mock.patch.object(sc, "tui_capture", side_effect=capture):
+            if lane == "claude":
+                return sc._claude()
+            return sc._codex_probe({}, "/fake/codex", None, [])
+
+    def test_real_trust_dialog_is_not_a_composer(self):
+        screen = (Path(__file__).parent / "fixtures" / "usage-ready" / "claude-trust.ansi").read_bytes().decode()
+        with self.assertRaises(sc.ProbeRefused):
+            sc.tui_capture(self.argv(banner=screen), "/usage", "done", dict(os.environ),
+                           boot_s=2, ready=sc._CLAUDE_READY, dialog=sc._INPUT_DIALOG,
+                           wait_input=True, answer_trust=False, retype=False)
+        self.assertEqual(self.keys(), b"")
+
+    def test_real_claude_composer_can_receive_usage(self):
+        self.assertTrue(self.real_boot("claude")["windows"])
+        self.assertEqual(self.keys(), b"/usage\r")
+
+    def test_real_codex_composer_can_receive_status(self):
+        self.assertTrue(self.real_boot("codex")["windows"])
+        self.assertEqual(self.keys(), b"/status\r")
+
+    def test_real_composer_followed_by_dialog_gets_no_command(self):
+        for lane in ("claude", "codex"):
+            with self.subTest(lane=lane), self.assertRaises(sc.ProbeNotReady):
+                self.real_boot(lane, dialog=True)
+            self.assertEqual(self.keys(), b"")
+
+    def trust_probe(self, selected="no", after=b"", delay=0.0, **kw):
+        """Drive the real trust screen; "yes" is the same screen with the selector moved to its other option."""
+        trust = (FIXTURES / "claude-trust.ansi").read_bytes()
+        if selected == "yes":
+            moved = trust.replace("❯\x1b[4GNo,".encode(), b"\x1b[4GNo,").replace(b"\x1b[4GYes,", "❯\x1b[4GYes,".encode())
+            self.assertNotEqual(moved, trust)
+            trust = moved
+        self.log = self.tmp / "keys"
+        self.log.write_bytes(b"")
+        script = self.tmp / "fake_trust.py"
+        script.write_text(FAKE_TRUST)
+        paths = []
+        for name, data in (("trust", trust), ("composer", (FIXTURES / "claude.ansi").read_bytes()),
+                           ("after", after), ("answer", CLAUDE.encode())):
+            (self.tmp / name).write_bytes(data)
+            paths.append(str(self.tmp / name))
+        return sc.tui_capture([sys.executable, "-u", str(script), str(self.log), *paths, str(delay), selected],
+                              "/usage", "% used", dict(os.environ), ready=sc._CLAUDE_READY, dialog=sc._INPUT_DIALOG,
+                              wait_input=True, retype=False, **{"boot_s": 4, "run_s": 4, **kw})
+
+    def test_trust_prompt_on_no_gets_down_then_enter(self):
+        self.assertIn("40% used", self.trust_probe("no"))
+        self.assertEqual(self.keys(), b"\x1b[B\r/usage\r")
+
+    def test_trust_prompt_on_yes_gets_enter_only(self):
+        self.assertIn("40% used", self.trust_probe("yes"))
+        self.assertEqual(self.keys(), b"\r/usage\r")
+
+    def test_trust_prompt_painted_after_the_boot_read_is_answered_the_same_way(self):
+        for selected, answer in (("no", b"\x1b[B\r"), ("yes", b"\r")):
+            with self.subTest(selected=selected):
+                self.assertIn("40% used", self.trust_probe(selected, delay=6.0))
+                self.assertEqual(self.keys(), answer + b"/usage\r")
+
+    def test_other_dialog_after_the_trusted_composer_gets_no_command(self):
+        for selected, answer in (("no", b"\x1b[B\r"), ("yes", b"\r")):
+            with self.subTest(selected=selected):
+                with self.assertRaises(sc.ProbeNotReady):
+                    self.trust_probe(selected, after=b"\r\nEnter to confirm\r\n")
+                self.assertEqual(self.keys(), answer)
+
     def argv(self, pieces=("ok done",), late=0.0, banner="Fake", gap=0.0):
         script = self.tmp / "fake.py"
         script.write_text(FAKE)
@@ -68,7 +180,7 @@ class CaptureTests(Base):
         return sc.tui_capture(argv, "/usage", done, dict(os.environ), ready="Fake", wait_input=True, retype=False, **kw)
 
     def keys(self):
-        return self.log.read_bytes() if self.log.exists() else b""
+        return self.log.read_bytes().replace(b"\x1b[?62;c", b"") if self.log.exists() else b""
 
     def test_nothing_is_typed_before_the_tui_reads_input(self):
         text = self.capture(self.argv(late=4.0))
