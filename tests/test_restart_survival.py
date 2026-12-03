@@ -739,7 +739,17 @@ class Process:
             data=json.dumps({"model": "cortados", "tools": tools, key: items, "stream": stream,
                              **({"instructions": "s"} if wire == "responses" else {})}).encode())
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read())
+            raw = r.read().decode()
+            return raw if stream else json.loads(raw)
+
+    def term(self):
+        """SIGTERM, and wait until it is acted on."""
+        self.p.send_signal(signal.SIGTERM)
+        end = time.time() + 10
+        while "draining" not in (self.work / "log").read_text():
+            self.case.assertIsNone(self.p.poll(), "the provider ended instead of draining")
+            self.case.assertLess(time.time(), end, "SIGTERM never started a drain")
+            time.sleep(0.02)
 
     @staticmethod
     def user(wire, text):
@@ -749,6 +759,98 @@ class Process:
     @staticmethod
     def reply(wire, r):
         return [{"role": "assistant", "content": r["content"]}] if wire == "messages" else r["output"]
+
+
+class DrainTests(unittest.TestCase):
+    def test_sigterm_drain_both_wires(self):
+        for wire, stream in (("messages", False), ("messages", True), ("responses", False)):
+            with self.subTest(wire=wire, stream=stream):
+                self.drain(wire, stream)
+
+    def drain(self, wire, stream):
+        prov = Process(self)
+        history = [Process.user(wire, "hello")]
+        history += Process.reply(wire, prov.post(wire, history)) + [Process.user(wire, "block")]
+        got = []
+        t = threading.Thread(target=lambda: got.append(prov.post(wire, history, stream=stream)))
+        t.start()
+        prov.wait_dispatched(2)
+        prov.term()
+        prov.p.send_signal(signal.SIGTERM)                                   # a second one changes nothing
+        for path in ("wire", "count"):
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                if path == "wire":
+                    prov.post(wire, [Process.user(wire, "new")])
+                else:
+                    urllib.request.urlopen(urllib.request.Request(
+                        f"http://127.0.0.1:{prov.port}/v1/messages/count_tokens", data=b"{}",
+                        headers={"authorization": f"Bearer {TOKEN}"}), timeout=10)
+            e = cm.exception
+            self.assertEqual((e.code, e.headers.get("Retry-After"), e.headers.get("x-should-retry")), (503, "1", None))
+            body = json.loads(e.read())
+            self.assertIn("restart", body["error"]["message"])
+            if path == "wire" and wire == "messages":
+                self.assertEqual((body["type"], body["error"]["type"]), ("error", "overloaded_error"))
+        with self.assertRaises(urllib.error.HTTPError) as cm:                # a wrong bearer is told nothing of it
+            urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{prov.port}/v1/messages", data=b"{}"),
+                                   timeout=10)
+        self.assertEqual(cm.exception.code, 401)
+        urllib.request.urlopen(f"http://127.0.0.1:{prov.port}/health", timeout=5).read()   # still served
+        self.assertIsNone(prov.p.poll())
+        (prov.work / "release").touch()
+        t.join(20)
+        self.assertEqual(prov.p.wait(20), 0)
+        self.assertEqual(len(got), 1)                                        # the admitted turn was answered
+        if stream:
+            self.assertIn("echo: block", got[0])
+            answer = [{"role": "assistant", "content": [{"type": "text", "text": "echo: block"}]}]
+        else:
+            answer = Process.reply(wire, got[0])
+        self.assertEqual(len(prov.lines("dispatched")), 2)
+        prov.start()
+        r = prov.post(wire, history + answer + [Process.user(wire, "after")])
+        self.assertIn("after", json.dumps(r))
+        self.assertEqual(prov.lines("backends"), ["fake-model"] * 2)
+
+    def test_sigterm_drain_deadline_leaves_running_unknown(self):
+        prov = Process(self, CORTADOS_PROVIDER_TURN_TIMEOUT_S="3")
+        history = [u("hello")]
+        history += Process.reply("messages", prov.post("messages", history)) + [u("wedge")]
+
+        def ask():
+            with contextlib.suppress(Exception):
+                prov.post("messages", history)
+        t = threading.Thread(target=ask)
+        t.start()
+        prov.wait_dispatched(2)
+        began = time.time()
+        prov.term()
+        self.assertEqual(prov.p.wait(20), 0)
+        self.assertGreater(time.time() - began, 1.5)                         # the turn had its own deadline
+        t.join(20)
+        db = sqlite3.connect(os.path.join(prov.home, "recovery", "v1", "state.sqlite"))
+        with contextlib.closing(db):
+            self.assertEqual(list(db.execute("SELECT state FROM conversation")), [(recovery.RUNNING_UNKNOWN,)])
+        prov.start()
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            prov.post("messages", history)
+        self.assertEqual((cm.exception.code, cm.exception.headers.get("x-should-retry")), (400, "false"))
+        self.assertIn("may already have run", cm.exception.read().decode())
+        self.assertEqual(len(prov.lines("backends")), 1)
+
+    def test_sigterm_idle_stops_at_once_and_continues(self):
+        prov = Process(self)
+        history = [u("hello")]
+        history += Process.reply("messages", prov.post("messages", history)) + [u("after")]
+        prov.p.send_signal(signal.SIGTERM)
+        self.assertEqual(prov.p.wait(10), 0)
+        prov.start()
+        self.assertIn("after", json.dumps(prov.post("messages", history)))
+
+    def test_sigterm_with_the_flag_off_is_unhandled(self):
+        prov = Process(self, CORTADOS_PROVIDER_RESTART_SURVIVAL="off")
+        prov.p.send_signal(signal.SIGTERM)
+        self.assertEqual(prov.p.wait(10), -signal.SIGTERM)
 
 
 class Kill9Tests(unittest.TestCase):
