@@ -125,7 +125,7 @@ is the long form.
   `provider/vendor_lane.py` — one stateless vendor turn, lazy adapter factory, text-tool corrective retry and cleanup.
 - `tables/` — routing table, budgets, generated model scores and tiers (`*.generated.json` are built
   nightly by `tables/benchmarks/build_tiers.py`; do not hand-edit them).
-- `s1/` — S1 scorer: dataset, labelling, SFT, evaluation, serving, nightly job.
+- `s1/` — S1 scorer: dataset, labelling, SFT, evaluation, serving, continuous supervisor and nightly pipeline. Operator URL/token locations, safe rotation and stop-flag cutover: [docs/S1-CONTINUOUS-OPERATIONS.md](docs/S1-CONTINUOUS-OPERATIONS.md).
 - `integrations/hermes/` — Hermes plugin and patches.
 - `tests/` — stdlib unittest suite; `tests/fixtures/` pins the benchmark catalog;
   `tests/integration/` needs pytest + an importable Hermes and is skipped otherwise.

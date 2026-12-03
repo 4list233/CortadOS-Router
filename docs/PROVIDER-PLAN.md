@@ -1,6 +1,6 @@
 # CortadOS as a model provider: plan
 
-Status: P0 built, acceptance check passed 2026-10-20 (real Claude Code 2.1.304 client → `cortados` → headless
+Historical milestone: P0 built, acceptance check passed 2026-10-20 (real Claude Code 2.1.304 client → `cortados` → headless
 `claude -p --model haiku`; the client ran the Read, the headless CLI wrote the answer). Supersedes `plan/subagent-mcp` as the first standalone use of the router;
 that branch stays parked.
 
@@ -16,7 +16,9 @@ its own tools; the chosen model only thinks.
 - One model name, `cortados`. No tiers: S1 sets the band.
 - Provider first on one login per vendor; multiple accounts per vendor (ROUTER-DESIGN §10) next.
 - Vendor terms: confirmed by Forest as compatible.
-- S1 keeps training nightly on the Studio (or this Mac), from the route log the endpoint writes.
+- S1 runs continuous supervised cycles on the Studio, with training-window and latency gates; the scorer stays serving. See [operator settings and cutover](S1-CONTINUOUS-OPERATIONS.md).
+
+Current source summary (2026-12-02; not a fleet deployment claim): no child-task model pins unless the owner names the model; ordinary launches and side queries route through S1 and scarcity across vendors (nested pins refused). Cost-bound automatic local conversations may move to cloud on effect turns without granting execution permission. The API lane uses expiring grants, a 95% stop, reserve/settle at billed rates and audited reconcile: [operations](API-CREDIT-170.md). Usage polling runs independently of decisions; the equal-usage v2 controller is shadow-only unless enabled. Weighted conversation-hash selection falls back to room-under-cap and hash ties, not configured order: [Scarcity v2](SCARCITY-V2.md).
 
 Stateless vendor lanes: Messages-only wiring, fail-closed auto/pin switches and qualified Cursor/agy pins. Cursor auto is ON on the Air (owner 2026-12-02), tool-light text only; Antigravity auto remains OFF. Missing config defaults off. Post-fix live verification is pending authorized execution; see [design/setup](STATELESS-VENDOR-LANES.md#routing-and-switches).
 
@@ -126,7 +128,7 @@ Built: `cortados_router/provider/routing.py` routes each new conversation once t
 `execution_routing.select` (the router's one execution policy), limited to the routes this endpoint serves. S1 scores
 the first user message without the client's injected `<system-reminder>` context. The decision goes to the route log
 with `platform: provider:<client>` (the client comes from its User-Agent), and `log_execution` records it once the
-first turn completes, so the nightly retrain sees provider traffic. Each response carries
+first turn completes, so training cycles see provider traffic. Each response carries
 `x-cortados-route: <provider>/<model> band=<band> id=<route_id>`. `--fixed-model` (or
 `CORTADOS_PROVIDER_FIXED_MODEL`) turns routing off for bridge testing.
 
@@ -604,14 +606,16 @@ reads the Claude lane only.
 | S1-e | Surplus scheduling: when a pool is projected to reset with allowance unused, extra labelling and S1-d runs draw on it, across all accounts once multi-account lands. Stops once the pool's projected use reaches 95 %, and never runs in the last hour before that pool's reset. |
 | S1-f | Manual training, on demand, on the Pro or the Studio (below). |
 
-### S1-f: manual training and machine roles
+### S1-f: historical manual-training proposal
+
+The following is a proposal, not the current operator interface or evidence that `s1/train` exists. Current operations use `overnight.py --continuous`, `nightly.sh --stop` and a persistent stop flag. Cycles label outside the training window; training is window-gated by default and latency-guarded while the scorer stays serving. See [S1 continuous operations](S1-CONTINUOUS-OPERATIONS.md). The service-restart and night-only descriptions below are historical, not instructions.
 
 The M5 Max Pro is the stronger trainer but is in daily use; the Studio is always on and serves S1.
 
 - **Roles.** The Pro trains the adapter (the GPU-heavy step). The Studio serves S1, owns the canonical data home,
   runs teacher labelling (CLI calls, light on compute) and S1-d outcome runs, and does promotion. Both can work at
   once on different jobs; one adapter run is never split across two machines.
-- **The Pro trains only when Forest starts it by hand** (`s1/train start`, e.g. before bed) and stops when he runs
+- **The Pro trains only when Forest starts it by hand** (`s1/train start`, e.g. before bed) and stops when they run
   `s1/train stop`. No idle detection and no scheduled start on the Pro (Forest 2026-10-21).
 - **Data.** Before training, the Pro pulls the SFT files from the Studio; afterwards it pushes the adapter and its
   report back, and the Studio grades and promotes. Copy-back, not a network mount, so training never depends on the
