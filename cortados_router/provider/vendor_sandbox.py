@@ -16,6 +16,8 @@ import threading
 import time
 import urllib.parse
 
+from cortados_router.provider import run_procs
+
 # kind -> retryable (the conversation re-routes to another lane for this turn). All are retryable for the turn; the
 # kind is metadata for the views and logs. Messages are fixed words, never vendor output or prompt text.
 LANE_ERROR_KINDS: dict[str, bool] = {
@@ -308,6 +310,7 @@ def run(argv, *, spec, env, timeout_s, refusal_patterns=(), stdin_text=None,
         except (FileNotFoundError, PermissionError) as exc:
             kind = 'sandbox-unavailable' if exc.filename == sandbox_exec else 'exec-failed'
             raise LaneError(kind) from None
+        run_procs.track(proc)                        # ended with its run (docs/RUN-ENDED.md)
         for i, stream in enumerate((proc.stdout, proc.stderr)):
             thread = threading.Thread(target=reader, args=(stream, i), daemon=True)
             threads.append(thread)

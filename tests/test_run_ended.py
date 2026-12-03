@@ -669,6 +669,19 @@ class SenderTests(SenderBase):
         self.assertEqual(run_ended.retry(d, alive=lambda: False), "sent")
         self.assertEqual(fp.runs(), [tid])
 
+    def test_a_fifo_or_link_in_place_of_the_record_blocks_nothing(self):
+        fp = self.provider()
+        _, d = self.crashed()
+        p = os.path.join(d, run_ended.FILE)
+        os.mkfifo(p)
+        self.assertIsNone(run_ended.state(d))
+        os.unlink(p)
+        Path(d, "elsewhere").write_text('{"state": "sent"}')
+        os.symlink(os.path.join(d, "elsewhere"), p)
+        self.assertIsNone(run_ended.state(d))
+        self.assertEqual(ct.flush_run_ended(), {"sent": 1})
+        self.assertEqual((len(fp.got), os.path.islink(p)), (1, False))
+
     def test_an_owed_signal_expires(self):
         self.configure("http://127.0.0.1:9")
         _, d = self.crashed()

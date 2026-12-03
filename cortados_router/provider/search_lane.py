@@ -23,7 +23,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from cortados_router.provider import bridge
+from cortados_router.provider import bridge, run_procs
 
 # The one-shot search CLI's scratch dir prefix (tempfile adds a random suffix). Its transcript, on the default login,
 # lands under ~/.claude/projects/<slug of that dir>/; orchestrator_usage skips it by this prefix (provider work).
@@ -211,6 +211,7 @@ def _run_cli(cmd: list[str], *, cwd: str, env: dict[str, str], timeout: float) -
                              stderr=subprocess.PIPE, start_new_session=True)
     except OSError as exc:
         raise SearchFailed("start_failed", str(exc)) from None
+    run_procs.track(p)                              # ended with its run (docs/RUN-ENDED.md)
     deadline = time.monotonic() + timeout
     bufs = {"stdout": bytearray(), "stderr": bytearray()}
     caps = {"stdout": STDOUT_CAP, "stderr": STDERR_CAP}

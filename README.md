@@ -1650,6 +1650,11 @@ the served model's name, the pipeline's hold flags `no-promote` / `no-train-toni
 `sweep-requested`, a pending candidate's reason slug) and `orchestrator` (the host's main Claude Code sessions' own
 tokens, below); docs/PROVIDER-PLAN.md ("Live view") has the full schema.
 
+A host reports a child run that ended with `POST /v1/cortados/runs/ended` `{"run_id": "<task id>"}` (owner token, or a
+client token with the `run:ended` scope, which opens nothing else): the provider closes every backend of that run within
+60 s and refuses its later requests. `child_tasks.py` sends it with the host's heartbeat token once the child's process
+group is gone, and `task_status` says how it went (`run_ended`). Contract and rollout: docs/RUN-ENDED.md.
+
 **The heartbeat sender** (`cortados_router/live_heartbeat.py`, stdlib) runs on each host every 60 s from a LaunchAgent.
 It reports the configured launchd jobs from `launchctl print gui/<uid>/<label>` (running / ok / idle / failed / stopped,
 "pid up, 3 runs, last exit 0"), this machine's hardware (`hardware.sample()` plus the home volume's free %), and on the

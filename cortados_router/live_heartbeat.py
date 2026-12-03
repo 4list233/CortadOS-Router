@@ -549,6 +549,10 @@ def main(argv: list[str] | None = None, *, run: Callable[..., Any] = subprocess.
             provider_url(cfg), read_token(cfg["token_file"])
             print(f"live_heartbeat: config ok for host {cfg['host']} ({len(cfg['jobs'])} jobs)")
             return 0
+        if not a.dry_run:
+            # First, so neither a slow sample nor a failed post holds it up: this host's owed run-ended signals.
+            from cortados_router import child_tasks
+            child_tasks.flush_run_ended()
         body = build(cfg, run=run, sample=sample, fetch=fetch, disk_usage=disk_usage, scan=scan, salt=salt,
                      task_events=task_events, peek=peek)
         body, raw = check_fit(body)

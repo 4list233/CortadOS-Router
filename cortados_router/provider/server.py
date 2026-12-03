@@ -66,8 +66,8 @@ from cortados_router.compat import getenv
 from cortados_router.safe_text import install_log_sanitizer
 from cortados_router.compaction import prune as compaction_prune, store as compaction_store
 from cortados_router.provider import (anthropic_wire, clients, dashboard_auth, effect_boundary, live, local_lane,
-                                      local_switch, office, responses_wire, route_options, routing, search_lane,
-                                      sensitive_notice, work_split)
+                                      local_switch, office, responses_wire, route_options, routing, run_procs,
+                                      search_lane, sensitive_notice, work_split)
 from cortados_router.provider.bridge import BridgeError, BridgeSession, ToolWaitExpired, claude_env
 from cortados_router.provider.codex_bridge import CodexSession
 from cortados_router.provider import transcripts
@@ -145,6 +145,15 @@ def _cap_s(var: str, default: int) -> float:
 
 
 CHILD_RUN_MAX_S = max(_cap_s("CORTADOS_CHILD_MAX_S", 3 * 3600), _cap_s("CORTADOS_SUB_ORCHESTRATOR_MAX_S", 6 * 3600))
+# A run reported ended (docs/RUN-ENDED.md). 4096 ids at ~150 bytes is ~600 KB and several days of child tasks; each is
+# remembered for CHILD_RUN_MAX_S, the longest a run can last and so the longest a client of it could keep asking.
+ENDED_RUNS_MAX = 4096
+REAP_TICK_S = 20.0              # a lost signal of a local run converges within 60 s: one tick plus the kill graces
+RUN_ENDED_MAX_BODY = 1024       # one run id of at most 64 characters
+RUN_ENDED_BODY_DEADLINE_S = 5.0
+RUN_ENDED_TURN_WAIT_S = 10.0    # how long a closing waits for the interrupted turn to end by itself
+RUN_ENDED_MESSAGE = "this request's run has ended; start a new task"
+RUN_ENDED_REASON = "the request's run has ended (terminal)"
 
 
 def recover_ttl_s() -> float:
@@ -558,6 +567,7 @@ def _local_header(headers) -> tuple[str | None, bool]:
 RUN_ID_HEADER = "x-cortados-run-id"
 _RUN_ID_RE = re.compile(r"[A-Za-z0-9_-]{8,64}")
 _RUN_ID_BAD = "cortados: x-cortados-run-id is not a run id"
+RUN_ENDED_PATH = clients.RUN_ENDED_PATH   # POST, docs/RUN-ENDED.md
 RUNS_PATH = "/v1/cortados/runs/"
 # The Office view (provider/office.py): GET is open to the owner token and to a client token with the office:read scope
 # (provider/clients.py); the heartbeat POST, which writes, needs the owner token (the mod already holds it to route).
@@ -597,6 +607,8 @@ def endpoint_id(path: str | None) -> str:
         return "count_tokens"
     if p == "/v1/responses":
         return "responses"
+    if p == RUN_ENDED_PATH:
+        return "run_ended"
     if p.startswith(RUNS_PATH):
         return "runs"
     if p == clients.OFFICE_PATH:
@@ -1031,6 +1043,11 @@ class Registry:
         # ended_runs() -> the run ids (x-cortados-run-id) whose child task this host's child-task log says ended. A
         # conversation of any other run keeps the tool-wait idle limit (reap, #132 item 6 (b)). Tests swap in a fake.
         self.ended_runs: Callable[[], set] = _ended_runs_from_log
+        # docs/RUN-ENDED.md, all under self._lock: run id -> when it ended (oldest first); run id -> its live backend
+        # processes (run_procs.track); the teardowns not finished yet, which the reaper tick retries.
+        self._ended: "OrderedDict[str, float]" = OrderedDict()
+        self._run_procs: dict[str, list[Any]] = {}
+        self._releases: list[RunRelease] = []
 
     def claude_config_dir(self, account: str | None) -> str | None:
         """The CLAUDE_CONFIG_DIR for a routed Claude account id, from tables/accounts.json; None (the default login)
@@ -1072,8 +1089,14 @@ class Registry:
         critical section. Everything find() and a turn read (history, rebuild_seed, the rebuild budget) must be set
         before this call: from here on any request can find it and take its turn lock."""
         with self._lock:
-            self.sessions[s.id] = s
             self._opening -= 1
+            ended = self._run_ended_locked(getattr(s, "run_id", None))
+            if not ended:
+                self.sessions[s.id] = s
+        if ended:                                       # its run ended while it started: it never becomes findable
+            s.run_ended = True
+            self._release(s.run_id, [s], [])
+            raise RunEnded(RUN_ENDED_MESSAGE)
         if hasattr(s, "set_exit_handler"):
             s.set_exit_handler(self._backend_exited)
 
@@ -1184,7 +1207,11 @@ class Registry:
         new.rebuild_budget = getattr(old, "rebuild_budget", new.rebuild_budget)   # the same lineage
         if getattr(old, "office_worker", None):
             new.office_worker = old.office_worker
+        if getattr(old, "run_id", None):                # the same run's clock, as for a rebuild
+            new.run_id, new.run_since = old.run_id, getattr(old, "run_since", None)
         with self._lock:
+            if self._run_ended_locked(getattr(new, "run_id", None)):
+                raise RunEnded(RUN_ENDED_MESSAGE)       # the run's release took (or takes) the old session
             if self.sessions.get(old.id) is old:
                 del self.sessions[old.id]
             self.sessions[new.id] = new
@@ -1208,6 +1235,9 @@ class Registry:
 
     def _new(self, turn: anthropic_wire.ClientTurn, *, keep: bool, route: dict | None,
              scope: str | None, wire_path: str | None, client: str | None = None):
+        run_id = run_procs.current(self)                # the request's run: on the session from its construction
+        if run_id and self.run_is_ended(run_id):
+            raise RunEnded(RUN_ENDED_MESSAGE)
         provider = route["provider"] if route else "claude-cli"
         factory = self._factories.get(provider) or self._factories.get(_base_provider(provider))
         if factory is None and route and route.get("local") and provider.startswith(local_lane.LANE_PREFIX):
@@ -1249,7 +1279,106 @@ class Registry:
         s.tools_note = None                         # TOOLS_ADDED_NOTE, sent with the next turn once
         s.awaiting_tool_result = False
         s.opened_at = time.time()                   # the live view's elapsed (live_conversations)
+        if run_id:
+            s.run_id = run_id                       # run_since (the idle limit's clock) is set at its first turn
         return s
+
+    # --- a run ended (docs/RUN-ENDED.md)
+    def _run_ended_locked(self, run_id: str | None) -> bool:
+        at = self._ended.get(run_id) if run_id else None
+        return at is not None and time.time() - at <= CHILD_RUN_MAX_S
+
+    def run_is_ended(self, run_id: str | None) -> bool:
+        with self._lock:
+            return self._run_ended_locked(run_id)
+
+    def track_process(self, run_id: str, proc: Any) -> None:
+        """run_procs.track: `proc` belongs to `run_id`. Finished ones are dropped here, so the table holds what runs."""
+        with self._lock:
+            for rid in list(self._run_procs):
+                self._run_procs[rid] = [p for p in self._run_procs[rid] if run_procs.running(p)]
+                if not self._run_procs[rid]:
+                    del self._run_procs[rid]
+            ended = self._run_ended_locked(run_id)
+            if not ended:
+                self._run_procs.setdefault(run_id, []).append(proc)
+        if ended:
+            self._release(run_id, [], [proc])
+
+    def release_run(self, run_id: str) -> dict[str, Any]:
+        """The run ended: remember it and take everything of it out of the registry in one critical section, then end it
+        on daemon threads (RunRelease). Idempotent. Returns counts only."""
+        with self._lock:
+            now = time.time()
+            while self._ended and now - next(iter(self._ended.values())) > CHILD_RUN_MAX_S:
+                self._ended.popitem(last=False)
+            repeat = run_id in self._ended
+            self._ended.setdefault(run_id, now)
+            while len(self._ended) > ENDED_RUNS_MAX:
+                self._ended.popitem(last=False)
+            sessions = [s for s in self.sessions.values() if getattr(s, "run_id", None) == run_id]
+            for s in sessions:
+                del self.sessions[s.id]
+                s.run_ended = True                      # fail() and drop() leave its accounting to this release
+            gone = [k for k, r in self.recoverable.items() if r.run_id == run_id]
+            for k in gone:
+                del self.recoverable[k]
+            procs = [p for p in self._run_procs.pop(run_id, []) if run_procs.running(p)]
+        for s in sessions:
+            self._account_run_ended(s)
+        out = {"ok": True, "repeat": repeat, "closed": len(sessions), "processes": len(procs), "recoverable": len(gone)}
+        if sessions or procs:
+            logger.info("run ended: closing %d conversations and %d processes of it", len(sessions), len(procs))
+            self._release(run_id, sessions, procs)
+        return out
+
+    def _account_run_ended(self, s) -> None:
+        """Once per released session: the closed record and, unless a turn runs on it (its own request then ends it on
+        the board), its Office worker."""
+        try:
+            self.note_closed(s, "run_ended")
+            worker = getattr(s, "office_worker", None)
+            if worker and s.lock.acquire(blocking=False):
+                try:
+                    with self._office_exit_lock:
+                        s.office_ended = True
+                        self.office.turn_end(worker[0], worker[1], status="idle")
+                finally:
+                    s.lock.release()
+        except Exception as exc:
+            logger.warning("run ended: bookkeeping failed: %s", type(exc).__name__)
+
+    def _release(self, run_id: str, sessions: list, procs: list) -> None:
+        rel = RunRelease(sessions, procs)
+        with self._lock:
+            self._releases.append(rel)
+        rel.advance()
+
+    def releasing(self) -> list:
+        """The teardowns not finished yet (finished ones are dropped here)."""
+        with self._lock:
+            self._releases = [r for r in self._releases if not r.done()]
+            return list(self._releases)
+
+    def _release_ended(self) -> set:
+        """The reaper's part: retry what is not gone, and release the runs remembered as ended or ended by this host's own
+        child-task log, whatever their conversations are doing. Returns the log's ended runs (empty when unreadable)."""
+        for rel in self.releasing():
+            logger.warning("run ended: still closing %d backends (%d processes left)", *rel.left())
+            rel.advance()
+        with self._lock:
+            held = {r for r in (getattr(s, "run_id", None) for s in self.sessions.values()) if r}
+            held |= set(self._run_procs) | {r.run_id for r in self.recoverable.values() if r.run_id}
+            known = {r for r in held if self._run_ended_locked(r)}
+        logged: set = set()
+        if held:
+            try:
+                logged = set(self.ended_runs())
+            except Exception as exc:                    # unreadable log: the run counts as running (bounded at 3 h)
+                logger.warning("reap: child-task log unreadable (%s); runs count as running", type(exc).__name__)
+        for run_id in known | (held & logged):
+            self.release_run(run_id)
+        return logged
 
     @staticmethod
     def failure_key(turn: anthropic_wire.ClientTurn, *, wire_path: str, client: str,
@@ -1818,10 +1947,12 @@ class Registry:
             _unkeyed_logged = True
             logger.info("failed conversation left no tombstone (%s); its retries get the ordinary 409. "
                         "Logged once per process.", unkeyed_reason)
-        self.note_closed(s, "failed")
+        released = getattr(s, "run_ended", False)       # release_run already accounted for it; not a failure
+        if not released:
+            self.note_closed(s, "failed")
         with self._lock:
             self.sessions.pop(s.id, None)
-            if key:
+            if key and not released:
                 self.tombstones.pop(key, None)
                 self.tombstones[key] = (diagnostic, time.time(), str(s.id)[:8])
                 while len(self.tombstones) > TOMBSTONE_MAX:
@@ -1895,7 +2026,8 @@ class Registry:
             "tokens": dict(tok) if isinstance(tok, dict) else None}
 
     def drop(self, s, reason: str = "dropped") -> None:
-        self.note_closed(s, reason)
+        if not getattr(s, "run_ended", False):          # release_run already accounted for it
+            self.note_closed(s, reason)
         with self._lock:
             self.sessions.pop(s.id, None)
         s.close()
@@ -1904,11 +2036,12 @@ class Registry:
         """Close conversations idle past their limit: idle_s, or the tool-wait limit (effective_tool_wait) for one
         that waits on the client's tool results or belongs to a child task still running (#132 item 6 (b): its child may
         sit out a long background job between turns). A reaped conversation with an identity is kept as a
-        ReapedConversation for recover_ttl_s(), so its client's return is rebuilt rather than refused (item 6 (a))."""
+        ReapedConversation for recover_ttl_s(), so its client's return is rebuilt rather than refused (item 6 (a)).
+        Conversations of a run that ended are closed first, awaiting or in a turn alike (_release_ended)."""
+        ended = self._release_ended()                   # reads the child-task log, at most once per pass
         with self._lock:
             candidates = list(self.sessions.values())
             self._prune_recoverable_locked(time.time())
-        ended = None                                    # the child-task log, read at most once per pass
         for s in candidates:
             # Own the turn lock through the decision and close: a continuation must not race a stale snapshot.
             if not s.lock.acquire(blocking=False):
@@ -1918,13 +2051,6 @@ class Registry:
                 run_id = getattr(s, "run_id", None)
                 child = False
                 if run_id and not awaiting and time.time() - s.last_used > idle_s:
-                    if ended is None:
-                        try:
-                            ended = set(self.ended_runs())
-                        except Exception as exc:        # unreadable log: the run counts as running (bounded at 3 h)
-                            logger.warning("reap: child-task log unreadable (%s); runs count as running",
-                                           type(exc).__name__)
-                            ended = set()
                     # A run the log does not show ended keeps the long limit only within a child's own maximum run
                     # time since this conversation's first request of it (review round 1: a finished remote task, or
                     # any valid header, must not hold a conversation for hours).
@@ -2056,6 +2182,89 @@ _unkeyed_logged = False                    # Registry.fail has logged a continua
 
 class LostSession(LookupError):
     pass
+
+
+class RunEnded(BridgeError):
+    """The request's run was reported ended (docs/RUN-ENDED.md): answered terminally, before routing or on an opening
+    that the end overtook. A BridgeError, so a turn it interrupts ends as any failed turn does."""
+
+
+class RunRelease:
+    """The teardown of what one release took out of the registry. advance() starts (or restarts) it on daemon threads:
+    one ends all process trees (run_procs.stop_trees), then every session is closed on its own thread, so a hung close
+    stalls no other. done() once every process is gone and every close returned; until then the reaper tick advances it."""
+
+    def __init__(self, sessions: list, procs: list):
+        self._lock = threading.Lock()
+        self._sessions = {id(s): s for s in sessions}
+        self._procs = {id(p): p for p in [*procs, *(getattr(s, "proc", None) for s in sessions)] if p is not None}
+        self._survivors = 0
+        self._stopped = False
+        self._threads: dict[int, threading.Thread] = {}
+
+    def done(self) -> bool:
+        with self._lock:
+            return self._stopped and not self._sessions and not self._survivors
+
+    def left(self) -> tuple[int, int]:
+        with self._lock:
+            return len(self._sessions), self._survivors
+
+    def _start(self, key: int, target, *args) -> None:
+        """One thread per key at a time; a thread that cannot start is tried again by the next tick."""
+        with self._lock:
+            t = self._threads.get(key)
+            if t is not None and t.is_alive():
+                return
+            t = self._threads[key] = threading.Thread(target=target, args=args, daemon=True, name="cortados-run-ended")
+            try:
+                t.start()
+            except RuntimeError as exc:
+                del self._threads[key]
+                logger.warning("run ended: no thread for a teardown (%s); retried", exc)
+
+    def advance(self) -> None:
+        self._start(0, self._run)
+
+    def _run(self) -> None:
+        left = 1
+        try:
+            left = run_procs.stop_trees(list(self._procs.values()))
+        except Exception as exc:
+            logger.warning("run ended: ending the processes failed: %s", type(exc).__name__)
+        with self._lock:
+            self._survivors, self._stopped = left, True
+            todo = list(self._sessions.items())
+        for key, s in todo:
+            self._start(key, self._close, key, s)
+
+    def _close(self, key: int, s) -> None:
+        try:
+            if hasattr(s, "expire_transport"):
+                s.expire_transport()                    # whoever waits on a bridged tool call is let go
+            # Its processes are gone: a turn on it ends by itself and closes it under its lock. Bounded, so a turn that
+            # does not end cannot keep the close from happening.
+            lock = getattr(s, "lock", None)
+            held = lock is not None and lock.acquire(timeout=RUN_ENDED_TURN_WAIT_S)
+            try:
+                s.close()
+            finally:
+                if held:
+                    lock.release()
+        except Exception as exc:
+            logger.warning("run ended: closing a conversation failed (%s); retried", type(exc).__name__)
+            return
+        with self._lock:
+            self._sessions.pop(key, None)
+
+
+def reap_loop(registry, stop: threading.Event, tick_s: float) -> None:
+    """The reaper thread: one pass per tick; a failing pass is logged and never ends the thread."""
+    while not stop.wait(tick_s):
+        try:
+            registry.reap(IDLE_S)
+        except Exception:
+            logger.exception("reap: the pass failed; the next one runs in %gs", tick_s)
 
 
 class ReapedConversation:
@@ -2866,6 +3075,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == live.HEARTBEAT_PATH:
             return self._live_heartbeat()
+        if path == RUN_ENDED_PATH:
+            return self._run_ended_post()
         if path == LOGIN_PATH:
             return self._dashboard_login()
         if path == LOGOUT_PATH:
@@ -2901,9 +3112,13 @@ class Handler(BaseHTTPRequestHandler):
                 self._office_origin = self.server.registry.office.read_origin(self.headers)
             except Exception as exc:
                 logger.warning("office: tag read failed: %s", type(exc).__name__)
-            if w is ANTHROPIC and self._run_id()[0] and routing.side_query_model(body):
-                return self._child_side_query(body, w)
-            return self._messages(body, w)
+            run_id = self._run_id()[0]
+            if run_id and self.server.registry.run_is_ended(run_id):
+                return self._run_ended_refusal(w)       # before any routing or spend
+            with run_procs.scope(self.server.registry, run_id):
+                if w is ANTHROPIC and run_id and routing.side_query_model(body):
+                    return self._child_side_query(body, w)
+                return self._messages(body, w)
         if path == OFFICE_HEARTBEAT_PATH:
             hb, bad = office.validate_heartbeat(body)
             if hb is None:
@@ -2935,6 +3150,27 @@ class Handler(BaseHTTPRequestHandler):
             logger.error("boundary check failed: %s", type(exc).__name__)
             return self._error(500, "api_error", "cortados: boundary check failed (see provider log)")
         return self._json(200, answer, headers={"cache-control": "no-store"})
+
+    def _run_ended_post(self) -> None:
+        """POST /v1/cortados/runs/ended {"run_id"} (docs/RUN-ENDED.md): the owner token or a run:ended client token. The
+        teardown runs on its own threads; the answer is counts only."""
+        if self._scoped is None and not self._authorized():
+            self.close_connection = True                # its body stays unread
+            return self._error(401, "authentication_error", "bad or missing token")
+        body = self._control_body(RUN_ENDED_MAX_BODY, RUN_ENDED_BODY_DEADLINE_S)
+        if body is None:
+            return
+        run_id = body.get("run_id")
+        if set(body) != {"run_id"} or not isinstance(run_id, str) or not _RUN_ID_RE.fullmatch(run_id):
+            return self._error(400, "invalid_request_error",
+                               'cortados: the body must be {"run_id": "<8-64 of [A-Za-z0-9_-]>"}',
+                               reason="the run-ended body is malformed")
+        return self._json(200, self.server.registry.release_run(run_id))
+
+    def _run_ended_refusal(self, w: Wire) -> None:
+        """A request of a run that ended: terminal, and not a failed conversation (its own fixed reason)."""
+        self._error(TERMINAL_STATUS, TERMINAL_ERROR, f"cortados: {RUN_ENDED_MESSAGE}", w, reason=RUN_ENDED_REASON,
+                    headers={"x-should-retry": "false"})
 
     def _live_heartbeat(self) -> None:
         """POST /v1/cortados/live/heartbeat (provider/live.py): a host's job states. The owner token or a live:heartbeat
@@ -3492,6 +3728,8 @@ class Handler(BaseHTTPRequestHandler):
                            client=self._client(), **({"seed": seed} if seed is not None else {}))
         except UnservedProvider as exc:
             return self._error(503, "overloaded_error", f"cortados: {exc}", wire)
+        except RunEnded:
+            return self._run_ended_refusal(wire)
         except BridgeError as exc:                  # the backend refused to start (version pin, isolation, login)
             logger.warning("backend start failed: %s", exc)
             return self._error(502, "api_error", str(exc), wire, reason=failure_diagnostic(exc))
@@ -4470,7 +4708,8 @@ class Handler(BaseHTTPRequestHandler):
             # The run (x-cortados-run-id, validated in do_POST) this conversation serves: a running child task's
             # conversation gets the tool-wait idle limit (Registry.reap, #132 item 6 (b)). Bookkeeping only.
             run_id, valid = self._run_id()
-            if run_id and valid and not one_shot and getattr(session, "run_id", None) != run_id:
+            if run_id and valid and not one_shot and (getattr(session, "run_id", None) != run_id
+                                                      or getattr(session, "run_since", None) is None):
                 session.run_id, session.run_since = run_id, time.time()   # bounded by CHILD_RUN_MAX_S from here
         except Exception:
             logger.debug("run id not kept on the conversation", exc_info=True)
@@ -4849,6 +5088,8 @@ class Handler(BaseHTTPRequestHandler):
             self._error(BUSY_STATUS, "overloaded_error", str(exc), wire)
         except UnservedProvider as exc:
             self._error(503, "overloaded_error", f"cortados: {exc}", wire)
+        except RunEnded:
+            self._run_ended_refusal(wire)
         except BridgeError as exc:                      # the rebuilt backend refused to start; the old one is untouched
             logger.warning("rebuilt backend start failed: %s", exc)
             self._error(502, "api_error", str(exc), wire, reason=failure_diagnostic(exc))
@@ -5287,12 +5528,8 @@ def serve(host: str, port: int, token: str, *, claude_bin: str, codex_bin: str, 
         registry.route_note = core.log_route_note
     httpd = ProviderServer((host, port), registry)
 
-    def reaper():
-        while True:
-            time.sleep(60)
-            registry.reap(IDLE_S)
-
-    threading.Thread(target=reaper, daemon=True, name="cortados-provider-reaper").start()
+    threading.Thread(target=reap_loop, args=(registry, threading.Event(), REAP_TICK_S), daemon=True,
+                     name="cortados-provider-reaper").start()
     if not fixed_model:
         from cortados_router import scarcity_poll
         scarcity_poll.start_default()
