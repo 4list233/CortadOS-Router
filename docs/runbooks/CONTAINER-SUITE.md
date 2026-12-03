@@ -52,9 +52,15 @@ bootstrap creates only the private state directories and then execs Python. The 
 code is returned unchanged. No host fallback is provided. Python's `-B` avoids bytecode writes
 to source. Suite-created executables and Git repositories belong in temporary storage, not the
 source mount. **The suite requires executable temporary storage**: fake CLIs and hooks are run
-from tempfile directories. A `noexec` tmpfs makes that lane fail; removing that control needs the
-owner's explicit permission in this recovery environment. Until approved and committed, the
-read-only-source Linux suite is BLOCKED, not verified.
+from tempfile directories, which a `noexec` tmpfs prevents.
+
+**Owner approval (Forest, 2026-12-03,
+[issue #138](https://github.com/4list233/CortadOS-Router/issues/138#issuecomment-7394443322)):**
+`noexec` is removed from the `/tmp` tmpfs mount in `scripts/container_suite.sh`, for that reason.
+The mount says `exec` explicitly because Docker's tmpfs default is `noexec`. `nosuid`, `nodev`, the
+512 MB size cap, the mode and every other restriction stay. The approval does not cover any other
+mount, the task container, `scripts/container_spike.sh` or any host setting. The Linux suite itself
+is still unverified until the live pilot below runs.
 
 ## Host compatibility and runtime recommendation
 
@@ -81,8 +87,8 @@ Container memory/CPU/PID limits bound one run, not aggregate host consumption. T
    This branch alone lacks `container_images.py` and the image table and must fail closed.
 2. Have the separate reviewer serialize the full native regression suite on the final candidate.
    Offline launcher tests alone are not full regression acceptance.
-3. Obtain explicit approval for executable private temporary storage. Only the owner may perform
-   any separately authorized runtime installation, startup or terms acceptance.
+3. Executable private temporary storage: approved 2026-12-03 (see "Isolation contract"). Only the
+   owner may perform any separately authorized runtime installation, startup or terms acceptance.
 4. On an already authorized Linux Docker host (Windows: WSL2 **Linux** host), use a clean
    credential-free checkout of the composed candidate. Follow stage 1's owner setup, then run
    `scripts/container_image.sh build cortados-task` and

@@ -66,8 +66,10 @@ args=(
   --name="$name"
   --network none
   --read-only
-  # Executable temp storage is required by suite fakes, but removing noexec awaits owner approval.
-  --tmpfs /tmp:rw,noexec,nosuid,nodev,size=512m,mode=1777
+  # Owner approval (Forest, 2026-12-03, issue #138 comment 7394443322): noexec is removed from this
+  # one mount, the test-suite container's private /tmp, because the suite runs fake executables there.
+  # It covers no other mount or container. exec is explicit: Docker's tmpfs default is noexec.
+  --tmpfs /tmp:rw,exec,nosuid,nodev,size=512m,mode=1777
   --ipc=private
   --cap-drop ALL
   --security-opt no-new-privileges

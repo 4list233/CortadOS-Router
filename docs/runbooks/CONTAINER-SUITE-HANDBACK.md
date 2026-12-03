@@ -10,7 +10,13 @@
   The subsequent handback commit changes documentation only; final local HEAD is in the task report.
 - Push was blocked by cstack worker policy despite the brief’s push authorization. No retry or
   workaround was attempted; the integrator must push the saved branch.
-- Status: **BLOCKED**. This is not independent acceptance or an integration-ready claim.
+- Status: **no longer blocked on the `/tmp` setting** (updated 2026-12-03, task
+  `t20261203174213-7857bcb9`, branch `feat-138-linux-suite-r2`). The owner approved removing `noexec`
+  from this one mount ([issue #138](https://github.com/4list233/CortadOS-Router/issues/138#issuecomment-7394443322));
+  it is now `exec` and the focused module passes: 13 run, 13 OK. Independent review, the full suite
+  and the live Linux pilot are still outstanding. This is not an integration-ready claim.
+
+The sections below record the 2026-12-02 recovery; notes marked "Resolved" were updated since.
 
 ## Recovered and repaired
 
@@ -48,7 +54,7 @@ Focused command (throwaway home, not live router state):
 CORTADOS_HOME=/tmp/cortados-138-home.MFcHlq CORTADOS_SCARCITY_REFRESH=off python3 -B -m unittest tests.test_container_suite
 ```
 
-Remaining failure:
+Remaining failure at `09c467b` (Resolved 2026-12-03 by the approved change):
 
 ```text
 FAIL: test_tmp_allows_suite_fake_executables
@@ -58,9 +64,9 @@ Ran 13 tests
 FAILED (failures=1)
 ```
 
-The permission system denied committing removal of `noexec`. The attempted change was restored;
-the final launcher retains that control. Explicit owner approval to remove `noexec` from this
-private, size-bounded tmpfs is required. The regression is deliberately retained, not skipped or
+The permission system denied committing removal of `noexec`. The attempted change was restored and
+that candidate kept the control, pending explicit owner approval. Resolved 2026-12-03: the owner
+approved it for this private, size-bounded tmpfs only. The regression is deliberately retained, not skipped or
 weakened. A transient uncommitted executable-tmp candidate passed all 13 focused tests, but that
 is **not** evidence for the committed HEAD. Other initialization and image repairs are committed.
 
@@ -73,7 +79,7 @@ Its API is `container_images.load_table/expected_label`; Node is installed under
 cherry-pick or dependency-file edits were performed.
 
 Order: independent stage-one verification/review → authorized integration of dependencies →
-explicit executable-tmp approval and bounded repair → separate serialized full regression and
+explicit executable-tmp approval and bounded repair (Resolved 2026-12-03) → separate serialized full regression and
 review of the composed SHA → owner-authorized live image build/verify and Linux pilot.
 Windows means WSL2 Linux, not a native PowerShell launcher.
 
@@ -89,20 +95,20 @@ No #60 edits or issue comments. No new host cap: existing `task_admission.guard`
   replacement and accidental registry pulls.
 - [FIXED] Preserve `noexec` after the permission denial; no workaround or alternate executable
   writable mount was added.
-- Deviation: full green acceptance is blocked by that approval, and full-suite execution is
-  intentionally deferred by the owner's brief. No independent review was self-performed.
+- Deviation: full green acceptance was blocked by that approval (Resolved 2026-12-03), and
+  full-suite execution is intentionally deferred by the owner's brief. No independent review was self-performed.
 - The 512 MiB tmpfs and inherited per-container resource defaults are unmeasured pilot settings;
   full Linux capacity, architecture behavior, source permissions, cleanup and namespace behavior
   still need live evidence.
 - Existing read-only source mount is preserved; `-B` avoids bytecode writes, private HOME/state
-  is initialized, and fake executables require the pending temp-storage permission.
+  is initialized, and fake executables run from the approved executable `/tmp`.
 - No Docker installation, runtime startup, terms acceptance, deployment, merge, delegation,
   model pin, or GitHub token in a container occurred.
 
 ## Owner live pilot checklist
 
 See [CONTAINER-SUITE.md](CONTAINER-SUITE.md#dependency-order-and-owner-live-pilot) for runnable order.
-Before live testing: resolve the permission block, integrate verified stage one, serialize full
+Before live testing: integrate verified stage one, serialize full
 regression/review, and use an already authorized host with a credential-free checkout.
 Build and verify the pinned image, review/commit its first-build digest, then run the suite and
 retain exact SHA/image ID/pins/platform/resource settings/counts/skips/exit. Check unchanged source,
