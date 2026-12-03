@@ -241,7 +241,7 @@ class RetirementTests(RegistryBase):
         with cap(4):
             old = [self.open(conv=f"c{i}", idle=600 - i) for i in range(4)]
             old[0].dies = False
-            made = len(self.made)
+            made, ss[0].run_id = len(self.made), RUN
             with self.refused():
                 self.open(conv="new")
             self.assertEqual((len(self.made), self.reg._opening), (made, 0))
@@ -365,7 +365,7 @@ class RebuildTests(RegistryBase):
             [t.join(10) for t in ts]
             self.start = None
             self.assertEqual(len(out), len(ts))
-            self.assertEqual((self.reg._opening, self.reg._overlaps, self.view()["conversations"]), (0, 0, 4))
+            self.assertEqual((self.reg._opening, self.view()["overlaps"], self.view()["conversations"]), (0, 0, 4))
             self.rebuild(ss[3])
 
     def test_a_failed_rebuild_start_gives_the_overlap_back(self):
@@ -378,8 +378,93 @@ class RebuildTests(RegistryBase):
             for _ in range(admission.OVERLAP_MAX + 2):
                 with self.assertRaises(BridgeError):
                     self.rebuild(ss[0])
-            self.assertEqual((self.reg._overlaps, self.reg._opening, self.view()["conversations"]), (0, 0, 4))
+            self.assertEqual((self.view()["overlaps"], self.reg._opening, self.view()["conversations"]), (0, 0, 4))
             self.assertIs(self.reg.get(ss[0].id), ss[0])
+
+    def resident(self):
+        return sum(s.proc.rc is None for s in self.made)
+
+    def untouched(self, s):
+        self.assertIs(self.reg.get(s.id), s)
+        self.assertEqual((s.closes, s.rebuild_budget.used, s.rebuild_budget.pending, s.lock.locked()), (0, 0, 0, False))
+
+    def test_replaced_backends_that_survive_close_keep_their_overlap(self):
+        with cap(4):
+            ss = [self.open(conv=f"c{i}") for i in range(4)]
+            for s in ss:
+                s.dies = False
+            for s in ss[:admission.OVERLAP_MAX]:
+                self.rebuild(s)
+            for s in ss[admission.OVERLAP_MAX:]:
+                with self.refused() as cm:
+                    self.rebuild(s)
+                self.assertNotIsInstance(cm.exception, server.Refused)
+                self.untouched(s)
+            v = self.view()
+            self.assertEqual((self.resident(), v["conversations"], v["closing"], v["overlaps"], v["refused"]["overlap"]),
+                             (6, 6, 2, 2, 2))
+
+    def test_failed_rebuild_starts_that_leave_their_process_keep_their_overlap(self):
+        left = []
+
+        def boom():
+            left.append(Proc())
+            run_procs.track(left[-1], "claude")
+            raise BridgeError("handshake")
+        with cap(4):
+            ss = [self.open(conv=f"c{i}") for i in range(4)]
+            self.start = boom
+            for _ in range(admission.OVERLAP_MAX):
+                with self.assertRaises(BridgeError):
+                    self.rebuild(ss[0])
+            for _ in range(4):
+                with self.refused():
+                    self.rebuild(ss[0])
+            self.untouched(ss[0])
+            v = self.view()
+            self.assertEqual((len(left), v["conversations"], v["closing"], v["overlaps"]), (2, 6, 2, 2))
+
+    def test_the_overlap_is_given_back_when_the_process_exits(self):
+        with cap(4):
+            ss = [self.open(conv=f"c{i}") for i in range(4)]
+            for s in ss[:2]:
+                s.dies = False
+                self.rebuild(s)
+            with self.refused():
+                self.rebuild(ss[2])
+            ss[0].proc.rc = 0
+            self.assertEqual((self.view()["overlaps"], self.view()["conversations"]), (1, 5))
+            self.rebuild(ss[2])
+            self.assertEqual((self.view()["overlaps"], self.view()["conversations"]), (1, 5))
+            ss[1].proc.rc = 0
+            self.assertEqual((self.view()["overlaps"], self.view()["conversations"]), (0, 4))
+
+    def test_a_rebuild_whose_run_ended_keeps_its_overlap_until_its_backend_is_gone(self):
+        with cap(4):
+            ss = [self.open(conv=f"c{i}") for i in range(4)]
+            made, ss[0].run_id = len(self.made), RUN
+            with mock.patch.object(self.reg, "_run_ended_locked", return_value=True), \
+                    mock.patch.object(self.reg, "_release"), self.assertRaises(server.RunEnded):
+                self.rebuild(ss[0])
+            self.assertEqual((self.view()["overlaps"], self.view()["conversations"]), (1, 5))
+            self.made[made].proc.rc = 0
+            self.assertEqual((self.view()["overlaps"], self.view()["conversations"]), (0, 4))
+
+    def test_vendor_rebuilds_at_a_full_cap_are_bounded_too(self):
+        with cap(8):
+            self.reg._factories["vendor-x"] = server.VendorSession
+            vs = [self.open("vendor-x", conv=f"v{i}") for i in range(4)]
+            for v in vs:
+                self.reg.release_transient(v.admitted)                  # their first turn ended
+            for i in range(8):
+                self.open(conv=f"c{i}")
+            new = [self.rebuild(v) for v in vs[:admission.OVERLAP_MAX]]
+            with self.refused():
+                self.rebuild(vs[2])
+            for v in new:
+                self.reg.release_transient(v.admitted)
+            self.assertEqual(self.view()["overlaps"], 0)
+            self.rebuild(vs[2])
 
 
 class SideLaneTests(RegistryBase):
