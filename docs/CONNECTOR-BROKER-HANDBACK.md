@@ -65,7 +65,7 @@ All `[BOUNDED]`, also in `decisions.tsv`:
 | Question | Recommendation |
 |---|---|
 | Do **reads** of email, Slack and Drive also need your approval? Round 6 asks only for writes and above | Keep reads unasked: asking on every read makes the connectors unusable unattended |
-| Where does the pinned `gh` program come from? The executor refuses a path others can write to, which can include Homebrew's | Let install copy the reviewed `gh` to a root-owned path, as the example config assumes |
+| Where does the pinned `gh` program come from? On the Air it is in your home folder, where any session running as you can replace it | Let install copy the reviewed `gh` to a root-owned path, as the example config assumes |
 | OD-1 to OD-6 in §14.1 of the design are still open | Keep the defaults written there |
 
 ## What remains
