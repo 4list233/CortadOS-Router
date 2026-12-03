@@ -73,8 +73,7 @@ if __name__ == "__main__" and not __package__:
     # environment (it would shadow `tests`, `s1`, `cortados_router` in unrelated repos); put the root on sys.path here.
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from cortados_router import cost_controls, exec_hosts, paths, redact, session, stack, steer as steer_notes  # noqa: E402
-from cortados_router import workspaces  # noqa: E402
+from cortados_router import cost_controls, exec_hosts, hosting_control, paths, redact, session, stack, task_admission, steer as steer_notes, workspaces  # noqa: E402
 from cortados_router.safe_text import escape_controls, quoted  # noqa: E402
 from cortados_router.provider import routing as _routing  # noqa: E402  (model names only; session loads it anyway)
 
@@ -419,7 +418,8 @@ SUB_ORCHESTRATOR_DIRECTIVE = (
     "acceptance check, re-delegate or fix what is wrong, and report. Act directly only for trivial steps (reading files "
     "to plan, a one-line fix, merging your workers' branches). Your children are WORKERS: they cannot start tasks, "
     "chrome: true is refused for them, delegate: true is refused, and parent_task_id is set to your task id for you. "
-    "They run on your host unless you name another (host 'here' is your host). Put everything a worker needs in its "
+    "The always-on Air is the default session powerhouse, even for nested workers; host 'here' explicitly picks "
+    "your host. Studio is for heavy local-model work only, capped at 1 child to protect S1. Put everything a worker needs in its "
     "task text: it does not see your conversation. No model pins unless the owner names the model: your workers "
     "route by S1 band with scarcity across all vendors. Do not set orchestrator/model pins; use "
     "review_of/exclude_models for reviewer independence. "
@@ -2007,7 +2007,7 @@ def _start(progress, task, cwd=None, orchestrator="cortados", permission_mode=No
     #161]: run the child under the CortadOS Stack (docs/STACK.md; all three or none, never inherited from a parent task). `task_id` is sent only by a requesting execution host
     (--remote): its remote-start intent, so the start is idempotent on that id. `delegate` (only from depth 0) makes the new task a
     sub-orchestrator; `depth` is sent only by a requesting execution host (--remote). Inside a sub-orchestrator the
-    parent, the default host ('here': the sub-orchestrator's own) and the origin (the parent's, so the task stays in
+    parent and the origin (the parent's, so the task stays in
     the main session's tree) are set here, and the whole start runs under its children guard."""
     try:
         stack_req = stack.request(profile, playbook, role, overlay, acceptance, owned_paths, acceptance_paths)
@@ -2026,24 +2026,31 @@ def _start(progress, task, cwd=None, orchestrator="cortados", permission_mode=No
                             f"{caller['task_id']}); omit it")
         parent_task_id = caller["task_id"]
         origin = None
-        if host is None:
-            host = "here"
     if task_id is not None and not (_REMOTE_SERVING and isinstance(task_id, str) and TASK_ID_RE.fullmatch(task_id)):
         # Only a requesting execution host names the id (its remote-start intent, review r1 P1); never a caller.
         raise TaskError("task_id is chosen by start_task itself; omit it")
     with _children_guard(caller):
         try:
-            out = _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tools, provider_url,
-                              token_file, chrome, red, connectors, client, title, session_tag, repo, branch, host,
-                              parent_task_id, local, origin, delegate, new_depth, caller, task_id, stack_req, review)
-        except BaseException:
+            with contextlib.ExitStack() as admission:
+                out = _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tools, provider_url,
+                                  token_file, chrome, red, connectors, client, title, session_tag, repo, branch, host,
+                                  parent_task_id, local, origin, delegate, new_depth, caller, task_id, stack_req, review,
+                                  admission=admission)
+        except BaseException as exc:
             tid = progress.get("recorded")
             if tid and _parent_cancelled(caller):
                 _cancel_late_child(caller, tid)
+            if getattr(exc, "hosting_refused", False):
+                raise TaskError(str(exc) + hosting_control.alternatives(sys.modules[__name__])) from None
             raise
     if _parent_cancelled(caller):
         _cancel_late_child(caller, out["task_id"])
     return out
+
+
+def host_switch(state="status", host=None):
+    """Owner hosting control; executor-owned switch and task-count snapshot."""
+    return hosting_control.switch(sys.modules[__name__], state, host)
 
 
 def _origin_arg(o: dict):
@@ -2098,7 +2105,7 @@ def _cwd_hint(msg: str, cwd, target) -> str:
 
 def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tools, provider_url, token_file, chrome,
                 red, connectors, client, title, session_tag, repo, branch, host, parent_task_id, local, origin,
-                delegate, depth, caller, requested_id=None, stack_req=None, review=None) -> dict:
+                delegate, depth, caller, requested_id=None, stack_req=None, review=None, *, admission) -> dict:
     """`client` (optional, e.g. "grokbot" from the bot gateway) is recorded in meta.json and every event line, so usage
     can be attributed to the caller. `red` carries the launch credentials (env token and token file's token as they are now). `permission_mode`
     None picks auto where the model supports it (resolve_permission_mode). `title` (<= 80 chars) and `session_tag`
@@ -2171,7 +2178,8 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
                                                                                stack.TASK_FIELDS) else ())
                               + ((STACK_PUSH_CAPABILITY,) if stack_req and repo
                                  and stack_req.get("role") in stack.PUSH_ROLES else ())
-                              + ((REVIEW_CAPABILITY,) if reviewing else ()))
+                              + ((REVIEW_CAPABILITY,) if reviewing else ())
+                              + ((task_admission.CAPABILITY,) if target.max_concurrent_tasks is not None else ()))
         # The remote-start INTENT (review r1, P1): the id is chosen here and the stub (flagged start_unconfirmed) and
         # the parent's child record are written BEFORE the request is sent. The host starts the task under exactly
         # this id (idempotent: a second start with it launches nothing), so a lost or timed-out reply leaves a record
@@ -2321,10 +2329,8 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
     root = _private_root()
     prune_errors: list = []
     prune(root, errors=prune_errors, red=red)
-    # No cap on parallel children. Routed children: capacity is the router's job (S1 and the quota gates refuse or
-    # redirect a spent lane). Chrome (login-mode) children bypass S1 and the quota gates, so NOTHING here bounds N of
-    # them against the main Claude subscription; they do run one at a time per host (CHROME_LOCK: Chrome serves one
-    # client), the rest queue. A cap on their number would be an [ESCALATE] decision, not added silently.
+    # Host admission is held by _start across this launch (routed and login-mode children alike).
+    # Chrome still serializes its browser use independently; queued runners consume host capacity.
     if ws_spec is not None:
         try:
             workspaces.ensure_root(target.root)
@@ -2335,6 +2341,7 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
     # connectors task stays routed: no chrome lock, no login mode.
     launchd = bool(target.gui and (chrome or selected))
     launch_warning = CONNECTORS_NO_GUI_WARNING if (selected and not target.gui) else None
+    admission.enter_context(task_admission.guard(target, root, requested_id, TASK_ID_RE, _state, TaskError))
     d = os.path.join(root, task_id)
     try:
         os.mkdir(d, 0o700)
@@ -6070,9 +6077,12 @@ def serve_remote(stdin=None, stdout=None) -> int:
                         exclude_models=args.get("exclude_models"), review_of=args.get("review_of"),
                         acceptance=args.get("acceptance"), owned_paths=args.get("owned_paths"),
                         acceptance_paths=args.get("acceptance_paths"))
+        elif op == "host_switch":
+            out = host_switch(args.get("state", "status"), req.get("host"))
         elif op == "capabilities":
             out = {"capabilities": list(REMOTE_CAPABILITIES) + [STACK_CAPABILITY, STACK_TASK_CAPABILITY,
-                                                                STACK_PUSH_CAPABILITY, REVIEW_CAPABILITY]}
+                                                                STACK_PUSH_CAPABILITY, REVIEW_CAPABILITY,
+                                                                task_admission.CAPABILITY]}
         elif op == "steer" and _absent_here(args):
             tid = args["task_id"]
             return reply(False, f"no such task {tid}", {"absent": True, "task_id": tid})

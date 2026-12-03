@@ -138,12 +138,26 @@ LOCAL_TOOL = {
 # holding a signed-in browser) cannot reach the provider through this server.
 NESTED_ENV = "CORTADOS_CHILD_TASK"
 
-# Whole-task delegation: a separate headless Claude Code session on this machine (cortados_router/child_tasks.py).
+HOST_TOOL = {
+    "name": "host_switch",
+    "description": ("Read all execution hosts' hosting switches and slot availability, or let the owner's main "
+                    "session switch one host on/off. Off refuses new sessions without killing existing ones. "
+                    "Air is the main host; Studio is on with a recommended cap of 1 for S1 protection. "
+                    "No task is silently redirected. A status snapshot does not reserve a slot."),
+    "inputSchema": {"type": "object", "properties": {
+        "state": {"type": "string", "enum": ["on", "off", "status"]},
+        "host": {"type": "string", "description": "Configured host name; omit for status of all hosts."}},
+        "required": ["state"], "additionalProperties": False}
+}
+
+# Whole-task delegation: a separate headless Claude Code session on the execution host.
 _MODES = ["auto", "acceptEdits", "manual", "plan", "dontAsk"]   # mirrors child_tasks.PERMISSION_MODES (checked by a test)
 CHILD_TOOLS = [
     {"name": "start_task",
      "description": ("Start a WHOLE task as a separate headless Claude Code session on the configured EXECUTION HOST "
-                     "(default: the always-on Air; `host` picks another configured one), routed through CortadOS (S1 "
+                     "(default: the always-on Air, the session powerhouse; `host` picks another configured one). "
+                     "Studio is for heavy local-model work only, capped at 1 child to protect S1. "
+                     "At a host cap start_task refuses and suggests the Air; never silently redirects. Routed through CortadOS (S1 "
                      "picks the band and scarcity chooses across all vendors). No model pins unless the owner names "
                      "the model; only depth 0 may set an orchestrator pin. The child has every tool and MCP "
                      "server Claude Code has THERE, and runs unattended; only its final result comes back. Where it "
@@ -176,7 +190,7 @@ CHILD_TOOLS = [
                   "(~/.config/cortados/exec-hosts.json). Default: the file's default, the Air. 'here' (or 'local'): "
                   "the machine this server runs on; use it when the task needs this machine's signed-in browser "
                   "(e.g. Duo/SSO sites like Quercus), local files or local apps. 'studio' for heavy local-model/GPU "
-                  "work once set up. Chrome serves one client at a time per machine: while a 'here' chrome task "
+                  "work only (recommended cap 1; Air is the session powerhouse). Chrome serves one client at a time per machine: while a 'here' chrome task "
                   "runs, do not use Chrome yourself. No entry for this machine is an error, never another host."},
          "title": {"type": "string", "description": "Optional short label for the task (1-80 printable ASCII "
                    "characters), shown in the CortadOS Office view. A label only: never secrets or file contents."},
@@ -811,16 +825,23 @@ def handle(msg: dict, cfg: dict) -> dict | None:
         return {**base, "result": {"protocolVersion": version, "capabilities": {"tools": {}},
                                     "serverInfo": {"name": "cortados-route", "version": "0"}}}
     if method == "tools/list":
-        return {**base, "result": {"tools": [TOOL] + _child_tools() + [LOCAL_TOOL]}}
+        return {**base, "result": {"tools": [TOOL] + _child_tools() + [LOCAL_TOOL, HOST_TOOL]}}
     if method == "tools/call":
         a = params.get("arguments")
         if not isinstance(a, dict):
             a = {}
-        refused = unknown_args(params.get("name"), a, [TOOL] + _child_tools() + [LOCAL_TOOL])
+        refused = unknown_args(params.get("name"), a, [TOOL] + _child_tools() + [LOCAL_TOOL, HOST_TOOL])
         if refused:
             return {**base, "result": _err(refused)}
         if params.get("name") in _CHILD_NAMES:
             return {**base, "result": call_child_tool(params["name"], a, cfg)}
+        if params.get("name") == "host_switch":
+            from cortados_router import child_tasks
+            try:
+                result = child_tasks.host_switch(a.get("state"), a.get("host"))
+                return {**base, "result": {"content": [{"type": "text", "text": json.dumps(result)}]}}
+            except (child_tasks.TaskError, child_tasks.exec_hosts.HostError, OSError, ValueError):
+                return {**base, "result": _err("host_switch refused: hosting status/control unavailable or not owner-authorized")}
         if params.get("name") == "local_switch":
             if cfg.get("url_error"):
                 return {**base, "result": _err(cfg["url_error"])}

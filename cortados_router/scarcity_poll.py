@@ -45,9 +45,10 @@ class Scheduler:
         readings = cache.get("lanes") or {}
         due = []
         for lane in self._lanes():
-            tried = (readings.get(lane) or {}).get("tried_at")
+            rec = readings.get(lane) or {}
+            tried = rec.get("tried_at")
             if tried:
-                ready = now - float(tried) >= scarcity.poll_interval_s(lane)
+                ready = now - float(tried) >= scarcity.next_poll_s(lane, rec)   # backs off after failures
             else:
                 ready = now - self.started_at >= scarcity.POLL_OFFSET.get(lane, 0)
             if ready:

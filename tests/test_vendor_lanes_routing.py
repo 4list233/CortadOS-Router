@@ -97,6 +97,31 @@ class VendorRoutingBase(unittest.TestCase):
                               claude_bin="python3", codex_bin="python3", **kw)
 
 
+class VendorCapabilityTests(unittest.TestCase):
+    def test_renderer_and_lane_size_boundaries(self):
+        from cortados_router.provider import vendor_lane, text_tools
+        from cortados_router.provider.cursor_lane import MAX_PROMPT_BYTES
+        from cortados_router.provider.agy_lane import AgyAdapter
+        body = {"messages": [{"role": "user", "content": "hello"}]}
+        size = len(text_tools.render_prompt(body).encode("utf-8"))
+        self.assertEqual(vendor_lane.eligible_lanes(body), {"cursor", "antigravity"})
+        for limit, lane in ((MAX_PROMPT_BYTES, "cursor"), (AgyAdapter.max_prompt_bytes, "antigravity")):
+            with self.subTest(lane=lane):
+                exact = {"messages": [{"role": "user", "content": "hello" + "x" * (limit - size)}]}
+                self.assertIn(lane, vendor_lane.eligible_lanes(exact))
+                exact["messages"][0]["content"] += "x"
+                self.assertNotIn(lane, vendor_lane.eligible_lanes(exact))
+
+    def test_tool_history_and_impossible_choice_are_not_automatic(self):
+        from cortados_router.provider import vendor_lane
+        for block in ({"type": "tool_use", "id": "a", "name": "Read", "input": {}},
+                      {"type": "tool_result", "tool_use_id": "a", "content": "ok"}):
+            body = {"messages": [{"role": "user", "content": [block]}]}
+            self.assertFalse(vendor_lane.eligible_lanes(body))
+        body = {"messages": [{"role": "user", "content": "hi"}], "tool_choice": {"type": "any"}}
+        self.assertFalse(vendor_lane.eligible_lanes(body))
+
+
 class VendorRoutingTests(VendorRoutingBase):
     def test_served_enabled(self):
         providers = {p for p, _ in routing.served_routes(core)}
@@ -110,6 +135,27 @@ class VendorRoutingTests(VendorRoutingBase):
             result = self.choose()
         self.assertNotIn("error", result, result)
         self.assertEqual(result["provider"], "cursor-cli")
+
+    def test_unrenderable_turns_exclude_vendor_before_selection(self):
+        pairs = routing.served_routes(core)
+        bodies = [
+            dict(self.body, tools=[{"name": "Read", "input_schema": {"type": "object"}}]),
+            dict(self.body, messages=[{"role": "user", "content": [
+                {"type": "image", "source": {"type": "base64", "data": "AA=="}}]}]),
+            dict(self.body, system=[{"type": "text", "text": "bad\x00text"}]),
+        ]
+        real_resolve = core.resolve
+        for body in bodies:
+            seen = []
+            def resolve(decision, *args, **kw):
+                seen.extend(kw.get("allowed_routes") or ())
+                return real_resolve(decision, *args, **kw)
+            with self.subTest(body=body), patch.object(routing, "served_routes", return_value=pairs), \
+                    patch.object(core, "resolve", side_effect=resolve):
+                result = self.choose(body)
+                self.assertTrue(seen)
+                self.assertFalse(any(p[0] in ("cursor-cli", "agy-cli") for p in seen))
+                self.assertNotIn(result.get("provider"), ("cursor-cli", "agy-cli"))
 
     def test_outward_blast_and_degraded_remove_vendors(self):
         pairs = routing.served_routes(core)
@@ -265,9 +311,25 @@ class VendorEndpointTests(VendorEndpointBase):
         self.assertEqual(self.calls[-1]["_vendor_lane_error"], "model-unavailable")
         self.assertEqual(self.complete.call_count, 1)
 
+    def test_auto_failure_records_source_and_serving_route(self):
+        from cortados_router.provider.vendor_sandbox import LaneError
+        self.complete.side_effect = LaneError("unsupported")
+        notes, tokens = [], []
+        self.reg.route_note = lambda rid, note: notes.append((rid, note)) or True
+        self.reg.log_tokens = lambda rid, usage, *a, **kw: tokens.append((rid, usage))
+        self.post(dict(self.body, model="cortados"))
+        self.assertIn(("vendor", "vendor_unsupported: cursor; rerouted to fallback"), notes)
+        self.assertIn(("fallback", "vendor_unsupported: cursor; rerouted from vendor"), notes)
+        self.assertTrue(tokens)
+        self.assertTrue(all(rid == "fallback" for rid, _ in tokens))
+        self.assertEqual(self.executed[-1]["provider"], "claude-cli")
+        self.assertEqual(self.executed[-1]["model"], "fake-model")
+
     def test_continuation_becomes_outward_moves_off(self):
         body = dict(self.body, model="cortados", tools=[{"name": "Read", "input_schema": {"type": "object"}}])
-        self.post(body)
+        # Seed a legacy automatic tool-bearing binding (new selections cannot create one).
+        with patch("cortados_router.provider.vendor_lane.eligible_lanes", return_value={"cursor"}):
+            self.post(body)
         self.reg.local_recheck = lambda body, route: (False, "outward effect")
         later = dict(body, messages=body["messages"] + [{"role": "assistant", "content": self.reply["content"]},
                      {"role": "user", "content": "publish it"}])
@@ -334,7 +396,9 @@ class VendorEndpointR2Tests(VendorEndpointBase):
 
     def test_finding3_reaped_auto_conversation_reroutes_when_switch_off(self):
         body = dict(self.body, model="cortados", tools=[{"name": "Read", "input_schema": {"type": "object"}}])
-        self.post(body)
+        # Seed a legacy binding to exercise retirement across the capability-gate upgrade.
+        with patch("cortados_router.provider.vendor_lane.eligible_lanes", return_value={"cursor"}):
+            self.post(body)
         self.assertEqual(self.complete.call_count, 1)
         self.reap_all()
         self.assertEqual(self.reg.sessions, {})
