@@ -181,7 +181,12 @@ def _plain(raw: bytes) -> str:
 _PTY_ROWS, _PTY_COLS = 60, 160
 # The workspace-trust prompt as tui_capture detects it. answer_trust=True (claude / codex / cursor, unchanged from main)
 # sends one Enter for it; the agy lane never answers it (#144 fix round 5): it refuses `workspace_not_trusted` instead.
-_TRUST_PROMPT = r"trust (this|the contents)|Trust this workspace"
+_TRUST_PROMPT = r"trust\s+(this|the\s+contents)|Trust\s+this\s+workspace"
+# Composer glyphs are painted in the installed CLIs, unlike Codex's old "Model:" label.
+# Keep a positive marker AND raw-mode/quiet checks; a raw dialog is not a composer.
+_CLAUDE_READY = r"(?:^|[\r\n])[ \t]*❯[^\n\r]*"
+_CODEX_READY = r"(?i)model: +(?!loading)\S+|›\s*Ask\s+Codex\s+to\s+do\s+anything"
+_INPUT_DIALOG = r"(?i)Enter\s+to\s+(?:confirm|select)|press\s+the\s+key\s+shown"
 
 
 def _boot_failure_kind(text: str) -> str:
@@ -862,7 +867,8 @@ def _claude(prev: dict[str, Any] | None = None, config_dir: str | None = None) -
 
     def once(attempt: int, deadline: float) -> dict[str, Any]:
         text = tui_capture(["claude", "--strict-mcp-config"], "/usage", r"% used[\s\S]*% used", env, run_s=25,
-                           nudge=None if attempt else nudge, wait_input=True, retype=False, deadline=deadline)
+                           nudge=None if attempt else nudge, ready=_CLAUDE_READY, dialog=_INPUT_DIALOG,
+                           wait_input=True, retype=False, deadline=deadline)
         # bars up to an hour old, shown because the endpoint refused this read: not a fresh reading
         if re.search(r"last-known\s+usage", text, re.I):
             raise ProbeRateLimited("claude /usage shows last-known figures only")
@@ -1747,7 +1753,7 @@ def _codex_probe(env: dict[str, str], binary: str, missing_bin: str | None, note
         if Path(binary).with_name("codex-code-mode-host").is_file():
             args.append("--no-daemon")
         text = tui_capture(args, "/status", r"limit: \[[^\]]*\]\s+\d+%\s+left", env, boot_s=20,
-                           ready=r"(?i)model: +(?!loading)\S+", diagnostics=diagnostic,
+                           ready=_CODEX_READY, dialog=_INPUT_DIALOG, diagnostics=diagnostic,
                            wait_input=True, retype=False, deadline=deadline)
         if not text.strip():
             # Metadata only: distinguish startup exit from an unresponsive TUI
