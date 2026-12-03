@@ -104,6 +104,37 @@ class SlotBase(unittest.TestCase):
         self.await_(lambda: self.queued() == labels, f"queue {labels}")
 
 
+class WaitLimit(unittest.TestCase):
+    def test_default_and_environment_override_and_cli_precedence(self):
+        import importlib.util
+        from unittest.mock import patch
+        spec = importlib.util.spec_from_file_location("suite_slot_limits", SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        for env, options, want in (({}, [], 14400),
+                                  ({"CORTADOS_SUITE_SLOT_MAX_WAIT": "12"}, [], 12),
+                                  ({"CORTADOS_SUITE_SLOT_MAX_WAIT": "12"}, ["--max-wait", "3"], 3)):
+            with patch.dict(os.environ, env, clear=True), patch.object(mod, "cmd_run", return_value=0) as run:
+                self.assertEqual(mod.main(["run", *options, "--", "true"]), 0)
+                self.assertEqual(run.call_args[0][0].max_wait, want)
+
+    def test_default_timeout_message(self):
+        import importlib.util
+        from unittest.mock import patch, MagicMock
+        from types import SimpleNamespace
+        spec = importlib.util.spec_from_file_location("suite_slot_timeout", SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        args = SimpleNamespace(max_wait=14400, command=["true"], label=None, grace=1)
+        with patch.object(mod, "Slot", return_value=MagicMock()), \
+                patch.object(mod, "about", return_value={}), \
+                patch.object(mod, "wait_for_slot", side_effect=mod.TimedOut), \
+                patch.object(mod, "read_json", return_value=(None, "missing")), \
+                patch.object(mod.signal, "signal"), patch.object(mod, "say") as say:
+            self.assertEqual(mod.cmd_run(args), 75)
+            self.assertIn("suite slot busy after 4 h", say.call_args[0][0])
+
+
 class ExitAndSignals(SlotBase):
     def test_exit_codes(self):
         for code, want in (("raise SystemExit(0)", 0), ("raise SystemExit(7)", 7),
