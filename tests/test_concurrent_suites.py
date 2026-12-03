@@ -86,6 +86,10 @@ def canary_main(log_path: str) -> None:
         time.sleep(1)
 
 
+def canary_argv(log_path: str, leader: object) -> list[str]:
+    return [sys.executable, str(THIS_FILE), "--canary", log_path, *DECOY_ARGV]
+
+
 # --- lane (group leader) --------------------------------------------------------------------------------------------
 
 def lane_main(lane_dir: str, modules: list[str]) -> int:
@@ -93,7 +97,7 @@ def lane_main(lane_dir: str, modules: list[str]) -> int:
     write result.json. Exit 0 whatever the modules did; the test reads result.json."""
     lane = Path(lane_dir)
     canary_log = str(lane / "canary.log")
-    canary = subprocess.Popen([sys.executable, str(THIS_FILE), "--canary", canary_log, *DECOY_ARGV], cwd=str(lane))
+    canary = subprocess.Popen(canary_argv(canary_log, os.getpid()), cwd=str(lane))
     deadline = time.monotonic() + 30
     while not Path(canary_log + ".ready").exists() and time.monotonic() < deadline:
         time.sleep(0.05)
@@ -306,6 +310,76 @@ class LaneCleanup(unittest.TestCase):
         outcome, started = self._run(root, fail_on_second)
         self.assertIsInstance(outcome, RuntimeError)
         self.assertEqual(self._group_members(started[0].pid), [], "a process of a lane survived run_lanes")
+
+    def _await(self, predicate, what, timeout_s=20.0):
+        deadline = time.monotonic() + timeout_s
+        while not predicate() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(predicate(), f"timed out waiting for {what}")
+
+    def test_a_canary_whose_leader_died_before_it_started_ends(self):
+        """-r2 gap: a canary that started after its leader died read ppid 1 as its parent and lived for ever."""
+        root = self._root()
+        self.addCleanup(self._end_canaries, root)
+        (root / "lane0").mkdir()
+        log = root / "lane0" / "canary.log"
+        gate = root / "gate"
+        # The leader starts the canary behind a gate and dies; only then is the canary allowed to start.
+        leader = ("import os,subprocess,sys\n"
+                  "subprocess.Popen(['/bin/sh','-c','until [ -e \"$0\" ]; do /bin/sleep 0.05; done; exec \"$@\"',"
+                  "sys.argv[1],*[a.replace('LEADER',str(os.getpid())) for a in sys.argv[2:]]],"
+                  "stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\n")
+        subprocess.run([sys.executable, "-c", leader, str(gate), *canary_argv(str(log), "LEADER")], check=True,
+                       timeout=20)
+        gate.touch()
+        ready = Path(str(log) + ".ready")
+        self._await(ready.exists, "the canary to start")
+        pid = ready.read_text()
+        self._await(lambda: not self._alive(pid), "the orphaned canary to end", 10.0)
+
+    def _alive(self, pid) -> bool:
+        stat = subprocess.run(["/bin/ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+        return bool(stat) and not stat.startswith("Z")
+
+    def test_a_killed_runner_leaves_no_survivor(self):
+        for sig in (signal.SIGKILL, signal.SIGTERM):
+            with self.subTest(sig=sig):
+                root = self._root()
+                self.addCleanup(self._end_canaries, root)
+                env = dict(os.environ, **{SLOW_ENV_MARK: "1"})
+                runner = subprocess.Popen([sys.executable, "-B", str(THIS_FILE), "--repro", str(root),
+                                           f"{__name__}.SlowLaneModule"], cwd=str(REPO_ROOT), env=env,
+                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self.addCleanup(runner.wait)
+                self.addCleanup(runner.kill)
+                for lane in ("lane0", "lane1"):
+                    self._await((root / lane / "unittest.log").exists, f"{lane} to start")
+                pids = [(root / lane / "canary.log.ready").read_text() for lane in ("lane0", "lane1")]
+                groups = [os.getpgid(int(p)) for p in pids]
+                runner.send_signal(sig)
+                runner.wait()
+                self._await(lambda: not any(self._group_members(g) for g in groups), "the lanes to end", 15.0)
+
+    def test_a_lane_leader_that_raises_leaves_no_canary(self):
+        root = self._root()
+        self.addCleanup(self._end_canaries, root)
+        lane = root / "lane0"
+        (lane / "unittest.log").mkdir(parents=True)             # open() of the log raises after the canary is up
+        proc = start_lane(lane, [f"{__name__}.SlowLaneModule"])
+        self._await(lambda: exited_unreaped(proc), "the leader to fail")
+        pid = (lane / "canary.log.ready").read_text()
+        self._await(lambda: not self._alive(pid), "the canary to end", 10.0)
+        stop_lane(proc)
+        self.assertNotEqual(proc.returncode, 0)
+
+    def test_a_normal_exit_leaves_no_survivor(self):
+        root = self._root()
+        self.addCleanup(self._end_canaries, root)
+        proc = start_lane(root / "lane0", [f"{__name__}.SlowLaneModule"])       # skipped without SLOW_ENV_MARK
+        self._await(lambda: exited_unreaped(proc), "the leader to finish")
+        self.assertEqual(self._group_members(proc.pid), [])
+        stop_lane(proc)
+        self.assertEqual(proc.returncode, 0)
 
     def test_an_override_never_cuts_the_lanes_below_two(self):
         for raw, want in (("", 2), ("0", 2), ("1", 2), ("-3", 2), ("2", 2), ("3", 3)):
