@@ -63,13 +63,15 @@ class Backend:
     """One backend from before it starts until its process is gone. run_procs.track gives it its processes. Fields are
     changed under the registry's lock, except `attach`, which only adds.
     conversation: a held conversation's (else a transient: one-shot, search, vendor turn). opening: the registry's
-    `_opening` still counts it. held: counted whether or not a process runs (a transient between reserve and release)."""
+    `_opening` still counts it. held: counted whether or not a process runs (a transient between reserve and release).
+    registry: whose watcher looks under its processes, in a run or not (run_procs.track)."""
 
     def __init__(self, *, conversation: bool, opening: bool = False, held: bool = False, side: bool = False,
-                 kind: str | None = None):
+                 kind: str | None = None, registry: Any = None):
+        self.registry = registry
         self.conversation, self.opening, self.held, self.side, self.kind = conversation, opening, held, side, kind
         self.procs: list[Any] = []
-        self.trees: list[run_procs.Tracked] = []  # shared with the run watcher, including orphaned helpers
+        self.trees: list[run_procs.Tracked] = []  # every process's tree, orphaned helpers included (track_process)
         self.replaced = False                           # an admission that waits for its exit stands for it meanwhile
         self.session: Any = None                        # a one-shot's session
 

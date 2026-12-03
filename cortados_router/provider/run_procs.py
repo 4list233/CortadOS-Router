@@ -2,7 +2,8 @@
 
 The handler serves a request inside scope(registry, run_id); every backend Popen site calls track(proc) right after the
 start, so an opening, a one-shot, a search or a vendor process that is in no registry can still be ended with its run.
-Outside a scope track() does nothing. Stdlib only.
+Outside a scope a backend's process tree is still watched for its admission record (docs/BACKEND-ADMISSION.md), but
+belongs to no run. Stdlib only.
 """
 from __future__ import annotations
 
@@ -66,6 +67,8 @@ def track(proc: Any, kind: str | None = None) -> None:
     value = getattr(_current, "value", None)
     if value is not None:
         value[0].track_process(value[1], proc)
+    elif getattr(backend, "registry", None) is not None:
+        backend.registry.track_process(None, proc)      # no run: watched for admission only, never ended with a run
 
 
 def running(proc: Any) -> bool:
@@ -126,7 +129,8 @@ class Tracked:
     def observe(self, table: dict[int, tuple[int, str]]) -> None:
         """Take in a _table() taken AFTER this entry existed. The root counts only if it still runs now, after the table:
         it was not reaped before the table then, so its pid in it is its own."""
-        root = [self.proc.pid] if running(self.proc) else []
+        pid = getattr(self.proc, "pid", None)           # never 0 or 1: everything on the machine is under those
+        root = [pid] if isinstance(pid, int) and pid > 1 and running(self.proc) else []
         with self.lock:
             self.seen = {pid: st for pid, st in self.seen.items() if pid in table and table[pid][1] == st}
             self.seen.update(_below(root + list(self.seen), table))

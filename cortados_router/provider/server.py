@@ -1159,7 +1159,7 @@ class Registry:
     def _starting(self, keep: bool, backend: "admission.Backend | None" = None):
         """What starts inside is one backend: a conversation's (its reservation counts it until _publish) or `backend`,
         a transient's. A process a failed start leaves behind stays counted until it exits."""
-        b = backend or admission.Backend(conversation=keep, opening=keep, held=not keep)
+        b = backend or admission.Backend(conversation=keep, opening=keep, held=not keep, registry=self)
         with self._lock:
             if backend is None:
                 self._backends.append(b)
@@ -1268,7 +1268,7 @@ class Registry:
         """Reserve one transient backend (a one-shot, a search, a vendor turn), by weight; release_transient gives it
         back. `side`: a tool-less side query of a child run, which has the reserved lane and no memory floor. The caller
         vouches for that (Handler._side_lane)."""
-        b = admission.Backend(conversation=False, held=True, kind=kind)
+        b = admission.Backend(conversation=False, held=True, kind=kind, registry=self)
         if not side:
             self._admit(False, memory, lambda: self._backends.append(b), lambda: self.release_transient(b))
             return b
@@ -1399,7 +1399,7 @@ class Registry:
                     self.release_transient(b)
                 return
             overlap = self._reserve_replacement(old)
-            b = admission.Backend(conversation=True, opening=True)
+            b = admission.Backend(conversation=True, opening=True, registry=self)
             with self._lock:
                 self._backends.append(b)
                 if overlap is not None:
@@ -1542,16 +1542,17 @@ class Registry:
         with self._lock:
             return self._run_ended_locked(run_id)
 
-    def track_process(self, run_id: str, proc: Any) -> None:
+    def track_process(self, run_id: str | None, proc: Any) -> None:
         """run_procs.track: `proc` belongs to `run_id`. Kept, with the helpers seen under it, until all of them are gone
-        (_watch_processes), so a crashed CLI's helpers still end with the run."""
+        (_watch_processes), so a crashed CLI's helpers still end with the run. The held backend's admission record keeps
+        the same entry; without a run (None) only that record does, and nothing here ever ends it."""
         entry = run_procs.Tracked(proc)
         backend = run_procs.held_backend()
         if backend is not None:
             backend.trees.append(entry)  # admission and cleanup retain the SAME descendant observations
         with self._lock:
             ended = self._run_ended_locked(run_id)
-            if not ended:
+            if run_id and not ended:
                 self._run_procs.setdefault(run_id, []).append(entry)
             start = not ended and not self._watching
             if start:
@@ -1570,7 +1571,7 @@ class Registry:
         """Look under the tracked backends (one ps for all) while there are any, and forget what is wholly gone."""
         while True:
             with self._lock:
-                entries = [e for es in self._run_procs.values() for e in es]
+                entries = self._watched_locked()
             try:
                 run_procs.observe(entries)
             except Exception as exc:
@@ -1580,10 +1581,16 @@ class Registry:
                     self._run_procs[rid] = [e for e in self._run_procs[rid] if e.left()]
                     if not self._run_procs[rid]:
                         del self._run_procs[rid]
-                if not self._run_procs:
+                entries = self._watched_locked()
+                if not entries:
                     self._watching = False
                     return
             time.sleep(run_procs.watch_delay(entries))
+
+    def _watched_locked(self) -> list:
+        """Under self._lock: the entries something is left of, of the runs and of the admission records, each once."""
+        both = [e for es in self._run_procs.values() for e in es] + [e for b in self._backends for e in b.trees]
+        return [e for e in {id(e): e for e in both}.values() if e.left()]
 
     def tracked_helpers(self, run_id: str) -> set[int]:
         with self._lock:
