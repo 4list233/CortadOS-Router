@@ -19,7 +19,7 @@ class FakePublicationTests(unittest.TestCase):
                 stream.write("startup exploded")
             with self.assertRaisesRegex(AssertionError, "startup exploded"):
                 wait_ready(os.path.join(root, "absent"),
-                           lambda: {"state": "failed", "stderr_log": log})
+                           lambda: {"state": "failed", "stderr_log": log}, stop=self.fail, safety_s=60)
 
     def test_publication_wins_over_a_concurrent_exit(self):
         from tests.fixtures.fake_output import atomic_output, wait_ready
@@ -29,7 +29,17 @@ class FakePublicationTests(unittest.TestCase):
                 with atomic_output(path) as stream:
                     stream.write("{}")
                 return {"state": "succeeded"}
-            wait_ready(path, exited)
+            wait_ready(path, exited, stop=self.fail, safety_s=60)
+
+    def test_publication_wins_over_the_safety_bound(self):
+        from tests.fixtures.fake_output import atomic_output, wait_ready
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "ready")
+            def late():
+                with atomic_output(path) as stream:
+                    stream.write("{}")
+                return {"state": "running"}
+            wait_ready(path, late, stop=self.fail, safety_s=0)
 
     def test_child_argv_is_not_visible_during_serialization(self):
         from tests.fixtures.fake_output import ready_path

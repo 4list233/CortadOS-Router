@@ -11,15 +11,19 @@ import tempfile
 import time
 
 
-def wait_ready(path, status):
-    """Startup has no test deadline: wait for atomic publication or task death.
+def wait_ready(path, status, stop, safety_s):
+    """Startup has no behavior deadline: wait for atomic publication or task death.
 
-    The runner owns process lifetime; a dead fake must fail with its output, not
-    leave the reader waiting forever. Behavior deadlines begin after this returns.
+    A dead fake must fail with its output, not leave the reader waiting forever.
+    safety_s only ends a hung test: a live fake that has published nothing by then
+    fails with its state and output, after stop() ended it. Behavior deadlines
+    begin after this returns.
     """
+    end = time.monotonic() + safety_s
     while not os.path.exists(path):
         record = status()
-        if record["state"] in ("succeeded", "failed", "cancelled"):
+        dead = record["state"] in ("succeeded", "failed", "cancelled")
+        if dead or time.monotonic() >= end:
             if os.path.exists(path):
                 return
             output = {}
@@ -28,7 +32,10 @@ def wait_ready(path, status):
                 if log and os.path.isfile(log):
                     with open(log) as stream:
                         output[key] = stream.read()
-            raise AssertionError(f"fake exited before readiness: {record!r}; output={output!r}")
+            if dead:
+                raise AssertionError(f"fake exited before readiness: {record!r}; output={output!r}")
+            raise AssertionError(f"fake alive but not ready after {safety_s} s: {record!r}; output={output!r}; "
+                                 f"stopped: {stop()!r}")
         time.sleep(0.05)
 
 

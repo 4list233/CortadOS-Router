@@ -484,7 +484,14 @@ class ChildTaskBase(unittest.TestCase):
     def wait_started(self, path, tid):
         """Wait for a file task `tid`'s fake publishes during its startup."""
         from tests.fixtures.fake_output import wait_ready
-        wait_ready(path, lambda: self.call("task_status", task_id=tid)[1])
+        # The suite's existing bound for a real process event on a loaded machine (#96). It only ends a hung test: the
+        # wait itself returns at readiness or at the child's death.
+        from tests.test_s1_nightly import NightlyEndToEnd
+
+        def stop():
+            self.call("cancel_task", task_id=tid)
+            return self.call("wait_task", task_id=tid, timeout_s=30)
+        wait_ready(path, lambda: self.call("task_status", task_id=tid)[1], stop, NightlyEndToEnd.EVENT_WAIT_S)
 
     def _air(self, transport=None, caps=True):
         """Configure host 'air' as another machine. Its side (HOME, tasks dir, state, hosts file, token, provider URL)
