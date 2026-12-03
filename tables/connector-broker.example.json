@@ -1,0 +1,5 @@
+{
+  "enabled": false,
+  "start_socket": "/private/var/run/cortados-runner/start.sock",
+  "outbox": "/Users/Shared/cortados-runner-outbox"
+}
