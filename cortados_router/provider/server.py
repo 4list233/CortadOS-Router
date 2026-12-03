@@ -963,6 +963,23 @@ def _ended_runs_from_log() -> set:
     return {tid for tid, c in office._children(events, now).items() if c.get("final")}
 
 
+class RunHostUnknown(Exception):
+    """The provider's records of the run's host cannot be read."""
+
+
+def _own_run_hosts(run_id: str) -> set[str]:
+    """The hosts this machine's OWN records name for the run: its child-task log's `started` events (tasks that ran here)
+    and its remote stub (a task started from here on another host). Raises RunHostUnknown or OSError when unreadable."""
+    from cortados_router import child_tasks, paths
+    events = office.read_child_events(paths.state_dir() / office.CHILD_EVENT_LOG, time.time(), live.CHILD_WINDOW_S)
+    named = [e.get("host") for e in events if e.get("event") == "started" and e.get("task_id") == run_id]
+    for stub in child_tasks.remote_stubs_by_id([run_id]):
+        if stub.get("unreadable"):
+            raise RunHostUnknown("unreadable remote stub")
+        named.append(stub.get("host"))
+    return {h for h in named if isinstance(h, str) and h}
+
+
 class Registry:
     """`router(body, client[, exclude_model=])` picks the route of a new conversation (routing.choose); without one every conversation
     runs on `model` with the Claude CLI (the P0 behaviour, kept for testing the bridge alone). `executed(route)`
@@ -1545,6 +1562,16 @@ class Registry:
     def run_is_ended(self, run_id: str | None) -> bool:
         with self._lock:
             return self._run_ended_locked(run_id)
+
+    def run_hosts(self, run_id: str) -> set[str]:
+        """The host the run ran on, by the provider's own records (docs/RUN-ENDED.md "Whose runs"): this machine's records
+        first, else the host-bound heartbeat that reported the task. Empty: none recorded (yet). Never a request header,
+        which is the client's word. Raises what _own_run_hosts raises."""
+        own = _own_run_hosts(run_id)
+        if own:
+            return own
+        host = self.live.run_host(run_id)
+        return {host} if host else set()
 
     def track_process(self, run_id: str | None, proc: Any) -> None:
         """run_procs.track: `proc` belongs to `run_id`. Kept, with the helpers seen under it, until all of them are gone
@@ -3472,8 +3499,8 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, answer, headers={"cache-control": "no-store"})
 
     def _run_ended_post(self) -> None:
-        """POST /v1/cortados/runs/ended {"run_id"} (docs/RUN-ENDED.md): the owner token or a run:ended client token. The
-        teardown runs on its own threads; the answer is counts only."""
+        """POST /v1/cortados/runs/ended {"run_id"} (docs/RUN-ENDED.md): the owner token (any run) or a run:ended client
+        token (its own host's runs, _run_is_on_host). The teardown runs on its own threads; the answer is counts only."""
         if self._scoped is None and not self._authorized():
             self.close_connection = True                # its body stays unread
             return self._error(401, "authentication_error", "bad or missing token")
@@ -3485,7 +3512,27 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(400, "invalid_request_error",
                                'cortados: the body must be {"run_id": "<8-64 of [A-Za-z0-9_-]>"}',
                                reason="the run-ended body is malformed")
+        if self._scoped is not None and not self._run_is_on_host(run_id, self._scoped):
+            return
         return self._json(200, self.server.registry.release_run(run_id))
+
+    def _run_is_on_host(self, run_id: str, client: clients.Client) -> bool:
+        """Whether the bound client's host ran the run (owner decision 2026-12-03); otherwise a logged 403 was sent.
+        `x-should-retry: true` when no host is recorded yet: the host's next heartbeat reports the task."""
+        try:
+            hosts, why = self.server.registry.run_hosts(run_id), "its recorded host is another"
+        except Exception as exc:                        # fail closed: an unread record is not "ours"
+            hosts, why = set(), f"its records cannot be read ({type(exc).__name__})"
+        if client.host and hosts == {client.host}:
+            return True
+        if not hosts and why.startswith("its recorded"):
+            why = "no host is recorded for it"
+        logger.warning("run ended: refused run %s for client %s bound to host %s: %s", run_id, client.name,
+                       client.host or "(none)", why)
+        self._error(403, "permission_error", "cortados: this token ends runs that ran on its own host only",
+                    reason="the run is not one of the client's host",
+                    headers=None if hosts else {"x-should-retry": "true"})
+        return False
 
     def _run_ended_refusal(self, w: Wire) -> None:
         """A request of a run that ended: terminal, and not a failed conversation (its own fixed reason)."""

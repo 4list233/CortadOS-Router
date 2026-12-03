@@ -10,12 +10,29 @@ kept its backends until the idle and tool-wait limits (up to 3 h).
 
 | answer | when |
 |---|---|
-| 200 `{"ok": true, "repeat": bool, "closed": n, "processes": n, "recoverable": n}` | always for a valid body; an unknown or repeated id closes nothing more. Counts only. |
+| 200 `{"ok": true, "repeat": bool, "closed": n, "processes": n, "recoverable": n}` | a valid body, from the owner token or the run's own host; an unknown or repeated id closes nothing more. Counts only. |
 | 400 / 411 / 408 / 413 | malformed or extra field / no content-length / slow body / over 1 KiB |
-| 401 / 403 | no or unknown token / a client token without `run:ended` |
+| 401 / 403 | no or unknown token / a client token without `run:ended`, or a run that is not its host's (below) |
 
 Auth: the owner token or a client token with the scope **`run:ended`**, which opens this one method and path. It can be
-added to a host's existing `live:heartbeat` client or be a client of its own (no host binding of its own).
+added to a host's existing `live:heartbeat` client or be a client of its own, bound to a host in the same way (`"host"`,
+else the client's name).
+
+**Whose runs** (owner 2026-12-03). A client ends only runs that ran on its own host; any other is 403 `permission_error`,
+logged with the run id, the client and its host, and nothing is closed or remembered. The host comes from the provider's
+own records, in this order:
+
+1. its own child-task log (`started` events, 24 h) and its own remote stub of the task, which must name one host;
+2. else the host whose heartbeat reported the task first (`HeartbeatBoard` bindings, kept 24 h and across restarts).
+
+A request header (`x-cortados-device`) is never a record: it is the client's word. No record, or one that cannot be read,
+refuses too, with `x-should-retry: true`; the sender keeps the signal `owed`, and the host's next heartbeat (60 s) reports
+the task. So a run that ended before its first heartbeat is released up to about a minute late, and a host with
+`"tasks": false` in `heartbeat.json` can signal only tasks of record 1. The host's name must be the same in
+`clients.json`, `heartbeat.json` and `exec-hosts.json`.
+
+**The owner token may end any run**, on any host or unknown: it already routes, spends and reads everything, and it is
+the operator's manual way to end a run whose host is lost. The sender never uses it.
 
 ## What the provider does
 
@@ -58,20 +75,22 @@ signal goes after the runner's final attempt. A new attempt after that is a new 
 - Token: the host's `heartbeat.json` `token_file`, posted only to that config's `provider_url`. Read by the sender when it
   posts; never in the child's env, argv, logs or records. **There is no owner-token fallback.**
 - Reported as `run_ended` in `result.json` (the first attempt) and in `task_status` (the latest), one of: `sent`, `owed`,
-  `still_running`, `unsupported` (404), `refused` (401/403), `rejected` (other 3xx/4xx), `no_token` (no heartbeat config
+  `still_running`, `unsupported` (404), `refused` (401, or 403 without `x-should-retry: true`), `rejected` (other 3xx/4xx), `no_token` (no heartbeat config
   or token), `not_routed` (login mode), `not_started` (no child ever ran), `expired`. Only `owed` and `still_running`
   are retried.
 
 ## Threat model
 
-A stolen `run:ended` token can end a run whose id it knows (a denial of service), or fill the ended memory so late
-requests of other ended runs are no longer refused. It cannot read, route, spend, list runs or post heartbeats for
-another host. The task directory is writable by the child, so nothing in it names the URL or the token; a child can at
+A stolen `run:ended` token can end a run of its own host whose id it knows (a denial of service). It cannot end another
+host's run, read, route, spend, list runs or post heartbeats for another host. With that host's `live:heartbeat` scope it
+can also claim, by heartbeat, a task id no host has reported yet and the provider has no own record of (the ids are
+random; the true host's reports are then counted as conflicts), and so end that run or fill the ended memory. The task directory is writable by the child, so nothing in it names the URL or the token; a child can at
 most delay its own cleanup, which the backstop bounds.
 
 ## Rollout (owner; nothing here is done by the code)
 
 1. Deploy the provider (Air), then the hosts. In the other order each task reports `unsupported` or `refused`, harmlessly.
+   Set each host's name alike in the three files ("Whose runs").
 2. Add `"run:ended"` to each host's entry in the Air's `clients.json` (`scopes`), next to `live:heartbeat`. Re-read without
    a restart. An older provider refuses the WHOLE file for an unknown scope, so do this only after step 1.
 3. Check a task's `task_status` shows `run_ended: sent`. A host without `heartbeat.json` shows `no_token`.

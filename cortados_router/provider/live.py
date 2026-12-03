@@ -650,6 +650,13 @@ class HeartbeatBoard:
                 except OSError:
                     pass
 
+    def run_host(self, task_id: str, now: float | None = None) -> str | None:
+        """The host whose heartbeat bound this task id (the first to report it, unexpired), or None."""
+        now = time.time() if now is None else now
+        with self._lock:
+            b = self._bindings.get(task_id)
+            return b["bind"][0] if b is not None and now - b["seen"] <= HEARTBEAT_KEEP_S else None
+
     def errors(self) -> list[dict[str, str]]:
         """The bindings file's trouble ({source: "task bindings", error: <type>}), for the tree's errors: a provider
         that could not load or save them says so instead of looking like a clean table."""

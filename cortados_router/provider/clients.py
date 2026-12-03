@@ -10,8 +10,9 @@ Clients live in a JSON file (CORTADOS_PROVIDER_CLIENTS, default ~/.config/cortad
 A `live:heartbeat` client is bound to ONE host: it may post heartbeats for that host only (403 for any other), so a leaked
 heartbeat token can neither speak for another machine nor push real hosts off the board. The host is the entry's
 `"host"` field ([a-z][a-z0-9-]{0,31}, the exec-host slug), else the client's own name when that is a valid host name
-(a client named "studio" posts for "studio"); a heartbeat client with neither is refused like any bad entry. `host` on a
-client without live:heartbeat is refused too (it would mean nothing). The owner token is never bound.
+(a client named "studio" posts for "studio"); a heartbeat client with neither is refused like any bad entry. A `run:ended`
+client is bound the same way (owner 2026-12-03): it ends only runs that ran on its host (docs/RUN-ENDED.md). `host` on a
+client with neither scope is refused too (it would mean nothing). The owner token is never bound.
 Only the SHA-256 of each token is stored, so the file is not a secret by itself; the token lives in the client's own
 0600 token file. The file is re-read when its size or mtime changes, so adding or revoking a client needs no restart.
 A file that does not parse, or names an unknown scope, loads NO clients (fail closed) and says why in the log: a typo
@@ -75,6 +76,7 @@ _NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 _SHA_RE = re.compile(r"[0-9a-f]{64}")
 _HOST_RE = re.compile(r"[a-z][a-z0-9-]{0,31}")        # live._HOST_RE / exec_hosts.HOST_NAME_RE
 HEARTBEAT_SCOPE = "live:heartbeat"
+HOST_SCOPES = (HEARTBEAT_SCOPE, "run:ended")          # a client with one of these speaks for ONE host
 # Few clients exist (one today, two planned); a file listing more is not a reviewed list.
 MAX_CLIENTS = 32
 # 32 entries need under 8 KiB in the CLI's format; 64 KiB leaves ample formatting headroom while bounding auth reads.
@@ -91,7 +93,7 @@ class ClientsError(ValueError):
 class Client:
     name: str
     scopes: frozenset[str]
-    host: str | None = None                         # the one host a live:heartbeat client may post for (see above)
+    host: str | None = None                         # the one host a HOST_SCOPES client may post for (see above)
 
     def allows(self, method: str, path: str) -> bool:
         return any((method, path) in SCOPES[s] for s in self.scopes)
@@ -134,14 +136,15 @@ def parse(raw: str) -> list[tuple[str, Client]]:
             # either drop access silently or grant something unreviewed.
             raise ClientsError(f"client {name}: unknown scope(s) {', '.join(unknown)} (known: {', '.join(sorted(SCOPES))})")
         host = e.get("host")
-        if HEARTBEAT_SCOPE in scopes:
+        bound = next((s for s in HOST_SCOPES if s in scopes), None)
+        if bound:
             if host is None and _HOST_RE.fullmatch(name):
                 host = name
             if not isinstance(host, str) or not _HOST_RE.fullmatch(host):
-                raise ClientsError(f"client {name}: a {HEARTBEAT_SCOPE} client needs a host ([a-z][a-z0-9-]{{0,31}}), "
+                raise ClientsError(f"client {name}: a {bound} client needs a host ([a-z][a-z0-9-]{{0,31}}), "
                                    "in its \"host\" field or as its name")
         elif host is not None:
-            raise ClientsError(f"client {name}: \"host\" applies only to a {HEARTBEAT_SCOPE} client")
+            raise ClientsError(f"client {name}: \"host\" applies only to a {' or '.join(HOST_SCOPES)} client")
         if name in names or digest in digests:
             raise ClientsError(f"client {name}: duplicate name or token")
         names.add(name)
@@ -209,7 +212,7 @@ class ClientTokens:
         logger.info("provider clients: %d loaded (%s)", len(entries), ", ".join(c.name for _, c in entries) or "none")
         bindings = [f"{c.name} -> {c.host}" for _, c in entries if c.host]
         if bindings:
-            # Which host each heartbeat client may post for (names only, never a token or digest): a heartbeat refused
+            # Which host each bound client may post for (names only, never a token or digest): a heartbeat refused
             # with 403, or a host card that never fills, is read against this line.
             logger.info("provider clients: heartbeat bindings: %s", ", ".join(bindings))
 
@@ -252,7 +255,7 @@ def main(argv=None) -> int:
     a.add_argument("name")
     a.add_argument("--scope", action="append", required=True, choices=sorted(SCOPES))
     a.add_argument("--token-file", required=True)
-    a.add_argument("--host", help=f"the host a {HEARTBEAT_SCOPE} client posts for (default: its name)")
+    a.add_argument("--host", help=f"the host a {' or '.join(HOST_SCOPES)} client posts for (default: its name)")
     r = sub.add_parser("remove", help="revoke a client")
     r.add_argument("name")
     sub.add_parser("list", help="client names and scopes")

@@ -120,6 +120,7 @@ def _post(run_id: str) -> str:
     target = _target()
     if target is None:
         return "no_token"
+    again = False
     from cortados_router.provider.clients import RUN_ENDED_PATH
     try:
         req = urllib.request.Request(target[0] + RUN_ENDED_PATH, data=json.dumps({"run_id": run_id}).encode(),
@@ -130,6 +131,7 @@ def _post(run_id: str) -> str:
             code = r.status
     except urllib.error.HTTPError as exc:
         code = exc.code
+        again = exc.headers.get("x-should-retry") == "true"
         exc.close()
     except Exception:                                   # refused, timed out, cut off: never its text, which names the URL
         code = 0
@@ -137,6 +139,8 @@ def _post(run_id: str) -> str:
         return "sent"
     if code == 404:
         return "unsupported"
+    if code == 403 and again:                           # this run's host is not recorded there yet (no heartbeat told it)
+        return "owed"
     if code in (401, 403):
         return "refused"
     if code == 0 or code in (408, 429) or code >= 500:

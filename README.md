@@ -1746,7 +1746,8 @@ the served model's name, the pipeline's hold flags `no-promote` / `no-train-toni
 tokens, below); docs/PROVIDER-PLAN.md ("Live view") has the full schema.
 
 A host reports a child run that ended with `POST /v1/cortados/runs/ended` `{"run_id": "<task id>"}` (owner token, or a
-client token with the `run:ended` scope, which opens nothing else): the provider closes every backend of that run within
+client token with the `run:ended` scope, which opens nothing else and is bound to one host: it ends only runs that ran
+there, 403 otherwise; the owner token ends any run): the provider closes every backend of that run within
 60 s and refuses its later requests. `child_tasks.py` sends it with the host's heartbeat token once the child's process
 group is gone, and `task_status` says how it went (`run_ended`). Contract and rollout: docs/RUN-ENDED.md.
 
