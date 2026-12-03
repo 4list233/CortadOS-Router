@@ -1467,14 +1467,22 @@ view"), which is where the dashboard's Usage and Live tabs read hardware; nothin
 
 ## Status
 
+Current source summary (2026-12-02; not a deployment claim):
+
+- No child-task model pins unless the owner names the model; ordinary launches and side queries route by S1 band and scarcity across vendors.
+- Automatically cost-bound local conversations can move to cloud on effect turns; this does not grant permission to execute an effect. Sensitive boundaries remain distinct.
+- The API credit lane uses expiring grants, reservations, billed-rate settlement and audited reconciliation, not a monthly refill (see [operations](docs/API-CREDIT-170.md)).
+- Scarcity polling is independent of decisions. The v2 controller remains shadow-only unless `selection.scarcity_v2.enabled` is on; [controller status](docs/SCARCITY-V2.md) documents weighted conversation-hash selection, room-under-cap fallback and hash ties, never configured-order ties.
+- S1 continuous cycles keep the scorer serving; see [operator settings, rotation and cutover](docs/S1-CONTINUOUS-OPERATIONS.md).
+
 - Live per-turn routing, with mandatory routing for agent, cron, delegation and auxiliary calls when enabled.
 - The `cortados` provider endpoint with Claude and Codex backends (text), the Codex `/status` scarcity parser, local-hardware metering, and the S1 outcome loop.
 - Shadow logging of every decision, and a `GET /resources` snapshot (usage, subscription scarcity, local devices, model-fit).
 - The `cortados-routed-subagents` Claude Code mod, `sub/`/`api/` pins, independent reviews via `x-cortados-exclude-model`, and the run record behind `x-cortados-reveal`/`x-cortados-run-id`.
 
-**Known limits:** pointing a whole session at the provider (`cortados`, `sub/`, `api/`) needs the Claude Code CLI, not the desktop app (the routed-subagents mod runs under both); a routed subagent has built-in tools only (no MCP, no browser) and runs under a 10-minute cap; worktree-isolated, remote, forked and named subagents pass through unrouted, not through the provider; and a Codex client on `/v1/responses` cannot use a `sub/`/`api/` pin (refused with 400) — it always routes through `cortados`.
+**Known limits:** pointing a whole session at the provider (`cortados`, `sub/`, `api/`) needs the Claude Code CLI, not the desktop app (the routed-subagents mod runs under both); a routed subagent has built-in tools only (no MCP, no browser) and has a foreground cap of 10 minutes (background default 2 hours, maximum 3 hours); worktree-isolated, remote, forked and named subagents pass through unrouted, not through the provider; and a Codex client on `/v1/responses` cannot use a `sub/`/`api/` pin (refused with 400) — it always routes through `cortados`.
 
-**Tests:** `python3 -B -m unittest discover -s tests -t .` runs **2069 tests, OK, 7 skipped** (2026-11-08) (the Hermes integration suite, which needs an importable Hermes). The tests pin a benchmark catalog (`tests/fixtures/`), so the nightly table refresh cannot break them.
+**Tests:** `python3 -B -m unittest discover -s tests -t .` has an **owner-reported baseline of 5733 run, OK, 13 skipped on the Pro (2026-12-02)**, not a local verification run. Use a throwaway `CORTADOS_HOME` and `CORTADOS_SCARCITY_REFRESH=off` (AGENTS.md); counts and optional skips depend on the host. The tests pin a benchmark catalog (`tests/fixtures/`), so the nightly table refresh cannot break them.
 
 ## License
 
