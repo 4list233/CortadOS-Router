@@ -46,6 +46,13 @@ class HostsFileTests(unittest.TestCase):
         with mock.patch.object(eh, "short_hostname", return_value="forests-macbook-air"):
             self.assertTrue(air.is_local())
 
+    def test_example_caps_follow_owner_overload_decision(self):
+        """2026-12-02: bound the 8-core Air after task/full-suite overload."""
+        hosts = eh.load(str(eh.EXAMPLE_FILE))
+        for name, cap in (("air", 8), ("pro", 2), ("studio", 1)):
+            with self.subTest(host=name):
+                self.assertEqual(hosts.resolve(name).max_concurrent_tasks, cap)
+
     def test_concurrency_cap_is_optional_positive_integer(self):
         self.assertIsNone(eh.Host("air", {}).max_concurrent_tasks)
         self.assertIsNone(eh.Host("air", {"max_concurrent_tasks": None}).max_concurrent_tasks)
