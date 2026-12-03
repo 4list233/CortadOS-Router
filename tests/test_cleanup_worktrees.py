@@ -174,6 +174,23 @@ class AssessTests(CleanupBase):
         os.makedirs(os.path.join(self.wt, "__pycache__", ".git"))
         self.assertBlocked("files")
 
+    def test_replacement_history_is_not_cleanup_evidence(self):
+        self.git(self.wt, "commit", "-q", "--allow-empty", "-m", "unmerged")
+        unmerged = self.head(self.wt)
+        # Make origin/main appear to descend from the otherwise unmerged commit.
+        tree = self.git(self.repo, "rev-parse", "origin/main^{tree}").strip()
+        replacement = self.git(self.repo, "commit-tree", tree, "-p", unmerged, "-m", "fake main").strip()
+        self.git(self.repo, "replace", self.head(self.repo), replacement)
+        with self.assertRaises(cw.CleanupError):
+            cw.scan(self.repo, now=LATER, cwds=set)
+        self.assertTrue(os.path.isdir(self.wt))
+
+    def test_grafted_history_is_not_cleanup_evidence(self):
+        common = self.git(self.repo, "rev-parse", "--absolute-git-dir").strip()
+        self.write(common, "info/grafts", self.head(self.repo) + "\n")
+        with self.assertRaises(cw.CleanupError):
+            cw.scan(self.repo, now=LATER, cwds=set)
+
     def test_no_origin_main_is_an_error(self):
         self.git(self.repo, "update-ref", "-d", "refs/remotes/origin/main")
         with self.assertRaises(cw.CleanupError):
