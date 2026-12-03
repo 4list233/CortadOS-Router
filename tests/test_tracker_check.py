@@ -118,10 +118,12 @@ class ParsingTests(unittest.TestCase):
                 self.assertFalse(tc.mentions("bar" + char + "foo", "foo"))
                 self.assertTrue(tc.mentions(longer, longer))
 
-    def test_mentions_sentence_punctuation_is_conservative(self):
+    def test_mentions_sentence_punctuation(self):
         for text in ("foo.", "foo,", "foo, then", "foo;", "foo)", "foo:"):
             with self.subTest(text=text):
                 self.assertTrue(tc.mentions(text, "foo"))
+        self.assertTrue(tc.mentions("a, b, c", "b"))
+        self.assertFalse(tc.mentions("foo!", "foo"))
         self.assertTrue(tc.mentions("Use `foo`, then continue.", "foo"))
         self.assertFalse(tc.mentions("Use `foo,bar`.", "foo"))
 
