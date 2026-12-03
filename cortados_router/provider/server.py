@@ -3295,6 +3295,7 @@ class Handler(BaseHTTPRequestHandler):
                 # connection is no proof billing stopped): the full reservation, but never below the cost we already
                 # observed on the wire, so a partial-but-expensive turn cannot under-settle.
                 charge = max(max_cost, api_credits.cost_from_usage(model, usage, geo=geo, body=body))
+                logger.warning("anthropic-api lane: turn ended %s; its upper bound $%.4f is kept as spend", outcome, charge)
             # Settle, retrying on a transient ledger failure (settle is idempotent, so a retry cannot double-charge).
             settled = False
             for attempt in range(3):

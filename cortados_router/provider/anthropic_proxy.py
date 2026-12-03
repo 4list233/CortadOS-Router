@@ -92,7 +92,9 @@ class _Gate:
         just before fails on the dead socket, and none can pass it afterwards;
       * attach() registers each socket as it is made, refused once the gate is shut.
     So once the deadline passes or the turn is cancelled, no worker — however late its DNS, connect or TLS handshake
-    returns — can send the request. `sent` False after the turn means nothing was written: it cannot have been billed."""
+    returns — can send the request. `sent` False after the turn means nothing was written: it cannot have been billed.
+    `delivered` is set once the WHOLE request was handed to the connection: False after a failure means the API never had
+    a complete request to run (2026-12-03: see _never_arrived)."""
 
     def __init__(self, end: float, clock: Callable[[], float]):
         self._lock = threading.Lock()
@@ -100,6 +102,7 @@ class _Gate:
         self._open = True
         self._sock: Any = None
         self.sent = False
+        self.delivered = False
 
     def left(self) -> float:
         return self._end - self._clock()
@@ -263,6 +266,7 @@ def _dispatch(url: str, data: bytes, headers: dict[str, str], gate: _Gate, per_o
     try:
         conn.connect()
         conn.request("POST", u.path or "/", body=data, headers={**headers, "connection": "close"})
+        gate.delivered = True
         resp = conn.getresponse()
     except BaseException:
         conn.close()
@@ -273,6 +277,15 @@ def _dispatch(url: str, data: bytes, headers: dict[str, str], gate: _Gate, per_o
     if sock is not None:
         sock.close()
     return resp
+
+
+def _never_arrived(exc: BaseException, gate: _Gate) -> bool:
+    """Whether a failed dispatch PROVES the API never received the whole request, so it cannot have run or billed it:
+    the write itself failed part-way, or the API's own fatal alert says a record we sent failed its integrity check
+    (SSLV3_ALERT_*: received from the peer; our failing to decrypt ITS answer has another reason and proves nothing)."""
+    if not gate.delivered:
+        return True
+    return isinstance(exc, ssl.SSLError) and exc.reason == "SSLV3_ALERT_BAD_RECORD_MAC"
 
 
 def _open_within(open_fn: Callable[[], Any], gate: _Gate, remaining: float) -> tuple[Any, bool]:
@@ -563,8 +576,8 @@ def serve(handler: Any, body: dict[str, Any], model: str, now: float, *, key: st
     """Proxy one turn to the real API and relay the response to the client. Returns (usage, outcome):
       * ("completed"): a terminal response was received — settle the actual cost from `usage`.
       * ("rejected"):  the API returned an HTTP error, or the request was never written (refused before dispatch,
-                       a failed DNS/connect/TLS, or the gate shut at the deadline before the first byte) — it was
-                       not billed, settle zero.
+                       a failed DNS/connect/TLS, or the gate shut at the deadline before the first byte), or the
+                       connection broke before the API had all of it (_never_arrived) — it was not billed, settle zero.
       * ("unknown"):   the turn did not terminate for us (timeout, transport error, or a mid-stream disconnect) —
                        the spend is unknown, so the caller settles the FULL reservation (conservative).
       * ("aborted"):   the turn reached its hard wall-clock cap and was cut off (ABORTED). Closing the connection is no
@@ -626,6 +639,7 @@ def serve(handler: Any, body: dict[str, Any], model: str, now: float, *, key: st
         def open_fn() -> Any:
             if not gate.may_write():
                 raise _Cancelled("the API credit lane's turn deadline passed before the request was sent")
+            gate.delivered = True
             return urlopen(req, timeout=per_op)
     error: tuple[int, Any] | None = None
     try:
@@ -661,6 +675,10 @@ def serve(handler: Any, body: dict[str, Any], model: str, now: float, *, key: st
                         "it was cut off (its reservation is kept in full)")
             return {}, ABORTED
         _send_error(handler, 502, "api_error", f"cortados: upstream API unreachable: {exc}")
+        if _never_arrived(exc, gate):
+            logger.warning("anthropic-api lane: the connection broke before the API had the whole request (%s); settled "
+                           "at $0", type(exc).__name__)
+            return {}, "rejected"
         return {}, "unknown"   # dispatch may have reached the API; settle conservatively
     except Exception as exc:
         # Headers were validated above, so this is NOT a pre-dispatch rejection: the POST may well have been sent
