@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "cursor-agent": {
+    "version": "2026.12.02-8b70b6c",
+    "url": "https://downloads.cursor.com/lab/{version}/linux/{arch}/agent-cli-package.tar.gz",
+    "sha256": {
+      "arm64": "pending-first-build",
+      "x64": "pending-first-build"
+    }
+  },
+  "image": "cortados-harness-cursor:latest",
+  "base_image": "cortados-task:latest",
+  "egress": [
+    "api2.cursor.sh:443",
+    "agentn.global.api5.cursor.sh:443"
+  ]
+}

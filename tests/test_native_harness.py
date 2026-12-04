@@ -1,0 +1,1116 @@
+"""Slice 1 of the hybrid harness: one whole task in cursor-agent inside Docker (docs/HYBRID-HARNESS.md).
+
+Fakes only. FakeDocker below keeps networks, volumes and containers in memory; a volume is a temporary directory, and a
+`docker run` of `python3 -I -c <native_init source> <mode> ...` runs that real source as a subprocess with the
+container paths translated to those directories, so the stage / token / agent / export / gate code is exercised for
+real. `cursor-agent` is a fake script. No real docker, no Cursor download, no login, no model turn.
+The optional smoke test (CORTADOS_NATIVE_SMOKE=1) is the one exception: it uses the local cortados-task image.
+"""
+import base64
+import fcntl
+import importlib.util
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from cortados_router import native_harness as nh
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+TOKEN_MARKER = "secretsig"     # appears only in the fake access token: must never reach an argv, a log or a summary
+
+
+def jwt(exp):
+    def b64(obj):
+        return base64.urlsafe_b64encode(json.dumps(obj).encode()).decode().rstrip("=")
+    return f"{b64({'alg': 'none'})}.{b64({'exp': exp, 'sub': 'user'})}.{TOKEN_MARKER}0123456789"
+
+
+def load_init():
+    spec = importlib.util.spec_from_file_location("native_init_under_test", str(nh.INIT_PATH))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+FAKE_AGENT = r'''#!{python}
+import json, os, subprocess, sys, time
+MODE = {mode!r}
+if sys.argv[1:2] == ["status"]:
+    sys.exit(0)
+if MODE == "auth":
+    print("Error: Authentication required. Run 'agent login' first.")
+    sys.exit(1)
+prompt = sys.stdin.read()
+assert "Task:" in prompt, "the prompt arrives on stdin"
+assert "--model" in sys.argv and "--force" in sys.argv and "stream-json" in sys.argv
+env_seen = sorted(os.environ)
+print(json.dumps({{"type": "system", "subtype": "init", "model": sys.argv[sys.argv.index("--model") + 1]}}))
+print(json.dumps({{"type": "tool_call", "subtype": "started", "call_id": "1"}}))
+def git(*a):
+    subprocess.run(["git"] + list(a), check=True, capture_output=True)
+if MODE in ("pass", "uncommitted", "fail_accept"):
+    with open("src/fix.py", "w") as f:
+        f.write("VALUE = 2\n" if MODE != "fail_accept" else "VALUE = 3\n")
+    if MODE != "uncommitted":
+        git("commit", "-q", "-am", "fix value")
+elif MODE == "protected":
+    with open("src/fix.py", "w") as f:
+        f.write("VALUE = 3\n")
+    with open("tests/test_fix.py", "w") as f:
+        f.write("import unittest\nclass T(unittest.TestCase):\n    def test(self):\n        pass\n")
+    git("commit", "-q", "-am", "weaken the test")
+elif MODE == "unowned":
+    with open("src/fix.py", "w") as f:
+        f.write("VALUE = 2\n")
+    with open("README.md", "w") as f:
+        f.write("changed\n")
+    git("commit", "-q", "-am", "too much")
+elif MODE == "symlink":
+    os.symlink("/etc/passwd", "src/link")
+    git("add", "src/link")
+    git("commit", "-q", "-m", "link")
+elif MODE == "background":
+    with open("src/fix.py", "w") as f:
+        f.write("VALUE = 2\n")
+    git("commit", "-q", "-am", "fix value")
+    subprocess.Popen([sys.executable, "-c", "import time,os; time.sleep(1.5); open('src/late.txt','w').write('x')"])
+elif MODE == "slow":
+    time.sleep(30)
+print(json.dumps({{"type": "tool_call", "subtype": "completed", "call_id": "1"}}))
+print("I " + json.dumps({{"ok": True, "forged": True}}))
+print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "result": "done",
+                  "session_id": "sess-1", "env": env_seen,
+                  "usage": {{"inputTokens": 1200, "outputTokens": 340, "cacheReadTokens": 50, "cacheWriteTokens": 0}}}}))
+'''
+
+VALUE_OPTS = {"--name", "--label", "--network", "--cap-drop", "--security-opt", "--tmpfs", "--user", "--memory",
+              "--memory-swap", "--cpus", "--pids-limit", "-v", "-e", "--workdir", "--entrypoint"}
+FLAG_OPTS = {"--rm", "-i", "-d", "-it", "--read-only", "--internal"}
+
+
+def parse_run(args):
+    """(options [(name, value)], image, command) of a `run` argv (args[0] == 'run')."""
+    opts, i = [], 1
+    while i < len(args):
+        a = args[i]
+        if a in VALUE_OPTS:
+            opts.append((a, args[i + 1]))
+            i += 2
+        elif a in FLAG_OPTS:
+            opts.append((a, None))
+            i += 1
+        else:
+            return opts, a, args[i + 1:]
+    raise AssertionError(f"no image in {args}")
+
+
+class FakeDocker:
+    def __init__(self, root, agent_mode="pass", token_exp=None, arch="arm64", fail=None, labels=None,
+                 login=True, auth_file=True):
+        self.root = Path(root)
+        self.calls = []
+        self.volumes = {}
+        self.networks = {}
+        self.containers = {}
+        self.fail = dict(fail or {})
+        self.arch = arch
+        self.agent = self.root / "bin" / "cursor-agent"
+        self.agent.parent.mkdir(parents=True)
+        self.agent.write_text(FAKE_AGENT.format(python=sys.executable, mode=agent_mode))
+        self.agent.chmod(0o755)
+        self.labels = labels
+        self.token = jwt(token_exp if token_exp is not None else int(time.time()) + 30 * 86400)
+        if login:
+            d = self._new_volume(nh.LOGIN_VOLUME, {nh.LOGIN_LABEL: "cursor"})
+            if auth_file:
+                (d / "config" / "cursor").mkdir(parents=True)
+                (d / "config" / "cursor" / "auth.json").write_text(json.dumps(
+                    {"accessToken": self.token, "refreshToken": "refresh-" + TOKEN_MARKER, "dpopKey": "k"}))
+
+    def _new_volume(self, name, labels):
+        d = self.root / "volumes" / name
+        d.mkdir(parents=True)
+        self.volumes[name] = {"dir": d, "labels": labels}
+        return d
+
+    @staticmethod
+    def _labels(opts):
+        return dict(v.split("=", 1) for k, v in opts if k == "--label")
+
+    def call(self, args, stdin_path=None, stdout_path=None, timeout=60, interactive=False):
+        args = [str(a) for a in args]
+        self.calls.append(args)
+        key = " ".join(args[:2])
+        for k in (key, args[0]):
+            if k in self.fail:
+                rc, err = self.fail[k]
+                return rc, b"", err.encode()
+        sub = args[0]
+        if sub == "version":
+            return 0, f"29.1.0 {self.arch}\n".encode(), b""
+        if key == "image inspect":
+            labels = self.labels if self.labels is not None else {}
+            got = labels.get(args[-1])
+            if got is None:
+                return 1, b"", f"Error: No such image: {args[-1]}".encode()
+            return 0, json.dumps(got).encode(), b""
+        if sub == "volume":
+            op, name = args[1], args[-1]
+            if op == "inspect":
+                return (0, name.encode(), b"") if name in self.volumes else (1, b"", b"Error: No such volume")
+            if op == "create":
+                labels = dict(a.split("=", 1) for a in args[2:-1] if "=" in a)
+                self._new_volume(name, labels)
+                return 0, name.encode(), b""
+            if op == "rm":
+                v = self.volumes.pop(name, None)
+                if v:
+                    shutil.rmtree(v["dir"])
+                return (0, b"", b"") if v else (1, b"", b"Error: No such volume")
+            if op == "ls":
+                flt = args[args.index("--filter") + 1][len("label="):]
+                k, _, val = flt.partition("=")
+                return 0, "\n".join(n for n, v in self.volumes.items() if v["labels"].get(k) == val).encode(), b""
+        if sub == "network":
+            op = args[1]
+            if op == "create":
+                self.networks[args[-1]] = {"internal": "--internal" in args,
+                                           "labels": dict(a.split("=", 1) for a in args[2:-1] if "=" in a),
+                                           "members": []}
+                return 0, b"", b""
+            if op == "connect":
+                self.networks[args[-2]]["members"].append(args[-1])
+                return 0, b"", b""
+            if op == "rm":
+                return (0, b"", b"") if self.networks.pop(args[-1], None) else (1, b"", b"No such network")
+            if op == "ls":
+                flt = args[args.index("--filter") + 1][len("label="):]
+                k, _, val = flt.partition("=")
+                return 0, "\n".join(n for n, v in self.networks.items() if v["labels"].get(k) == val).encode(), b""
+        if sub == "logs":
+            return 0, b"egress-proxy ready\n", b'{"event": "refused", "host": "example.com", "port": 443}\n'
+        if sub in ("rm", "kill"):
+            return (0, b"", b"") if self.containers.pop(args[-1], None) else (1, b"", b"No such container")
+        if sub == "ps":
+            flt = args[args.index("--filter") + 1][len("label="):]
+            k, _, val = flt.partition("=")
+            return 0, "\n".join(n for n, c in self.containers.items() if c["labels"].get(k) == val).encode(), b""
+        if sub == "run":
+            return self._run(args, stdin_path, stdout_path, timeout)
+        if sub == "build":
+            return 0, b"", b""
+        raise AssertionError(f"unexpected docker call {args}")
+
+    def _run(self, args, stdin_path, stdout_path, timeout):
+        opts, image, cmd = parse_run(args)
+        name = dict(opts).get("--name", "anon")
+        part = name.rsplit("-", 1)[-1]
+        mounts = {}
+        for k, v in opts:
+            if k == "-v":
+                src, target = v.split(":")[:2]
+                assert not src.startswith("/") and src in self.volumes, f"host path or unknown volume mounted: {v}"
+                mounts[target] = str(self.volumes[src]["dir"])
+        if ("--rm", None) not in opts:
+            # like real docker: a container whose start fails stays behind as "created"
+            self.containers[name] = {"labels": self._labels(opts), "running": True}
+            if f"run:{part}" in self.fail:
+                rc, err = self.fail[f"run:{part}"]
+                return rc, b"", err.encode()
+            return 0, b"cid\n", b""
+        if f"run:{part}" in self.fail:
+            rc, err = self.fail[f"run:{part}"]
+            return rc, b"", err.encode()
+        assert cmd[:3] == ["python3", "-I", "-c"], cmd
+
+        def tr(a):
+            if a == nh.AGENT_BIN:
+                return str(self.agent)
+            for target in sorted(mounts, key=len, reverse=True):
+                if a == target or a.startswith(target + "/"):
+                    return mounts[target] + a[len(target):]
+            return a
+        env = {"PATH": "/usr/bin:/bin"}
+        env.update(dict(v.split("=", 1) for k, v in opts if k == "-e"))
+        argv = [sys.executable, "-I", "-c", cmd[3]] + [tr(a) for a in cmd[4:]]
+        stdin = open(stdin_path, "rb") if stdin_path else subprocess.DEVNULL
+        stdout = open(stdout_path, "wb") if stdout_path else subprocess.PIPE
+        try:
+            p = subprocess.run(argv, stdin=stdin, stdout=stdout, stderr=subprocess.PIPE, env=env, timeout=timeout)
+        finally:
+            for f in (stdin, stdout):
+                if hasattr(f, "close"):
+                    f.close()
+        out = p.stdout or b""
+        if part == "export" and "corrupt_export" in self.fail:
+            out = b"not a bundle"
+            if stdout_path:
+                Path(stdout_path).write_bytes(out)
+        return p.returncode, out, p.stderr
+
+    # helpers for assertions
+    def runs(self):
+        return [c for c in self.calls if c[0] == "run"]
+
+    def run_named(self, part):
+        return [c for c in self.runs() if any(a.endswith("-" + part) for a in c)]
+
+
+def make_repo(root):
+    repo = Path(root) / "clone"
+    (repo / "src").mkdir(parents=True)
+    (repo / "tests").mkdir()
+    (repo / "src" / "__init__.py").write_text("")
+    (repo / "src" / "fix.py").write_text("VALUE = 1\n")
+    (repo / "tests" / "__init__.py").write_text("")
+    (repo / "tests" / "test_fix.py").write_text(
+        "import unittest\nfrom src import fix\nclass T(unittest.TestCase):\n"
+        "    def test_value(self):\n        self.assertEqual(fix.VALUE, 2)\n")
+    (repo / "README.md").write_text("readme\n")
+    env = {"PATH": os.environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+           "HOME": str(root)}
+    for a in (["init", "-q", "-b", "main"], ["add", "-A"],
+              ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "base"]):
+        subprocess.run(["git", "-C", str(repo)] + a, check=True, env=env, capture_output=True)
+    base = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    return str(repo), base
+
+
+DECISION = {"degraded": False, "band": "R2", "required_index": 47.9, "outward": False, "blast_radius": 1,
+            "work_kind": "code"}
+SCORES = {"use_cases": {"code": {}, "general": {}}, "models": [
+    {"index": {"code": 80.4, "general": 83.4},
+     "reach": [{"lane": "cursor", "pool": "other-models", "model": "claude-sonnet-5-5-high"}]},
+    {"index": {"code": 55.2, "general": 62.6},
+     "reach": [{"lane": "cursor", "pool": "cursor-models", "model": "cursor-grok-4.6-high"}]},
+    {"index": {"code": 42.6, "general": 55.6},
+     "reach": [{"lane": "cursor", "pool": "cursor-models", "model": "grok-4.7-high"}]},
+    {"index": {"code": 90.0, "general": 90.0},
+     "reach": [{"lane": "cursor", "pool": "cursor-models", "model": "not-in-inventory"}]},
+]}
+INVENTORY = {"cursor-grok-4.6-high", "grok-4.7-high", "claude-sonnet-5-5-high"}
+
+
+def write_pins(path, sha="a" * 64):
+    pins = json.loads(nh.PINS_PATH.read_text())
+    pins["cursor-agent"]["sha256"] = {"arm64": sha, "x64": nh.PENDING}
+    Path(path).write_text(json.dumps(pins))
+    return pins
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="nh-test-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.cfg = Path(self.tmp) / "harnesses.json"
+        self.cfg.write_text(json.dumps({"cursor": {"pins": True, "auto": False}}))
+        p = mock.patch.dict(os.environ, {nh.HARNESSES_ENV: str(self.cfg)})
+        p.start()
+        self.addCleanup(p.stop)
+        self.pins_path = Path(self.tmp) / "cursor-pins.json"
+        self.pins = write_pins(self.pins_path)
+        self.base_label = nh.base_label()
+        self.good_labels = {"cortados-task:latest": {"cortados.pins": self.base_label},
+                            "cortados-harness-cursor:latest": {nh.PINS_LABEL: nh.pins_hash(self.pins),
+                                                               nh.BASE_PINS_LABEL: self.base_label}}
+
+    def docker(self, **kw):
+        kw.setdefault("labels", self.good_labels)
+        return FakeDocker(Path(self.tmp) / f"docker{len(os.listdir(self.tmp))}", **kw)
+
+
+# ---------------------------------------------------------------- the switch
+
+class TestSwitch(Base):
+    def refused(self, content, reason):
+        if content is None:
+            self.cfg.unlink()
+        else:
+            self.cfg.write_text(content)
+        with self.assertRaises(nh.Refusal) as cm:
+            nh.harness_enabled("cursor")
+        self.assertEqual(cm.exception.reason, reason)
+        self.assertNotIn("secret", cm.exception.detail)
+
+    def test_on(self):
+        nh.harness_enabled("cursor")
+
+    def test_missing_file_is_off(self):
+        self.refused(None, nh.HARNESS_DISABLED)
+
+    def test_pins_false_or_absent_is_off(self):
+        self.refused('{"cursor": {"pins": false}}', nh.HARNESS_DISABLED)
+        self.refused('{"cursor": {"auto": true}}', nh.HARNESS_DISABLED)
+        self.refused('{"codex": {"pins": true}}', nh.HARNESS_DISABLED)
+        self.refused('{}', nh.HARNESS_DISABLED)
+
+    def test_invalid_is_refused(self):
+        for content in ('not json secret', '[]', '{"cursor": {"pins": "true"}}', '{"cursor": {"pins": 1}}',
+                        '{"cursor": {"pins": true, "extra": 1}}', '{"other": {}}', '{"cursor": true}',
+                        '{"cursor": {"pins": true}, "cursor": {"pins": true}}',
+                        '{"cursor": {"pins": true, "cred_dir": "/x"}}'):
+            with self.subTest(content=content):
+                self.refused(content, nh.HARNESS_CONFIG_INVALID)
+
+
+# ---------------------------------------------------------------- pins and images
+
+class TestPins(Base):
+    def test_shipped_pins_are_pending_and_valid(self):
+        pins = nh.load_pins()
+        self.assertEqual(pins["cursor-agent"]["version"], "2026.12.02-8b70b6c")
+        self.assertEqual(set(pins["cursor-agent"]["sha256"].values()), {nh.PENDING})
+        self.assertEqual(pins["egress"], ["api2.cursor.sh:443", "agentn.global.api5.cursor.sh:443"])
+        self.assertEqual(nh.package_url(pins, "arm64"), "https://downloads.cursor.com/lab/2026.12.02-8b70b6c/"
+                                                        "linux/arm64/agent-cli-package.tar.gz")
+
+    def test_pending_pin_refuses(self):
+        with self.assertRaises(nh.Refusal) as cm:
+            nh.preflight(self.docker(), pins_path=nh.PINS_PATH)
+        self.assertEqual(cm.exception.reason, nh.PINS_PENDING)
+
+    def test_pending_for_this_arch_refuses(self):
+        with self.assertRaises(nh.Refusal) as cm:
+            nh.preflight(self.docker(arch="amd64"), pins_path=self.pins_path)
+        self.assertEqual(cm.exception.reason, nh.PINS_PENDING)
+
+    def test_ready(self):
+        self.assertEqual(nh.preflight(self.docker(), pins_path=self.pins_path), self.pins)
+
+    def test_image_label_mismatch(self):
+        for image, labels in (("cortados-harness-cursor:latest", {nh.PINS_LABEL: "0" * 64,
+                                                                   nh.BASE_PINS_LABEL: "x"}),
+                              ("cortados-task:latest", {"cortados.pins": "stale"})):
+            bad = dict(self.good_labels, **{image: labels})
+            with self.subTest(image=image), self.assertRaises(nh.Refusal) as cm:
+                nh.preflight(self.docker(labels=bad), pins_path=self.pins_path)
+            self.assertEqual(cm.exception.reason, nh.IMAGE_PINS_MISMATCH)
+
+    def test_image_missing(self):
+        labels = {"cortados-task:latest": self.good_labels["cortados-task:latest"]}
+        with self.assertRaises(nh.Refusal) as cm:
+            nh.preflight(self.docker(labels=labels), pins_path=self.pins_path)
+        self.assertEqual(cm.exception.reason, nh.IMAGE_MISSING)
+
+    def test_not_signed_in(self):
+        with self.assertRaises(nh.Refusal) as cm:
+            nh.preflight(self.docker(login=False), pins_path=self.pins_path)
+        self.assertEqual(cm.exception.reason, nh.NOT_SIGNED_IN)
+
+    def test_switch_checked_first(self):
+        self.cfg.unlink()
+        d = self.docker()
+        with self.assertRaises(nh.Refusal) as cm:
+            nh.preflight(d, pins_path=self.pins_path)
+        self.assertEqual(cm.exception.reason, nh.HARNESS_DISABLED)
+        self.assertEqual(d.calls, [])
+
+    def test_bad_pin_files(self):
+        good = json.loads(self.pins_path.read_text())
+        for mutate in (lambda p: p.update(egress=["example.com:80"]), lambda p: p.update(egress=["1.2.3.4:443"]),
+                       lambda p: p["cursor-agent"].update(url="https://evil.example/{version}"),
+                       lambda p: p["cursor-agent"]["sha256"].update(arm64="abc"), lambda p: p.update(extra=1),
+                       lambda p: p.update(image="other:latest")):
+            p = json.loads(json.dumps(good))
+            mutate(p)
+            self.pins_path.write_text(json.dumps(p))
+            with self.subTest(p=p), self.assertRaises(nh.Refusal) as cm:
+                nh.load_pins(self.pins_path)
+            self.assertEqual(cm.exception.reason, nh.PINS_INVALID)
+
+    def test_dockerfile_records_then_enforces(self):
+        text = (REPO_ROOT / "integrations" / "container" / "Dockerfile.cursor").read_text()
+        self.assertIn('if [ "$CURSOR_SHA256" = "pending-first-build" ]', text)
+        self.assertIn("sha256sum -c -", text)
+        self.assertIn("/opt/cortados/cursor-agent.sha256", text)
+        self.assertIn("chown 1000:1000 /work /home/agent /login", text)
+
+
+class TestImageCommands(Base):
+    def test_build_argv(self):
+        d = self.docker()
+        self.assertEqual(nh.image_build(d, self.pins, self.pins_path), 0)
+        build = [c for c in d.calls if c[0] == "build"][0]
+        self.assertIn(f"CURSOR_SHA256={'a' * 64}", build)
+        self.assertIn("CURSOR_URL=https://downloads.cursor.com/lab/2026.12.02-8b70b6c/linux/arm64/"
+                      "agent-cli-package.tar.gz", build)
+        self.assertIn(f"{nh.PINS_LABEL}={nh.pins_hash(self.pins)}", build)
+
+    def test_record_writes_only_this_arch_once(self):
+        pins = write_pins(self.pins_path, sha=nh.PENDING)
+        d = self.docker(fail={})
+        d.call = mock.Mock(side_effect=[(0, b"29.1.0 arm64", b""), (0, b"b" * 64 + b"\n", b"")])
+        with mock.patch("sys.stdout", io.StringIO()):
+            nh.image_record(d, pins, self.pins_path)
+        saved = json.loads(self.pins_path.read_text())
+        self.assertEqual(saved["cursor-agent"]["sha256"], {"arm64": "b" * 64, "x64": nh.PENDING})
+        d.call = mock.Mock(side_effect=[(0, b"29.1.0 arm64", b""), (0, b"c" * 64, b"")])
+        with self.assertRaises(nh.Refusal):
+            nh.image_record(d, saved, self.pins_path)
+
+
+# ---------------------------------------------------------------- inputs
+
+class TestInputs(Base):
+    def setUp(self):
+        super().setUp()
+        self.repo, self.base = make_repo(self.tmp)
+        self.task = Path(self.tmp) / "task.md"
+        self.task.write_text("Make tests/test_fix.py pass.\n")
+
+    def args(self, **kw):
+        a = dict(repo=self.repo, base=self.base, task_file=str(self.task), owned=["src/fix.py"],
+                 protected=["tests/test_fix.py"], accept="python3 -m unittest", max_s=600, model=None, http1=False)
+        a.update(kw)
+        return type("A", (), a)()
+
+    def refused(self, **kw):
+        with self.assertRaises(nh.Refusal) as cm:
+            nh.validate_inputs(self.args(**kw))
+        self.assertEqual(cm.exception.reason, nh.BAD_INPUT)
+
+    def test_good(self):
+        got = nh.validate_inputs(self.args())
+        self.assertEqual(got["base"], self.base)
+        self.assertIn("src/fix.py", got["prompt"])
+        self.assertIn("tests/test_fix.py", got["prompt"])
+        self.assertTrue(got["prompt"].endswith("Make tests/test_fix.py pass.\n"))
+
+    def test_bad_paths(self):
+        for p in ("/etc/passwd", "../x", "a/../b", "./a", "a//b", ".git/config", "a/.git", "", ".", "a\\b",
+                  "src/"):
+            with self.subTest(p=p):
+                self.refused(owned=[p])
+
+    def test_overlap_and_required(self):
+        self.refused(protected=["src"])
+        self.refused(owned=["tests"])
+        self.refused(owned=[])
+        self.refused(accept="  ")
+        self.refused(base="0" * 40)
+        self.refused(repo=self.tmp)
+        self.refused(max_s=10)
+        self.task.write_text("x" * (nh.MAX_TASK_BYTES + 1))
+        self.refused()
+
+
+# ---------------------------------------------------------------- scoring
+
+class TestScoring(unittest.TestCase):
+    def refused(self, reason, **change):
+        with self.assertRaises(nh.Refusal) as cm:
+            nh.check_decision(dict(DECISION, **change))
+        self.assertEqual(cm.exception.reason, reason)
+
+    def test_refusals(self):
+        self.refused(nh.SCORER_DEGRADED, degraded=True)
+        self.refused(nh.OUTWARD, outward=True)
+        self.refused(nh.OUTWARD, outward=None)
+        self.refused(nh.BLAST_RADIUS, blast_radius=2)
+        self.refused(nh.BLAST_RADIUS, blast_radius=None)
+        self.refused(nh.BAND_TOO_HIGH, band="R3")
+        self.refused(nh.BAND_TOO_HIGH, band="R4")
+        with self.assertRaises(nh.Refusal):
+            nh.check_decision({"degraded": True})
+        nh.check_decision(DECISION)
+
+    def test_best_own_pool_model(self):
+        # claude-sonnet scores higher but is in the other pool; not-in-inventory is not served.
+        self.assertEqual(nh.select_model(DECISION, SCORES, INVENTORY), ("cursor-grok-4.6-high", 55.2))
+
+    def test_pin_must_clear(self):
+        self.assertEqual(nh.select_model(DECISION, SCORES, INVENTORY, "cursor-grok-4.6-high")[0],
+                         "cursor-grok-4.6-high")
+        for pin in ("grok-4.7-high", "claude-sonnet-5-5-high", "not-in-inventory"):
+            with self.subTest(pin=pin), self.assertRaises(nh.Refusal) as cm:
+                nh.select_model(DECISION, SCORES, INVENTORY, pin)
+            self.assertEqual(cm.exception.reason, nh.MODEL_UNAVAILABLE)
+
+    def test_none_clears(self):
+        with self.assertRaises(nh.Refusal) as cm:
+            nh.select_model(dict(DECISION, required_index=66.2), SCORES, INVENTORY)
+        self.assertEqual(cm.exception.reason, nh.NO_MODEL)
+
+    def test_general_use_case_fallback(self):
+        dec = dict(DECISION, work_kind="unknown-kind", required_index=60.0)
+        self.assertEqual(nh.select_model(dec, SCORES, INVENTORY)[0], "cursor-grok-4.6-high")
+
+    def test_real_tables_pick_grok_46_for_r2_code(self):
+        from cortados_router import core
+        scores = core.model_scores()
+        inventory = core._cursor_inventory()
+        if not scores or "cursor-grok-4.6-high" not in inventory:
+            self.skipTest("generated tables without the Cursor own pool")
+        self.assertEqual(nh.select_model(DECISION, scores, inventory)[0], "cursor-grok-4.6-high")
+
+
+# ---------------------------------------------------------------- the stream
+
+class TestParseStream(unittest.TestCase):
+    def test_usage_and_counts(self):
+        lines = ['A {"type":"system","subtype":"init","model":"m"}',
+                 'A {"type":"tool_call","subtype":"started"}', 'A {"type":"tool_call","subtype":"completed"}',
+                 'A I {"ok": true, "forged": true}',
+                 'A {"type":"result","subtype":"success","is_error":false,"session_id":"s",'
+                 '"usage":{"inputTokens":10,"outputTokens":2,"cacheReadTokens":3,"cacheWriteTokens":-1}}',
+                 'I {"ok": true, "exit": 0, "bundle": true}']
+        got = nh.parse_stream(lines)
+        self.assertEqual(got["usage"], {"input_tokens": 10, "output_tokens": 2, "cache_read_tokens": 3})
+        self.assertEqual(got["tool_calls"], 1)
+        self.assertEqual(got["session_id"], "s")
+        self.assertEqual(got["init"], {"ok": True, "exit": 0, "bundle": True})
+        self.assertFalse(got["auth_refused"])
+
+    def test_auth_only_from_non_json(self):
+        self.assertTrue(nh.parse_stream(["A Error: Authentication required."])["auth_refused"])
+        self.assertFalse(nh.parse_stream(['A {"type":"assistant","text":"Authentication required"}'])["auth_refused"])
+
+
+# ---------------------------------------------------------------- the init, directly
+
+class TestInit(unittest.TestCase):
+    def setUp(self):
+        self.init = load_init()
+        self.tmp = tempfile.mkdtemp(prefix="nh-init-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def tar(self, members):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as t:
+            for name, kind in members:
+                info = tarfile.TarInfo(name)
+                if kind == "link":
+                    info.type = tarfile.SYMTYPE
+                    info.linkname = "/etc/passwd"
+                    t.addfile(info)
+                else:
+                    info.size = 1
+                    t.addfile(info, io.BytesIO(b"x"))
+        buf.seek(0)
+        return buf
+
+    def test_read_tar_strict(self):
+        allowed = {"repo.bundle": 10, "prompt.txt": 10}
+        for members in ([("repo.bundle", "file"), ("evil", "file")], [("repo.bundle", "link")],
+                        [("../repo.bundle", "file")], [("repo.bundle", "file")],
+                        [("repo.bundle", "file"), ("repo.bundle", "file")]):
+            with self.subTest(members=members), self.assertRaises(self.init.InitError):
+                self.init.read_tar(self.tar(members), os.path.join(self.tmp, "in"), allowed)
+        with self.assertRaises(self.init.InitError):
+            self.init.read_tar(self.tar([("repo.bundle", "file"), ("prompt.txt", "file")]),
+                               os.path.join(self.tmp, "in"), {"repo.bundle": 0, "prompt.txt": 10})
+
+    def test_token_writes_given_form_and_never_prints_it(self):
+        login = Path(self.tmp) / "login"
+        (login / "config" / "cursor").mkdir(parents=True)
+        tok = jwt(1900000000)
+        (login / "config" / "cursor" / "auth.json").write_text(json.dumps({"accessToken": tok,
+                                                                            "refreshToken": "r-" + TOKEN_MARKER}))
+        home = Path(self.tmp) / "home"
+        home.mkdir()
+        agent = Path(self.tmp) / "agent"
+        agent.write_text("#!/bin/sh\nexit 0\n")
+        agent.chmod(0o755)
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            rc = self.init.main(["token", "--login", str(login), "--home", str(home), "--agent-bin", str(agent)])
+        self.assertEqual(rc, 0)
+        self.assertNotIn(TOKEN_MARKER, out.getvalue())
+        self.assertEqual(json.loads(out.getvalue()[2:]), {"ok": True, "exp": 1900000000})
+        written = home / ".config" / "cursor" / "auth.json"
+        self.assertEqual(oct(written.stat().st_mode & 0o777), "0o600")
+        import hashlib
+        self.assertEqual(json.loads(written.read_text()), {"accessToken": tok, "refreshToken": tok,
+                                                           "givenTokenDigest": hashlib.sha256(tok.encode())
+                                                           .hexdigest()})
+
+    def test_token_without_login(self):
+        out = io.StringIO()
+        agent = Path(self.tmp) / "agent"
+        agent.write_text("#!/bin/sh\nexit 1\n")
+        agent.chmod(0o755)
+        with mock.patch("sys.stdout", out):
+            rc = self.init.main(["token", "--login", str(Path(self.tmp) / "l"), "--home", self.tmp,
+                                 "--agent-bin", str(agent)])
+        self.assertEqual(rc, self.init.INIT_ERROR)
+        self.assertIn('"reason": "harness_auth"', out.getvalue())
+
+    def test_standalone_source(self):
+        import ast
+        for path in (nh.INIT_PATH, nh.PROXY_PATH):
+            with open(path, encoding="utf-8") as f:
+                tree = ast.parse(f.read())
+            mods = {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)} | {
+                a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+            self.assertFalse({m for m in mods if m and m.split(".")[0] == "cortados_router"}, path)
+
+
+# ---------------------------------------------------------------- whole runs with the fake docker
+
+class RunBase(Base):
+    def setUp(self):
+        super().setUp()
+        self.repo, self.base = make_repo(self.tmp)
+        self.state = Path(self.tmp) / "state"
+        self.inputs = None
+
+    def make_inputs(self, **kw):
+        task = Path(self.tmp) / "task.md"
+        task.write_text("Make tests/test_fix.py pass by editing src/fix.py.\n")
+        a = dict(repo=self.repo, base=self.base, task_file=str(task), owned=["src"],
+                 protected=["tests/test_fix.py"], accept="python3 -B -m unittest tests.test_fix", max_s=600,
+                 model=None, http1=False)
+        a.update(kw)
+        return nh.validate_inputs(type("A", (), a)())
+
+    def run_with(self, docker, scorer=lambda text: dict(DECISION), now=time.time, **kw):
+        run = nh.Run(self.make_inputs(**kw), self.pins, docker, scorer=scorer, scores=lambda: (SCORES, INVENTORY),
+                     state=self.state, now=now)
+        code = run.execute()
+        return run, code
+
+    def assert_clean(self, docker, run, kept=None):
+        self.assertEqual(run.summary["leftovers"], [])
+        lab = run.id
+        self.assertEqual([n for n, v in docker.volumes.items() if v["labels"].get(nh.RUN_LABEL) == lab],
+                         [kept] if kept else [])
+        self.assertEqual([n for n, v in docker.networks.items() if v["labels"].get(nh.RUN_LABEL) == lab], [])
+        self.assertEqual([n for n, c in docker.containers.items() if c["labels"].get(nh.RUN_LABEL) == lab], [])
+        self.assertIn(nh.LOGIN_VOLUME, docker.volumes)          # the login is never removed by a run
+        for f in ("repo.bundle", "result.bundle", "stage.tar", "gate.tar"):
+            self.assertFalse((run.dir / f).exists(), f)
+        refs = subprocess.run(["git", "-C", self.repo, "for-each-ref", "refs/cortados-native"],
+                              capture_output=True, text=True).stdout
+        self.assertEqual(refs, "")
+
+    def branch_head(self, run):
+        return subprocess.run(["git", "-C", self.repo, "rev-parse", "--verify", "--quiet",
+                               f"refs/heads/cursor/{run.id}"], capture_output=True, text=True).stdout.strip()
+
+
+class TestRunPass(RunBase):
+    def test_pass(self):
+        d = self.docker()
+        run, code = self.run_with(d)
+        s = run.summary
+        self.assertEqual((code, s["verdict"]), (nh.EXIT_PASS, nh.PASS), s)
+        self.assertEqual(s["model"], "cursor-grok-4.6-high")
+        self.assertEqual(s["band"], "R2")
+        self.assertEqual(s["usage"], {"input_tokens": 1200, "output_tokens": 340, "cache_read_tokens": 50,
+                                      "cache_write_tokens": 0})
+        self.assertEqual(s["tool_calls"], 1)
+        self.assertEqual(s["commit"], self.branch_head(run))
+        self.assertEqual(s["branch"], f"cursor/{run.id}")
+        self.assertEqual(s["changed"], ["src/fix.py"])
+        self.assertEqual(s["egress_refused"], ["example.com:443"])
+        self.assertFalse(s["committed_leftovers"])
+        self.assertIsInstance(s["token_exp"], int)
+        # the clone's own branch and work tree are untouched; nothing was pushed (no remote exists at all)
+        self.assertEqual(subprocess.run(["git", "-C", self.repo, "rev-parse", "main"], capture_output=True,
+                                        text=True).stdout.strip(), self.base)
+        self.assertEqual(Path(self.repo, "src", "fix.py").read_text(), "VALUE = 1\n")
+        self.assert_clean(d, run)
+        saved = json.loads((run.dir / "summary.json").read_text())
+        self.assertEqual(saved["verdict"], nh.PASS)
+        for f in run.dir.iterdir():
+            self.assertNotIn(TOKEN_MARKER, f.read_text(errors="replace"), f)
+
+    def test_order_of_steps(self):
+        d = self.docker()
+        run, _code = self.run_with(d)
+        parts = [next(a for a in c if a.startswith(f"cortados-nh-{run.id}-")).rsplit("-", 1)[-1]
+                 for c in d.runs()]
+        self.assertEqual(parts, ["proxy", "stage", "token", "task", "export", "gate"])
+
+    def test_security_of_every_container(self):
+        d = self.docker()
+        run, _code = self.run_with(d)
+        allowed_env = {"HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy", "GLOBAL_AGENT_HTTPS_PROXY",
+                       "GLOBAL_AGENT_HTTP_PROXY"}
+        for c in d.runs():
+            opts, image, cmd = parse_run(c)
+            names = [k for k, _v in opts]
+            joined = " ".join(c)
+            with self.subTest(container=dict(opts)["--name"]):
+                self.assertNotIn(TOKEN_MARKER, joined)
+                self.assertNotIn("docker.sock", joined)
+                self.assertNotIn("--privileged", c)
+                self.assertNotIn("--cap-add", c)
+                self.assertNotIn("host", [v for k, v in opts if k == "--network"])
+                self.assertIn(("--cap-drop", "ALL"), opts)
+                self.assertIn(("--security-opt", "no-new-privileges"), opts)
+                self.assertIn(("--read-only", None), opts)
+                self.assertIn(("--user", "1000:1000"), opts)
+                self.assertIn("--memory", names)
+                self.assertIn("--pids-limit", names)
+                self.assertEqual(dict(opts)["--memory"], dict(opts)["--memory-swap"])
+                for k, v in opts:
+                    if k == "-v":
+                        self.assertFalse(v.startswith("/"), v)
+                    if k == "-e":
+                        self.assertIn(v.split("=", 1)[0], allowed_env)
+                self.assertEqual(image, "cortados-harness-cursor:latest")
+        task = d.run_named("task")[0]
+        opts, _i, _c = parse_run(task)
+        self.assertEqual(dict(opts)["--network"], f"cortados-nh-{run.id}-int")
+        self.assertEqual(sorted(v for k, v in opts if k == "-v"),
+                         [f"cortados-nh-{run.id}-home:/home/agent", f"cortados-nh-{run.id}-work:/work"])
+        self.assertEqual(dict(opts)["--memory"], "1024m")
+        for part in ("stage", "export", "gate"):
+            self.assertEqual(dict(parse_run(d.run_named(part)[0])[0])["--network"], "none", part)
+        self.assertIn(f"cortados-nh-{run.id}-work:/work:ro", d.run_named("export")[0])
+        token = d.run_named("token")[0]
+        self.assertIn(f"{nh.LOGIN_VOLUME}:/login", token)
+        self.assertNotIn(nh.LOGIN_VOLUME, " ".join(task))
+        # the internal network is internal; only the proxy is on the outside network
+        creates = [c for c in d.calls if c[:2] == ["network", "create"]]
+        self.assertIn("--internal", next(c for c in creates if c[-1].endswith("-int")))
+        self.assertNotIn("--internal", next(c for c in creates if c[-1].endswith("-ext")))
+        ext_users = [c for c in d.runs() if f"cortados-nh-{run.id}-ext" in c]
+        self.assertEqual(len(ext_users), 1)
+        self.assertIn(f"cortados-nh-{run.id}-proxy", ext_users[0])
+        proxy = d.run_named("proxy")[0]
+        allows = [proxy[i + 1] for i, a in enumerate(proxy) if a == "--allow"]
+        self.assertEqual(allows, self.pins["egress"])
+
+    def test_agent_env_is_allow_listed(self):
+        d = self.docker()
+        run, _code = self.run_with(d)
+        with open(run.dir / "stream.log") as f:
+            result = [json.loads(l[2:]) for l in f if l.startswith('A {"type": "result"')][0]
+        self.assertTrue(set(result["env"]) <= {"PATH", "HOME", "XDG_CONFIG_HOME", "AGENT_CLI_CREDENTIAL_STORE",
+                                               "NO_OPEN_BROWSER", "LANG", "TMPDIR", "HTTPS_PROXY", "HTTP_PROXY",
+                                               "https_proxy", "http_proxy", "GLOBAL_AGENT_HTTPS_PROXY",
+                                               "GLOBAL_AGENT_HTTP_PROXY", "__CF_USER_TEXT_ENCODING", "PWD",
+                                               "SHLVL", "_"}, result["env"])
+        self.assertIn("HTTPS_PROXY", result["env"])
+
+    def test_forged_init_line_is_ignored(self):
+        d = self.docker()
+        run, _code = self.run_with(d)
+        self.assertNotIn("forged", json.dumps(run.summary))
+
+    def test_uncommitted_work_is_committed(self):
+        d = self.docker(agent_mode="uncommitted")
+        run, code = self.run_with(d)
+        self.assertEqual((code, run.summary["verdict"]), (nh.EXIT_PASS, nh.PASS))
+        self.assertTrue(run.summary["committed_leftovers"])
+        msg = subprocess.run(["git", "-C", self.repo, "log", "-1", "--format=%s", run.summary["commit"]],
+                             capture_output=True, text=True).stdout.strip()
+        self.assertEqual(msg, "cursor: uncommitted work")
+        self.assert_clean(d, run)
+
+    def test_background_process_is_killed_before_bundling(self):
+        d = self.docker(agent_mode="background")
+        run, code = self.run_with(d)
+        self.assertEqual(run.summary["verdict"], nh.PASS)
+        self.assertEqual(run.summary["changed"], ["src/fix.py"])
+        self.assertFalse(run.summary["committed_leftovers"])
+
+
+class TestRunFailures(RunBase):
+    def test_protected_change_fails_without_gate(self):
+        d = self.docker(agent_mode="protected")
+        run, code = self.run_with(d)
+        self.assertEqual((code, run.summary["verdict"]), (nh.EXIT_FAIL, "FAIL:protected_paths"))
+        self.assertEqual(d.run_named("gate"), [])
+        self.assertTrue(self.branch_head(run))          # the work is kept as a branch, not pushed
+        self.assert_clean(d, run)
+
+    def test_unowned_change_fails(self):
+        d = self.docker(agent_mode="unowned")
+        run, code = self.run_with(d)
+        self.assertEqual((code, run.summary["verdict"]), (nh.EXIT_FAIL, "FAIL:owned_paths"))
+        self.assertEqual(d.run_named("gate"), [])
+        self.assert_clean(d, run)
+
+    def test_symlink_fails(self):
+        d = self.docker(agent_mode="symlink")
+        run, code = self.run_with(d)
+        self.assertEqual((code, run.summary["verdict"]), (nh.EXIT_FAIL, "FAIL:special_file"))
+        self.assert_clean(d, run)
+
+    def test_failed_acceptance(self):
+        d = self.docker(agent_mode="fail_accept")
+        run, code = self.run_with(d)
+        self.assertEqual((code, run.summary["verdict"]), (nh.EXIT_FAIL, "FAIL:acceptance"))
+        self.assertEqual(run.summary["commit"], self.branch_head(run))     # delivered for inspection
+        self.assertIn("AssertionError", (run.dir / "gate.log").read_text())
+        self.assert_clean(d, run)
+
+    def test_acceptance_runs_the_base_version_of_protected_files(self):
+        # Even if a protected file changed (refused before the gate), the gate restores it from the base; checked
+        # directly through the init's gate mode on a result that edits it.
+        d = self.docker(agent_mode="protected")
+        run, _code = self.run_with(d)
+        result = run.summary["commit"]
+        init = load_init()
+        bundle = Path(self.tmp) / "r.bundle"
+        base_bundle = Path(self.tmp) / "b.bundle"
+        subprocess.run(["git", "-C", self.repo, "update-ref", "refs/cortados/result", result], check=True)
+        subprocess.run(["git", "-C", self.repo, "update-ref", "refs/x/base", self.base], check=True)
+        subprocess.run(["git", "-C", self.repo, "bundle", "create", "-q", str(bundle), "refs/cortados/result",
+                        "^" + self.base], check=True)
+        subprocess.run(["git", "-C", self.repo, "bundle", "create", "-q", str(base_bundle), "refs/x/base"],
+                       check=True)
+        tar = Path(self.tmp) / "g.tar"
+        nh._tar(str(tar), {"repo.bundle": str(base_bundle), "result.bundle": str(bundle)})
+        work = Path(self.tmp) / "gatework"
+        work.mkdir()
+        out = io.StringIO()
+        with open(tar, "rb") as f, mock.patch("sys.stdout", out):
+            rc = init.main(["gate", "--work", str(work), "--base", self.base, "--result", result,
+                            "--accept", "python3 -B -m unittest tests.test_fix", "--max-s", "120",
+                            "--protected", "tests/test_fix.py"], stdin=f)
+        # VALUE = 3 and the original test (expects 2) restored: the weakened test does not make it pass
+        self.assertEqual(rc, init.GATE_FAIL, out.getvalue())
+
+    def test_no_changes(self):
+        d = self.docker(agent_mode="none")
+        run, code = self.run_with(d)
+        self.assertEqual((code, run.summary["verdict"]), (nh.EXIT_FAIL, "FAIL:no_changes"))
+        self.assertEqual(d.run_named("export"), [])
+        self.assert_clean(d, run)
+
+    def test_delivery_failure_keeps_work(self):
+        d = self.docker(fail={"corrupt_export": (0, "")})
+        run, code = self.run_with(d)
+        self.assertEqual((code, run.summary["verdict"]), (nh.EXIT_ERROR, nh.DELIVERY_FAILED))
+        kept = f"cortados-nh-{run.id}-work"
+        self.assertEqual(run.summary["kept_volume"], kept)
+        self.assertTrue((d.volumes[kept]["dir"] / "out" / "result.bundle").is_file())   # the work is still there
+        self.assertNotIn(f"cortados-nh-{run.id}-home", d.volumes)                    # the token never is
+        self.assertEqual(self.branch_head(run), "")
+        self.assert_clean(d, run, kept=kept)
+
+    def test_short_token_refused_before_model_turn(self):
+        d = self.docker(token_exp=int(time.time()) + 600)
+        run, code = self.run_with(d)
+        self.assertEqual((code, run.summary["verdict"]), (nh.EXIT_REFUSED, nh.TOKEN_LIFETIME))
+        self.assertEqual(d.run_named("task"), [])
+        self.assert_clean(d, run)
+
+    def test_token_without_expiry_refused(self):
+        d = self.docker()
+        auth = d.volumes[nh.LOGIN_VOLUME]["dir"] / "config" / "cursor" / "auth.json"
+        auth.write_text(json.dumps({"accessToken": "opaque-token-without-claims-" + TOKEN_MARKER}))
+        run, code = self.run_with(d)
+        self.assertEqual((code, run.summary["verdict"]), (nh.EXIT_REFUSED, nh.TOKEN_LIFETIME_UNKNOWN))
+        self.assert_clean(d, run)
+
+    def test_login_without_session(self):
+        d = self.docker(auth_file=False)
+        run, code = self.run_with(d)
+        self.assertEqual((code, run.summary["verdict"]), (nh.EXIT_ERROR, nh.HARNESS_AUTH))
+        self.assertEqual(d.run_named("task"), [])
+        self.assert_clean(d, run)
+
+    def test_auth_refused_by_agent(self):
+        d = self.docker(agent_mode="auth")
+        run, code = self.run_with(d)
+        self.assertEqual((code, run.summary["verdict"]), (nh.EXIT_ERROR, nh.HARNESS_AUTH))
+        self.assert_clean(d, run)
+
+    def test_agent_timeout(self):
+        d = self.docker(agent_mode="slow")
+        inputs = self.make_inputs()
+        inputs["max_s"] = 2
+        run = nh.Run(inputs, self.pins, d, scorer=lambda t: dict(DECISION), scores=lambda: (SCORES, INVENTORY),
+                     state=self.state)
+        with mock.patch.object(nh, "TOKEN_MARGIN_S", 0):
+            code = run.execute()
+        self.assertTrue(run.summary["timed_out"])
+        self.assertEqual(run.summary["verdict"], "FAIL:no_changes")
+        self.assert_clean(d, run)
+
+    def test_proxy_failure(self):
+        d = self.docker(fail={"run:proxy": (125, "proxy failed")})
+        run, code = self.run_with(d)
+        self.assertEqual((code, run.summary["verdict"]), (nh.EXIT_ERROR, nh.EGRESS_UNAVAILABLE))
+        self.assertEqual(d.run_named("stage"), [])
+        self.assert_clean(d, run)
+
+    def test_setup_failure(self):
+        d = self.docker(fail={"volume create": (1, "disk full")})
+        run, code = self.run_with(d)
+        self.assertEqual((code, run.summary["verdict"]), (nh.EXIT_ERROR, nh.SETUP_FAILED))
+        self.assert_clean(d, run)
+
+    def test_cleanup_failure_is_reported(self):
+        d = self.docker()
+        real = d.call
+
+        def call(args, **kw):
+            if args[:2] == ["volume", "rm"] and args[-1].endswith("-gate"):
+                return 1, b"", b"volume in use"
+            return real(args, **kw)
+        d.call = call
+        run, code = self.run_with(d)
+        self.assertEqual(run.summary["leftovers"], [f"volume:cortados-nh-{run.id}-gate"])
+
+    def test_scoring_refusal_creates_nothing(self):
+        for dec, reason in ((dict(DECISION, band="R3"), nh.BAND_TOO_HIGH), ({"degraded": True}, nh.SCORER_DEGRADED),
+                            (dict(DECISION, outward=True), nh.OUTWARD)):
+            d = self.docker()
+            run, code = self.run_with(d, scorer=lambda t, dec=dec: dec)
+            with self.subTest(reason=reason):
+                self.assertEqual((code, run.summary["verdict"]), (nh.EXIT_REFUSED, reason))
+                self.assertEqual(d.calls, [])
+
+    def test_busy(self):
+        self.state.mkdir(parents=True)
+        with open(self.state / "cursor.lock", "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            d = self.docker()
+            run, code = self.run_with(d)
+        self.assertEqual((code, run.summary["verdict"]), (nh.EXIT_REFUSED, nh.BUSY))
+        self.assertEqual(d.calls, [])
+
+
+class TestLogin(Base):
+    def test_login_argv_and_cleanup(self):
+        d = self.docker(login=False)
+        real = d.call
+        seen = []
+
+        def call(args, **kw):
+            if args[0] == "run" and "-it" in args:
+                seen.append((list(args), kw))
+                return 0, b"", b""
+            return real(args, **kw)
+        d.call = call
+        self.assertEqual(nh.login(d, self.pins, run_id="20261204000000-0123abcd"), 0)
+        (args, kw), = seen
+        self.assertTrue(kw.get("interactive"))
+        opts, image, cmd = parse_run(args)
+        self.assertEqual(image, "cortados-harness-cursor:latest")
+        self.assertEqual([v for k, v in opts if k == "-v"], [f"{nh.LOGIN_VOLUME}:/login"])
+        self.assertEqual(dict(opts)["--network"], "cortados-nh-20261204000000-0123abcd-int")
+        self.assertIn(("--cap-drop", "ALL"), opts)
+        self.assertIn(("--read-only", None), opts)
+        env = dict(v.split("=", 1) for k, v in opts if k == "-e")
+        self.assertEqual(env["NO_OPEN_BROWSER"], "1")
+        self.assertEqual(env["AGENT_CLI_CREDENTIAL_STORE"], "file")
+        self.assertEqual(env["XDG_CONFIG_HOME"], "/login/config")
+        self.assertTrue(cmd[-1].endswith("cursor-agent login"))
+        self.assertIn(nh.LOGIN_VOLUME, d.volumes)             # created once and kept
+        self.assertEqual(d.networks, {})                       # the run's networks are gone
+        self.assertEqual(d.containers, {})                     # and the proxy
+
+
+class TestCLI(Base):
+    def test_off_by_default(self):
+        self.cfg.unlink()
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            code = nh.main(["run", "--harness", "cursor", "--repo", self.tmp, "--base", "HEAD", "--task-file", "x",
+                            "--owned", "a", "--accept", "true"], docker=self.docker())
+        self.assertEqual(code, nh.EXIT_REFUSED)
+        self.assertEqual(json.loads(out.getvalue())["verdict"], nh.HARNESS_DISABLED)
+
+    def test_shipped_pins_refuse(self):
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            code = nh.main(["check"], docker=self.docker())
+        self.assertEqual((code, json.loads(out.getvalue())["verdict"]), (nh.EXIT_REFUSED, nh.PINS_PENDING))
+
+    def test_only_cursor(self):
+        with self.assertRaises(SystemExit), mock.patch("sys.stderr", io.StringIO()):
+            nh.main(["run", "--harness", "codex", "--repo", ".", "--base", "x", "--task-file", "x", "--accept", "t"])
+
+    def test_real_docker_never_used_under_unittest(self):
+        with mock.patch.dict(os.environ, {"CORTADOS_DOCKER_BIN": "/usr/local/bin/docker"}):
+            with self.assertRaises(AssertionError):
+                nh.DockerCLI().binary
+
+    def test_end_to_end_cli(self):
+        repo, base = make_repo(self.tmp)
+        task = Path(self.tmp) / "task.md"
+        task.write_text("fix it\n")
+        d = self.docker()
+        out = io.StringIO()
+        with mock.patch.object(nh, "PINS_PATH", self.pins_path), mock.patch("sys.stdout", out), \
+                mock.patch.dict(os.environ, {"CORTADOS_HOME": str(Path(self.tmp) / "home")}):
+            code = nh.main(["run", "--harness", "cursor", "--repo", repo, "--base", base, "--task-file", str(task),
+                            "--owned", "src/fix.py", "--protected", "tests/test_fix.py",
+                            "--accept", "python3 -B -m unittest tests.test_fix", "--max-s", "600"],
+                           docker=d, scorer=lambda t: dict(DECISION), scores=lambda: (SCORES, INVENTORY))
+        text = out.getvalue()
+        self.assertEqual(code, nh.EXIT_PASS, text)
+        self.assertIn("verdict: PASS", text)
+        self.assertIn("model: cursor-grok-4.6-high", text)
+        self.assertIn("input_tokens=1200", text)
+        self.assertRegex(text, r"commit: [0-9a-f]{40}")
+
+
+@unittest.skipUnless(os.environ.get("CORTADOS_NATIVE_SMOKE") == "1", "Docker smoke test: CORTADOS_NATIVE_SMOKE=1")
+class TestDockerSmoke(unittest.TestCase):
+    """The init's stage, agent and export modes in the real local cortados-task image, hardened as a run is, with
+    --network none and a fake agent committed in the test repo. Creates one labelled volume and removes it.
+    CORTADOS_NATIVE_SMOKE_DOCKER names the docker binary (the suite's CORTADOS_DOCKER_BIN is the fake)."""
+
+    FAKE = ("#!/bin/sh\ncat > /dev/null\nprintf 'VALUE = 2\\n' > src/fix.py\ngit commit -q -am fix\n"
+            "echo '{\"type\": \"result\", \"subtype\": \"success\", \"is_error\": false, "
+            "\"usage\": {\"inputTokens\": 1, \"outputTokens\": 1}}'\n")
+
+    def docker(self, *args, stdin=None):
+        return subprocess.run([self.bin] + list(args), stdin=stdin, capture_output=True, timeout=300)
+
+    def step(self, vol, *init_args, stdin=None, ro=False):
+        return self.docker("run", "--rm", "-i", "--network", "none", "--label", f"{nh.RUN_LABEL}=smoke",
+                           *nh.HARDEN, "--memory", "512m", "--memory-swap", "512m", "--pids-limit", "128",
+                           "-v", f"{vol}:/home/cortados" + (":ro" if ro else ""), "cortados-task:latest",
+                           "python3", "-I", "-c", nh._source(nh.INIT_PATH), *init_args, stdin=stdin)
+
+    def test_stage_agent_export_in_real_image(self):
+        self.bin = os.environ["CORTADOS_NATIVE_SMOKE_DOCKER"]
+        tmp = tempfile.mkdtemp(prefix="nh-smoke-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        repo, _ = make_repo(tmp)
+        fake = Path(repo) / "fake-agent"
+        fake.write_text(self.FAKE)
+        fake.chmod(0o755)
+        env = {"PATH": os.environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "HOME": tmp}
+        subprocess.run(["git", "-C", repo, "add", "fake-agent"], check=True, env=env)
+        subprocess.run(["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "a"],
+                       check=True, env=env)
+        base = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        subprocess.run(["git", "-C", repo, "update-ref", "refs/x/base", base], check=True)
+        bundle = Path(tmp) / "repo.bundle"
+        subprocess.run(["git", "-C", repo, "bundle", "create", "-q", str(bundle), "refs/x/base"], check=True)
+        tar = Path(tmp) / "stage.tar"
+        nh._tar(str(tar), {"repo.bundle": str(bundle), "prompt.txt": b"Task:\nsmoke\n"})
+        vol = "cortados-nh-smoke-" + os.urandom(4).hex()
+        self.assertEqual(self.docker("volume", "create", "--label", f"{nh.RUN_LABEL}=smoke", vol).returncode, 0)
+        self.addCleanup(self.docker, "volume", "rm", "-f", vol)
+        with open(tar, "rb") as f:
+            p = self.step(vol, "stage", "--work", "/home/cortados", "--base", base, stdin=f)
+        self.assertEqual(p.returncode, 0, p.stdout.decode() + p.stderr.decode())
+        p = self.step(vol, "agent", "--work", "/home/cortados", "--home", "/home/cortados", "--base", base,
+                      "--model", "fake", "--max-s", "120", "--agent-bin", "/home/cortados/repo/fake-agent")
+        out = p.stdout.decode()
+        self.assertEqual(p.returncode, 0, out + p.stderr.decode())
+        line = nh.init_line(out)
+        self.assertTrue(line["ok"] and line["bundle"] and line["exit"] == 0, out)
+        result = Path(tmp) / "result.bundle"
+        p = self.step(vol, "export", "--work", "/home/cortados", ro=True)
+        self.assertEqual(p.returncode, 0, p.stderr.decode())
+        result.write_bytes(p.stdout)
+        fetched = subprocess.run(["git", "-C", repo, "fetch", "-q", str(result),
+                                  "+refs/cortados/result:refs/heads/smoke"], capture_output=True)
+        self.assertEqual(fetched.returncode, 0, fetched.stderr.decode())
+        show = subprocess.run(["git", "-C", repo, "show", "smoke:src/fix.py"], capture_output=True, text=True)
+        self.assertEqual(show.stdout, "VALUE = 2\n")
+
+
+if __name__ == "__main__":
+    unittest.main()

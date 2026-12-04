@@ -1,0 +1,194 @@
+# Hybrid harness, slice 1: one whole task in Cursor's own agent, in Docker
+
+Status 2026-12-04: **built and tested with fakes only. Off by default. No live run.** Nothing in this slice has
+downloaded the Cursor package, built the Cursor image, signed in to Cursor, run `cursor-agent` or a model turn, created a
+login volume or changed live config. Those steps are the owner's, in the runbook below (§6).
+
+Design source: the plan in task `t20261204085546-4b495073` (sections 1–4), checked against the installed
+`cursor-agent` 2026.12.02-8b70b6c (macOS bundle, read as code, never run), `docs/PRD-HYBRID-HARNESS-CONTAINERS.md` and
+`docs/CONTAINER-PER-TASK.md`. Corrections to the plan are in §7.
+
+This slice is a **standalone command-line launcher**. It does not touch `child_tasks.py`, `container_runner.py` or
+`isolation.py` (#195 changes them); `start_task(harness="cursor")` is slice 2.
+
+## 1. What it does
+
+```sh
+export CORTADOS_DOCKER_BIN=/Applications/Docker.app/Contents/Resources/bin/docker
+python3 -B -m cortados_router.native_harness run --harness cursor \
+  --repo <host clone> --base <commit> --task-file task.md \
+  --owned <path> [--owned <path> ...] --protected <path> [...] \
+  --accept '<acceptance command>' [--max-s 3600] [--model <cursor model id>]
+```
+
+1. **Switch.** Refused (`harness_disabled`) unless `~/.config/cortados/harnesses.json` (override:
+   `CORTADOS_HARNESSES_CONFIG`) is valid JSON and says `"cursor": {"pins": true, ...}`. Missing, unreadable, unknown
+   keys or wrong types: refused, the fixed reason names the problem, never the file's contents.
+2. **Pins.** `integrations/container/cursor-pins.json` pins the cursor-agent version, the package URL template, its
+   SHA-256 per architecture and the egress allow-list. While the checksum for the Docker server's architecture is
+   `pending-first-build` every run is refused (`cursor_pins_pending`). The local image `cortados-harness-cursor:latest` must carry the label
+   `cortados.cursor-pins` = SHA-256 of the pin entry and `cortados.base-pins` = the `cortados-task` pin hash
+   (`container_images.expected_label`); otherwise `image_missing` / `image_pins_mismatch`.
+3. **Inputs.** `--repo` is a git work tree or bare clone, `--base` a commit in it; `--owned` / `--protected` are
+   repo-relative, normalised paths (no `..`, no absolute paths, no `.git`); owned and protected do not overlap;
+   `--accept` is required; the task file is UTF-8, at most 200 000 bytes.
+4. **Score.** S1 scores the task text once (`core.decide`, then `core.resolve` for band and required index). Refused:
+   a degraded scorer (`scorer_degraded`), `outward` not exactly false (`outward_effect`), blast radius above 1
+   (`blast_radius`), band R3 or R4 (`band_too_high`).
+5. **Model.** The best-scoring model of Cursor's **own** pool (`pool: cursor-models` in `model-scores.generated.json`)
+   whose use-case index clears the required index and which is in the Cursor inventory. `--model` (the owner's pin)
+   must be such a model too. None: `no_model_clears_band`.
+6. **One run at a time.** A non-blocking `flock` on `$CORTADOS_HOME/native-harness/cursor.lock` (`busy`).
+7. **Resources**, all named `cortados-nh-<run>-*` and labelled `cortados.native-run=<run>`: an internal network (no
+   route out), an outside network (the proxy only), the proxy container, and volumes `work`, `home` (the per-run
+   token), `gate`.
+8. **Egress proxy** (`cortados_router/egress_proxy.py`, its source passed to `python3 -I -c` in the proxy container, so
+   the proxy is always the reviewed repo copy): HTTP `CONNECT` only, to the pinned `host:443` list only. Refused: any
+   other host or port, IP literals in every spelling (dotted, integer, hex, octal, IPv6, bracketed), userinfo,
+   percent-encoding, trailing dots, plain HTTP requests (so no request is relayed and no redirect is followed), and an
+   allowed name that resolves to any address that is not globally routable (DNS rebinding to the host, the Docker
+   networks, loopback, link-local, metadata 169.254.169.254). It connects to the address it checked, never re-resolves.
+9. **Stage.** A container with `--network none` receives the repo as a git bundle of the base commit plus the prompt
+   on stdin (a tar stream) and clones it into the `work` volume. The host clone is never mounted.
+10. **Token.** A container holding the login volume `cortados-cursor-login` (rw) and the run's `home` volume, behind the
+    proxy, runs `cursor-agent status` (lets the CLI refresh its session), then writes only the **access token** into
+    `home` in the CLI's given-token form (`accessToken` = `refreshToken` = the token, `givenTokenDigest` = its SHA-256
+    hex; the form `CURSOR_AUTH_TOKEN` produces, read from the CLI code). It reports the token's `exp` only. A run that
+    would outlast the token (`exp < now + max_s + 300`) is refused (`token_lifetime`) before any model turn.
+11. **Agent.** The task container: `--network` internal only, `--cap-drop ALL`, `no-new-privileges`, read-only root,
+    tmpfs `/tmp`, uid 1000, memory = swap = 1024 MiB, 1 CPU, 512 pids, volumes `work` and `home` only; no host folder,
+    no Docker socket, no keychain, no GitHub token, no router token, no API key in its environment (the init builds the
+    environment from an allow-list). It runs
+    `cursor-agent -p --output-format stream-json --force --trust --sandbox disabled --model <id>` with the prompt on
+    stdin, under `max_s`. After the agent ends the init (PID 1) kills every other process in the container, commits
+    leftovers (`cursor: uncommitted work`, hooks and fsmonitor off) and writes `result.bundle` = `base..HEAD`.
+12. **Export.** A fresh container (`--network none`, `work` read-only) streams `result.bundle` to the host.
+13. **Deliver.** The host fetches the bundle into the clone as branch `cursor/<run>`. **Nothing is pushed.** A failed
+    fetch keeps the `work` volume (named in the report) and ends `delivery_failed`.
+14. **Owned-path audit, on the host** from git data only (`git diff --raw -z base result`): every changed path is
+    owned (`FAIL:owned_paths`), none is protected (`FAIL:protected_paths`), no symlink or submodule is added or changed
+    (`FAIL:special_file`), and the result descends from the base (`FAIL:not_descendant`).
+15. **Acceptance**, in a fresh container with `--network none`, no credentials and the `gate` volume: clone base, fetch
+    the result, check out the exact result commit, restore the protected paths from the base commit, run the
+    acceptance command with `sh -c`. Exit 0 → `PASS`, otherwise `FAIL:acceptance` (124: `FAIL:acceptance_timeout`).
+    `/tmp` there is Docker's default tmpfs (`noexec`); the acceptance is not moved to another `TMPDIR`.
+16. **Cleanup**, always: every container, network and volume of the run is removed (the `home` volume with the token
+    in every case), then listed by label again; anything left is reported (`leftovers`), never hidden.
+
+Output: one JSON summary line (also `$CORTADOS_HOME/native-harness/runs/<run>/summary.json`) with `verdict`,
+`commit`, `branch`, `model`, `band`, `usage` (from the stream's final `result`), `token_exp`, `leftovers`,
+`kept_volume`. Exit: 0 `PASS`; 1 a `FAIL:*`; 2 refused before any model turn (input, switch, pins, score, busy,
+token lifetime); 3 an error, `harness_auth` or `delivery_failed`.
+
+## 2. Files
+
+| File | What |
+|---|---|
+| `cortados_router/native_harness.py` | config switch, pins, scoring and model choice, the docker seam, the run, the event parser, the CLI (`run`, `check`, `login`, `image`) |
+| `cortados_router/egress_proxy.py` | the allow-list CONNECT proxy (stdlib, standalone: no package import) |
+| `integrations/container/native_init.py` | the in-container init: `stage`, `token`, `agent`, `export`, `gate` (stdlib, standalone) |
+| `integrations/container/Dockerfile.cursor` | `cortados-task` + the pinned cursor-agent package; records the checksum on the first build, enforces it after |
+| `integrations/container/cursor-pins.json` | version, URL template, SHA-256 per arch, egress allow-list |
+| `tests/test_native_harness.py`, `tests/test_egress_proxy.py` | the exam (fakes only) |
+
+## 3. Acceptance check (this slice)
+
+```sh
+CORTADOS_HOME=$(mktemp -d) CORTADOS_VENDOR_LANES_CONFIG=/nonexistent CORTADOS_SCARCITY_REFRESH=off \
+  python3 -B -m unittest tests.test_native_harness tests.test_egress_proxy
+```
+
+What the exam covers: the switch (missing / invalid / off / on), pins pending and label mismatch, input validation,
+every scoring refusal and the model choice, the busy lock; the proxy's allow-list, ports, IP literals, DNS answers
+that point inward, plain HTTP and redirects, oversized requests; the `docker` argv of every step (no host path, no
+socket, no privileged flag, no token in any argument, caps and network as specified); the init's modes run for real
+against temporary directories with a fake `cursor-agent`; owned paths, protected paths, special files, a failed
+acceptance command, a failed delivery (work volume kept), and cleanup of every labelled resource on success and on
+every failure path; the owner's `login` command's argv. An optional smoke test (`CORTADOS_NATIVE_SMOKE=1` and
+`CORTADOS_NATIVE_SMOKE_DOCKER=<docker binary>`, skipped by default) runs the init's stage, agent (a fake agent committed
+in the test repo) and export modes in the local `cortados-task:latest` image, hardened and with `--network none`, fetches
+the exported bundle on the host, and removes its volume. It passed on the Air on 2026-12-04 (Docker 29.10.1, arm64).
+
+## 4. Security limits (what the task container gets and does not get)
+
+| Gets | Does not get |
+|---|---|
+| the `work` volume (a clone of the base commit; the prompt) | any host folder, the host clone, the task dir, the router checkout |
+| the `home` volume: the run's access token only | the refresh token, the login volume, the Mac's Cursor login, the keychain |
+| the internal network: only the proxy is reachable | the Docker socket, the host (`host.docker.internal`), the provider, GitHub, every other host |
+| an allow-listed env: `HOME`, `PATH`, `XDG_CONFIG_HOME`, `AGENT_CLI_CREDENTIAL_STORE=file`, proxy variables, `NO_OPEN_BROWSER`, `LANG`, `TMPDIR` | `CURSOR_API_KEY`, `CURSOR_AUTH_TOKEN`, `ANTHROPIC_*`, `GH_TOKEN`, `GITHUB_TOKEN`, the router or provider token |
+
+Residual risk (owner decision 1 in the plan): the agent can read its own access token and send it to the allow-listed
+Cursor hosts, which issued it.
+
+## 5. What is not in this slice
+
+`start_task(harness=...)`, status/cancel/recovery/capacity/export through the task runner (slice 2), steering (slice 3),
+automatic harness choice (slice 4), Codex and Antigravity (slices 5, 6), pushes of any kind.
+
+## 6. Runbook (owner; none of this has been run)
+
+Decisions first: the plan's §5 decisions 1 (a Cursor task container may hold a short-term access token) and 2 (Cursor
+containers may run while the general container switch stays off). Until then, do not do steps 3 onward.
+
+1. `export CORTADOS_DOCKER_BIN=/Applications/Docker.app/Contents/Resources/bin/docker` (it is not on PATH).
+2. Check the base image: `scripts/container_image.sh verify` must pass for `cortados-task`.
+3. **First build (records the checksum).**
+   `python3 -B -m cortados_router.native_harness image build` downloads
+   `https://downloads.cursor.com/lab/2026.12.02-8b70b6c/linux/<arm64|x64>/agent-cli-package.tar.gz` inside the build,
+   prints `CURSOR_PACKAGE_SHA256=<hex>` and stores it in the image. Then
+   `python3 -B -m cortados_router.native_harness image record` writes that hex into
+   `integrations/container/cursor-pins.json` for this architecture. Review and commit the change (a PR, like any pin).
+4. **Second build (enforces it).** Run `image build` again: the Dockerfile now checks the download against the pinned
+   SHA-256 and fails on any difference; the image is labelled with the pin hash. `python3 -B -m
+   cortados_router.native_harness check` must print `ready`. (On amd64 hosts repeat 3–4 for `x64`.)
+5. **Turn the switch on**: `~/.config/cortados/harnesses.json` = `{"cursor": {"pins": true, "auto": false}}`.
+6. **Sign in once**: `python3 -B -m cortados_router.native_harness login --harness cursor`. It creates the login
+   volume `cortados-cursor-login` and runs `NO_OPEN_BROWSER=1 cursor-agent login` in a container behind the proxy;
+   open the printed URL in your browser. Never copy the Mac's login into it (a refresh of a copy can sign the Mac out).
+7. **First live run** (#196): a separate verifier first commits a failing test to `tests/test_verify_router.py`; then
+   ```sh
+   python3 -B -m cortados_router.native_harness run --harness cursor \
+     --repo <clone> --base <sha-with-failing-test> --task-file task.md \
+     --owned .claude/skills/verify-router/verify.py \
+     --protected tests/test_verify_router.py \
+     --accept 'python3 -B -m unittest tests.test_verify_router'
+   ```
+   It passes when: the test fails on the base and passes on the result (check both by hand once); the command exits 0
+   and prints verdict, commit, model and token use; `docker ps -a`, `docker network ls`, `docker volume ls` filtered
+   by `label=cortados.native-run` are empty; a different task reviews `cursor/<run>`.
+8. **Live checks to record in the first run's report** (unverified until then):
+   - from the task container, `example.com`, `github.com` and `host.docker.internal:8432` are unreachable (the proxy's
+     refusal log shows them; `getent hosts example.com` fails on the internal network);
+   - the token's `exp` (the access token's lifetime; the plan estimated a day to 60 days);
+   - whether Cursor accepts the access token without the login's `dpopKey` (the CLI has key-bound refresh). If it
+     refuses (`harness_auth`), stop and ask the owner; do not copy the full session in;
+   - whether cursor-agent honours `HTTPS_PROXY`. Its bundled `global-agent` reads `GLOBAL_AGENT_HTTPS_PROXY`; the
+     init sets both. If HTTP/2 to the agent host fails through the proxy, re-run with `--http1` (writes
+     `network.useHttp1ForAgent: true` in the run's CLI config);
+   - that `/tmp` in the task and gate containers is `noexec` (Docker's tmpfs default) and the #196 test still runs;
+   - that new named volumes take uid 1000 from the image's `/work`, `/home/agent`, `/login` (the smoke test showed
+     it for `/home/cortados` in `cortados-task`);
+   - whether the allow-list is complete: refused hosts are in the run's `proxy.log`. Add a host only by a reviewed
+     change to `cursor-pins.json`.
+9. Cleanup check after any failure: `docker ps -a --filter label=cortados.native-run`, the same for `network ls` and
+   `volume ls`. A kept `work` volume (delivery failure) is named in the summary; remove it with `docker volume rm`
+   after you have the work.
+
+## 7. Corrections to the plan (from the code)
+
+- The Linux login file is `$XDG_CONFIG_HOME/cursor/auth.json` (default `~/.config/cursor/auth.json`): confirmed in the
+  CLI's `getAuthFilePath`. The PRD's `~/.cursor/auth.json` is the macOS path.
+- The given-token form is confirmed (`setGivenAuthentication`: `accessToken` = `refreshToken` = token,
+  `givenTokenDigest` = SHA-256 hex). The CLI also accepts `CURSOR_AUTH_TOKEN` / `--auth-token`; this slice writes the
+  file instead, so the token never appears in `docker inspect` or argv.
+- The auth record can carry a `dpopKey` (key-bound refresh): an access token alone may be refused. Live check 8.
+- `agentn.global.api5.cursor.sh` is not in the CLI code; it comes from the server config the CLI caches
+  (`serverConfigCache.agentUrlConfig`). It can change server-side; a refusal shows in `proxy.log`.
+- The CLI's proxy library is `global-agent` (namespace `GLOBAL_AGENT_`), so both `HTTPS_PROXY` and
+  `GLOBAL_AGENT_HTTPS_PROXY` are set. Either way the internal network has no route out, so a CLI that ignores the
+  proxy fails closed.
+- The init and the proxy are not copied into the image: their source is passed with `python3 -I -c`, so the code that
+  runs is always the reviewed repo copy and a code change needs no image rebuild. The image pins only the vendor CLI.
+- The tarball layout of the Linux package is unverified; the Dockerfile requires exactly one `cursor-agent` entry
+  point in it and fails otherwise.
