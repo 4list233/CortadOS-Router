@@ -799,7 +799,8 @@ def standard_usage_pools(now: float | None = None) -> tuple[list[dict[str, Any]]
                                   flex_absorbing_eq_h=d["flex_absorbing_eq_h"],
                                   state=lambda lane, v: reading_state(lane, v, held_max_age_s(lane), now),
                                   other_login=_other_login_lanes(reading),
-                                  local=lambda: local_gate_reports(prices))
+                                  local=lambda: local_gate_reports(prices),
+                                  ledger_eq=got.get("ledger_eq"))
     return pools, got
 
 
@@ -872,6 +873,124 @@ def _v2_sub_pool(sc: Any, c: dict[str, Any]) -> str | None:
         return None
 
 
+def _pool_base_routes(cands: list[dict[str, Any]], qualifies: Callable[[dict[str, Any]], bool], planned: Any
+                      ) -> tuple[dict[int, str], dict[str, dict[str, Any]]]:
+    """({id(candidate): the pool id it counts against}, {pool id: the route that pool would run: its cheapest qualifying
+    one, the stronger on a tie})."""
+    from cortados_router import standard_usage as su
+    sc = _scarcity_module()
+    base: dict[str, dict[str, Any]] = {}
+    route_pools = {id(c): su.route_pool(c["lane"], _v2_sub_pool(sc, c), planned) for c in cands}
+    for c in cands:
+        if not qualifies(c):
+            continue
+        pid = route_pools[id(c)]
+        cur = base.get(pid)
+        price = c.get("price") if c.get("price") is not None else float("inf")
+        if cur is None or (price, -c["index"]) < (cur.get("price") if cur.get("price") is not None else float("inf"),
+                                                  -cur["index"]):
+            base[pid] = c
+    return route_pools, base
+
+
+def standard_usage_split(cands: list[dict[str, Any]], key: str | None, qualifies: Callable[[dict[str, Any]], bool],
+                         api_pacing: bool = False, api_pace: dict[str, Any] | None = None
+                         ) -> tuple[dict[str, Any] | None, str]:
+    """selection.standard_usage_split (owner 2026-12-03): (the route for this conversation, what the decision says).
+    Every pool with a qualifying route takes part in proportion to its room: how many requests of this kind it can
+    still afford per hour before its reset, on the model it would run (standard_usage.room_per_h), up to the router's
+    OWN stop line (standard_usage.stop_line: 99 %, 100 % with a held manual reset credit, the grant's 100 %), never a
+    line of this split's own, so the pools it leaves without room are the ones the availability rules refuse anyway.
+    No pool with known room (review round 1 of the split, finding 1): a pool known to be at its stop line or behind
+    its 5-hour gate (room 0 on a trusted reading) never comes back ahead of a qualifying route whose pool could not be
+    weighed (no reading, carried forward, unsized, unpriced) — the old ranking's first such route takes it; only when
+    every qualifying pool is known exhausted is the route None and the old ranking stands, which serves to the same
+    stop lines as the parent did (the router never refuses where it served). Never raises.
+    `api_pacing` (selection.api_pacing on) with `api_pace` (api_pace()'s reading; None when there is none): the API
+    credit grant's share is the one its pacing plan needs, never its room (owner 2026-12-03: the credit is spent on its
+    planned pace): the part of the last 24 h's work that absorbs the dollars per hour the plan needs
+    (standard_usage.paced_share). api_pace's own share compares two paces, not the plan with the work (86 % for a plan
+    that needs 1 % of it), so it is only the ceiling. The subscriptions share the rest by room. On or ahead of its pace, or without pacing or
+    demand data, it takes no share, and the decision says why. What it may SPEND is capped apart from this, per day and
+    per hour, where the money is reserved (api_credits._plan). Pacing off: a pool like any other."""
+    from cortados_router import scarcity_v2 as sv2
+    from cortados_router import standard_usage as su
+    try:
+        pools, got = standard_usage_pools()
+        by_id = {p["pool"]: p for p in pools}
+        sized = {i for i, p in by_id.items() if sv2.eligible(p) and not sv2.is_capacity(p)}
+        costs, sc = got.get("cost_factor") or {}, _scarcity_module()
+        room: dict[str, float] = {}
+        left: list[str] = []
+        route_pools, base = _pool_base_routes(cands, qualifies, sized)
+        grant = sorted(pid for pid, c in base.items() if api_pacing and _base_lane(c["lane"]) == API_LANE)
+        for pid, c in sorted(base.items()):
+            p = by_id.get(pid) or {}
+            if pid in grant:
+                continue
+            if pid not in sized or not c.get("price"):
+                left.append(f"{pid} (" + (p.get("excluded") or ("no reading" if not p else "size unknown"
+                                                                if pid not in sized else "model unpriced")) + ")")
+                continue
+            # A Fable route draws on its own week too: the tighter of the two is its room.
+            own = by_id.get(su.pool_key(c["lane"], _v2_sub_pool(sc, c) or "all"))
+            draws = [p] + ([own] if own is not None and own is not p and own.get("K") and not own.get("excluded") else [])
+            room[pid] = min(su.room_per_h(q, c["price"], costs.get(c["lane"], 1.0), su.stop_line(q)) for q in draws)
+        paced: list[str] = []
+        if grant:
+            share = min(1.0, max(0.0, float(api_pace["share"]))) if api_pace is not None else 0.0
+            K = max([float((by_id.get(pid) or {}).get("K") or 0.0) for pid in grant])
+            if share > 0.0:
+                need = su.paced_share(API_LANE, api_pace["needed_pct_h"] * K, got.get("demand") or {})
+                share = share if need is None else min(share, need)
+            others = sum(room.values())
+            why = None
+            if api_pace is None:
+                why = "no pacing data"
+            elif not K:
+                why = "size unknown"
+            elif api_pace["forecast_pct"] >= 100.0 or share <= 0.0:
+                why = "on pace for its stop line"
+            elif any(str(e).startswith("routes") for e in got.get("errors") or []):
+                why = "demand unknown"
+            elif others <= 0 and any(pid not in room and pid not in grant for pid in base):
+                why = "no subscription pool can be weighed"      # the fallback below: never the whole split to the grant
+            else:
+                paced = grant
+                if share >= 1.0 or others <= 0:
+                    room.update({pid: 1.0 for pid in grant})
+                    if others > 0:                               # nothing was routed for a day: the grant takes it first
+                        room = {pid: 1.0 for pid in grant}
+                else:
+                    room.update({pid: others * share / (1.0 - share) / len(grant) for pid in grant})
+            left.extend(f"{pid} ({why}: no paced share)" for pid in grant if why)
+        out = "; left out: " + ", ".join(left) if left else ""
+        spent = [i for i, w in sorted(room.items()) if w <= 0]
+        if spent:
+            out = "; no room: " + ", ".join(
+                f"{i} ({'5-hour gate' if (by_id[i].get('gate') or {}).get('gated') else 'at its stop line'})"
+                for i in spent) + out
+        live = [(i, w) for i, w in sorted(room.items()) if w > 0]
+        if not live:
+            unknown = next((c for c in cands if qualifies(c) and route_pools[id(c)] not in room
+                            and route_pools[id(c)] not in grant), None)
+            if unknown is not None and spent:
+                return unknown, (f"standard usage split: no qualifying pool has known room{out}; "
+                                 f"{unknown['lane']}/{unknown['model']} takes it: its pool's room is unknown, never a "
+                                 "pool known to be exhausted")
+            return None, f"standard usage split: no qualifying pool has known room{out}; the old ranking stands"
+        pid = split_pick(key, live) if key else max(live, key=lambda x: x[1])[0]
+        total = sum(w for _, w in live)
+        c = base[pid]
+        return c, (f"standard usage split: {c['lane']}/{c['model']} for this conversation; pools share it by the requests "
+                   "each can still afford per hour (" + ", ".join(
+                       f"{i} {100.0 * w / total:.1f}%, paced" if i in paced else
+                       f"{i} {100.0 * w / total:.0f}%, size {by_id[i]['K_source']}"
+                       + ("" if base[i]["lane"] in costs else ", list-price cost") for i, w in live) + ")" + out)
+    except Exception as exc:                       # never breaks routing, never silent
+        return None, f"standard usage split: failed ({type(exc).__name__}); the old ranking stands"
+
+
 def _scarcity_v2_pick(cands: list[dict[str, Any]], key: str | None, qualifies: Callable[[dict[str, Any]], bool],
                       cfg: dict[str, Any]) -> dict[str, Any]:
     """Scarcity v2 step 2: the controller's pick among the routes that cleared every rule (`qualifies`: available,
@@ -887,19 +1006,7 @@ def _scarcity_v2_pick(cands: list[dict[str, Any]], key: str | None, qualifies: C
     try:
         pools, got = standard_usage_pools()
         alloc = sv2.allocate(pools, got["demand"]["flex_eq_h"], cfg)
-        planned = alloc.get("pools") or {}
-        sc = _scarcity_module()
-        base: dict[str, dict[str, Any]] = {}
-        route_pools = {id(c): su.route_pool(c["lane"], _v2_sub_pool(sc, c), planned) for c in cands}
-        for c in cands:
-            if not qualifies(c):
-                continue
-            pid = route_pools[id(c)]
-            cur = base.get(pid)
-            price = c.get("price") if c.get("price") is not None else float("inf")
-            if cur is None or (price, -c["index"]) < (cur.get("price") if cur.get("price") is not None else float("inf"),
-                                                      -cur["index"]):
-                base[pid] = c
+        route_pools, base = _pool_base_routes(cands, qualifies, alloc.get("pools") or {})
         pk = sv2.pick({pid: c.get("price") for pid, c in base.items()}, key, alloc, split_pick)
         out = {"alloc": sv2.summary(alloc), "pick": pk, "route": base[pk["pool"]] if pk and pk.get("pool") else None,
                "gates": su.gated_lanes(pools, time.time()), "route_pools": route_pools}
@@ -1591,7 +1698,9 @@ def resolve(decision: dict[str, Any], unit_kind: str = "interactive", history_ch
             else:
                 rules.append(f"api pacing: grant {pace['used_pct']:g}% of its stop line used, {pace['hours_left']:g} h "
                              f"to expiry; needs {pace['needed_pct_h']:g}%/h, absorbing {pace['actual_pct_h']:g}%/h "
-                             f"(forecast {pace['forecast_pct']:g}% at expiry) -> {100 * pace['share']:.0f}% of a split")
+                             f"(forecast {pace['forecast_pct']:g}% at expiry)" + (
+                                 "" if (sel.get("standard_usage_split") or {}).get("enabled") is True
+                                 else f" -> {100 * pace['share']:.0f}% of a split"))
         best_avail = max((c["index"] for c in cands if ok_of(c)), default=0)
         target = req if any(ok_of(c) and c["index"] >= req for c in cands) else best_avail       # nothing qualifies → strongest available
         for c in cands:
@@ -1800,8 +1909,25 @@ def resolve(decision: dict[str, Any], unit_kind: str = "interactive", history_ch
                 rules.append("scarcity v2: " + (f"controller failed ({v2['error']})" if v2.get("error")
                                                 else (v2.get("pick") or {}).get("why")
                                                 or "no planned pool has a qualifying route") + "; today's ranking stands")
+        # Owner 2026-12-03 (selection.standard_usage_split): subscriptions share the qualifying work by standardized
+        # room. It replaces the rules that ranked pools by the quota each would lose at its reset (underuse split,
+        # ceiling_underuse and, through the order it sets, the credit terms of `cost`) and the switching margin, which
+        # compares those costs. Every hard rule above ran first; a degraded scorer and a local route that is already
+        # first (it spends no quota) keep today's ranking.
+        room_routed = False
+        if (not v2_on and (sel.get("standard_usage_split") or {}).get("enabled") is True
+                and not decision.get("degraded") and decision.get("answers")):
+            may_take = lambda c: ok_of(c) and c["index"] >= target and admits(c)
+            first = next((c for c in cands if may_take(c)), None)
+            if first is not None and first["lane"] != "local":
+                pick, said = standard_usage_split(cands, split_key, may_take, pacing is not None, pace)
+                rules.append(said)
+                if pick is not None:
+                    cands.remove(pick); cands.insert(0, pick)
+                    room_routed = True
+        pool_routed = v2_routed or room_routed     # a pool was picked by standardized usage: the old rules do not move it
         split = None
-        if split_key and us.get("enabled") and not v2_routed:
+        if split_key and us.get("enabled") and not pool_routed:
             qualifies = lambda c: ok_of(c) and c["index"] >= target and admits(c)
             first = next((c for c in cands if qualifies(c)), None)
             min_loss = float(us.get("min_loss_pct", 0) or 0)
@@ -1822,7 +1948,7 @@ def resolve(decision: dict[str, Any], unit_kind: str = "interactive", history_ch
         # client's previous route would undo the split for every route within the margin.
         margin = float(sel.get("switch_margin_points", 0) or 0)
         prev = (previous or {}).get(band) if isinstance(previous, dict) else None
-        if margin > 0 and not split and not v2_routed and isinstance(prev, dict) and prev.get("model"):
+        if margin > 0 and not split and not pool_routed and isinstance(prev, dict) and prev.get("model"):
             best = next((c for c in cands if ok_of(c) and c["index"] >= target), None)
             held = next((c for c in cands if c["model"] == prev["model"] and c["lane"] == prev.get("lane")
                          and ok_of(c) and c["index"] >= target), None)
@@ -1855,9 +1981,10 @@ def resolve(decision: dict[str, Any], unit_kind: str = "interactive", history_ch
             # keeps a conversation on one pool while the weights hold), so stickiness can still keep it on a stronger
             # model of that pool, never move it to another. A browser/desktop pin stays the one exception, as today
             # (Forest 2026-09-24): that session's tools live on its route. The pin still needs every rule above.
-            in_v2_pool = not v2_routed or (cur is not None and cur["lane"] == cands[0]["lane"])
-            if v2_routed and cur and not in_v2_pool and not sticky.get("pinned"):
-                rules.append(f"session moves off {cur['lane']}/{cur['model']}: scarcity v2 picked {cands[0]['lane']}")
+            in_v2_pool = not pool_routed or (cur is not None and cur["lane"] == cands[0]["lane"])
+            if pool_routed and cur and not in_v2_pool and not sticky.get("pinned"):
+                rules.append(f"session moves off {cur['lane']}/{cur['model']}: "
+                             f"{'scarcity v2' if v2_routed else 'standard usage split'} picked {cands[0]['lane']}")
                 cur = None
             # stay only when it is a near-tie on cost (Forest 2026-09-24: scarcity and price move sessions; a browser/desktop pin is the one exception)
             if cur and ok_of(cur) and cur["index"] >= target and not band_rose and (sticky.get("pinned") or (near and same_class)):
@@ -1866,7 +1993,7 @@ def resolve(decision: dict[str, Any], unit_kind: str = "interactive", history_ch
             elif cur:
                 rules.append(f"session moves off {cur['lane']}/{cur['model']}: " + ("pool spent" if not ok_of(cur) else "band rose" if band_rose else "outgrown" if cur["index"] < target else f"cost {cur['cost']} vs best {best_cost}"))
         cu = sel.get("ceiling_underuse") or {}
-        if D is not None and D >= int(cu.get("min_D", 6)) and not v2_routed:
+        if D is not None and D >= int(cu.get("min_D", 6)) and not pool_routed:
             # #143: never a route the host's admission check (the client's quota floor) refuses.
             spare = [c for c in cands if c.get("ceiling") and ok_of(c) and sc_of(c) <= float(cu.get("attract_when_scarcity_below", -0.3))
                      and admits(c)]
