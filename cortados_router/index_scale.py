@@ -20,9 +20,26 @@ def _family_key(name: str) -> str:
     return name.strip().lower().replace(".", "-").replace("_", "-")
 
 
+def quality_cohort_error(table: dict, models: list) -> str | None:
+    """Name every configured band without an eligible pinned model; never accept a partial cohort."""
+    refs = (table.get("tiering") or {}).get("quality_references")
+    if not isinstance(refs, dict) or not refs:
+        return QUALITY_REFERENCES_HELP
+    by_score = bool((table.get("selection") or {}).get("ceiling_by_score"))
+    eligible = {_family_key(m.get("family", "")) for m in models if by_score or not m["ceiling"]}
+    missing = [str(band) for band, fams in refs.items()
+               if not isinstance(fams, list) or not any(
+                   isinstance(f, str) and _family_key(f) in eligible for f in fams)]
+    if missing:
+        return QUALITY_REFERENCES_HELP + "; unmatched bands: " + ", ".join(sorted(missing))
+    return None
+
+
 def quality_cohort(table: dict, models: list) -> list:
     """The catalog models tiering.quality_references names that may set the `best` knot; [] when the setting is unusable.
     Shared by the live router, `core.py table` and build_tiers.py, so all three agree on what matches."""
+    if quality_cohort_error(table, models):
+        return []
     refs = (table.get("tiering") or {}).get("quality_references")
     names = {_family_key(f) for fams in (refs.values() if isinstance(refs, dict) else ())
              if isinstance(fams, list) for f in fams if isinstance(f, str)}

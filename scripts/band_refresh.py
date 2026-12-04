@@ -140,8 +140,9 @@ def check_tables(scores, tiers, table):
             bad = sorted(u for u in uses if not _num(ref.get(u), 0, 100))
             if bad:
                 problems.append(f"tables: band {band} has no valid {key} for {', '.join(bad)}")
-    if not index_scale.quality_cohort(table, scores.get("models") or []):      # the cap of the hardest-task bar
-        problems.append(f"tables: {index_scale.QUALITY_REFERENCES_HELP}")
+    cohort_error = index_scale.quality_cohort_error(table, scores.get("models") or [])
+    if cohort_error:      # the cap of the hardest-task bar
+        problems.append(f"tables: {cohort_error}")
     scale = scores.get("policy_index_scale") or {}
     if not scale or not all(_num(v, 1e-6) for v in scale.values()):
         problems.append("tables: policy_index_scale missing or invalid")

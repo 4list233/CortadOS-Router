@@ -69,6 +69,12 @@ class Tables(unittest.TestCase):
     def test_good_set_passes(self):
         self.assertEqual(br.check_tables(*good_set()), [])
 
+    def test_refuses_one_unmatched_quality_band(self):
+        s, t, r = good_set()
+        r["tiering"]["quality_references"]["R4"] = ["missing-model"]
+        problems = br.check_tables(s, t, r)
+        self.assertTrue(any("quality_references" in p and "R4" in p for p in problems), problems)
+
     def test_refuses_bad_tables(self):
         def edit(fn):
             s, t, r = good_set()

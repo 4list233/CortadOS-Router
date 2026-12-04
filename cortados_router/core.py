@@ -441,7 +441,7 @@ def required_index(t: dict[str, Any], ms: dict[str, Any], use_case: str, D: int 
         # took the D>=10 work Opus 5.5 cleared). Old catalogs keep the old meaning.
         cohort = index_scale.quality_cohort(t, ms["models"])
         if not cohort and not _quality_cap_warned:
-            print(f"router: {index_scale.QUALITY_REFERENCES_HELP}. Until then the hardest-task bar is capped at the "
+            print(f"router: {index_scale.quality_cohort_error(t, ms['models'])}. Until then the hardest-task bar is capped at the "
                   "catalog's highest quality reference.", file=_compat_sys.stderr, flush=True)
         _quality_cap_warned = not cohort
         # No usable cohort: cap at the highest quality reference the catalog itself carries. It was built from the pinned
@@ -2735,7 +2735,7 @@ if __name__ == "__main__":
         t, ms = table(), model_scores() or {}
         # Checked here, not in validate_table: that runs inside live requests, which keep a safe cap instead (required_index).
         if "quality_reference_index" in ms and not index_scale.quality_cohort(t, ms["models"]):
-            sys.exit(f"table v {t.get('version')} refused: {index_scale.QUALITY_REFERENCES_HELP}")
+            sys.exit(f"table v {t.get('version')} refused: {index_scale.quality_cohort_error(t, ms['models'])}")
         print("table v", t.get("version"), "ok" if not _table_error else _table_error)
     elif cmd == "standard":
         # Scarcity v2 (#147): each pool's standardized usage from the cached reading (cache-only; run it on a COPIED

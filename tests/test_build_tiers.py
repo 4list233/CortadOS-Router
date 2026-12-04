@@ -159,6 +159,22 @@ class QualityReferencesTest(unittest.TestCase):
                 self.assertIn("tiering.quality_references", err)
                 self.assertIn("add", err)
 
+    def test_one_band_outside_the_catalog_is_refused_before_any_write(self):
+        refs = json.loads((ROOT / "tables/routing-table.json").read_text())["tiering"]["quality_references"]
+        refs["R4"] = ["missing-model"]
+        code, err, written = self._build(refs)
+        self.assertEqual((code, written), (1, []))
+        self.assertIn("R4", err)
+
+    def test_one_band_unreachable_is_refused_before_any_write(self):
+        bt = _load("build_tiers")
+        table = json.loads((ROOT / "tables/routing-table.json").read_text())
+        r4 = {bt.family(m) for m in table["tiering"]["quality_references"]["R4"]}
+        ways = {f: rows for f, rows in bt.reach().items() if f not in r4}
+        code, err, written = self._build("pinned", lambda: ways)
+        self.assertEqual((code, written), (1, []))
+        self.assertIn("unmatched bands: R4", err)
+
     def test_cohort_outside_the_catalog_is_refused_before_any_write(self):
         reach = lambda: {"claude-opus-5-5": [{"lane": "claude", "provider": "claude-cli", "model": "claude-opus-5-5"}]}
         code, err, written = self._build("pinned", reach)

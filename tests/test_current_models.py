@@ -139,6 +139,7 @@ class QualityCohortBest(unittest.TestCase):
     def _broken(self):
         """Every way the setting can fail to name a catalog model."""
         for label, refs in (("missing", None), ("empty", {}), ("empty bands", {"R3": [], "R4": []}),
+                            ("partial R4", {"R3": ["mid-1"], "R4": ["gone"]}),
                             ("no match", {"R4": ["gone"]}), ("null band", {"R4": None}), ("not a map", ["top-1"])):
             t = copy.deepcopy(self.T)
             if refs is None:
@@ -155,6 +156,8 @@ class QualityCohortBest(unittest.TestCase):
                     self.assertEqual(core.required_index(t, self.MS, "general", 10, "R3"), 70)
                 self.assertEqual(core.required_index(t, self.MS, "general", 10, "R3", best_available=60), 60)
                 self.assertEqual(err.getvalue().count("tiering.quality_references"), 1)
+                if label == "partial R4":
+                    self.assertIn("unmatched bands: R4", err.getvalue())
 
     def test_healthy_and_old_catalogs_do_not_warn(self):
         old = {k: v for k, v in self.MS.items() if k != "quality_reference_index"}
@@ -182,7 +185,7 @@ class QualityCohortBest(unittest.TestCase):
                     env=dict(os.environ, CORTADOS_HOME=tmp, CORTADOS_ROUTING_TABLE=str(table),
                              CORTADOS_ROUTER_GENERATED=str(gen), CORTADOS_SCARCITY_REFRESH="off"))
 
-            for refs in (None, {}, {"R4": ["gone"]}):
+            for refs in (None, {}, {"R4": ["gone"]}, {"R3": ["mid-1"], "R4": ["gone"]}):
                 with self.subTest(refs=refs):
                     r = run(refs, self.MS)
                     self.assertNotEqual(r.returncode, 0, r.stdout)
@@ -190,6 +193,8 @@ class QualityCohortBest(unittest.TestCase):
                     self.assertIn("add", r.stderr)
                     self.assertIn("tiering.quality_references", r.stderr)
                     self.assertNotIn("Traceback", r.stderr)
+                    if refs and "R4" in refs:
+                        self.assertIn("R4", r.stderr)
                     self.assertIn(" ok", run(refs, old).stdout)          # an old catalog does not use the setting
             self.assertIn(" ok", run(self.T["tiering"]["quality_references"], self.MS).stdout)
 

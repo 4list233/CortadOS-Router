@@ -295,7 +295,9 @@ def main(argv: list[str] | None = None) -> int:
     missing = [m for ms in list(refs.values()) + list(quality_refs.values())
                for m in ms if family(m) not in overall]
     if missing:
-        print("reference models without benchmark data:", missing, file=sys.stderr)
+        bands = [b for b, ms in quality_refs.items() if any(family(m) not in overall for m in ms)]
+        print("reference models without benchmark data:", missing,
+              "; quality reference bands:", ", ".join(bands), file=sys.stderr)
         return 1
     order = ["R1", "R2", "R3", "R4"]
     anchor = {b: min(overall[family(m)] for m in refs[b]) for b in order}
@@ -352,8 +354,9 @@ def main(argv: list[str] | None = None) -> int:
                        "index": {u: index(u, f) for u in ability}, "use_case_benchmarks": {u: evidence[u][f] for u in evidence}, "reach": x["reach"]})
     scored.sort(key=lambda m: -m["index"]["general"])
     refs_index = {b: {u: min(index(u, family(m)) for m in ms) for u in ability} for b, ms in refs.items()}
-    if not index_scale.quality_cohort(table, scored):
-        print("tier build refused:", index_scale.QUALITY_REFERENCES_HELP, file=sys.stderr)
+    cohort_error = index_scale.quality_cohort_error(table, scored)
+    if cohort_error:
+        print("tier build refused:", cohort_error, file=sys.stderr)
         return 1
     quality_index = {b: {u: min(index(u, family(m)) for m in ms) for u in ability}
                      for b, ms in quality_refs.items()}
