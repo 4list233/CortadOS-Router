@@ -70,14 +70,15 @@ class QuotaMoveAdmissionTests(unittest.TestCase):
         self.chosen += 1
         return {"provider": "claude-cli", "model": "new", "route": {"chosen": {"lane": "claude#b"}}}
 
-    def move(self, old, one_shot=False):
+    def move(self, old, one_shot=False, until=None):
         """As the server does it: on a worker thread, which has no run scope of its own."""
         out = []
 
         def work():
             try:
                 out.append(quota_move.move(self.reg, old, self.turn, {"messages": [{"role": "user", "content": "x"}]},
-                                           server.ANTHROPIC, LIMIT, choose=self.choose, timeout=20, one_shot=one_shot))
+                                           server.ANTHROPIC, LIMIT, choose=self.choose, timeout=20, one_shot=one_shot,
+                                           until=until))
             except BaseException as exc:
                 out.append(exc)
         t = threading.Thread(target=work)
@@ -167,6 +168,33 @@ class QuotaMoveAdmissionTests(unittest.TestCase):
         self.during = lambda: seen.append(self.reg.admission_view())
         self.move(old, one_shot=True)
         self.assertEqual((seen[0]["side_lane"]["in_use"], seen[0]["mb"]), (2, 0))
+
+    # --- the deadline's watchdog and the answer: exactly one of them wins (#191)
+    def test_an_answer_taken_as_the_deadline_passes_is_not_stopped(self):
+        class Late(threading.Event):
+            """The deadline passes at the very instant the answer calls the watchdog off."""
+            raced = False
+
+            def wait(self, timeout=None):
+                super().wait(10)
+                first, self.raced = not self.raced, True
+                return not first
+        fake = SimpleNamespace(Thread=threading.Thread, Lock=threading.Lock, Event=Late)
+        with mock.patch.object(quota_move, "threading", fake):
+            self.move(self.open(keep=False, backend=self.reg.reserve_transient()), one_shot=True,
+                      until=time.monotonic() + 15)
+            for t in [t for t in threading.enumerate() if t.name == "cortados-move-deadline"]:
+                t.join(5)
+        run_procs.stop_trees.assert_not_called()
+
+    def test_an_answer_after_the_stop_began_is_a_timeout(self):
+        stopped = threading.Event()
+        run_procs.stop_trees.side_effect = lambda trees: stopped.set()
+        self.during = lambda: stopped.wait(10)
+        with self.assertRaises(quota_move.QuotaUnavailable):
+            self.move(self.open(keep=False, backend=self.reg.reserve_transient()), one_shot=True,
+                      until=time.monotonic() + 0.5)
+        self.assertEqual(self.made[1].closes, 1)
 
     def test_a_conversations_move_keeps_its_longer_limit(self):
         old, given, new = self.open(), [], self.reg._new
