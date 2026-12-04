@@ -169,6 +169,16 @@ class ApiGrantPaced(Base):
         self.assertAlmostEqual(self.paced(40.0, 100.0, 0.1, n=900)[API], 0.10, delta=0.04)
         self.assertIn(f"{API} 10.0%, paced", self.rule(LIGHT, allowed=u143.WITH_API))
 
+    def test_a_lane_whose_conversations_are_cheap_gets_more_of_them(self):
+        # 50 of 1,000 conversations brought it $0.57/h where the plan needs $1.14/h: twice the share, 10 %
+        self.inputs["demand"] = {**self.inputs["demand"], "flex_eq_h": 114.0, "flex_rows": {API: 50, "codex": 950},
+                                 "flex_absorbing_eq_h": {API: 0.57, "codex": 113.43}}
+        self.assertAlmostEqual(self.paced(40.0, 100.0, 0.1, n=900)[API], 0.10, delta=0.04)
+        # too few to judge their cost: the plan's dollars over all the work
+        d = {"flex_eq_h": 114.0, "flex_rows": {API: 5, "codex": 950}, "flex_absorbing_eq_h": {API: 0.01}}
+        self.assertAlmostEqual(su.paced_share(API, 1.14, d), 0.01)
+        self.assertIsNone(su.paced_share(API, 1.14, {}))
+
     def test_unreadable_demand_gives_no_paced_share(self):
         self.inputs["errors"] = ["routes: OperationalError"]
         self.assertEqual(self.paced(40.0, 100.0, 0.1, n=200)[API], 0.0)

@@ -908,9 +908,9 @@ def standard_usage_split(cands: list[dict[str, Any]], key: str | None, qualifies
     stop lines as the parent did (the router never refuses where it served). Never raises.
     `api_pacing` (selection.api_pacing on) with `api_pace` (api_pace()'s reading; None when there is none): the API
     credit grant's share is the one its pacing plan needs, never its room (owner 2026-12-03: the credit is spent on its
-    planned pace): the dollars per hour the plan needs ÷ the dollars per hour of work there was to share over the last
-    24 h. api_pace's own share compares two paces, not the plan with the work (86 % for a plan that needs 1 % of it), so
-    it is only the ceiling. The subscriptions share the rest by room. On or ahead of its pace, or without pacing or
+    planned pace): the part of the last 24 h's work that absorbs the dollars per hour the plan needs
+    (standard_usage.paced_share). api_pace's own share compares two paces, not the plan with the work (86 % for a plan
+    that needs 1 % of it), so it is only the ceiling. The subscriptions share the rest by room. On or ahead of its pace, or without pacing or
     demand data, it takes no share, and the decision says why. What it may SPEND is capped apart from this, per day and
     per hour, where the money is reserved (api_credits._plan). Pacing off: a pool like any other."""
     from cortados_router import scarcity_v2 as sv2
@@ -939,10 +939,10 @@ def standard_usage_split(cands: list[dict[str, Any]], key: str | None, qualifies
         paced: list[str] = []
         if grant:
             share = min(1.0, max(0.0, float(api_pace["share"]))) if api_pace is not None else 0.0
-            demand = float((got.get("demand") or {}).get("flex_eq_h") or 0.0)
             K = max([float((by_id.get(pid) or {}).get("K") or 0.0) for pid in grant])
-            if share > 0.0 and demand > 0.0:
-                share = min(share, api_pace["needed_pct_h"] * K / demand)
+            if share > 0.0:
+                need = su.paced_share(API_LANE, api_pace["needed_pct_h"] * K, got.get("demand") or {})
+                share = share if need is None else min(share, need)
             others = sum(room.values())
             why = None
             if api_pace is None:

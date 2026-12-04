@@ -28,7 +28,7 @@ is the long form.
   requests each pool can still afford per hour to the router's own stop line (`standard_usage.stop_line`), each
   reading charged the ledger's work since its sample over its own horizon (`sent_pct`, `room_per_h`); no pool with
   known room: a known-exhausted pool never comes back ahead of an unknown-room route, every pool exhausted → the old
-  ranking; sizes learned over reset-bounded spans (`unitcost._span_eq`), Cursor's included month from its routes rows;
+  ranking; the API grant gets its plan's share (`paced_share`; daily and hourly dollars: `api_credits._plan`); sizes learned over reset-bounded spans (`unitcost._span_eq`), Cursor's included month from its routes rows;
   README "How a route is chosen"),
   `transport.py`, `router_db.py` (router.db reader opener — `mode=rw` + `query_only`, never `mode=ro` in a process that
   also writes it, #99 — and the route-log error counter), `local_resources.py`, `local_gate.py` (token-checked reverse proxy run on a local Ollama node: the

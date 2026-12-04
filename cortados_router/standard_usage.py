@@ -581,6 +581,19 @@ def room_per_h(p: dict[str, Any], price: float, cost_factor: float, stop_pct: fl
     return max(0.0, stop_pct - used) / share / hours
 
 
+def paced_share(lane: str, needed_eq_h: float, demand: dict[str, Any]) -> float | None:
+    """The share of the flexible conversations `lane` needs to absorb `needed_eq_h` (owner 2026-12-03: the API grant's
+    plan), None when no work was measured. With COST_MIN_ROWS conversations there in the last 24 h: the share it had,
+    scaled by how far its $-eq fell short (what lands there can cost a tenth of the average conversation, so the average
+    would never catch up). Before that: the plan's $-eq over all the flexible $-eq."""
+    rows = demand.get("flex_rows") or {}
+    mine, got = rows.get(lane, 0), float((demand.get("flex_absorbing_eq_h") or {}).get(lane) or 0.0)
+    if mine >= COST_MIN_ROWS and got > 0:
+        return mine / sum(rows.values()) * needed_eq_h / got
+    total = float(demand.get("flex_eq_h") or 0.0)
+    return needed_eq_h / total if total > 0 else None
+
+
 def demand_from_routes(rows: list[dict[str, Any]], prices: dict[str, float], now: float,
                        hours: float = DEMAND_HOURS) -> dict[str, Any]:
     """The controller's demand forecast from routes rows of the last `hours` (§3.1), all in $-eq per hour.
@@ -591,6 +604,7 @@ def demand_from_routes(rows: list[dict[str, Any]], prices: dict[str, float], now
       absorbing_eq_h   per pool, everything actually routed onto it;
       flex_absorbing_eq_h  per pool, the flexible part of it (the rows counted in flex_eq_h): what projected_pct adds,
                        since owner_band and forced are already in the baseline;
+      flex_rows        per pool, how many conversations those were (paced_share);
       rows / unpriced  counts (an unpriced model's tokens are left out and counted, never priced by a guess).
     Priced at the chosen model (the shadow log does not keep the base model of every call yet; §8.5 caveat)."""
     since = now - hours * 3600
@@ -599,6 +613,7 @@ def demand_from_routes(rows: list[dict[str, Any]], prices: dict[str, float], now
     forced: dict[str, float] = {}
     absorbing: dict[str, float] = {}
     flex_abs: dict[str, float] = {}
+    flex_rows: dict[str, int] = {}
     n = unpriced = 0
     for r in rows:
         ts = r.get("ts")
@@ -635,10 +650,11 @@ def demand_from_routes(rows: list[dict[str, Any]], prices: dict[str, float], now
         else:
             flex += e
             flex_abs[lane] = flex_abs.get(lane, 0.0) + e
+            flex_rows[lane] = flex_rows.get(lane, 0) + 1
     return {"flex_eq_h": round(flex / span, 4), "owner_band_eq_h": round(owner / span, 4),
             "forced_eq_h": {k: round(v / span, 4) for k, v in forced.items()},
             "absorbing_eq_h": {k: round(v / span, 4) for k, v in absorbing.items()},
-            "flex_absorbing_eq_h": {k: round(v / span, 4) for k, v in flex_abs.items()},
+            "flex_absorbing_eq_h": {k: round(v / span, 4) for k, v in flex_abs.items()}, "flex_rows": flex_rows,
             "rows": n, "unpriced": unpriced, "hours": hours}
 
 
