@@ -771,10 +771,11 @@ class BoundaryCheckEndpointTests(BoundaryBase):
     (JSON and streaming), and POST /v1/cortados/boundary/check answers the hook about it (owner token only)."""
     HEADERS_OPEN = {"x-cortados-local": "sensitive", eb.HOOK_HEADER: "1"}
 
-    def check(self, tid, token=TOKEN):
+    def check(self, tid, token=TOKEN, run=None):
         r = urllib.request.Request(self.url + "/v1/cortados/boundary/check", data=json.dumps({"tool_use_id": tid})
                                    .encode(), method="POST", headers={"content-type": "application/json",
-                                                                      "authorization": f"Bearer {token}"})
+                                                                      "authorization": f"Bearer {token}",
+                                                                      **({"x-cortados-run-id": run} if run else {})})
         try:
             with urllib.request.urlopen(r, timeout=30) as resp:
                 return resp.status, json.loads(resp.read())
@@ -803,6 +804,30 @@ class BoundaryCheckEndpointTests(BoundaryBase):
                 self.assertEqual((ans["known"], ans["tool"], ans["profile"], ans["project"], ans["bash"]),
                                  (True, "Write", eb.SENSITIVE, PROJECT, False))
                 self.assertNotIn("content", json.dumps(ans))       # metadata only: never the tool input
+
+    def test_a_task_credential_reads_its_own_runs_records_only(self):
+        # Security review of ffb7e2c, finding 2: the record is bound to the run whose turn minted the id.
+        runs = {n: f"t20261204085545-0000000{n}" for n in (1, 2)}
+        toks, ids = {}, {}
+        for n, run in runs.items():
+            r = urllib.request.Request(self.url + "/v1/cortados/task-credentials", method="POST",
+                                       data=json.dumps({"task_id": run, "run_id": run, "ttl_s": 600}).encode(),
+                                       headers={"authorization": f"Bearer {TOKEN}"})
+            with urllib.request.urlopen(r, timeout=30) as resp:
+                toks[n] = json.loads(resp.read())["token"]
+            self.clear()
+            FakeOllama.reply = [call("Write", {"file_path": f"{PROJECT}/a.py", "content": "x"})], "tool_use"
+            FakeOllama.json_deltas = False
+            status, _, raw = self.raw_post(self.request(tools=[READ_TOOL, WRITE_TOOL]),
+                                           {**self.HEADERS_OPEN, "x-cortados-run-id": run})
+            self.assertEqual(status, 200, raw)
+            ids[n] = json.loads(raw)["content"][0]["id"]
+        for n in runs:
+            for m in runs:
+                ans = self.check(ids[m], toks[n], runs[n])[1]
+                self.assertEqual(ans if n != m else ans["project"],
+                                 {"known": False, "marked": True} if n != m else PROJECT)
+            self.assertTrue(self.check(ids[n])[1]["known"])        # the owner token reads every record, as before
 
     def test_end_to_end_the_hook_denies_a_symlink_the_provider_never_saw(self):
         """Provider and hook together: the provider judges {proj}/escape/x.py inside the project (no link exists when

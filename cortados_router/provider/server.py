@@ -588,6 +588,13 @@ OFFICE_HEARTBEAT_PATH = "/v1/cortados/office/heartbeat"
 # The client-side boundary hook's question (docs/BOUNDARY-HOOK.md, effect_boundary.check_answer): owner token only.
 BOUNDARY_CHECK_PATH = "/v1/cortados/boundary/check"
 SPEND_PATH = "/v1/cortados/spend"          # recorded $-eq per run (provider/spend.py, #137): owner token only
+
+TASK_CREDENTIALS_PATH = clients.TASK_CREDENTIALS_PATH                 # POST, owner only (docs/CONTAINER-CREDENTIALS.md)
+TASK_CREDENTIALS_REVOKE_PATH = clients.TASK_CREDENTIALS_REVOKE_PATH   # POST, owner only
+TASK_CREDENTIAL_MAX_BODY = 4096
+_TASK_RUN_DENIED = "cortados: this task credential serves its own run only (x-cortados-run-id)"
+_TASK_MODEL_DENIED = ("cortados: a task credential may name `cortados`, a bare Claude model id, or the model its owner "
+                      "pinned for the task; no other model, lane or route pick")
 _TOOL_USE_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _SCOPE_DENIED = "cortados: this token's scopes do not cover this endpoint"
 
@@ -1054,6 +1061,9 @@ class Registry:
         # Scoped client tokens (clients.json). Consulted only when the owner token does not match, so the owner's
         # behaviour is unchanged; a client token opens only its scopes' endpoints and gets 403 everywhere else.
         self.clients = clients.ClientTokens(owner_token=token)
+        # Per-task container credentials ($CORTADOS_HOME/task-credentials.json, hashes only, #195): minted for a
+        # container runner by the owner, bound to the task's run and this listener, revoked when the run ends.
+        self.task_credentials = clients.TaskCredentials(owner_token=token)
         # Dashboard password and sessions ($CORTADOS_HOME/dashboard-*.json, provider/dashboard_auth.py). A session opens
         # only the dashboard's views (and local:switch), through Handler._owner_or_session; the owner token is unchanged.
         self.dashboard = dashboard_auth.DashboardAuth()
@@ -1691,6 +1701,12 @@ class Registry:
             for k in gone:
                 del self.recoverable[k]
             procs = [e for e in self._run_procs.pop(run_id, []) if e.left()]
+        try:                                            # the run's container credential ends with it (#195)
+            revoked = self.task_credentials.revoke_run(run_id)
+            if revoked:
+                logger.info("run ended: revoked %d task credential(s) of it", revoked)
+        except (OSError, clients.TaskCredentialError) as exc:   # expiry still bounds it
+            logger.error("run ended: task credentials not revoked: %s", type(exc).__name__)
         for s in sessions:
             self._account_run_ended(s)
         out = {"ok": True, "repeat": repeat, "closed": len(sessions), "processes": len(procs), "recoverable": len(gone)}
@@ -1737,6 +1753,10 @@ class Registry:
             held = {r for r in (getattr(s, "run_id", None) for s in self.sessions.values()) if r}
             held |= set(self._run_procs) | {r.run_id for r in self.recoverable.values() if r.run_id}
             known = {r for r in held if self._run_ended_locked(r)}
+        try:                                            # a run holding a task credential is held too (#195)
+            held |= self.task_credentials.run_ids()
+        except Exception as exc:
+            logger.warning("reap: task credentials unreadable (%s)", type(exc).__name__)
         logged: set = set()
         if held:
             try:
@@ -3130,7 +3150,19 @@ class Handler(BaseHTTPRequestHandler):
         given = self._credential()
         if not given or hmac.compare_digest(given.encode(), self.server.registry.token.encode()):
             return None
-        return self.server.registry.clients.match(given)
+        c = self.server.registry.clients.match(given)
+        if c is None and given.startswith(clients.TASK_TOKEN_PREFIX):
+            c = self.server.registry.task_credentials.match(given, self._listener())
+        return c
+
+    def _listener(self) -> str:
+        """This provider instance's own listening address, `host:port`: what a task credential is bound to."""
+        addr = self.server.server_address
+        return f"{addr[0]}:{addr[1]}"
+
+    def _task_client(self) -> bool:
+        """Whether this request was admitted on a per-task credential (_scope_gate checked its scope and run)."""
+        return self._scoped is not None and self._scoped.task_id is not None
 
     def _scope_gate(self, method: str) -> bool:
         """For a request carrying a scoped client token: True when it was refused (403: its scopes do not cover this
@@ -3146,10 +3178,33 @@ class Handler(BaseHTTPRequestHandler):
             return False
         if c.allows(method, self.path.split("?")[0]):
             self._scoped = c
+            if c.task_id is not None and (self.headers.get(RUN_ID_HEADER) or "").strip() != c.run_id:
+                # A task credential is bound to its run: another run's header, or none, is refused (#195).
+                self.close_connection = True            # the body stays unread
+                self._error(403, "permission_error", _TASK_RUN_DENIED)
+                return True
+            if c.task_id is not None:
+                self._bind_task_headers(c)
             return False
         self._scoped = c
+        self.close_connection = True if c.task_id is not None else self.close_connection
         self._error(403, "permission_error", _SCOPE_DENIED)
         return True
+
+    def _bind_task_headers(self, c: "clients.Client") -> None:
+        """Replace this request's steering headers with what the runner authorised for the task (clients.TASK_HEADERS),
+        before anything reads them. EVERY x-cortados-* header is dropped first, one added later included: the model
+        endpoints trust those as the owner's. The User-Agent names the route log's client and the switching margin's
+        memory, so it is fixed too."""
+        sent = {n: (self.headers.get(n) or "").strip() for n in clients.TASK_CLAIM_HEADERS}
+        for name in {k.lower() for k in self.headers.keys()}:
+            if name.startswith("x-cortados-") or name == "user-agent":
+                del self.headers[name]                  # every occurrence
+        self.headers[RUN_ID_HEADER] = c.run_id
+        self.headers["user-agent"] = "claude-cli"
+        for name, value in c.headers:
+            if name not in clients.TASK_CLAIM_HEADERS or sent[name] == value:
+                self.headers[name] = value
 
     def _control_body(self, max_bytes: int, deadline_s: float) -> dict[str, Any] | None:
         """The JSON object body of a small control POST (POST /v1/cortados/local/switch), or None after an error was
@@ -3480,6 +3535,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._dashboard_logout()
         if path == "/bridge/call":
             return self._bridge_post()
+        if path in (TASK_CREDENTIALS_PATH, TASK_CREDENTIALS_REVOKE_PATH):
+            return self._task_credentials_post(path)
         # Every error on a wire's path is in that wire's shape, the 401 and the unreadable body included: Codex prints
         # the Responses error body verbatim and would show an Anthropic envelope as noise.
         if path == local_switch.SWITCH_PATH:
@@ -3493,7 +3550,9 @@ class Handler(BaseHTTPRequestHandler):
             body = self._control_body(local_switch.SWITCH_MAX_BODY, local_switch.SWITCH_BODY_DEADLINE_S)
             return None if body is None else self._local_switch(body)
         w = WIRES.get(path, wire)
-        if not self._authorized():
+        # The owner token, or a task credential _scope_gate admitted for this path and its own run (#195).
+        if not self._task_client() and not self._authorized():
+            self.close_connection = True                # its body stays unread: never parse it as the next request
             return self._error(401, "authentication_error", "bad or missing token", w)
         try:
             body = self._body()
@@ -3501,6 +3560,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(400, "invalid_request_error", "body is not JSON", w, reason="body is not JSON")
         except ValueError as exc:                       # JSON, but not an object
             return self._error(400, "invalid_request_error", str(exc), w)
+        if path in WIRES and self._task_client():       # before any dispatch: no pin, lane or internal flag (#195)
+            if not self._scoped.allows_model(body.get("model")):
+                return self._error(403, "permission_error", _TASK_MODEL_DENIED, w, headers={"x-should-retry": "false"},
+                                   reason="a task credential may not name this model")
+            body = {k: v for k, v in body.items() if k in clients.TASK_BODY_FIELDS}
         if path in WIRES:
             if not self._run_id()[1]:                   # checked before any routing or spend, like the exclude header
                 return self._error(400, "invalid_request_error", _RUN_ID_BAD, w, reason=_RUN_ID_BAD)
@@ -3551,6 +3615,47 @@ class Handler(BaseHTTPRequestHandler):
                                reason="the spend ledger could not be read")
         return self._json(200, out)
 
+    def _task_credentials_post(self, path: str) -> None:
+        """POST /v1/cortados/task-credentials {"task_id", "run_id", "ttl_s"[, "model"][, "headers"]} -> {"token",
+        "expires_at"} (model, headers: what the runner authorises, clients.TASK_HEADERS), and
+        POST /v1/cortados/task-credentials/revoke {"task_id"} -> {"ok", "revoked"} (docs/CONTAINER-CREDENTIALS.md). The
+        owner token only: no clients.json or task scope names these paths, so _scope_gate already refused any other
+        token with 403. The minted token is in this one answer only (no-store), never logged or stored."""
+        if not self._authorized():
+            self.close_connection = True                # its body stays unread
+            return self._error(401, "authentication_error", "bad or missing token")
+        body = self._control_body(TASK_CREDENTIAL_MAX_BODY, RUN_ENDED_BODY_DEADLINE_S)
+        if body is None:
+            return
+        store = self.server.registry.task_credentials
+        try:
+            if path == TASK_CREDENTIALS_REVOKE_PATH:
+                if set(body) != {"task_id"}:
+                    raise clients.TaskCredentialError('the body must be {"task_id"}')
+                revoked = store.revoke(body["task_id"])
+                logger.info("task credential: %s for task %s", "revoked" if revoked else "none to revoke",
+                            body["task_id"])
+                return self._json(200, {"ok": True, "revoked": revoked}, headers={"Cache-Control": "no-store"})
+            if set(body) - {"model", "headers"} != {"task_id", "run_id", "ttl_s"}:
+                raise clients.TaskCredentialError('the body must be {"task_id", "run_id", "ttl_s"[, "model"]'
+                                                  '[, "headers"]}')
+            token, expires_at = store.mint(body["task_id"], body["run_id"], self._listener(), body["ttl_s"],
+                                           body.get("model"), body.get("headers"))
+        except clients.TaskCredentialFull as exc:
+            return self._error(503, "overloaded_error", f"cortados: {exc}", reason="task credentials full")
+        except clients.TaskCredentialStoreError as exc:
+            logger.error("task credential: store unusable: %s", exc)
+            return self._error(500, "api_error", "cortados: the task credential store is unusable (see log)")
+        except clients.TaskCredentialError as exc:
+            return self._error(400, "invalid_request_error", f"cortados: {exc}",
+                               reason="the task credential request is malformed")
+        except OSError as exc:
+            logger.error("task credential: store write failed: %s", type(exc).__name__)
+            return self._error(500, "api_error", "cortados: the task credential store is unusable (see log)")
+        logger.info("task credential: minted for task %s (run %s), %d s", body["task_id"], body["run_id"],
+                    body["ttl_s"])
+        return self._json(200, {"token": token, "expires_at": expires_at}, headers={"Cache-Control": "no-store"})
+
     def _boundary_hook(self) -> bool:
         """Whether this request's client runs the boundary hook (effect_boundary.HOOK_HEADER: exactly "1")."""
         return (self.headers.get(effect_boundary.HOOK_HEADER) or "").strip() == "1"
@@ -3558,13 +3663,14 @@ class Handler(BaseHTTPRequestHandler):
     def _boundary_check(self, body: dict[str, Any]) -> None:
         """POST /v1/cortados/boundary/check (docs/BOUNDARY-HOOK.md): the client's PreToolUse hook asks about one
         tool_use id; the answer is the provider's record of it (effect_boundary.check_answer) or {"known": false}.
-        Owner token only (checked by do_POST before the body is read). Metadata only: the id, never a tool input."""
+        The owner token, or a task credential, which is answered about its own run's records only (#195). Metadata
+        only: the id, never a tool input."""
         tid = body.get("tool_use_id")
         if not isinstance(tid, str) or not _TOOL_USE_ID_RE.fullmatch(tid):
             return self._error(400, "invalid_request_error", "cortados: tool_use_id must be 1-128 of [A-Za-z0-9_-]",
                                reason="the boundary check is malformed")
         try:
-            answer = effect_boundary.check_answer(tid)
+            answer = effect_boundary.check_answer(tid, run_id=self._scoped.run_id if self._task_client() else None)
         except Exception as exc:                        # the hook fails closed on a 500 for a marked id
             logger.error("boundary check failed: %s", type(exc).__name__)
             return self._error(500, "api_error", "cortados: boundary check failed (see provider log)")
@@ -4278,7 +4384,7 @@ class Handler(BaseHTTPRequestHandler):
                 outcome = local_lane.serve(self, body, local["node"], local["model"], echo_model=turn.model,
                                            reply=reply, auto_routed=not route.get("pinned"),
                                            bind_reason=bind_reason, hook=self._boundary_hook(),
-                                           conversation=str(session.id), reroute=reroute,
+                                           conversation=str(session.id), run_id=self._run_id()[0], reroute=reroute,
                                            commit=commit,
                                            # cleared by every sensitivity detector when routed (#122 round 2)
                                            cloud_ok=route.get(local_lane.CLOUD_REROUTE_OK) is True)
@@ -4629,7 +4735,8 @@ class Handler(BaseHTTPRequestHandler):
                 # LocalUnavailable here and the cloud refusal stands
                 got["turn"] = local_lane.complete(body, moved["local"]["node"], moved["local"]["model"],
                                                   boundary=True, bind_reason=moved.get("bind_reason"),
-                                                  hook=self._boundary_hook(), conversation=str(session.id))
+                                                  hook=self._boundary_hook(), conversation=str(session.id),
+                                                  run_id=self._run_id()[0])
             except local_lane.LocalUnavailable as exc:
                 logger.info("sensitive: refusal: local answer failed for %s: %s", rid, exc)
                 return False

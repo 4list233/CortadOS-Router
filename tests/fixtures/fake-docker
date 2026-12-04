@@ -49,6 +49,34 @@ def label_match(labels, flt):
     return not _ or labels[key] == val
 
 
+def handoff(argv, out):
+    """$FAKE_DOCKER_HANDOFF: what this `docker run` hands the container, captured at run time (the runner deletes the
+    settings and env file afterwards): the argv, the env file's text, every file of each read-write mount, and the
+    read-only mount paths (code checkouts, scanned by the test itself)."""
+    snap = {"argv": argv, "env_file": None, "rw": {}, "ro": []}
+    env_file = opt(argv, "--env-file")
+    if env_file:
+        with open(env_file, encoding="utf-8", errors="replace") as f:
+            snap["env_file"] = f.read()
+    for i, a in enumerate(argv):
+        if a != "-v" or i + 1 >= len(argv):
+            continue
+        spec = argv[i + 1].split(":")
+        if len(spec) > 2 and spec[2] == "ro":
+            snap["ro"].append(spec[0])
+            continue
+        files = snap["rw"].setdefault(spec[0], {})
+        for top, _dirs, names in os.walk(spec[0]):
+            for n in names:
+                p = os.path.join(top, n)
+                if os.path.islink(p) or not os.path.isfile(p):
+                    continue
+                with open(p, "rb") as f:
+                    files[os.path.relpath(p, spec[0])] = f.read(4 << 20).decode("utf-8", "replace")
+    with open(out, "w", encoding="utf-8") as f:
+        json.dump(snap, f)
+
+
 def main(argv):
     log = os.environ.get("FAKE_DOCKER_LOG")
     if log:
@@ -127,6 +155,8 @@ def main(argv):
         return 0
     if sub == "run":
         name = opt(argv, "--name", "anon")
+        if os.environ.get("FAKE_DOCKER_HANDOFF"):
+            handoff(argv, os.environ["FAKE_DOCKER_HANDOFF"])
         containers[name] = {"State": {"Running": True, "ExitCode": 0, "OOMKilled": False, "Status": "running"},
                             "Created": "2026-12-01T00:00:00.000000000Z", "Labels": {}}
         save(path, st)
