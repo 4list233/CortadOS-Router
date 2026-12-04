@@ -17,12 +17,15 @@ from __future__ import annotations
 import argparse
 import fcntl
 import hashlib
+import importlib.util
 import io
 import json
 import os
 import re
 import secrets
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -102,6 +105,7 @@ MAX_TASK_BYTES = 200_000    # the init's prompt limit
 # Size limits (docs/HYBRID-HARNESS.md §4). Docker Desktop's named volumes have no quota: the init watches them.
 VOLUME_MAX_BYTES = 8 * 1024 ** 3     # agent step: work + home volumes together; gate step: the gate volume
 RESULT_MAX_BYTES = 512 * 1024 ** 2   # the exported result bundle (base..result only)
+TREE_MAX_BYTES = 4 * 1024 ** 3       # a commit's files when checked out: half the volume limit, history needs the rest
 BUNDLE_HEADER_MAX = 64 * 1024        # the result bundle's text header: one ref and its prerequisites
 LIMIT_EXCEEDED = 5                   # the init's exit code for a size limit
 ZERO_SHA = "0" * 40
@@ -109,13 +113,20 @@ ZERO_SHA = "0" * 40
 # auto maintenance, objects checked (fetch does not check a bundle's objects itself: _check_pack does).
 SAFE_FETCH_CONFIG = ["-c", "core.hooksPath=/dev/null", "-c", "submodule.recurse=false",
                      "-c", "fetch.recurseSubmodules=false", "-c", "fetch.fsckObjects=true",
-                     "-c", "transfer.fsckObjects=true", "-c", "fetch.writeCommitGraph=false"]
+                     "-c", "transfer.fsckObjects=true", "-c", "fetch.writeCommitGraph=false",
+                     "-c", "pack.threads=1"]
+# One allocation of such a call: a few bytes of delta can name an object of any size, which git builds in memory. Above
+# core.bigFileThreshold (512 MiB) git never writes deltas itself and streams whole blobs.
+GIT_ALLOC_LIMIT = "640m"
+DELIVERY_GIT_S = 300        # each host-side step that reads the agent's objects: object check, tree check, fetch
+GIT_STOP_S = 5              # after SIGTERM, for git to remove its lock files
 DEFAULT_MAX_S = 3600
 MAX_MAX_S = 3 * 3600        # a plain child's cap (AGENTS.md)
 TOKEN_MARGIN_S = 300        # the token must outlive the run by 5 minutes
 STEP_TIMEOUT_S = 600        # stage, token, export
 GATE_MAX_S = 1200           # PRD §5.5 acceptance_max_s
-AGENT_GRACE_S = 120         # the init's own timeout fires first; the host kills the container after this margin
+AGENT_GRACE_S = 420         # the init's own timeouts fire first (its git steps may take GIT_PHASE_S, 300 s, on top of
+                            # max_s); the host kills the container after this margin
 PROXY_READY_S = 30
 DOCKER_CALL_S = 60
 BANDS_ALLOWED = ("R0", "R1", "R2")
@@ -349,6 +360,45 @@ def host_git(repo: str, *args, check: bool = True, input_bytes: bytes | None = N
     if check and p.returncode != 0:
         raise Refusal(BAD_INPUT, f"git {args[0]} failed in {repo}")
     return p.stdout.decode("utf-8", "replace").strip() if p.returncode == 0 else ""
+
+
+def _kill_group(proc) -> None:
+    """End a process started in its own session, and its children."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(proc.pid, sig)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=GIT_STOP_S)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def untrusted_git(repo, *args, what: str, stdin=subprocess.DEVNULL) -> tuple[int, str]:
+    """(exit code, stderr) of a git call that reads the agent's objects, bounded in time and memory. A timeout is a
+    delivery failure; git and the processes it started are gone when it is raised."""
+    proc = subprocess.Popen(["git", "-C", str(repo)] + SAFE_FETCH_CONFIG + list(args), stdin=stdin,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True,
+                            env={**_git_env(), "GIT_ALLOC_LIMIT": GIT_ALLOC_LIMIT})
+    try:
+        _out, err = proc.communicate(timeout=DELIVERY_GIT_S)
+    except BaseException as exc:
+        _kill_group(proc)
+        if isinstance(exc, subprocess.TimeoutExpired):
+            raise Refusal(DELIVERY_FAILED, f"{what} took over {DELIVERY_GIT_S} s") from None
+        raise
+    finally:
+        proc.stderr.close()
+    return proc.returncode, _text(err).strip()[-200:]
+
+
+def container_init():
+    """integrations/container/native_init.py as a module: the host runs the same tree check as the gate."""
+    spec = importlib.util.spec_from_file_location("cortados_native_init", str(INIT_PATH))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def validate_inputs(a) -> dict:
@@ -685,9 +735,13 @@ class Run:
         tar = str(self.dir / "stage.tar")
         _tar(tar, {"repo.bundle": bundle, "prompt.txt": self.i["prompt"].encode("utf-8")})
         rc, out, _err = self._step("stage", "none", [(self.n("work"), WORK, "rw")],
-                                   self.init_cmd("stage", "--work", WORK, "--base", self.i["base"]),
+                                   self.init_cmd("stage", "--work", WORK, "--base", self.i["base"],
+                                                 "--max-volume-bytes", str(VOLUME_MAX_BYTES),
+                                                 "--max-tree-bytes", str(TREE_MAX_BYTES)),
                                    stdin_path=tar)
         os.unlink(tar)
+        if rc == LIMIT_EXCEEDED:
+            raise Refusal(SETUP_FAILED, "the base commit is over the size limits (docs/HYBRID-HARNESS.md §4)")
         line = init_line(_text(out))
         if rc != 0 or not line or line.get("ok") is not True:
             raise Refusal(SETUP_FAILED, "staging the repository failed")
@@ -730,11 +784,10 @@ class Run:
                                 stdout_path=path)
         size = os.path.getsize(path) if os.path.exists(path) else 0
         if rc == LIMIT_EXCEEDED or size > RESULT_MAX_BYTES:
-            os.unlink(path)
             raise Refusal(RESULT_TOO_LARGE, f"the result bundle is over {RESULT_MAX_BYTES} bytes")
-        self.keep_bundle = True                       # from here on a failure keeps the inert file for inspection
-        if rc != 0 or not size:
+        if rc != 0 or not size:                       # an empty or cut file says nothing: the work volume is kept
             raise Refusal(DELIVERY_FAILED, "the result bundle could not be read from the work volume")
+        self.keep_bundle = True                       # from here on a failure keeps the inert file for inspection
         return path
 
     def _bundle_head(self, bundle: str) -> tuple[str, int]:
@@ -765,11 +818,13 @@ class Run:
             raise Refusal(DELIVERY_FAILED, "the result bundle holds no pack")
         return refs[0][:40], end + 2
 
-    def _check_pack(self, bundle: str, offset: int) -> None:
+    def _check_pack(self, bundle: str, sha: str, offset: int) -> None:
         """index-pack --strict the bundle's pack in a throwaway repository that borrows the clone's objects
-        (alternates): every new object passes fsck and links only to objects that exist, before the clone sees it."""
+        (alternates): every new object passes fsck and links only to objects that exist, and the result's files stay
+        under TREE_MAX_BYTES, before the clone sees it. The pack stays compressed on disk."""
         check = self.dir / "check.git"
         shutil.rmtree(check, ignore_errors=True)
+        init = container_init()
         try:
             common = host_git(self.i["repo"], "rev-parse", "--path-format=absolute", "--git-common-dir")
             subprocess.run(["git", "init", "-q", "--bare", str(check)], capture_output=True, check=True,
@@ -777,30 +832,55 @@ class Run:
             (check / "objects" / "info" / "alternates").write_text(os.path.join(common, "objects") + "\n")
             with open(bundle, "rb") as f:
                 f.seek(offset)
-                p = subprocess.run(["git", "-C", str(check)] + SAFE_FETCH_CONFIG
-                                   + ["index-pack", "--stdin", "--fix-thin", "--strict",
-                                      f"--max-input-size={RESULT_MAX_BYTES}"],
-                                   stdin=f, capture_output=True, env=_git_env())
-            if p.returncode != 0:
-                raise Refusal(DELIVERY_FAILED, "the result bundle failed the object check: "
-                              + _text(p.stderr).strip()[-200:])
+                rc, err = untrusted_git(check, "index-pack", "--stdin", "--fix-thin", "--strict",
+                                        f"--max-input-size={RESULT_MAX_BYTES}", what="the object check", stdin=f)
+            if rc != 0:
+                raise Refusal(DELIVERY_FAILED, "the result bundle failed the object check: " + err)
+            init.check_tree(str(check), sha, TREE_MAX_BYTES, DELIVERY_GIT_S,
+                            env={**_git_env(), "GIT_ALLOC_LIMIT": GIT_ALLOC_LIMIT})
+        except init.LimitExceeded as exc:
+            raise Refusal(RESULT_TOO_LARGE, f"{exc} ({TREE_MAX_BYTES} bytes)") from None
+        except init.InitError:
+            raise Refusal(DELIVERY_FAILED, "the result's tree could not be read") from None
         except subprocess.CalledProcessError:
             raise Refusal(DELIVERY_FAILED, "the object check could not run") from None
         finally:
             shutil.rmtree(check, ignore_errors=True)
+
+    def _remove_partial_pack(self, bundle: str, offset: int) -> None:
+        """A stopped fetch leaves its unfinished pack in the clone (git removes it weeks later). Remove it, known by
+        its content: the bundle's own pack, after the 12-byte header git rewrites. Never another process's file."""
+        common = host_git(self.i["repo"], "rev-parse", "--path-format=absolute", "--git-common-dir", check=False)
+        with open(bundle, "rb") as f:
+            f.seek(offset + 12)
+            want = f.read(4096)
+        for tmp in Path(common, "objects", "pack").glob("tmp_pack_*") if common else ():
+            try:
+                with open(tmp, "rb") as f:
+                    f.seek(12)
+                    got = f.read(len(want))
+                if len(got) >= 20 and want.startswith(got):
+                    tmp.unlink()
+            except OSError:
+                pass
 
     def quarantine(self, bundle: str) -> str:
         """Fetch the checked result into the quarantine ref only; returns its commit. No branch is made here."""
         if os.path.getsize(bundle) > RESULT_MAX_BYTES:
             raise Refusal(RESULT_TOO_LARGE, f"the result bundle is over {RESULT_MAX_BYTES} bytes")
         sha, offset = self._bundle_head(bundle)
-        self._check_pack(bundle, offset)
-        p = subprocess.run(["git", "-C", self.i["repo"]] + SAFE_FETCH_CONFIG
-                           + ["fetch", "-q", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head",
-                              "--no-auto-maintenance", "--no-show-forced-updates", bundle,
-                              f"refs/cortados/result:{self.quarantine_ref}"], capture_output=True, env=_git_env())
-        got = host_git(self.i["repo"], "rev-parse", "--verify", "--quiet", self.quarantine_ref, check=False)
-        if p.returncode != 0 or got != sha:
+        self._check_pack(bundle, sha, offset)
+        done = False
+        try:
+            rc, _err = untrusted_git(self.i["repo"], "fetch", "-q", "--no-tags", "--no-recurse-submodules",
+                                     "--no-write-fetch-head", "--no-auto-maintenance", "--no-show-forced-updates",
+                                     bundle, f"refs/cortados/result:{self.quarantine_ref}", what="the fetch")
+            got = host_git(self.i["repo"], "rev-parse", "--verify", "--quiet", self.quarantine_ref, check=False)
+            done = rc == 0 and got == sha
+        finally:
+            if not done:
+                self._remove_partial_pack(bundle, offset)
+        if not done:
             raise Refusal(DELIVERY_FAILED, "fetching the result into the clone failed")
         self.summary["result_commit"] = sha
         return sha
@@ -820,7 +900,7 @@ class Run:
         _tar(tar, {"repo.bundle": str(self.dir / "repo.bundle"), "result.bundle": bundle})
         cmd = self.init_cmd("gate", "--work", WORK, "--base", self.i["base"], "--result", result,
                             "--accept", self.i["accept"], "--max-s", str(GATE_MAX_S),
-                            "--max-volume-bytes", str(VOLUME_MAX_BYTES))
+                            "--max-volume-bytes", str(VOLUME_MAX_BYTES), "--max-tree-bytes", str(TREE_MAX_BYTES))
         for p in self.i["protected"]:
             cmd += ["--protected", p]
         rc, _o, _e = self._step("gate", "none", [(self.n("gate"), WORK, "rw")], cmd, stdin_path=tar,
@@ -872,6 +952,10 @@ class Run:
                 pass
         if self.keep_bundle and (self.dir / "result.bundle").is_file():
             self.summary["result_bundle"] = str(self.dir / "result.bundle")      # inert: never fetched into a branch
+        # What a failure leaves behind on purpose, with the command that removes it.
+        self.summary["remove_kept"] = (
+            ([f"docker volume rm {self.kept_volume}"] if self.kept_volume else [])
+            + ([f"rm {shlex.quote(self.summary['result_bundle'])}"] if self.summary.get("result_bundle") else []))
         shutil.rmtree(self.dir / "check.git", ignore_errors=True)
         for ref in (self.base_ref, self.quarantine_ref):
             host_git(self.i["repo"], "update-ref", "-d", ref, check=False)
@@ -921,14 +1005,10 @@ class Run:
                 return code
             try:
                 bundle = self.export()
-                try:
-                    result = self.quarantine(bundle)
-                except Refusal as r:
-                    if r.reason != RESULT_TOO_LARGE:
-                        self.kept_volume = self.n("work")      # the work stays on the volume, named in the summary
-                    raise
+                result = self.quarantine(bundle)
             except Refusal as r:
                 if r.reason != RESULT_TOO_LARGE:
+                    self.kept_volume = self.n("work")          # the work stays on the volume, named in the summary
                     raise
                 code, verdict, detail = EXIT_FAIL, r.reason, r.detail
                 return code

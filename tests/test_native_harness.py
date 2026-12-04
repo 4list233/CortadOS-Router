@@ -89,6 +89,25 @@ elif MODE == "fill":
     with open("src/big.bin", "wb") as f:
         f.write(os.urandom(4 * 1024 * 1024))
     time.sleep(30)
+elif MODE == "bomb":                # compresses to a few KB, one blob under four paths
+    for i in range(4):
+        with open("src/zero%d.bin" % i, "wb") as f:
+            f.write(bytes(1024 * 1024))
+    git("add", "-A")
+    git("commit", "-q", "-m", "zeros")
+elif MODE == "attributes":          # checked out with these, the file would grow
+    with open("src/.gitattributes", "w") as f:
+        f.write("fix.py text eol=crlf ident\n")
+    with open("src/fix.py", "w") as f:
+        f.write("VALUE = 2  # $Id$\n")
+    git("add", "-A")
+    git("commit", "-q", "-m", "attributes")
+elif MODE == "filter":              # the init's own `git add` runs this program after the agent has ended
+    git("config", "filter.big.clean", "head -c 4194304 /dev/urandom > big.tmp; sleep 30; cat")
+    with open("src/.gitattributes", "w") as f:
+        f.write("*.dat filter=big\n")
+    with open("src/a.dat", "w") as f:
+        f.write("x")
 print(json.dumps({{"type": "tool_call", "subtype": "completed", "call_id": "1"}}))
 print("I " + json.dumps({{"ok": True, "forged": True}}))
 print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "result": "done",
@@ -928,6 +947,7 @@ class TestRunFailures(RunBase):
             rc = init.main(["gate", "--work", str(work), "--base", self.base, "--result", result,
                             "--accept", "python3 -B -m unittest tests.test_fix", "--max-s", "120",
                             "--max-volume-bytes", str(nh.VOLUME_MAX_BYTES),
+                            "--max-tree-bytes", str(nh.TREE_MAX_BYTES),
                             "--protected", "tests/test_fix.py"], stdin=f)
         # VALUE = 3 and the original test (expects 2) restored: the weakened test does not make it pass
         self.assertEqual(rc, init.GATE_FAIL, out.getvalue())
@@ -949,6 +969,17 @@ class TestRunFailures(RunBase):
         self.assertNotIn(f"cortados-nh-{run.id}-home", d.volumes)                    # the token never is
         self.assert_not_delivered(run)
         self.assert_clean(d, run, kept=kept, bundle_kept=True)
+
+    def test_failed_export_keeps_the_volume_not_an_empty_bundle(self):
+        d = self.docker(fail={"run:export": (125, "daemon error")})
+        run, code = self.run_with(d)
+        self.assertEqual((code, run.summary["verdict"]), (nh.EXIT_ERROR, nh.DELIVERY_FAILED))
+        kept = f"cortados-nh-{run.id}-work"
+        self.assertEqual(run.summary["kept_volume"], kept)
+        self.assertTrue((d.volumes[kept]["dir"] / "out" / "result.bundle").is_file())
+        self.assertEqual(run.summary["remove_kept"], [f"docker volume rm {kept}"])
+        self.assert_not_delivered(run)
+        self.assert_clean(d, run, kept=kept)
 
     def test_short_token_refused_before_model_turn(self):
         d = self.docker(token_exp=int(time.time()) + 600)
@@ -1037,10 +1068,7 @@ class TestRunFailures(RunBase):
 GIT_ENV = {"PATH": os.environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "HOME": "/"}
 
 
-class TestQuarantine(RunBase):
-    """The host's fetch of a result bundle: size, header and objects checked before anything reaches the clone; the
-    result goes only to the quarantine ref."""
-
+class QuarantineBase(RunBase):
     def setUp(self):
         super().setUp()
         self.src = str(Path(self.tmp) / "agent-side")
@@ -1081,6 +1109,11 @@ class TestQuarantine(RunBase):
         self.assertEqual(cm.exception.reason, reason)
         self.assertEqual(self.refs(), ["refs/heads/main"])
 
+
+class TestQuarantine(QuarantineBase):
+    """The host's fetch of a result bundle: size, header and objects checked before anything reaches the clone; the
+    result goes only to the quarantine ref."""
+
     def test_good_bundle_goes_to_the_quarantine_ref_only(self):
         sha = self.commit()
         self.assertEqual(self.run_.quarantine(self.bundle(sha)), sha)
@@ -1111,7 +1144,7 @@ class TestQuarantine(RunBase):
         sha = self.commit()
         path = self.bundle(sha)
         with mock.patch.object(nh, "RESULT_MAX_BYTES", os.path.getsize(path) - 1), \
-                mock.patch.object(nh.subprocess, "run", side_effect=AssertionError("git ran")), \
+                mock.patch.object(nh.subprocess, "Popen", side_effect=AssertionError("git ran")), \
                 self.assertRaises(nh.Refusal) as cm:
             self.run_.quarantine(path)
         self.assertEqual(cm.exception.reason, nh.RESULT_TOO_LARGE)
@@ -1121,13 +1154,13 @@ class TestQuarantine(RunBase):
     def test_fetch_is_hardened(self):
         sha = self.commit()
         path = self.bundle(sha)
-        real, calls = subprocess.run, []
+        real, calls = subprocess.Popen, []             # subprocess.run starts its process through Popen too
 
         def spy(argv, *a, **kw):
             calls.append(list(argv))
             return real(argv, *a, **kw)
 
-        with mock.patch.object(nh.subprocess, "run", spy):
+        with mock.patch.object(nh.subprocess, "Popen", spy):
             self.run_.quarantine(path)
         fetch = next(c for c in calls if "fetch" in c)
         for flag in ("--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--no-auto-maintenance",
@@ -1139,7 +1172,127 @@ class TestQuarantine(RunBase):
         self.assertIn(f"--max-input-size={nh.RESULT_MAX_BYTES}", check)
 
 
+class TestExpansion(QuarantineBase):
+    """A small pack that becomes large when git writes or builds its objects: refused before any of that happens."""
+
+    def zeros(self, size, paths):
+        blob = self.g("hash-object", "-w", "--stdin", inp=bytes(size))
+        tree = self.g("mktree", inp="".join(f"100644 blob {blob}\t{i}\n" for i in range(paths)).encode())
+        return self.g("-c", "user.name=a", "-c", "user.email=a@a", "commit-tree", tree, "-p", self.base, "-m", "z")
+
+    def expansion_refused(self, sha):
+        path = self.bundle(sha)
+        self.assertLess(os.path.getsize(path), 10_000)
+        with mock.patch.object(nh, "TREE_MAX_BYTES", 1024 * 1024, create=True):
+            self.refused(path, nh.RESULT_TOO_LARGE)
+        self.assertFalse(self.in_clone(sha))
+
+    def test_large_zero_blob_in_a_tiny_bundle(self):
+        self.expansion_refused(self.zeros(2 * 1024 * 1024, 1))
+
+    def test_one_small_blob_under_many_paths(self):
+        self.expansion_refused(self.zeros(64 * 1024, 40))
+
+    def gate(self, sha, accept="touch ../ran", tree=1024 ** 3, volume=1024 ** 3):
+        """(exit code, output, work dir) of the init's own gate, without the host's checks before it."""
+        self.g("update-ref", "refs/x/base", self.base)
+        base = Path(self.tmp) / "b.bundle"
+        self.g("bundle", "create", "-q", str(base), "refs/x/base")
+        tar = Path(self.tmp) / "g.tar"
+        nh._tar(str(tar), {"repo.bundle": str(base), "result.bundle": self.bundle(sha)})
+        work = Path(self.tmp) / "gatework"
+        work.mkdir()
+        p = subprocess.run([sys.executable, "-I", "-B", str(nh.INIT_PATH), "gate", "--work", str(work), "--base",
+                            self.base, "--result", sha, "--accept", accept, "--max-s", "60", "--max-volume-bytes",
+                            str(volume), "--max-tree-bytes", str(tree)], input=tar.read_bytes(), capture_output=True,
+                           timeout=60)
+        return p.returncode, p.stdout.decode() + p.stderr.decode(), work
+
+    def test_gate_refuses_before_the_checkout(self):
+        for sha in (self.zeros(2 * 1024 * 1024, 1), self.zeros(64 * 1024, 40)):
+            with self.subTest(sha=sha):
+                rc, out, work = self.gate(sha, tree=1024 * 1024)
+                self.assertEqual(rc, nh.LIMIT_EXCEEDED, out)
+                self.assertFalse((work / "repo" / "0").exists())
+                self.assertFalse((work / "ran").exists())
+                shutil.rmtree(work)
+
+    def test_gate_checkout_runs_under_the_volume_watch(self):
+        rc, out, work = self.gate(self.zeros(4 * 1024 * 1024, 1), volume=3 * 1024 * 1024)
+        self.assertEqual(rc, nh.LIMIT_EXCEEDED, out)
+        self.assertIn("git checkout", out)
+        self.assertFalse((work / "ran").exists())       # the acceptance command never started
+
+    def hang(self, sub):
+        """quarantine() with a `git` first on PATH that hangs on `sub`, with a child, leaving an unfinished pack in the
+        clone as a killed fetch does."""
+        path = self.bundle(self.commit())
+        _sha, offset = self.run_._bundle_head(path)
+        shim = Path(self.tmp) / "shim"
+        shim.mkdir()
+        (shim / "partial").write_bytes(Path(path).read_bytes()[offset:offset + 100])
+        pack = Path(self.repo, ".git", "objects", "pack")
+        (pack / "tmp_pack_other").write_bytes(b"PACK" + bytes(200))         # another process's: never removed
+        (shim / "git").write_text(f"""#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = {sub} ]; then
+    [ {sub} = fetch ] && cp {shim}/partial {pack}/tmp_pack_mine
+    sleep 12 & echo $! > {shim}/pid; wait; exit 1
+  fi
+done
+exec {shutil.which("git")} "$@"
+""")
+        (shim / "git").chmod(0o755)
+        started = time.time()
+        with mock.patch.dict(os.environ, {"PATH": f"{shim}:{os.environ['PATH']}"}), \
+                mock.patch.object(nh, "DELIVERY_GIT_S", 1, create=True):
+            self.refused(path)
+        self.assertLess(time.time() - started, 9)
+        with self.assertRaises(ProcessLookupError):                         # git's children are ended too
+            os.kill(int((shim / "pid").read_text()), 0)
+        self.assertFalse((self.run_.dir / "check.git").exists())
+        self.assertEqual([p.name for p in pack.glob("tmp_pack_*")], ["tmp_pack_other"])
+
+    def test_object_check_timeout_is_a_delivery_failure(self):
+        self.hang("index-pack")
+
+    def test_fetch_timeout_is_a_delivery_failure(self):
+        self.hang("fetch")
+
+
 class TestSizeLimits(RunBase):
+    def test_result_that_expands_past_the_limit_fails_the_run(self):
+        d = self.docker(agent_mode="bomb")
+        with mock.patch.object(nh, "TREE_MAX_BYTES", 2 * 1024 * 1024, create=True):
+            run, code = self.run_with(d)
+        self.assertEqual((code, run.summary["verdict"]), (nh.EXIT_FAIL, nh.RESULT_TOO_LARGE), run.summary)
+        self.assertEqual(d.run_named("gate"), [])
+        self.assert_not_delivered(run)
+        self.assert_clean(d, run, bundle_kept=True)     # small, and it shows why
+
+    def test_base_over_the_limit_is_refused_before_the_model_turn(self):
+        d = self.docker()
+        with mock.patch.object(nh, "TREE_MAX_BYTES", 4096, create=True):
+            run, code = self.run_with(d)
+        self.assertEqual((code, run.summary["verdict"]), (nh.EXIT_ERROR, nh.SETUP_FAILED), run.summary)
+        self.assertEqual(d.run_named("task"), [])
+        self.assert_clean(d, run)
+
+    def test_attributes_do_not_enlarge_files_in_the_gate(self):
+        d = self.docker(agent_mode="attributes")
+        run, code = self.run_with(d, accept="python3 -c \"assert open('src/fix.py','rb').read() == "
+                                            "b'VALUE = 2  # \\x24Id\\x24\\n'\"")
+        self.assertEqual(run.summary["verdict"], nh.PASS, (run.dir / "gate.log").read_text())
+
+    def test_clean_filter_after_the_agent_is_watched(self):
+        d = self.docker(agent_mode="filter")
+        started = time.time()
+        with mock.patch.object(nh, "VOLUME_MAX_BYTES", 2 * 1024 * 1024):
+            run, code = self.run_with(d)
+        self.assertLess(time.time() - started, 25)
+        self.assertEqual((code, run.summary["verdict"]), (nh.EXIT_FAIL, nh.VOLUME_LIMIT), run.summary)
+        self.assert_clean(d, run)
+
     def test_export_over_the_limit_is_aborted(self):
         d = self.docker()
         with mock.patch.object(nh, "RESULT_MAX_BYTES", 64):
@@ -1179,6 +1332,43 @@ class TestInitLimits(unittest.TestCase):
         self.init = load_init()
         self.tmp = Path(tempfile.mkdtemp(prefix="nh-lim-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_tree_check_is_bounded_in_entries_listing_and_time(self):
+        repo, base = make_repo(self.tmp)
+        self.init.check_tree(repo, base, 1024 ** 2, 30)
+        for name in ("MAX_ENTRIES", "MAX_LISTING"):
+            with self.subTest(limit=name), mock.patch.object(self.init, name, 3), \
+                    self.assertRaises(self.init.LimitExceeded):
+                self.init.check_tree(repo, base, 1024 ** 2, 30)
+        started = time.time()
+        with mock.patch.object(self.init, "GIT", ["sh", "-c", "exec sleep 30"]), \
+                self.assertRaises(self.init.LimitExceeded):
+            self.init.check_tree(repo, base, 1024 ** 2, 0.5)
+        self.assertLess(time.time() - started, 10)
+        with self.assertRaises(self.init.InitError):
+            self.init.check_tree(repo, "0" * 40, 1024 ** 2, 30)
+
+    def test_tree_of_trees_without_files_counts(self):
+        repo, _base = make_repo(self.tmp)
+
+        def mktree(body):
+            return subprocess.run(["git", "-C", repo, "mktree"], input=body.encode(), capture_output=True,
+                                  check=True).stdout.decode().strip()
+        tree = mktree("")
+        for _ in range(12):         # 2^12 empty directories out of 13 objects
+            tree = mktree(f"040000 tree {tree}\ta\n040000 tree {tree}\tb\n")
+        with mock.patch.object(self.init, "MAX_ENTRIES", 1000), self.assertRaises(self.init.LimitExceeded):
+            self.init.check_tree(repo, tree, 1024 ** 3, 30)
+
+    def test_git_steps_have_a_timeout(self):
+        with mock.patch.object(self.init, "GIT_PHASE_S", 0.5), \
+                mock.patch.object(self.init, "GIT", ["sh", "-c", "exec sleep 30"]):
+            started = time.time()
+            with mock.patch("sys.stdout", io.StringIO()), self.assertRaises(self.init.InitError):
+                self.init.Bounds([str(self.tmp)], 1024 ** 3).git(str(self.tmp), "checkout")
+            self.assertLess(time.time() - started, 10)
+        # the host's own margin outlasts the init's git phase, so the init reports first
+        self.assertGreater(nh.AGENT_GRACE_S, self.init.GIT_PHASE_S + 3 * self.init.KILL_GRACE_S)
 
     def test_usage_counts_hard_links_once_and_walks_both_roots(self):
         a, b = self.tmp / "a", self.tmp / "b"
@@ -1331,7 +1521,9 @@ class TestDockerSmoke(unittest.TestCase):
         self.assertEqual(self.docker("volume", "create", "--label", f"{nh.RUN_LABEL}=smoke", vol).returncode, 0)
         self.addCleanup(self.docker, "volume", "rm", "-f", vol)
         with open(tar, "rb") as f:
-            p = self.step(vol, "stage", "--work", "/home/cortados", "--base", base, stdin=f)
+            p = self.step(vol, "stage", "--work", "/home/cortados", "--base", base,
+                          "--max-volume-bytes", str(nh.VOLUME_MAX_BYTES), "--max-tree-bytes", str(nh.TREE_MAX_BYTES),
+                          stdin=f)
         self.assertEqual(p.returncode, 0, p.stdout.decode() + p.stderr.decode())
         p = self.step(vol, "agent", "--work", "/home/cortados", "--home", "/home/cortados", "--base", base,
                       "--model", "fake", "--max-s", "120", "--max-volume-bytes", str(nh.VOLUME_MAX_BYTES),
@@ -1377,7 +1569,9 @@ class TestDockerSmoke(unittest.TestCase):
         self.assertEqual(self.docker("volume", "create", "--label", f"{nh.RUN_LABEL}=smoke", vol).returncode, 0)
         self.addCleanup(self.docker, "volume", "rm", "-f", vol)
         with open(tar, "rb") as f:
-            p = self.step(vol, "stage", "--work", "/home/cortados", "--base", base, stdin=f)
+            p = self.step(vol, "stage", "--work", "/home/cortados", "--base", base,
+                          "--max-volume-bytes", str(nh.VOLUME_MAX_BYTES), "--max-tree-bytes", str(nh.TREE_MAX_BYTES),
+                          stdin=f)
         self.assertEqual(p.returncode, 0, p.stdout.decode() + p.stderr.decode())
         started = time.time()
         p = self.step(vol, "agent", "--work", "/home/cortados", "--home", "/home/cortados", "--base", base,

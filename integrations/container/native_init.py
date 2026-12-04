@@ -5,22 +5,25 @@ container, so the code that runs is always the reviewed repo copy. Every path co
 the mount points); nothing here reads the host.
 
 Modes (one per container):
-  stage  --work W --base SHA                stdin: a tar stream holding repo.bundle and prompt.txt
+  stage  --work W --base SHA --max-volume-bytes V --max-tree-bytes T
+                                            stdin: a tar stream holding repo.bundle and prompt.txt
   token  --login L --home H --agent-bin B   refresh the login, write the access token only into H
   agent  --work W --home H --base SHA --model M --max-s N --max-volume-bytes V --agent-bin B [--http1]
   export --work W --max-bytes M             stdout: W/out/result.bundle, raw; nothing at all when over M bytes
-  gate   --work W --base SHA --result SHA --accept CMD --max-s N --max-volume-bytes V [--protected P ...]
+  gate   --work W --base SHA --result SHA --accept CMD --max-s N --max-volume-bytes V --max-tree-bytes T
+         [--protected P ...]
                                             stdin: a tar stream holding repo.bundle and result.bundle
 
 Output: lines `I <json>` are the init's own; every line the agent or the acceptance command prints is passed on as
 `A <line>`, so neither can forge an init line. Nothing the init reports is trusted by the host for a verdict: the host
 checks the result from git data and takes the gate's verdict from the container's exit code.
-Exit codes: 0 done; 3 init error; 5 a size limit passed (agent, export, gate); gate: 0 pass, 1 fail, 124 timeout.
+Exit codes: 0 done; 3 init error; 5 a size limit passed (stage, agent, export, gate); gate: 0 pass, 1 fail, 124 timeout.
 
-Volume watch (agent and gate): Docker Desktop's named volumes have no quota, so while the agent or the acceptance command
-runs, a thread of this init (PID 1, non-dumpable) measures the writable volumes every few seconds and kills every other
-process once they pass --max-volume-bytes, hold more than MAX_ENTRIES entries, or hold a directory it cannot read.
-Between two measurements a fast writer can overshoot (docs/HYBRID-HARNESS.md §4).
+Volume watch (stage, agent and gate): Docker Desktop's named volumes have no quota, so while the agent, the acceptance
+command or a git step that writes repository content (Bounds) runs, a thread of this init (PID 1, non-dumpable) measures
+the writable volumes every few seconds and kills every other process once they pass --max-volume-bytes, hold more than
+MAX_ENTRIES entries, or hold a directory it cannot read. Between two measurements a fast writer can overshoot, so a
+checkout is also refused before it starts when its tree would expand past --max-tree-bytes (docs/HYBRID-HARNESS.md §4).
 """
 import argparse
 import base64
@@ -41,6 +44,10 @@ GATE_TIMEOUT = 124
 LIMIT_EXCEEDED = 5
 MAX_ENTRIES = 1_000_000             # files + directories on the watched volumes; more counts as over the limit
 WATCH_INTERVAL_S = 2.0              # the pause between two measurements (longer when a walk itself takes long)
+GIT_PHASE_S = 300                   # all git steps of one phase together: stage, after the agent, before the acceptance
+MAX_LISTING = 256 * 1024 ** 2       # bytes of a tree's listing (its path names); the host's audit holds them in memory
+MAX_RECORD = 8192                   # one entry of that listing: Linux paths end at 4096
+BLOCK = 4096                        # a file or directory takes at least one block on the volume
 MAX_BUNDLE = 4 * 1024 ** 3          # a whole repository's history
 MAX_PROMPT = 200_000                # the host's own limit on the task file
 MAX_LINE = 1024 * 1024              # one stream-json line; longer lines are cut
@@ -55,7 +62,11 @@ LEFTOVER_MESSAGE = "cursor: uncommitted work"
 # the repo's own .git/config; these switches win over it for the programs they name.
 GIT = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "commit.gpgsign=false",
        "-c", "tag.gpgsign=false", "-c", "user.name=" + AGENT_NAME, "-c", "user.email=" + AGENT_EMAIL,
-       "-c", "advice.detachedHead=false", "-c", "init.defaultBranch=work"]
+       "-c", "advice.detachedHead=false", "-c", "init.defaultBranch=work", "-c", "gc.auto=0",
+       "-c", "maintenance.auto=false"]
+# $GIT_DIR/info/attributes wins over every .gitattributes in the tree: files are written exactly as stored. ident,
+# eol=crlf and working-tree-encoding would make them larger than the sizes check_tree added up.
+RAW_ATTRIBUTES = "* -text -ident !eol !filter !working-tree-encoding\n"
 GIT_ENV = {"PATH": PATH, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0",
            "LANG": "C.UTF-8", "HOME": "/nonexistent"}
 
@@ -64,6 +75,10 @@ _out_lock = threading.Lock()
 
 class InitError(Exception):
     pass
+
+
+class LimitExceeded(Exception):
+    """A size limit was passed, or would be."""
 
 
 def emit(obj, stream=None):
@@ -218,6 +233,72 @@ def run_bounded(argv, cwd, env, stdin, max_s, stream, watch=None):
     return proc.returncode, timed_out, bool(over)
 
 
+def check_tree(repo, commit, max_bytes, max_s, env=GIT_ENV):
+    """LimitExceeded when checking out `commit` would write more than max_bytes, hold more than MAX_ENTRIES entries, or
+    cannot be measured within max_s. Every path counts: a blob under many paths is written once per path. Sizes come
+    from the object headers; no file content is inflated, and the listing is read as a stream. Directories are listed
+    too (-t), so trees that nest into many empty ones count. The host runs this too (native_harness._check_pack)."""
+    proc = subprocess.Popen(GIT + ["ls-tree", "-r", "-t", "-l", "-z", "--full-tree", commit], cwd=repo, env=env,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    late = threading.Event()
+
+    def stop():
+        late.set()
+        proc.kill()
+
+    timer = threading.Timer(max(max_s, 0), stop)
+    timer.start()
+    total = entries = listed = 0
+    rest = b""
+    try:
+        for chunk in iter(lambda: proc.stdout.read1(65536), b""):
+            listed += len(chunk)
+            records = (rest + chunk).split(b"\0")
+            rest = records.pop()
+            for record in records:
+                _mode, kind, _sha, size = record.split(b"\t", 1)[0].split()
+                if kind == b"blob" and not size.isdigit():
+                    raise InitError("the tree names a missing object")
+                entries += 1
+                total += max(-(-int(size) // BLOCK), 1) * BLOCK if kind == b"blob" else BLOCK
+            if total > max_bytes or entries > MAX_ENTRIES or listed > MAX_LISTING or len(rest) > MAX_RECORD:
+                raise LimitExceeded("the tree would expand past the limit")
+        rc = proc.wait()
+    finally:
+        timer.cancel()
+        proc.kill()
+        proc.wait()
+        proc.stdout.close()
+    if late.is_set():
+        raise LimitExceeded("the tree could not be measured in time")
+    if rc != 0:
+        raise InitError("git ls-tree failed")
+
+
+class Bounds:
+    """The limits of one phase's git steps that write repository content: each runs under the volume watch, and all of
+    them share GIT_PHASE_S."""
+
+    def __init__(self, roots, max_bytes):
+        self.roots, self.max_bytes = roots, max_bytes
+        self.deadline = time.monotonic() + GIT_PHASE_S
+
+    def left(self):
+        return max(self.deadline - time.monotonic(), 0)
+
+    def git(self, cwd, *args, ok=(0,)):
+        rc, timed_out, over = run_bounded(GIT + list(args), cwd, GIT_ENV, subprocess.DEVNULL, self.left(), sys.stdout,
+                                          watch=(self.roots, self.max_bytes))
+        used = None if over else volume_usage(self.roots)       # a short step can end between two measurements
+        if used is None or used > self.max_bytes:
+            raise LimitExceeded(f"git {args[0]} passed the volume limit")
+        if timed_out:
+            raise InitError(f"git {args[0]} took too long")
+        if rc not in ok:
+            raise InitError(f"git {args[0]} failed")
+        return rc
+
+
 def _fresh_dir(path):
     if os.path.islink(path) or os.path.isfile(path):
         os.unlink(path)
@@ -248,11 +329,17 @@ def read_tar(stream, dest, allowed):
     return {n: os.path.join(dest, n) for n in got}
 
 
-def _clone(repo, bundle, base):
+def _clone(repo, bundle, base, bounds, max_tree_bytes, raw=False):
+    """raw: no attribute of the repository changes a file on checkout (RAW_ATTRIBUTES)."""
     os.makedirs(repo)
     git(repo, "init", "-q")
-    git(repo, "fetch", "-q", "--no-tags", bundle, "+refs/*:refs/bundle/*")
-    git(repo, "checkout", "-q", "-b", "work", base)
+    if raw:
+        os.makedirs(os.path.join(repo, ".git", "info"), exist_ok=True)
+        with open(os.path.join(repo, ".git", "info", "attributes"), "w") as f:
+            f.write(RAW_ATTRIBUTES)
+    bounds.git(repo, "fetch", "-q", "--no-tags", bundle, "+refs/*:refs/bundle/*")
+    check_tree(repo, base, max_tree_bytes, bounds.left())
+    bounds.git(repo, "checkout", "-q", "-b", "work", base)
     if git(repo, "rev-parse", "HEAD") != base:
         raise InitError("base commit not checked out")
     for ref in git(repo, "for-each-ref", "--format=%(refname)", "refs/bundle/").splitlines():
@@ -265,7 +352,7 @@ def stage(args, stream_in):
     repo = os.path.join(work, "repo")
     if os.path.lexists(repo):
         raise InitError("work volume is not empty")
-    _clone(repo, files["repo.bundle"], args.base)
+    _clone(repo, files["repo.bundle"], args.base, Bounds([work], args.max_volume_bytes), args.max_tree_bytes)
     git(repo, "config", "user.name", AGENT_NAME)
     git(repo, "config", "user.email", AGENT_EMAIL)
     os.replace(files["prompt.txt"], os.path.join(work, "prompt.txt"))
@@ -348,19 +435,21 @@ def agent(args):
         emit({"ok": False, "reason": "volume_limit", "exit": rc, "timed_out": timed_out,
               "elapsed_s": round(time.time() - started, 1)})
         return LIMIT_EXCEEDED
-    leftovers = False
-    if git(repo, "status", "--porcelain", "--untracked-files=all"):
-        git(repo, "add", "-A")
-        git(repo, "commit", "-q", "--no-verify", "-m", LEFTOVER_MESSAGE)
-        leftovers = True
+    # The repo's config and attributes are the agent's: a clean filter runs its program here, and pack.compression=0
+    # writes the bundle uncompressed. So these steps stay under the watch.
+    bounds = Bounds([work, home], args.max_volume_bytes)
+    bounds.git(repo, "add", "-A")
+    leftovers = bounds.git(repo, "diff", "--cached", "--quiet", "--no-ext-diff", "HEAD", ok=(0, 1)) == 1
+    if leftovers:
+        bounds.git(repo, "commit", "-q", "--no-verify", "-m", LEFTOVER_MESSAGE)
     head = git(repo, "rev-parse", "HEAD")
     out = os.path.join(work, "out")
     _fresh_dir(out)
     bundled = False
     if head != args.base:
         git(repo, "update-ref", "refs/cortados/result", head)
-        git(repo, "bundle", "create", "-q", os.path.join(out, "result.bundle"), "refs/cortados/result",
-            "^" + args.base)
+        bounds.git(repo, "bundle", "create", "-q", os.path.join(out, "result.bundle"), "refs/cortados/result",
+                   "^" + args.base)
         bundled = True
     emit({"ok": True, "exit": rc, "timed_out": timed_out, "head": head, "bundle": bundled,
           "committed_leftovers": leftovers, "elapsed_s": round(time.time() - started, 1)})
@@ -394,17 +483,19 @@ def gate(args, stream_in):
     work = args.work
     files = read_tar(stream_in, os.path.join(work, "in"), {"repo.bundle": MAX_BUNDLE, "result.bundle": MAX_BUNDLE})
     repo = os.path.join(work, "repo")
-    _clone(repo, files["repo.bundle"], args.base)
-    git(repo, "fetch", "-q", "--no-tags", files["result.bundle"], "+refs/*:refs/result/*")
+    bounds = Bounds([work], args.max_volume_bytes)
+    _clone(repo, files["repo.bundle"], args.base, bounds, args.max_tree_bytes, raw=True)
+    bounds.git(repo, "fetch", "-q", "--no-tags", files["result.bundle"], "+refs/*:refs/result/*")
     if git(repo, "rev-parse", "--verify", args.result + "^{commit}") != args.result:
         raise InitError("result commit missing")
-    git(repo, "checkout", "-q", "--detach", args.result)
+    check_tree(repo, args.result, args.max_tree_bytes, bounds.left())       # before any of it is written out
+    bounds.git(repo, "checkout", "-q", "--detach", args.result)
     # Extra protection only: the enforcement point is the host's audit_changes, which fails a result touching these.
     for path in args.protected:
         present = subprocess.run(GIT + ["cat-file", "-e", f"{args.base}:{path}"], cwd=repo, env=GIT_ENV,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
         if present:
-            git(repo, "checkout", "-q", args.base, "--", path)
+            bounds.git(repo, "checkout", "-q", args.base, "--", path)
     home = os.path.join(work, "home")
     os.makedirs(home, exist_ok=True)
     env = {"PATH": PATH, "HOME": home, "LANG": "C.UTF-8", "TMPDIR": "/tmp"}
@@ -424,6 +515,8 @@ def build_parser():
     s = sub.add_parser("stage")
     s.add_argument("--work", required=True)
     s.add_argument("--base", required=True)
+    s.add_argument("--max-volume-bytes", type=int, required=True)
+    s.add_argument("--max-tree-bytes", type=int, required=True)
     t = sub.add_parser("token")
     t.add_argument("--login", required=True)
     t.add_argument("--home", required=True)
@@ -447,6 +540,7 @@ def build_parser():
     g.add_argument("--accept", required=True)
     g.add_argument("--max-s", type=float, required=True)
     g.add_argument("--max-volume-bytes", type=int, required=True)
+    g.add_argument("--max-tree-bytes", type=int, required=True)
     g.add_argument("--protected", action="append", default=[])
     return ap
 
@@ -464,6 +558,9 @@ def main(argv=None, stdin=None):
         if args.mode == "export":
             return export(args)
         return gate(args, stream_in)
+    except LimitExceeded as exc:
+        emit({"ok": False, "reason": "volume_limit", "detail": str(exc)})
+        return LIMIT_EXCEEDED
     except (InitError, OSError, tarfile.TarError) as exc:
         emit({"ok": False, "reason": "init_error", "detail": type(exc).__name__ + ": " + str(exc)[:200]})
         return INIT_ERROR

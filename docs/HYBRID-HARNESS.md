@@ -52,7 +52,8 @@ python3 -B -m cortados_router.native_harness run --harness cursor \
    allowed name that resolves to any address that is not globally routable (DNS rebinding to the host, the Docker
    networks, loopback, link-local, metadata 169.254.169.254). It connects to the address it checked, never re-resolves.
 9. **Stage.** A container with `--network none` receives the repo as a git bundle of the base commit plus the prompt
-   on stdin (a tar stream) and clones it into the `work` volume. The host clone is never mounted.
+   on stdin (a tar stream) and clones it into the `work` volume. The host clone is never mounted. A base whose files
+   would take more than `TREE_MAX_BYTES` (4 GiB) is refused here (`setup_failed`), before any model turn.
 10. **Token.** A container holding the login volume `cortados-cursor-login` (rw) and the run's `home` volume, behind the
     proxy, runs `cursor-agent status` (lets the CLI refresh its session), then writes only the **access token** into
     `home` in the CLI's given-token form (`accessToken` = `refreshToken` = the token, `givenTokenDigest` = its SHA-256
@@ -66,23 +67,28 @@ python3 -B -m cortados_router.native_harness run --harness cursor \
     stdin, under `max_s`. After the agent ends the init (PID 1) kills every other process in the container, commits
     leftovers (`cursor: uncommitted work`, hooks and fsmonitor off) and writes `result.bundle` = `base..HEAD`.
     While the agent runs, the init's volume watch (§4 "Size limits") stops it once `work` + `home` pass
-    8 GiB: `FAIL:volume_limit`, nothing committed, bundled or delivered.
+    8 GiB: `FAIL:volume_limit`, nothing committed, bundled or delivered. The init's own `git add`, `commit` and
+    `bundle create` afterwards run under the same watch and a timeout.
 12. **Export.** A fresh container (`--network none`, `work` read-only) streams `result.bundle` to the host, only if it
     is at most 512 MiB (`RESULT_MAX_BYTES`); a larger one is not streamed at all and the run ends
     `FAIL:result_too_large` (the host checks the file's size again before anything reads it).
 13. **Quarantine.** The host checks the bundle before the clone sees it: its size; its header (v2/v3, sha1, exactly
     one ref, `refs/cortados/result`; no tags, no other refs); its objects, by `git index-pack --strict --fix-thin
     --max-input-size` in a throwaway bare repository that borrows the clone's objects through `alternates` (git does
-    not fsck a bundle's objects on `fetch`, even with `fetch.fsckObjects`; checked with git 2.50). Then it fetches
+    not fsck a bundle's objects on `fetch`, even with `fetch.fsckObjects`; checked with git 2.50); and the size its
+    files would have when checked out, at most `TREE_MAX_BYTES` (4 GiB; over: `FAIL:result_too_large`). Then it fetches
     with hooks off, no submodule recursion, `--no-tags`, no `FETCH_HEAD`, no auto maintenance, and only into the
-    quarantine ref `refs/cortados-native/<run>/result` (not forced, not under `refs/heads` or `refs/tags`). A failed
-    check or fetch keeps the `work` volume (named in the report) and ends `delivery_failed`.
+    quarantine ref `refs/cortados-native/<run>/result` (not forced, not under `refs/heads` or `refs/tags`). The object
+    check, the tree check and the fetch may take `DELIVERY_GIT_S` (300 s) each; a timeout ends git and its children.
+    A failed or timed-out export, object check or fetch keeps the `work` volume (named in the report) and ends
+    `delivery_failed`.
 14. **Owned-path audit, on the host** from git data only (`git diff --raw -z base result`): every changed path is
     owned (`FAIL:owned_paths`), none is protected (`FAIL:protected_paths`), no symlink or submodule is added or changed
     (`FAIL:special_file`), and the result descends from the base (`FAIL:not_descendant`). This audit is the
     enforcement point for protected paths.
 15. **Acceptance**, in a fresh container with `--network none`, no credentials and the `gate` volume: clone base, fetch
-    the result, check out the exact result commit, restore the protected paths from the base commit (extra protection
+    the result, measure its tree again (over the limit: refused before the checkout), check out the exact result
+    commit under the volume watch and a timeout, restore the protected paths from the base commit (extra protection
     only; step 14 already failed any result that touched them), run the acceptance command with `sh -c` under the
     same volume watch (the `gate` volume, 8 GiB). Exit 0 → `PASS`, otherwise `FAIL:acceptance` (124:
     `FAIL:acceptance_timeout`; over the volume limit: `FAIL:volume_limit`).
@@ -97,7 +103,7 @@ python3 -B -m cortados_router.native_harness run --harness cursor \
     and unreferenced, until git's own gc prunes them.
 
 Output: one JSON summary line (also `$CORTADOS_HOME/native-harness/runs/<run>/summary.json`) with `verdict`,
-`commit`, `branch` (both set only on `PASS`), `result_commit`, `result_bundle` (kept on a failure), `model`, `band`, `usage` (from the stream's final `result`), `token_exp`, `leftovers`,
+`commit`, `branch` (both set only on `PASS`), `result_commit`, `result_bundle` (kept on a failure), `remove_kept` (the commands that remove what was kept), `model`, `band`, `usage` (from the stream's final `result`), `token_exp`, `leftovers`,
 `kept_volume`. Exit: 0 `PASS`; 1 a `FAIL:*`; 2 refused before any model turn (input, switch, pins, score, busy,
 token lifetime); 3 an error, `harness_auth` or `delivery_failed`.
 
@@ -126,7 +132,8 @@ socket, no privileged flag, no token in any argument, caps and network as specif
 against temporary directories with a fake `cursor-agent`; owned paths, protected paths, special files, a failed
 acceptance command, a failed delivery (work volume kept), the quarantine (no branch before audit and gate pass; a
 malformed object, extra or wrong refs, a non-bundle and an oversize bundle refused before the clone gets anything;
-the fetch's flags), the size limits (export, the agent's and the gate's volume watch), and cleanup of every labelled resource on success and on
+the fetch's flags and timeouts), the size limits (export, the agent's and the gate's volume watch, tiny bundles that
+expand, attributes and filters), and cleanup of every labelled resource on success and on
 every failure path; the owner's `login` command's argv. An optional smoke test (`CORTADOS_NATIVE_SMOKE=1` and
 `CORTADOS_NATIVE_SMOKE_DOCKER=<docker binary>`, skipped by default) runs the init's stage, agent (a fake agent committed
 in the test repo) and export modes in the local `cortados-task:latest` image, hardened and with `--network none`, checks
@@ -155,11 +162,18 @@ hold a directory it cannot read. The exported bundle is limited to `RESULT_MAX_B
 and again by the host. What remains:
 - Overshoot: between two walks a fast writer can write past the limit (a few GB at disk speed); the VM's disk is shared
   with every other container and volume, so a run can still fill it briefly before it is stopped.
-- The stage step (a host-made bundle, at most 4 GiB) and the commit and bundle the init writes after the agent ends
-  are not watched; the export limit bounds what leaves the volume.
-- The fetched pack is stored compressed (at most 512 MiB), but a blob that compresses well can expand far beyond that
-  when the branch is checked out; the object check refuses malformed objects, not large ones.
+- The bundles copied onto a volume from the host (each at most 4 GiB) are written before the watch starts.
+- The host's checks can hold up to 640 MiB per allocation (`GIT_ALLOC_LIMIT`); a delta that names a larger object fails.
 - `/tmp` is a tmpfs of 1 GiB in each container and counts against its memory, not the volumes.
+
+**Expansion.** A pack stays compressed on disk (`index-pack`, `fetch`, also on the host), but a checkout inflates it, and
+a few KB can become many GB. So before every checkout in a container, and on the host before the clone gets the result,
+`check_tree` adds up the tree from `git ls-tree -l`: sizes from the object headers (nothing is inflated), in 4 KiB blocks,
+once per path, directories included. It refuses over `TREE_MAX_BYTES` (4 GiB), 1,000,000 entries, 256 MiB of listing, or
+its time limit. The checkout itself then runs under the volume watch. All git steps of one phase (stage; after the agent;
+before the acceptance command) share 300 s (`GIT_PHASE_S`).
+In the gate, `.git/info/attributes` turns off `text`, `eol`, `ident`, `working-tree-encoding` and filters, so files are
+written exactly as stored and cannot grow. Consequence: a repository that relies on `eol=crlf` sees LF files there.
 
 ## 5. What is not in this slice
 
@@ -212,8 +226,10 @@ containers may run while the general container switch stays off). Until then, do
    - whether the allow-list is complete: refused hosts are in the run's `proxy.log`. Add a host only by a reviewed
      change to `cursor-pins.json`.
 9. Cleanup check after any failure: `docker ps -a --filter label=cortados.native-run`, the same for `network ls` and
-   `volume ls`. A kept `work` volume (delivery failure) is named in the summary; remove it with `docker volume rm`
-   after you have the work.
+   `volume ls`. After a delivery failure the `work` volume is kept (up to 8 GiB; `kept_volume`); after any other failure
+   with a readable result only `result.bundle` is. Nothing removes them later: run the commands in the summary's
+   `remove_kept` once you have the work. A kept bundle of a `FAIL:result_too_large` run may expand to many GB: do not
+   check it out.
 
 ## 7. Corrections to the plan (from the code)
 
@@ -229,7 +245,7 @@ containers may run while the general container switch stays off). Until then, do
   `GLOBAL_AGENT_HTTPS_PROXY` are set. Either way the internal network has no route out, so a CLI that ignores the
   proxy fails closed.
 - The init and the proxy are not copied into the image: their source is passed with `python3 -I -c`, so the code that
-  runs is always the reviewed repo copy and a code change needs no image rebuild. The image pins only the vendor CLI.
+  runs is always the reviewed repo copy and a code change (`native_init.py` too) needs no image rebuild. The image pins only the vendor CLI.
 - The arm64 Linux package satisfies the Dockerfile's requirement of exactly one `cursor-agent` entry point;
   no layout repair was needed. The Dockerfile uses Docker's built-in frontend rather than an external
   `docker/dockerfile:1` image: the latter attempted a registry credential lookup and failed in the headless
