@@ -435,6 +435,23 @@ class Isolation(ServerBase):
         self.assertEqual([c for c in real.calls() if c[1] == TASK], [])
         self.assertTrue(got[0][2]["result"]["isError"])
 
+    def test_revoked_between_decision_and_dispatch(self):
+        """F5: from the moment a revocation begins, nothing new is sent, also before its upstreams are fenced."""
+        token = self.mint()
+        sid = self.session(token)
+        self.broker.tokens._on_revoke = None            # the fence has not been reached yet
+        real = self.broker.policy.decide_call
+
+        def decide(*a):
+            decision = real(*a)
+            self.broker.tokens.revoke(TASK, "cancel", self.broker.runner)
+            return decision
+        self.broker.policy.decide_call = decide
+        _, _, body = self.tool(token, "gmail", "read_inbox", {}, session=sid)
+        self.assertTrue(body["result"]["isError"])
+        self.assertEqual(self.adapters.sent, [])
+        self.assertEqual(self.events_of("call_outcome")[-1]["reason"], "task_revoked")
+
     def test_per_task_state_is_bounded(self):
         """F9: sessions per token have a cap (the oldest goes), and an ended task leaves nothing growing."""
         token = self.mint()
@@ -716,6 +733,27 @@ class Daemon(Stage2cBase):
                 self.assertEqual(data.count(b"HTTP/1.1 "), 1, data)
                 self.assertNotIn(b" 200 ", data)
                 self.assertNotIn(b" 500 ", data)
+
+    def test_any_verb_is_audited_and_a_stop_writes_the_counts(self):
+        def factory(kind, host, port, handler):
+            return server.make_listener(kind, "127.0.0.1", 0, handler)
+        daemon = self.start_daemon(config={"listeners": {"relay": {"port": 8435}}}, listener_factory=factory)
+        daemon.start()
+        port = daemon.listeners[0].server_address[1]
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        self.addCleanup(conn.close)
+        conn.request("PROPFIND", "/mcp/gmail")
+        resp = conn.getresponse()
+        self.assertEqual((resp.status, json.loads(resp.read())["reason"]), (405, "method_refused"))
+        self.assertEqual(len(self.events_of("call_decision", reason="method_refused")), 1)
+        for _ in range(70):
+            conn.request("POST", "/mcp/gmail", b"{}")
+            conn.getresponse().read()
+        daemon.stop()
+        lines = self.events_of("refusals_suppressed")
+        self.assertEqual([r["decision"] for r in lines], ["closed", "counting"])
+        self.assertEqual(sum(r["count"] for r in lines) + len(self.events_of("call_decision")), 71)
+        self.assertEqual(self.events()[-1], "broker_stop")
 
     def test_audit_failure_closes_every_listener(self):
         def factory(kind, host, port, handler):
