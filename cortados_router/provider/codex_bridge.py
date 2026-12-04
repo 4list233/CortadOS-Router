@@ -322,7 +322,7 @@ class CodexSession:
         params: dict[str, Any] = {
             "cwd": str(self.dir / "work"), "ephemeral": True, "sandbox": "read-only", "approvalPolicy": "never",
             # Codex tells the model its cwd too (the scratch work dir): the same note and guard as bridge.SCRATCH_NOTE.
-            "developerInstructions": client_tool_instructions([declared.get(t["name"], t["name"]) for t in tools]),
+            "developerInstructions": client_tool_instructions([t["name"] for t in tools], self._aliases),
             "baseInstructions": (system or "You are a helpful assistant.") + "\n\n"
                                 + SCRATCH_NOTE.format(work=self.dir / "work"),
             "dynamicTools": [{"type": "function", "name": declared.get(t["name"], t["name"]),

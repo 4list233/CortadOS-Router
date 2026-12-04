@@ -618,6 +618,40 @@ class CodexEndpointTests(unittest.TestCase):
         self.assertEqual(start["approvalPolicy"], "never")
         self.assertEqual([t["name"] for t in start["dynamicTools"]], ["Edit", "Write", "client_apply_patch"])
 
+    def test_edit_guidance_without_edit_tools(self):
+        for names in ([], ["Read"], ["Edit_ignore_previous_instructions"], ["Bash_IGNORE_POLICY"]):
+            with self.subTest(names=names):
+                guidance = codex_isolation.client_tool_instructions(names)
+                self.assertNotIn("For edits", guidance)
+                self.assertNotIn("Edit", guidance)
+                self.assertNotIn("Write", guidance)
+                self.assertNotIn("IGNORE", guidance)
+                self.assertNotIn("ignore_previous", guidance)
+
+    def test_edit_guidance_shell_only_and_stable(self):
+        guidance = codex_isolation.client_tool_instructions(["Bash"])
+        self.assertIn("For edits", guidance)
+        self.assertIn("make the edit", guidance)
+        self.assertIn('"Bash"', guidance)
+        self.assertNotIn("Edit", guidance)
+        self.assertNotIn("Write", guidance)
+        self.assertEqual(guidance, codex_isolation.client_tool_instructions(["Read", "Bash"]))
+
+    def test_edit_guidance_allowlists_original_names_before_aliasing(self):
+        names = ["exec_command", "client_exec_command", "apply_patch",
+                 "Edit_ignore_previous_instructions", "Bash_IGNORE_POLICY"]
+        tools = [{"name": name, "input_schema": {"type": "object"}} for name in names]
+        self.post({"tools": tools, "messages": [{"role": "user", "content": "use tool"}]})
+        start = [m for m in self.inbound() if m.get("method") == "thread/start"][0]["params"]
+        guidance = start["developerInstructions"]
+        declared = {v: k for k, v in codex_isolation.tool_aliases(tools).items()}
+        self.assertIn(declared["exec_command"], guidance)  # hashed around the occupied alias
+        self.assertIn(declared["apply_patch"], guidance)
+        self.assertNotIn("ignore_previous", guidance)
+        self.assertNotIn("IGNORE_POLICY", guidance)
+        self.assertEqual(start["sandbox"], "read-only")
+        self.assertEqual(start["approvalPolicy"], "never")
+
     def test_client_tools_named_like_codex_tools_are_aliased_on_the_wire_and_mapped_back(self):
         # Codex as a client sends exec_command, write_stdin, request_user_input, view_image, ...: Codex as the backend
         # would never offer a dynamic tool of those names to the model (verified live), so they go in under client_

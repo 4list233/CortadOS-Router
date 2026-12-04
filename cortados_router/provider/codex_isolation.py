@@ -154,21 +154,39 @@ CODEX_TOOL_NAMES = frozenset({
 ALIAS_PREFIX = "client_"
 
 
-def client_tool_instructions(names: list[str]) -> str:
+# Only exact known client names may enter developer-level guidance. Resolve aliases
+# AFTER this check; sanitized arbitrary names are not trusted.
+CLIENT_EDIT_TOOLS = frozenset({"Edit", "Write", "apply_patch"})
+CLIENT_SHELL_TOOLS = frozenset({"Bash", "exec_command", "shell", "shell_command", "local_shell"})
+
+
+def client_tool_instructions(names: list[str], aliases: dict[str, str] | None = None) -> str:
     """Model-facing fallback for the catalog-selected patch tool (CLI 0.163.0 has no removal switch).
 
     CODEX_TOOL_NAMES only aliases client names; it does not remove built-ins. The model catalog's
     apply_patch_tool_type can still advertise a patch tool with shell tools disabled. This instruction
     changes no permissions: the sandbox, approval refusals and leaked-item checks remain authoritative.
-    Use the declared wire names, including aliases, not names the model cannot actually call.
+    Accept original names and the bridge's wire -> original alias map. Only known
+    editing/shell names enter the instruction, under their actual declared wire names.
     """
+    declared = {original: wire for wire, original in (aliases or {}).items()}
+    edits = sorted({declared.get(n, n) for n in names if n in CLIENT_EDIT_TOOLS})
+    shells = sorted({declared.get(n, n) for n in names if n in CLIENT_SHELL_TOOLS})
+    edit_note = ""
+    if edits:
+        edit_note = "For edits use the client's supplied editing tools: " + json.dumps(edits) + ". "
+        if shells:
+            edit_note += "The client's supplied shell tools are: " + json.dumps(shells) + ". "
+    elif shells:
+        edit_note = "For edits make the edit with the client's supplied shell tools: " + json.dumps(shells) + ". "
+    if edit_note:
+        edit_note += "Call them through the tool interface, including code mode when required. "
     return ("Use only the client's supplied tools for all file operations. Never use Codex's built-in apply_patch "
             "or built-in shell tools. The backend's read-only scratch sandbox is not a restriction on the client's tools. "
-            "For edits use the client's Edit or Write tools when supplied (or its aliased patch tool); call them through "
-            "the tool interface, including code mode when required. If a built-in apply_patch attempt is rejected as "
+            + edit_note + "If a built-in apply_patch attempt is rejected as "
             "read-only or denied by approval policy, continue using the supplied client tools instead; do not stop or "
             "report the client's workspace as read-only on that basis. Do not invent tools or bypass a rejection from "
-            "a client tool itself. The supplied tool names are: " + json.dumps(names, ensure_ascii=True) + ".")
+            "a client tool itself.")
 
 # Approval requests mean a built-in tool is about to run; they are declined AND reported as a violation (brief §A.10).
 V2_APPROVALS = {"item/commandExecution/requestApproval": {"decision": "decline"},
