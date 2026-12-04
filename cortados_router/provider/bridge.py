@@ -164,6 +164,17 @@ class ToolWaitExpired(BridgeError):
     """The client did not return a tool result inside its post-reply window."""
 
 
+class ThrottledTurn(BridgeError):
+    """A tool-less one-shot the backend's vendor rate-limited (`kind` "rate_limit"), had no capacity for ("capacity") or
+    left without any event for too long ("stall"), given up on by the bridge instead of waiting out the CLI's own
+    retries. Never a refusal, a used-up quota or a TurnError: the server's quota fallback (quota_move) serves the turn
+    once on another route that qualifies, with the refused `model` kept out. Raised today by codex_bridge only."""
+
+    def __init__(self, kind: str, model: str, message: str):
+        super().__init__(message)
+        self.kind, self.model = kind, model
+
+
 def write_line(proc: subprocess.Popen, line: str, timeout: float, who: str, *, conversation_id: str) -> None:
     """Write one line to a child's stdin under a deadline. A child that stops reading stdin would block the write
     forever once the pipe buffer fills, so the write runs on its own thread and the child is killed if it misses the

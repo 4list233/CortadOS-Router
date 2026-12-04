@@ -45,7 +45,9 @@ from typing import Any, Callable
 from cortados_router.codex_cli_version import check as check_cli_version
 from cortados_router.provider import run_procs
 from cortados_router.provider.anthropic_wire import log_ids, log_safe, log_text, shown_id, shown_name
-from cortados_router.provider.bridge import SCRATCH_NOTE, SCRATCH_REFUSED, BridgeError, names_scratch, write_line
+from cortados_router.provider import cooldown
+from cortados_router.provider.bridge import (SCRATCH_NOTE, SCRATCH_REFUSED, BridgeError, ThrottledTurn, names_scratch,
+                                             write_line)
 from cortados_router.provider.codex_isolation import (BENIGN_MCP_TOOLS, DEFAULT_EXEC_YIELD_MS, LEAKED_ITEMS,
                                                        REFUSED_EFFORTS, V1_APPROVALS, V2_APPROVALS, check_account,
                                                        check_command_line, check_effective_config, child_env,
@@ -89,7 +91,51 @@ MAX_FOLLOWUPS = 3
 # Characters of each late result's text the follow-up carries. The follow-up is a user message: an unbounded tool
 # output there could exceed what one model input takes, and the cut is stated in the text.
 LATE_RESULT_CHARS = 20000
+# Seconds a MOVABLE turn (a tool-less one-shot, not pinned) may go without any event from the app-server before the
+# bridge gives it up for another route (ThrottledTurn "stall"), instead of waiting out the CLI's own reconnects.
+# Measured 2026-12-03 (router.db, 36 h, 2 300 Codex one-shots): 99 % answer within 30 s, luna's longest 32 s; the CLI's
+# first silent retry after a stream error comes at about 65 s and the next ones every 600 s, so a turn quiet this long
+# has most likely entered that wait. The replacement answers in 5-15 s, so the client sees an answer well inside the
+# ~600 s it waits (docs/STATELESS-VENDOR-LANES.md). Too short: a slow legitimate answer is thrown away and paid twice.
+# A turn that is streaming (any event resets the clock) is never cut.
+ONE_SHOT_STALL_S = 60.0
 logger = logging.getLogger(__name__)
+
+
+class CodexThrottled(ThrottledTurn):
+    """The Codex app-server reported a request-rate refusal (429) or a capacity error mid-turn, or went quiet for
+    ONE_SHOT_STALL_S, on a tool-less one-shot: the bridge gives the turn up at once (the app-server would retry after
+    65 s and then every 600 s, up to 29 minutes seen live) and the server serves it once on another route."""
+
+    TEXT = {"rate_limit": "the Codex backend reported a rate limit (429) mid-turn on a tool-less turn; not waiting for "
+                          "its retries",
+            "capacity": "the Codex backend reported that the model is at capacity mid-turn on a tool-less turn; not "
+                        "waiting for its retries",
+            "stall": "codex app-server produced nothing for {stall:.0f}s on a tool-less turn; not waiting for its retries"}
+
+    def __init__(self, kind: str, model: str, *, stall_s: float = ONE_SHOT_STALL_S):
+        super().__init__(kind, model, self.TEXT[kind].format(stall=stall_s))
+
+
+def throttle_kind(error: Any) -> str | None:
+    """The cool-down kind a Codex error object (a mid-turn `error` notification's `error`, or a failed turn's) shows:
+    "rate_limit" for an HTTP 429, "capacity" for the vendor's "at capacity" refusal, None for anything else (a 403, a
+    TLS alert, a timeout, a used-up quota, which keep their own handling). Read from the fixed fields only."""
+    if not isinstance(error, dict):
+        return None
+    info = error.get("codexErrorInfo")
+    status = None
+    if isinstance(info, dict):
+        for detail in info.values():
+            if isinstance(detail, dict) and detail.get("httpStatusCode") is not None:
+                status = detail.get("httpStatusCode")
+    details = error.get("additionalDetails")
+    details = details if isinstance(details, str) else ""
+    if status == 429 or re.search(r"\b429\b", details):
+        return "rate_limit"
+    if "at capacity" in details.casefold():
+        return "capacity"
+    return None
 
 
 def _content_items(content: list[dict[str, Any]]) -> list[dict[str, Any]]:
