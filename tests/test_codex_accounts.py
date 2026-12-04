@@ -214,7 +214,7 @@ class FloorTests(Base):
 
 
 class BackendTests(Base):
-    TURN = SimpleNamespace(system="", tools=[])
+    TURN = SimpleNamespace(system="", tools=[], safety_check=False)
 
     def new(self, route, **kw):
         made = []
