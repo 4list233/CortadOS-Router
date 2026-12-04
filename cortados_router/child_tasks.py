@@ -6483,6 +6483,8 @@ def _run(d: str, lock_fd=None) -> int:
                 result["cancelled"] = flag["term"]
                 if flag["term"] and result.pop("stop_reason", None):
                     result.pop("error", None)       # a cancel that arrived during the stop: the owner's answer stands
+                    if result.get("unreaped"):
+                        result["error"] = note      # not the cap's reason: the child outlived its SIGKILL either way
                 _log_deliveries(d, steer_seen)     # a note the child took in its last moments
     except _CancelledBeforeSpawn:
         result["cancelled"] = True
