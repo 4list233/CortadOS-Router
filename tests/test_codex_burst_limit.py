@@ -320,7 +320,7 @@ class CooldownTests(unittest.TestCase):
     def test_one_herd_of_refusals_is_one_strike(self):
         for i in range(5):
             cooldown.note("codex", "m", "stall", now=1000.0 + i)
-        [e] = cooldown.entries(now=1004.0)
+        [e] = cooldown.entries(now=1000.0)
         self.assertEqual((e["strikes"], e["left_s"]), (1, 60.0))
         cooldown.note("codex", "m", "rate_limit", now=1010.0)            # harder evidence lengthens the same strike
         cooldown.note("codex", "m", "stall", now=1011.0)                 # and weaker evidence never shortens it

@@ -1588,7 +1588,19 @@ def choose(core, body: dict[str, Any], *, run_id: str | None = None,
     return r
 
 
-def _choose(core, body: dict[str, Any], *, client: str, conversation_id: str, claude_bin: str = "claude",
+def _choose(core, body: dict[str, Any], **kwargs) -> dict[str, Any]:
+    """_choose_route, and the burst cool-down's probe given back unless this decision really took the probed model."""
+    from cortados_router.provider import cooldown
+    token, r = object(), {}
+    try:
+        r = _choose_route(core, body, probe=token, **kwargs)
+        return r
+    finally:
+        lane = ((r.get("route") or {}).get("chosen") or {}).get("lane")
+        cooldown.release(token, None if r.get("error") else (str(lane), str(r.get("model"))))
+
+
+def _choose_route(core, body: dict[str, Any], *, probe: object, client: str, conversation_id: str, claude_bin: str = "claude",
            codex_bin: str = "codex", exclude_model: str | None = None,
            min_left_pct: float | None = None, codex_home: str | None = None,
            local: str | None = None, workload: str | None = None,
@@ -1695,10 +1707,11 @@ def _choose(core, body: dict[str, Any], *, client: str, conversation_id: str, cl
         return r
     # The burst cool-down (provider/cooldown.py, docs/CODEX-BURST-LIMIT.md): a model a vendor rate-limited minutes ago
     # is avoided exactly as an avoid_model is, the soft form: left out while another route clears the band, and taken
-    # (recorded as exclude_relaxed) when every qualifying route is cooling, never a refusal. After the pin branches
+    # (recorded as exclude_relaxed) when every qualifying route is cooling, never a refusal. A model whose window is over
+    # takes one probe at a time (`probe`, released by _choose). After the pin branches
     # above on purpose: a pinned request is the person's choice and is neither moved nor refused for a cool-down.
     from cortados_router.provider import cooldown
-    cooling_models = [m for m in cooldown.models() if not hit(m) and not hit_avoided(m)]
+    cooling_models = [m for m in cooldown.avoid(probe) if not hit(m) and not hit_avoided(m)]
     if cooling_models:
         avoided_keys |= {canonical_model(m) for m in cooling_models} | {model_key(m) for m in cooling_models}
     named = side_query_model(body)
@@ -1751,7 +1764,7 @@ def _choose(core, body: dict[str, Any], *, client: str, conversation_id: str, cl
         if avoided_models:
             notes.append("avoided (built the work under review): " + ", ".join(shown_pin(m) for m in avoided_models))
         if cooling_models:
-            notes.append("avoided (cooling down after a vendor rate limit or capacity error): "
+            notes.append("avoided (cooling down after a vendor rate limit, capacity error or stall): "
                          + ", ".join(shown_pin(m) for m in cooling_models))
         constraints["notes"] = notes
 

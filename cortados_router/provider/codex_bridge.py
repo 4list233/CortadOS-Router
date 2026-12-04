@@ -92,13 +92,16 @@ MAX_FOLLOWUPS = 3
 # output there could exceed what one model input takes, and the cut is stated in the text.
 LATE_RESULT_CHARS = 20000
 # Seconds a MOVABLE turn (a tool-less one-shot, not pinned) may go without any event from the app-server before the
-# bridge gives it up for another route (ThrottledTurn "stall"), instead of waiting out the CLI's own reconnects.
-# Measured 2026-12-03 (router.db, 36 h, 2 300 Codex one-shots): 99 % answer within 30 s, luna's longest 32 s; the CLI's
-# first silent retry after a stream error comes at about 65 s and the next ones every 600 s, so a turn quiet this long
-# has most likely entered that wait. The replacement answers in 5-15 s, so the client sees an answer well inside the
-# ~600 s it waits (docs/STATELESS-VENDOR-LANES.md). Too short: a slow legitimate answer is thrown away and paid twice.
-# A turn that is streaming (any event resets the clock) is never cut.
-ONE_SHOT_STALL_S = 60.0
+# bridge gives it up for another route (ThrottledTurn "stall"), instead of waiting out the CLI's own reconnects. Claude
+# Code's auto-mode safety check gives each attempt 60 s at the shortest (docs/CODEX-BURST-LIMIT.md): S1 (4 s), this limit,
+# the re-route's S1 (4 s), both backends' starts (2 s) and a 5-15 s replacement answer must fit. Measured over 5 days
+# (2,641 Codex safety checks): 26 of the 2,496 that answered within a minute (1.0 %) took longer than this. A turn
+# that is streaming (any event resets the clock) is never cut.
+ONE_SHOT_STALL_S = 25.0
+# The same limit once the model refused or stalled ANOTHER turn after this one began: the waiters are given up together
+# instead of each waiting out its own. Not zero: the throttle is intermittent, and 96 % of sol's answers come within 15 s,
+# so one slow answer never cuts siblings that are about to finish.
+COOLING_STALL_S = 15.0
 logger = logging.getLogger(__name__)
 
 
@@ -222,6 +225,7 @@ class CodexSession:
     route: dict[str, Any] | None = None
     _one_shot = False
     _turn_throttled = False
+    _turn_began = 0.0
     _model: str | None = None
 
     def __init__(self, *, system: str, tools: list[dict[str, Any]], model: str | None = None,
@@ -541,6 +545,7 @@ class CodexSession:
         """turn/start with these input items, under the request's deadline."""
         self._budget(deadline, "before the turn could start")      # never start backend work for an expired request
         self._turn_throttled = False                    # per turn: a clean later turn may clear the cool-down
+        self._turn_began = time.monotonic()             # cooldown: which refusals this turn came before
         params: dict[str, Any] = {"threadId": self.thread_id, "summary": "none", "input": items}
         effort = (self.route or {}).get("effort")       # only a route that carries one; otherwise the model default
         if effort:
@@ -774,8 +779,9 @@ class CodexSession:
         deadline = time.time() + timeout
         settle_until: float | None = None               # set once a call is pending: sibling calls arrive together
         # A movable turn (the burst limit above) is given up when the app-server sends nothing at all for
-        # ONE_SHOT_STALL_S; every event, content or not, resets the clock, so a streaming answer is never cut.
-        stall_at = time.time() + ONE_SHOT_STALL_S if self._movable() else None
+        # ONE_SHOT_STALL_S (COOLING_STALL_S once the model refused another turn since this one began); every event,
+        # content or not, resets the clock, so a streaming answer is never cut.
+        quiet_from = time.time() if self._movable() else None
         if self._turn_id in self._ended:
             shown = {b["id"] for b in blocks if b["type"] == "tool_use"}
             if self._orphaned and not self._pending and set(self._orphaned) <= shown:
@@ -801,21 +807,26 @@ class CodexSession:
                     return self._finish(blocks, "tool_use")
                 raise BridgeError(f"codex app-server did not finish the turn within {timeout:.0f}s")
             wait = min(settle_until, deadline) - now if settle_until else deadline - now
-            if stall_at is not None:
-                wait = min(wait, stall_at - now)
+            early = False
+            if quiet_from is not None:
+                early = cooldown.refused_since(*self._lane_model(), self._turn_began)
+                stall_s = min(COOLING_STALL_S, ONE_SHOT_STALL_S) if early else ONE_SHOT_STALL_S
+                wait = min(wait, quiet_from + stall_s - now, 0.5)     # 0.5: another turn's refusal is seen promptly
             try:
                 kind, msg = self._next_event(max(wait, 0))
             except queue.Empty:
                 if settle_until and time.time() >= settle_until:
                     return self._finish(blocks, "tool_use")
-                if stall_at is not None and time.time() >= stall_at:
+                if quiet_from is not None and time.time() >= quiet_from + stall_s:
                     lane, model = self._lane_model()
+                    if not early:                       # a full silent wait is evidence; a shortened one is not
+                        cooldown.note(lane, model, "stall")
                     logger.warning("codex_burst: stall on %s/%s conversation %s: no event for %.0fs on a tool-less turn; "
-                                   "given up for another route", lane, model, self.id[:8], ONE_SHOT_STALL_S)
-                    raise CodexThrottled("stall", model, stall_s=ONE_SHOT_STALL_S)
+                                   "given up for another route", lane, model, self.id[:8], stall_s)
+                    raise CodexThrottled("stall", model, stall_s=stall_s)
                 continue                                # the deadline check at the top of the loop decides
-            if stall_at is not None:
-                stall_at = time.time() + ONE_SHOT_STALL_S
+            if quiet_from is not None:
+                quiet_from = time.time()
             if self._handle_event(kind, msg, blocks, deadline) == "completed":
                 if self._orphaned:
                     # The model ended the turn around calls it had issued (code mode yielded): they still go to the
@@ -902,7 +913,7 @@ class CodexSession:
                         # A clean answer is the evidence a cool-down waits for. A turn that answered only after the
                         # CLI's retry wait saw the limit itself and clears nothing (it would re-admit a throttled model
                         # every time one of its stalled turns finally came through, and reset the lengthening window).
-                        cooldown.clear(*self._lane_model())
+                        cooldown.clear(*self._lane_model(), since=self._turn_began)
                     return "completed"
                 self._ended.add(self._turn_id)
                 err = turn.get("error") or {}

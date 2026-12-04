@@ -40,9 +40,28 @@ minutes) whose only observable here is the 429 and the 600 s retry wait.
 43 in 15-30 s, 11 in 30-60 s, 45 over a minute; astra 103 of 174 within 15 s, 62 over a minute. Claude one-shots in
 the same period averaged 2.6-10 s.
 
+## What the client waits
+
+Read from the installed Claude Code 2.1.336 (the binary as data; nothing was run):
+
+- **First stage: 60 s per attempt** (`deadlineMs`, scope `per_attempt`) for up to 50k tokens, plus 10 s for each further
+  50k begun, at most 120 s: `min(120000, 60000 + ceil((tokens - 50000) / 50000) * 10000)`. Tokens is the larger of the
+  check's own estimate and the main loop's context.
+- It retries: up to 4 times, whole stage at most 300 s. Each retry is a **new request to the provider**.
+- **Second stage: 120 s for the whole call**, each attempt 60 s or the first stage's limit if longer.
+- The retry count can be changed remotely by the vendor; the deadlines are constants in this version.
+
+The copy of `router.db` (5 days) agrees. Gaps between one client's repeated checks after a Codex one that did not answer
+bunch at 90, 100, 110 and 120 s (13, 10, 11 and 10 gaps in those single seconds; the neighbouring seconds have 0-6): the formula's
+steps plus the client's 0.5 s retry wait. Grouping was by the recorded first 8,000 characters, so a bunch is many
+checks of a few runs. The 60 s step is in the code but only one clean 60.0 s gap was seen: the runs had large contexts.
+The earlier "about 600 s", taken from docs/STATELESS-VENDOR-LANES.md, does not apply to these checks.
+
+So the shortest wait is **60 s**, and that is what must be met.
+
 ## What the provider does now
 
-1. **A movable turn is given up at the first 429 or capacity error, or after 60 s of silence** (`codex_bridge`:
+1. **A movable turn is given up at the first 429 or capacity error, or after 25 s of silence** (`codex_bridge`:
    `CodexThrottled`, a `bridge.ThrottledTurn`). Movable = a tool-less one-shot the client did not pin. The
    app-server process is closed (stdin EOF, SIGKILL after 5 s) and the server's existing quota fallback
    (`quota_move.move`, the batch B mechanism) serves the request **once** on the next route that qualifies: the
@@ -51,17 +70,23 @@ the same period averaged 2.6-10 s.
    qualifies for the same band (a route pick's own window takes precedence). If nothing qualifies the client gets the
    same retryable 529 a full quota does. The replacement's answer is the reply; a failed replacement is a 502/529.
    Nothing is ever answered on the model's behalf.
-2. **Cool-down** (`provider/cooldown.py`): after a 429 or capacity error on (lane, model), new conversations and
-   one-shots avoid that model through `routing._choose`'s soft avoidance, the #95 `avoid_model` mechanism: left out
-   while another route clears the band, taken when every qualifying route is cooling, recorded as `exclude_relaxed`
-   with the fixed reason. A pin is neither moved nor refused for it. It is a routing exclusion only: nothing touches
-   `scarcity.py`'s usage cache, so the weekly allowance is never marked. Gradual: 120 s on the first refusal, doubled
-   on each refusal within 20 minutes of the last (240, 480, 600 s cap), cleared by a turn the model answered cleanly
-   (a turn that answered only after the CLI's retry wait saw the limit itself and clears nothing). A stall starts no
-   cool-down: it is no evidence of the kind. Process state; a restart starts clean.
-3. **Running tool-using conversations are not moved mid-turn**; the error is logged, the cool-down noted, and the CLI's
+2. **Cool-down** (`provider/cooldown.py`): after a 429, a capacity error **or a stall** on (lane, model), new
+   conversations and one-shots avoid that model through `routing._choose`'s soft avoidance, the #95 `avoid_model`
+   mechanism: left out while another route clears the band, taken when every qualifying route is cooling, recorded as
+   `exclude_relaxed`. A pin is neither moved nor refused for it. It is a routing exclusion only: nothing touches
+   `scarcity.py`'s usage cache. 429 / capacity: 120 s; stall: 60 s; doubled on a refusal after the window but within 20
+   minutes of the last one, 600 s cap. Refusals *inside* a window are one episode: several turns stalling together
+   count once. Process state; a restart starts clean.
+3. **Waiters are given up together**: a movable turn whose model refused or stalled another turn after it began is
+   given up after 15 s of silence instead of 25 s. This shortened wait is not evidence and notes nothing.
+4. **Recovery is one probe at a time**: when a window ends, one routing decision may return to the model; the others
+   keep avoiding it until a turn that **began after the last refusal** completes cleanly, which clears the record. A
+   failed probe starts the next, longer window; one that reports nothing is replaced after 60 s; one routed elsewhere
+   is given back at once. A turn admitted before the refusal clears nothing, nor does one that answered after the CLI's
+   own retry wait.
+5. **Running tool-using conversations are not moved mid-turn**; the error is logged, the cool-down noted, and the CLI's
    own retries run as before. A pinned one-shot likewise.
-4. **On record**: one `codex_burst: <kind> on <lane>/<model> (route …): the tool-less turn was served once on …` log
+6. **On record**: one `codex_burst: <kind> on <lane>/<model> (route …): the tool-less turn was served once on …` log
    line per move, and a `codex_burst:` note on both routes rows' `hard_rules` (the refused route's and the
    replacement's); the cool-down start is a `codex_burst:` warning too; a failed turn's record keeps the fixed
    category `codex_throttled` (`server._FAILURE_CATEGORIES`). Count moves with
@@ -71,14 +96,20 @@ the same period averaged 2.6-10 s.
 
 - **Give up at the first 429 / capacity error**, not after the CLI's retries: its first retry comes at 65 s and the
   next every 600 s, while the replacement answers in 5-15 s; and a one-shot carries nothing a retry would preserve.
-- **`ONE_SHOT_STALL_S = 60`**: 99 % of normal Codex one-shots answer within 30 s (luna's longest 32 s); the CLI's
-  silent first retry lands at about 65 s, so a turn quiet for a minute has most likely entered that wait. The
-  replacement then still answers within about 75 s, inside the roughly 600 s Claude Code waits for a request
-  (docs/STATELESS-VENDOR-LANES.md). Shorter would throw away slow legitimate answers and pay twice; the clock is reset
-  by every event, so a streaming answer is never cut.
-- **Cool-down 120 s → 600 s**: the first window outlasts the CLI's first retry, so the model is tried again only after
-  the vendor would have let one retry through; the cap is the vendor's own 600 s cadence, since a longer window would
-  only hide a recovered model. 20-minute memory (two caps) separates episodes.
+- **`ONE_SHOT_STALL_S = 25`** (was 60, which lost the check: the CLI's first retry is silent and its first visible 429 comes
+  at about 65 s, after both the limit and the client's shortest wait). S1 4 + limit 25 + S1 again for the re-route 4 + both
+  backends' starts 2 + replacement answer 15 = 50 s of 60. The 10 s left covers one slow S1 (95 % within 12.5 s), not
+  two at once with a slow replacement (Claude checks: median 4 s, 95 % 15-27 s). **What it cuts off:** of 2,496 Codex
+  checks in 5 days that answered within a minute, 26 took over 25 s (1.0 %: sol 21 of 1,470, astra 3 of 148, luna 2 of 853);
+  30 s would cut 18 (0.7 %) and leave 5 s. These are whole-turn times, so an upper bound; some of the 26 were
+  themselves throttled. Such a check is still answered, by the replacement. Every event resets the clock.
+- **`COOLING_STALL_S = 15`**: 96 % of sol's answers come within 15 s. Giving siblings up at once would let one slow answer
+  cancel checks that are about to finish; the throttle is intermittent (a 17 s answer came amid the 20:36 stalls).
+- **Stall cool-down 60 s**: a stall is weaker evidence than a 429, so a wrong one costs a healthy model at most a minute
+  of *soft* avoidance, or less: one clean turn begun after it clears it. A real throttle fails its probe and goes
+  60 → 120 → 240 → 480 → 600 s, at one check's 25 s each time.
+- **429 / capacity cool-down 120 s → 600 s**: the first window outlasts the CLI's first retry; the cap is the vendor's own
+  600 s cadence. 20-minute memory (two caps) separates episodes.
 - **No per-window request cap**: see the measurements. If a later log shows stalls that follow our request rate, the
   place for a cap is `routing._choose` next to the cool-down, with its reason on the routes row.
 
@@ -87,4 +118,9 @@ the same period averaged 2.6-10 s.
 - The cool-down lives in the provider process; two providers on one account do not share it.
 - The lane in the key is the route's lane (`codex`); a second Codex account would cool separately, which matches the
   evidence for a per-model limit but is unproven for a second account.
-- What the client waits is read from docs/STATELESS-VENDOR-LANES.md (about 600 s), not measured here.
+- The client's wait is read from version 2.1.336; a later version may differ. The retry count can be set by the vendor.
+- A turn that sends an event and then goes quiet is timed from that event, so it can pass the client's wait.
+- A clean turn ends the cool-down for everyone. In an intermittent throttle the model can be cooled and cleared
+  repeatedly; each time costs the checks then waiting up to 25 s.
+- A probe that becomes a long tool conversation says nothing until its first turn ends; the next probe goes after 60 s.
+- A safety check that names a Claude model (`choose_side_query`) never goes to Codex and is unaffected.
