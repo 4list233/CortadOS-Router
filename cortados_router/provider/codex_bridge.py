@@ -217,6 +217,13 @@ class CodexSession:
     route_logged, dir, send_user, deliver, run_turn, close. Tool results arrive in-process (JSON-RPC), so there is
     no wait_result / MCP shim path; the Codex callId is the tool_use id handed to the client."""
 
+    # Defaults for the burst-limit state (docs/CODEX-BURST-LIMIT.md), so a session built without __init__ (the unit
+    # tests' bare sessions) is never movable and clears nothing.
+    route: dict[str, Any] | None = None
+    _one_shot = False
+    _turn_throttled = False
+    _model: str | None = None
+
     def __init__(self, *, system: str, tools: list[dict[str, Any]], model: str | None = None,
                  codex_bin: str | list[str] = "codex", codex_home: str | None = None, scratch_root: str | None = None,
                  exec_yield_ms: int = DEFAULT_EXEC_YIELD_MS,
@@ -253,6 +260,9 @@ class CodexSession:
         self.thread_id: str | None = None
         self._turn_id: str | None = None
         self._aliases: dict[str, str] = {}              # dynamic tool name -> client tool name (tool_aliases)
+        self._one_shot = not tools                      # a tool-less one-shot: movable on a 429 / capacity error / stall
+        self._model = model                             # the routed model, for the cool-down when no route is set yet
+        self._turn_throttled = False                    # this turn saw a 429 / capacity error: its completion clears nothing
         # One home for both readers: the explicit dedicated home, else an inherited CODEX_HOME, else the user's own.
         # This process reads its config.toml from its own cwd while the child's cwd is the scratch work dir, so a
         # relative value would name two different directories; it is made absolute once and the child is told it.
@@ -530,6 +540,7 @@ class CodexSession:
     def _start_turn(self, items: list[dict[str, Any]], deadline: float) -> None:
         """turn/start with these input items, under the request's deadline."""
         self._budget(deadline, "before the turn could start")      # never start backend work for an expired request
+        self._turn_throttled = False                    # per turn: a clean later turn may clear the cool-down
         params: dict[str, Any] = {"threadId": self.thread_id, "summary": "none", "input": items}
         effort = (self.route or {}).get("effort")       # only a route that carries one; otherwise the model default
         if effort:
@@ -725,12 +736,46 @@ class CodexSession:
                               f"started (current {log_safe(self._turn_id)})")
         return turn_id
 
+    # ------------------------------------------------------------------ the burst limit (docs/CODEX-BURST-LIMIT.md)
+    def _lane_model(self) -> tuple[str, str]:
+        """(lane, model) of this session's route, for the cool-down's key; the codex lane and the started model when the
+        registry set no route (a fixed-model endpoint)."""
+        route = self.route or {}
+        lane = ((route.get("route") or {}).get("chosen") or {}).get("lane") or "codex"
+        return str(lane), str(route.get("model") or self._model or "")
+
+    def _movable(self) -> bool:
+        """Whether a refusal or stall ends this turn here, for the server to serve it once elsewhere: a tool-less
+        one-shot the client did not pin. A pinned request is the person's choice of model and is left to the CLI's
+        retries; so is every tool-using conversation, which is never moved mid-turn."""
+        return self._one_shot and not (self.route or {}).get("pinned")
+
+    def _throttled(self, error: Any, where: str) -> None:
+        """A 429 or capacity error the app-server reported: the model cools down for new routing (routing._choose), and
+        a movable turn is given up (CodexThrottled) for the server's fallback; any other turn is logged and left to
+        the CLI's own retries. Nothing here touches the usage cache: a burst refusal says nothing about the allowance."""
+        kind = throttle_kind(error)
+        if kind is None:
+            return
+        self._turn_throttled = True
+        lane, model = self._lane_model()
+        cooldown.note(lane, model, kind)
+        if self._movable():
+            logger.warning("codex_burst: %s on %s/%s %s conversation %s: the tool-less turn is given up for another "
+                           "route, not left to the CLI's retries", kind, lane, model, where, self.id[:8])
+            raise CodexThrottled(kind, model)
+        logger.warning("codex_burst: %s on %s/%s %s conversation %s: %s; left to the CLI's retries", kind, lane, model,
+                       where, self.id[:8], "pinned" if (self.route or {}).get("pinned") else "a tool-using conversation")
+
     # ------------------------------------------------------------------ one turn
     def run_turn(self, timeout: float) -> tuple[list[dict[str, Any]], str, dict[str, int]]:
         """Read the app-server until the turn completes or blocks on client tool calls. Returns (blocks, stop, usage)."""
         blocks, self._carried = self._carried, []       # what _absorb_backlog kept of the ended turn comes first
         deadline = time.time() + timeout
         settle_until: float | None = None               # set once a call is pending: sibling calls arrive together
+        # A movable turn (the burst limit above) is given up when the app-server sends nothing at all for
+        # ONE_SHOT_STALL_S; every event, content or not, resets the clock, so a streaming answer is never cut.
+        stall_at = time.time() + ONE_SHOT_STALL_S if self._movable() else None
         if self._turn_id in self._ended:
             shown = {b["id"] for b in blocks if b["type"] == "tool_use"}
             if self._orphaned and not self._pending and set(self._orphaned) <= shown:
@@ -756,12 +801,21 @@ class CodexSession:
                     return self._finish(blocks, "tool_use")
                 raise BridgeError(f"codex app-server did not finish the turn within {timeout:.0f}s")
             wait = min(settle_until, deadline) - now if settle_until else deadline - now
+            if stall_at is not None:
+                wait = min(wait, stall_at - now)
             try:
                 kind, msg = self._next_event(max(wait, 0))
             except queue.Empty:
                 if settle_until and time.time() >= settle_until:
                     return self._finish(blocks, "tool_use")
+                if stall_at is not None and time.time() >= stall_at:
+                    lane, model = self._lane_model()
+                    logger.warning("codex_burst: stall on %s/%s conversation %s: no event for %.0fs on a tool-less turn; "
+                                   "given up for another route", lane, model, self.id[:8], ONE_SHOT_STALL_S)
+                    raise CodexThrottled("stall", model, stall_s=ONE_SHOT_STALL_S)
                 continue                                # the deadline check at the top of the loop decides
+            if stall_at is not None:
+                stall_at = time.time() + ONE_SHOT_STALL_S
             if self._handle_event(kind, msg, blocks, deadline) == "completed":
                 if self._orphaned:
                     # The model ended the turn around calls it had issued (code mode yielded): they still go to the
@@ -844,9 +898,15 @@ class CodexSession:
                                       f"current turn {log_safe(self._turn_id)}")
                 if turn.get("status") == "completed":
                     self._end_turn(self._turn_id, deadline)
+                    if not self._turn_throttled:
+                        # A clean answer is the evidence a cool-down waits for. A turn that answered only after the
+                        # CLI's retry wait saw the limit itself and clears nothing (it would re-admit a throttled model
+                        # every time one of its stalled turns finally came through, and reset the lengthening window).
+                        cooldown.clear(*self._lane_model())
                     return "completed"
                 self._ended.add(self._turn_id)
                 err = turn.get("error") or {}
+                self._throttled(err, "ended the turn of")  # a turn Codex gave up on after its own 429 / capacity retries
                 info = err.get("codexErrorInfo")
                 raise BridgeError(f"the Codex turn {log_text(turn.get('status'), 60)}: {log_text(err.get('message') or 'no message')} "
                                   f"({shown_id(info) if isinstance(info, str) else json.dumps(info)[:300]})")
@@ -876,6 +936,9 @@ class CodexSession:
         elif method == "error":
             logger.warning("codex conversation %s: mid-turn error %s (willRetry=%s)", self.id[:8],
                            json.dumps(params.get("error"))[:300], log_safe(params.get("willRetry")))
+            # A 429 or capacity error the app-server will retry itself (65 s, then 600 s per attempt, seen live): the
+            # model cools down, and a movable turn is given up here rather than held for those retries.
+            self._throttled(params.get("error"), "mid-turn in")
 
     def _answer(self, msg: dict[str, Any], timeout: float = REPLY_WRITE_S) -> None:
         """Defensive answers to the server requests that are not tool calls (§A.10): the turn hangs otherwise."""

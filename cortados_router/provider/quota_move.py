@@ -1,18 +1,28 @@
-"""One bounded, history-preserving bridge retry after a held-reset pool fills.
+"""One bounded, history-preserving bridge retry after a held-reset pool fills, and the same one retry of a tool-less
+one-shot a vendor rate-limited or stalled (bridge.ThrottledTurn, docs/CODEX-BURST-LIMIT.md).
 
 Only a vendor-error diagnostic can enter this path, never assistant prose.
 No tools have been returned for the failed turn; historical results are replayed
 as text, not re-executed. The normal router keeps every request policy.
+
+The two causes differ in what they say about the lane. A used-up quota (`exhausted`) is recorded as the lane's
+refusal (`mark`, a real vendor sample) and the whole lane is kept out of the one re-route. A burst refusal
+(`throttled`: a 429, a capacity error, a silent stall) says nothing about the allowance: nothing is marked, only
+the refused model is kept out (strictly, for this move; softly for new routing through provider/cooldown.py),
+the S1 band is kept, and only a one-shot is ever moved for it.
 """
 from __future__ import annotations
+import re
 import time
 import logging
 
 logger = logging.getLogger(__name__)
 
 from cortados_router import manual_resets
-from cortados_router.provider.bridge import BridgeError
+from cortados_router.provider.bridge import BridgeError, ThrottledTurn
 from cortados_router.provider import anthropic_wire
+
+_BAND = re.compile(r"^R\d$")
 
 
 class QuotaUnavailable(BridgeError):
@@ -25,6 +35,11 @@ def exhausted(error: Exception) -> bool:
         message.startswith("the headless CLI reported an error: ") and
         any(token in message for token in ("You've hit your limit", "You've hit your usage limit",
                                            "rate_limit_error", "usage_limit_reached")))
+
+
+def throttled(error: Exception) -> str | None:
+    """The burst-refusal kind a bridge raised the turn with (ThrottledTurn: rate_limit, capacity, stall), else None."""
+    return error.kind if isinstance(error, ThrottledTurn) else None
 
 
 def _refusal(old):
@@ -83,21 +98,32 @@ def move(reg, old, turn, body, wire, error, *, choose, timeout, one_shot):
     a failed attempt closes the replacement and leaves the old binding retryable.
     Exactly one reroute/retry; never recurse on a second exhausted backend.
     Success returns new.lock HELD: caller completes history before releasing it.
+
+    A burst refusal (`throttled`) moves a ONE-SHOT only (a tool-using conversation is left to its CLI's retries, and
+    its bridge never raises one): no usage mark, the refused model excluded from this one choice (`choose(exclude_also=,
+    band=)`, the server's _quota_fallback reads both), the old route's S1 band kept, the move recorded on both routes rows.
     """
-    if not exhausted(error):
+    kind = throttled(error)
+    if kind is not None and not one_shot:
         return None
-    try:
-        refusal = _refusal(old)
-        marked = mark(old, refusal)
-        if not marked and refusal is None:
-            return None
-    except Exception as exc:
-        raise QuotaUnavailable("subscription exhaustion could not be recorded; retry") from exc
-    if not marked:
-        logger.warning("quota refusal not recorded: a newer usage sample replaced the observed one; "
-                       "the lane is excluded for this move only")
-    # A newer sample contradicts the attribution: only a recorded refusal may ask the owner.
-    prompt = manual_resets.STATUS + "; " if marked and refusal is not None and refusal[3] else ""
+    if kind is None and not exhausted(error):
+        return None
+    before = ((old.route or {}).get("route") or {}).get("chosen") or {}
+    old_model = str((old.route or {}).get("model") or before.get("model") or "")
+    prompt = ""
+    if kind is None:
+        try:
+            refusal = _refusal(old)
+            marked = mark(old, refusal)
+            if not marked and refusal is None:
+                return None
+        except Exception as exc:
+            raise QuotaUnavailable("subscription exhaustion could not be recorded; retry") from exc
+        if not marked:
+            logger.warning("quota refusal not recorded: a newer usage sample replaced the observed one; "
+                           "the lane is excluded for this move only")
+        # A newer sample contradicts the attribution: only a recorded refusal may ask the owner.
+        prompt = manual_resets.STATUS + "; " if marked and refusal is not None and refusal[3] else ""
     deadline = time.monotonic() + max(0, timeout)
     def left():
         remaining = deadline - time.monotonic()
@@ -107,11 +133,18 @@ def move(reg, old, turn, body, wire, error, *, choose, timeout, one_shot):
     try:
         # Admitted and in the run's scope from before routing: an ended run or a full cap starts and reserves nothing.
         with reg.moving(old, one_shot=one_shot):
-            before = ((old.route or {}).get("route") or {}).get("chosen") or {}
-            with manual_resets.without_lanes(*[l for l in (before.get("lane"),) if l]):
-                route = choose()
+            if kind is None:
+                with manual_resets.without_lanes(*[l for l in (before.get("lane"),) if l]):
+                    route = choose()
+            else:
+                # The refused model only, not its lane (the limit is per model, docs/CODEX-BURST-LIMIT.md), and the
+                # band S1 gave the request: the replacement must qualify for it, and not merely be the cheapest route.
+                band = str((old.route or {}).get("band") or "")
+                route = choose(exclude_also=old_model or None, band=band if _BAND.match(band) else None)
             after = ((route.get("route") or {}).get("chosen") or {})
-            if (route.get("error") or after.get("lane") == before.get("lane")
+            same = (after.get("lane") == before.get("lane") if kind is None else
+                    after.get("lane") == before.get("lane") and str(route.get("model") or "") == old_model)
+            if (route.get("error") or same
                     or str(route.get("provider", "")).split("#")[0] not in ("claude-cli", "codex-cli")):
                 raise QuotaUnavailable(prompt + "no permitted subscription fallback")
             seed = anthropic_wire.rebuild_transcript(wire.history_messages(body))
@@ -137,7 +170,9 @@ def move(reg, old, turn, body, wire, error, *, choose, timeout, one_shot):
                     old.close()
                 except Exception as exc:
                     logger.warning("quota fallback old backend teardown failed: %s", type(exc).__name__)
-                if route.get("route_id") and getattr(reg, "route_note", None):
+                if kind is not None:
+                    _record_burst(reg, kind, old_model, before.get("lane"), (old.route or {}).get("route_id"), route)
+                elif route.get("route_id") and getattr(reg, "route_note", None):
                     try:
                         reg.route_note(route["route_id"], "vendor usage limit reached; " + prompt +
                                        "conversation moved with history to another subscription lane")
@@ -152,3 +187,26 @@ def move(reg, old, turn, body, wire, error, *, choose, timeout, one_shot):
         raise
     except Exception as exc:
         raise QuotaUnavailable(prompt + "subscription fallback unavailable") from exc
+
+
+def _record_burst(reg, kind: str, old_model: str, old_lane, old_rid, route) -> None:
+    """The burst move on record: one log line (`codex_burst:`, the dashboard and later analysis count it) and a note on
+    both routes rows: the refused route's (what happened to its one-shot) and the replacement's (why it exists). Fixed
+    text and ids only; a failed note is logged, never fails the reply."""
+    new_rid = route.get("route_id")
+    logger.warning("codex_burst: %s on %s/%s (route %s): the tool-less turn was served once on %s/%s (route %s)", kind,
+                   old_lane, old_model, old_rid, route.get("provider"), route.get("model"), new_rid)
+    note = getattr(reg, "route_note", None)
+    if note is None:
+        return
+    for rid, text in ((new_rid, f"codex_burst: {kind} on {old_lane}/{old_model}; this tool-less turn was served here once "
+                                f"instead (was route {old_rid})"),
+                      (old_rid, f"codex_burst: {kind} on {old_lane}/{old_model}; its tool-less turn was given up and "
+                                f"served once on {route.get('provider')}/{route.get('model')} (route {new_rid})")):
+        if not rid:
+            continue
+        try:
+            if not note(str(rid), text):
+                logger.warning("route %s: the burst move was not recorded", rid)
+        except Exception as exc:
+            logger.warning("route %s: recording the burst move failed: %s", rid, type(exc).__name__)

@@ -187,6 +187,9 @@ _FAILURE_CATEGORIES: tuple[tuple[str, str, str], ...] = (
     # Any status but "completed" (codex_bridge raises `the Codex turn {status}: ...` for every one of them, including
     # statuses this endpoint has never seen); a completed turn with leftover tool calls is a tool_result_mismatch.
     (r"^the Codex turn (?!completed )", "codex_turn_failed", "the Codex backend failed the turn"),
+    # codex_bridge.CodexThrottled's rate-limit and capacity texts (its stall text is a backend_timeout below).
+    (r"^the Codex backend reported (a rate limit \(429\)|that the model is at capacity) mid-turn", "codex_throttled",
+     "the Codex backend rate-limited the turn or had no capacity for it"),
     (r"^the headless CLI reported an error", "backend_reported_error", "the Claude backend reported an error"),
     (r"within \d+s|deadline passed|produced nothing for", "backend_timeout",
      "the backend did not answer in time"),
@@ -4441,18 +4444,25 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def _quota_fallback(self, session, turn, body, wire, error, *, pick, floor, one_shot, timeout):
-        """Retry a full manual-reset pool once through normal policy, with history."""
+        """Retry a full manual-reset pool once through normal policy, with history; or a tool-less one-shot a vendor
+        rate-limited or stalled (quota_move.throttled), once on another route: `exclude_also` keeps the refused model
+        out on top of the client's exclusions, `band` is the old route's S1 band, kept when the request gave no window
+        of its own (a route pick's window already bounds it)."""
         from cortados_router.provider import quota_move
         reg = self.server.registry
-        def choose():
+        def choose(exclude_also: str | None = None, band: str | None = None):
             if reg.router is None:
                 return {"error": "no router"}
             exclude, _ = _exclude_model_header(self.headers)
             avoid, _ = _exclude_model_header(self.headers, AVOID_MODEL_HEADER)
             local, _ = _local_header(self.headers)
             opts = {}
+            if exclude_also and exclude_also not in (exclude or "").split(","):
+                exclude = ",".join(x for x in (exclude, exclude_also) if x)
             if exclude:
                 opts["exclude_model"] = exclude
+            if band and not (pick is not None and pick.window):
+                opts["band_window"] = (band, band)
             if avoid:
                 opts["avoid_model"] = avoid
             if local:
