@@ -1,8 +1,8 @@
 {
  "_doc": "MUTABLE routing table for Cortados. Edit freely: the router reloads this file when its mtime changes, no restart. Models, lanes and order WILL change; the six features and the band conditions come from the 2.0 scale (scale-2.0-reference.json). Validation on load: unknown lane/provider, a Fable/ceiling entry outside R4, or a non-Grok model on the cursor lane = file rejected, last good table kept.",
- "version": 26,
- "updated": "2026-12-02",
- "updated_by": "claude (v26 = v25 + #132: selection.expiring_soon_points 250, moved from core.py, value unchanged. v25 = v24 + #170 equal pace, stage 3 (docs/SCARCITY-V2.md \"Equal pace\", docs/SCARCITY-V2-EQUAL-PACE-PLAN.md): selection.scarcity_v2 cap_pct 95 replaces the owner reserve (reserve_base_pct / reserve_owner_factor), k_plan_included_usd sizes Cursor's included month, local_capacity makes a local node the overflow sink; enabled stays false. v24 = v23 +scarcity v2 steps 2-3 (#147): selection.scarcity_v2, the equal-usage controller in shadow on every scored decision, its pick logged next to today's; routing by it behind selection.scarcity_v2.enabled, off. v23 = v22 + #144 PR A. v22: owner decisions 2026-11-24, scarcity v2 §9 step 4: the API credit grant is paced to its stop line by its percent used against its pace to expiry, selection.api_pacing; the 3-day expiry preference retired while it is on. v21 (#143) kept: owner decisions 2026-11-23, API credit lane competes as a scored candidate, R4/best knots at D 9/10, ceiling_underuse from D 8, ceiling_work requires a frontier model for hard planning/research/code, Fable pool size from the all-models week, Sol 6.1 an R3 reference, underused pools split in proportion to the quota each would lose. #144 PR A: R1's dead antigravity candidate Gemini 3.7 Flash (Medium) removed (no longer listed by agy 1.5.16) and inventory.antigravity refreshed from agy models on the Air 2026-11-24; no agy model placed in a band, ceiling_tokens.antigravity stays 0)",
+ "version": 27,
+ "updated": "2026-12-04",
+ "updated_by": "claude (v27 = v26 + tiering.family_aliases: exact renames of one model across Cursor ids and benchmark names, read by tables/benchmarks/build_tiers.py only; no routing knob changed (docs/MODEL-BANDS-REFRESH-20261204.md). v26 = v25 + #132: selection.expiring_soon_points 250, moved from core.py, value unchanged. v25 = v24 + #170 equal pace, stage 3 (docs/SCARCITY-V2.md \"Equal pace\", docs/SCARCITY-V2-EQUAL-PACE-PLAN.md): selection.scarcity_v2 cap_pct 95 replaces the owner reserve (reserve_base_pct / reserve_owner_factor), k_plan_included_usd sizes Cursor's included month, local_capacity makes a local node the overflow sink; enabled stays false. v24 = v23 +scarcity v2 steps 2-3 (#147): selection.scarcity_v2, the equal-usage controller in shadow on every scored decision, its pick logged next to today's; routing by it behind selection.scarcity_v2.enabled, off. v23 = v22 + #144 PR A. v22: owner decisions 2026-11-24, scarcity v2 §9 step 4: the API credit grant is paced to its stop line by its percent used against its pace to expiry, selection.api_pacing; the 3-day expiry preference retired while it is on. v21 (#143) kept: owner decisions 2026-11-23, API credit lane competes as a scored candidate, R4/best knots at D 9/10, ceiling_underuse from D 8, ceiling_work requires a frontier model for hard planning/research/code, Fable pool size from the all-models week, Sol 6.1 an R3 reference, underused pools split in proportion to the quota each would lose. #144 PR A: R1's dead antigravity candidate Gemini 3.7 Flash (Medium) removed (no longer listed by agy 1.5.16) and inventory.antigravity refreshed from agy models on the Air 2026-11-24; no agy model placed in a band, ceiling_tokens.antigravity stays 0)",
  "features": [
   "steps",
   "ambiguity",
@@ -609,6 +609,17 @@
    ]
   },
   "_band_references": "A band's reference index per use case is the LOWER of its reference models' indexes (build_tiers.py refs_index); its tier floor is the lowest reference ability. R3 + gpt-6.1-sol (owner 2026-11-23, #143): the R3 code reference was 67.0, exactly gpt-5.6-sol's code index, so gpt-6.1-sol (66.2 code, $4/1M against $8, 90.1 general against 79.6) missed R3 code by 0.8 and R3 code paid for the older, twice-as-expensive model. 0.8 points is inside the fit's noise (a ridge-shrunk logit fit, rounded to 0.1, with community nudges of several points). Adding gpt-6.1-sol changes only the R3 code reference (67.0 -> 66.2): it is above the other references on every other use case, and its overall ability is above gpt-5.6-sol's, so the R3 tier floor (the lowest reference ability) is unchanged.",
+  "family_aliases": {
+   "_doc": "build_tiers.py family(): a normalised family on the left is the SAME model as the one on the right (2026-12-04 band refresh, docs/MODEL-BANDS-REFRESH-20261204.md). Cursor names some models vendor-version-tier (claude-4.6-sonnet) where the benchmarks say vendor-tier-version (claude-sonnet-4-6), Cursor's gpt-5.5-extra-high is GPT-5.5 at xhigh, and deepseek-v41-flash-1017 is the 2026-10-17 snapshot of DeepSeek V4.1 Flash (dated snapshots are one family, as date stamps are everywhere else). Without the alias the Cursor id had no scores, or a family's scores were split in two. Only exact renames of one model: never a different model as a stand-in (that is a proxy, flagged as such).",
+   "claude-4-sonnet": "claude-sonnet-4",
+   "claude-4-5-sonnet": "claude-sonnet-4-5",
+   "claude-4-5-opus": "claude-opus-4-5",
+   "claude-4-6-sonnet": "claude-sonnet-4-6",
+   "claude-4-6-opus": "claude-opus-4-6",
+   "gpt-5-5-extra": "gpt-5-5",
+   "deepseek-v41-flash-1017": "deepseek-v4-1-flash",
+   "deepseek-v4-1-flash-1017": "deepseek-v4-1-flash"
+  },
   "ridge": 1.5,
   "min_benchmarks": 3,
   "max_candidates_per_band": 6,

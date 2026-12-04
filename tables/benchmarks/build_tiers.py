@@ -54,7 +54,26 @@ WORK_KIND_SKILLS = {"code": {"code": 0.6, "agentic": 0.4}, "ops": {"agentic": 0.
                     "capture/log": {"chat": 0.5, "agentic": 0.5}}
 
 
+def _load_aliases() -> dict[str, str]:
+    """routing-table.json tiering.family_aliases: {normalised family: canonical family}. One model published or offered under two
+    spellings (Cursor's "claude-4.6-sonnet" vs every benchmark's "claude-sonnet-4-6") must be ONE family, or its scores split and
+    its reach misses them. Unreadable table → no aliases (the build itself then fails on the table read in main())."""
+    try:
+        raw = (json.loads((ROUTER / "routing-table.json").read_text()).get("tiering") or {}).get("family_aliases") or {}
+    except (OSError, ValueError):
+        return {}
+    return {str(k): str(v) for k, v in raw.items() if not str(k).startswith("_")}
+
+
+FAMILY_ALIASES = _load_aliases()
+
+
 def family(name: str) -> str:
+    n = _normalise(name)
+    return FAMILY_ALIASES.get(n, n)
+
+
+def _normalise(name: str) -> str:
     n = name.lower().strip()
     n = re.sub(r"\([^)]*\)", " ", n)                       # "(Max)", "(codex-harness)"
     n = n.split("/")[-1]                                   # "chutes/Qwen3-8B"
@@ -142,11 +161,15 @@ def reach() -> dict[str, list[dict]]:
         out[re.sub(r"^cursor-", "", f) if f.startswith("cursor-grok") else f].append(
             {"lane": "cursor", "provider": "cursor-cli", "model": mid, "pool": pool, **({"proxy_for": f} if f.startswith("cursor-grok") else {})})
     seen = set()
-    for line in inv_file("agy.txt").read_text().splitlines():
+    agy_text = inv_file("agy.txt").read_text()
+    for line in agy_text.splitlines():
         if "\t" in line:
             mid, name = line.split("\t")[:2]
             f = family(mid)
-            if f not in seen and (mid.endswith("-medium") or not re.search(r"-(low|high)$", mid) or f + "-medium" not in inv_file("agy.txt").read_text()):
+            # The -medium variant when the family has one; xhigh/max count as efforts too (Gemini 4, agy 1.5.16), else
+            # gemini-4-neon-xhigh, listed before -medium, became the family's antigravity route (2026-12-04 refresh).
+            if f not in seen and (mid.endswith("-medium") or not re.search(AGY_EFFORT, mid)
+                                  or not re.search(rf"^{re.escape(mid[:mid.rindex('-')])}-medium\t", agy_text, re.M)):
                 seen.add(f)
                 out[f].append({"lane": "antigravity", "provider": "agy-cli", "model": mid.strip(), "display": name.strip(), "pool": "gemini" if "gemini" in mid else "claude-gpt"})
     # Forest 2026-09-28: local models are OUT of routing (if a route cannot use the local models, leave them out); the 8B serves only
@@ -154,6 +177,7 @@ def reach() -> dict[str, list[dict]]:
     return out
 
 
+AGY_EFFORT = r"-(minimal|low|medium|high|xhigh|max)$"
 LOCAL_THINKING = ("off", "on")
 
 

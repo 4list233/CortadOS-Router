@@ -11,7 +11,8 @@ For every source:
   - writes the untouched download to raw/<source_id>.<ext>
   - appends normalized rows to scores.csv:
         source_id, benchmark, skill, model_name_as_published, score, unit, date_fetched
-  - a failing source prints an error and does NOT stop the others
+  - a failing source prints an error and does NOT stop the others; its rows from
+    the previous scores.csv are kept unchanged (date_fetched shows their age)
   - never invents a number: every row here traces back to a file in raw/
 
 Run: python3 fetch_benchmarks.py
@@ -450,21 +451,88 @@ SOURCES = [
 ]
 
 
+def previous_rows(path=None):
+    """{source_id: [row, ...]} from the previous scores.csv: the refreshed copy in the generated-tables dir, else the committed
+    seed. Unreadable or missing → {} (nothing to carry)."""
+    if path is None:
+        path = SCORES_CSV if SCORES_CSV.exists() else HERE / "scores.csv"
+    out = {}
+    try:
+        with Path(path).open(newline="", encoding="utf-8") as f:
+            reader = csv.reader(f)
+            if next(reader, None) != SCORES_HEADER:
+                return {}
+            for row in reader:
+                if len(row) == len(SCORES_HEADER):
+                    out.setdefault(row[0], []).append(row)
+    except OSError:
+        return {}
+    return out
+
+
+CARRY_MAX_AGE_DAYS = 180   # a carried row older than this (by its own date_fetched) is dropped, so a dead source ages out
+
+
+def _fresh_enough(row, today=None):
+    today = today or datetime.date.fromisoformat(TODAY)
+    try:
+        return (today - datetime.date.fromisoformat(row[6])).days <= CARRY_MAX_AGE_DAYS
+    except ValueError:
+        return False
+
+
+def carry_forward(source_id, previous, rows_out, today=None):
+    """A source that failed this run keeps its previous rows, UNCHANGED (their own date_fetched says how old they are), so one
+    unreachable site does not drop every model it covered out of the fit and move bands for no reason. Rows older than
+    CARRY_MAX_AGE_DAYS are not carried. Returns the count."""
+    rows = [r for r in previous.get(source_id) or [] if _fresh_enough(r, today)]
+    rows_out.extend(rows)
+    return len(rows)
+
+
+def carry_vanished_benchmarks(source_id, previous, fresh_rows, today=None):
+    """A source that answered but no longer lists a benchmark it listed last time (Epoch's ECI file dropped HLE, SWE-Bench
+    verified, DeepSWE and Lech Mazur Writing between 2026-10-13 and 2026-12-04): that benchmark's previous rows are kept,
+    unchanged and within CARRY_MAX_AGE_DAYS, because a feed's layout change is not evidence about any model. Returns
+    {benchmark: rows carried}."""
+    have = {r[1] for r in fresh_rows}
+    carried = {}
+    for r in previous.get(source_id) or []:
+        if r[1] not in have and _fresh_enough(r, today):
+            fresh_rows.append(r)
+            carried[r[1]] = carried.get(r[1], 0) + 1
+    return carried
+
+
 def main():
     all_rows = []
     summary = []
+    previous = previous_rows()
 
     for source_id, fn in SOURCES:
+        failure = None
+        rows = []
         try:
-            count, path = fn(all_rows)
+            count, path = fn(rows)
             summary.append((source_id, "OK", count, str(path)))
             print(f"[{source_id}] OK: {count} rows -> {path}")
         except urllib.error.URLError as e:
-            summary.append((source_id, "FAILED", 0, f"network error: {e}"))
-            print(f"[{source_id}] FAILED (network): {e}")
+            failure = f"network error: {e}"
         except Exception as e:  # noqa: BLE001 - a bad source must not kill the run
-            summary.append((source_id, "FAILED", 0, f"{type(e).__name__}: {e}"))
-            print(f"[{source_id}] FAILED ({type(e).__name__}): {e}")
+            failure = f"{type(e).__name__}: {e}"
+        if failure is None:
+            vanished = carry_vanished_benchmarks(source_id, previous, rows)
+            if vanished:
+                print(f"[{source_id}] no longer lists {sorted(vanished)}: kept their previous rows "
+                      f"({sum(vanished.values())}, fetched {','.join(sorted({r[6] for r in previous[source_id] if r[1] in vanished}))})")
+            all_rows.extend(rows)
+            continue
+        carried = carry_forward(source_id, previous, all_rows)
+        dates = sorted({r[6] for r in previous.get(source_id) or []})
+        status = "CARRIED" if carried else "FAILED"
+        note = failure + (f"; kept {carried} previous rows fetched {','.join(dates)}" if carried else "")
+        summary.append((source_id, status, carried, note))
+        print(f"[{source_id}] {status}: {note}")
 
     SCORES_CSV.parent.mkdir(parents=True, exist_ok=True)
     tmp = SCORES_CSV.with_name(SCORES_CSV.name + ".tmp")
