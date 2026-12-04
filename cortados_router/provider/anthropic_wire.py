@@ -417,7 +417,7 @@ def one_shot_content(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [{"type": "text", "text": "Conversation so far:\n" + transcript_text(messages)}]
 
 
-def marked_side_query(messages: list[dict[str, Any]], content: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+def classifier_prompt(messages: list[dict[str, Any]], content: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
     """`content` (one_shot_content of `messages`) with one cache marker, for Claude Code's auto-mode classifier on the
     Claude CLI (docs/SIDE-QUERY-CACHE.md); None for any other request, which is then sent as it is.
 

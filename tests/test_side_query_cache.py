@@ -135,6 +135,7 @@ class SideQueryCacheTests(unittest.TestCase):
                 self.assertEqual(settings, {"disableAllHooks": True, "promptCacheTtl": "5m"})
 
     def test_the_judge_is_shown_exactly_what_it_was_shown_before(self):
+        """A regression guard: it also passes on the code before the marker."""
         for claude_md in (True, False):
             body = classifier(["user: go", "Bash ls", "Bash rm -r build"], claude_md)
             _, call = self.call(body)

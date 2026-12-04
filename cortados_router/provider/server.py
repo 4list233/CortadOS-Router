@@ -68,7 +68,8 @@ from cortados_router.compaction import prune as compaction_prune, store as compa
 from cortados_router.provider import (anthropic_wire, clients, dashboard_auth, effect_boundary, live, local_lane,
                                       local_switch, office, responses_wire, route_options, routing, search_lane,
                                       sensitive_notice, work_split)
-from cortados_router.provider.bridge import BridgeError, BridgeSession, ToolWaitExpired, claude_env
+from cortados_router.provider.bridge import (BridgeError, BridgeSession, ToolWaitExpired, TurnError, claude_env,
+                                             marker_allowed, pause_marker)
 from cortados_router.provider.codex_bridge import CodexSession
 from cortados_router.provider import transcripts
 from cortados_router.provider.timeouts import IDLE_S, TOOL_WAIT_S, TURN_TIMEOUT_S, effective_tool_wait
@@ -1066,6 +1067,20 @@ class Registry:
         if keep:
             self._publish(s)
         return s
+
+    def run_unmarked(self, failed: BridgeSession, turn: anthropic_wire.ClientTurn, content: list[dict[str, Any]],
+                     deadline: float):
+        """The one retry of a one-shot turn that failed with the provider's cache marker: the same prompt without it, on
+        a fresh CLI (the failed one's history holds the first prompt), same route and login. A second failure is raised."""
+        s = self._new(turn, keep=False, route=failed.route, scope=failed.scope, wire_path=failed.wire_path,
+                      client=failed.client)
+        try:
+            s.send_user(content, timeout=deadline - time.time())
+            result = s.run_turn(deadline - time.time())
+        finally:
+            s.close()
+        pause_marker(failed.config_dir)                 # only now is the marker the likely cause
+        return result
 
     def _publish(self, s) -> None:
         """Make a fully initialised session findable: convert its admission reservation into a live session in one
@@ -4527,8 +4542,9 @@ class Handler(BaseHTTPRequestHandler):
                     reg.drop(session)
                 return
         outcome: dict[str, Any] = {}
-        if one_shot and wire is ANTHROPIC and isinstance(session, BridgeSession):
-            session.marked_prompt = anthropic_wire.marked_side_query(body["messages"], turn.content)
+        marked = None                                   # turn.content with one cache marker (docs/SIDE-QUERY-CACHE.md)
+        if one_shot and wire is ANTHROPIC and isinstance(session, BridgeSession) and marker_allowed(session.config_dir):
+            marked = anthropic_wire.classifier_prompt(body["messages"], turn.content)
         office_key = self._office_turn_start(session, one_shot=one_shot)
 
         def work():
@@ -4580,11 +4596,16 @@ class Handler(BaseHTTPRequestHandler):
                                     timeout=deadline - time.time())
                 else:
                     note = getattr(session, "tools_note", None)
-                    session.send_user(turn.content + ([{"type": "text", "text": note}] if note else []),
-                                      timeout=deadline - time.time())
+                    extra = [{"type": "text", "text": note}] if note else []
+                    session.send_user((marked or turn.content) + extra, timeout=deadline - time.time())
                 session.tools_note = None               # said once; a rebuilt backend starts with the current tools
                 _turn_t0 = time.time()
-                result = session.run_turn(deadline - time.time())
+                try:
+                    result = session.run_turn(deadline - time.time())
+                except TurnError:
+                    if not marked:
+                        raise
+                    result = reg.run_unmarked(session, turn, turn.content + extra, deadline)
                 cur = session                           # the session this turn's answer belongs to
                 refusal_why: list[str] = []
                 moved = self._refusal_fallback(session, turn, body, result, created=created, one_shot=one_shot,

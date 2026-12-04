@@ -17,25 +17,37 @@ A cache hit needs an identical prefix up to a marker that an earlier call wrote.
 
 ## Fix
 
-- A tool-less session's note names the directory as `cortados-bridge-*`. Sessions with tools keep the exact path.
-- `anthropic_wire.marked_side_query` sends the classifier the same text, cut at the client's own block boundaries, with
+- Every tool-less session's note names the directory as `cortados-bridge-<random>`. Sessions with tools keep the exact
+  path.
+- `anthropic_wire.classifier_prompt` sends the classifier the same text, cut at the client's own block boundaries, with
   one provider-owned marker on the action under review. It recognises the request by its `<transcript>` block and the
   client's own marker. Anything else is sent as before.
-- The marker lasts 5 minutes, so the CLI of a tool-less session runs with the setting `promptCacheTtl: "5m"`. The API
-  refuses a 1-hour marker after a 5-minute one.
-- If the API refuses the marker, that call fails as any backend error does, and no marker is sent again until the
-  provider restarts.
+- The marker lasts 5 minutes, and the API refuses a 1-hour marker after it. The CLI's own markers already last 5 minutes
+  by default. The setting `promptCacheTtl: "5m"`, on every tool-less session, only guards against that default changing.
+- If a turn sent with the marker fails, it is retried once without it, whatever the error says, on a fresh CLI
+  (`Registry.run_unmarked`). If the retry fails too, the client gets the 502. Refusals, rate limits and used-up quotas
+  are not retried.
+- If the retry works, that Claude account gets no marker for 15 minutes (`bridge.MARKER_PAUSE_S`), with a log warning.
 
-The model, the text it is shown and its verdict handling do not change. Vendor caches are per account.
+The model, the text it is shown and its verdict handling do not change. Vendor caches are per account. Two clients on one
+account can now share a cached prefix, but only if they send that text byte for byte.
 
 ## What is proven, and what is not
 
-Proven with a recording fake CLI (`tests/test_side_query_cache.py`): consecutive calls share the system prompt and every
-block up to the earlier marker. Read from the text of the installed CLI 2.1.336, without running it: it passes earlier
-prompt blocks through unchanged, uses at most two system markers and one message marker in this mode (the API allows
-four), and reads `promptCacheTtl` (also in 2.1.334 and 2.1.335).
+Measured on 2026-12-03 with the installed CLI 2.1.336 against a local stub (no vendor call, network limited to the stub):
+
+- **The client marks the action under review.** Consecutive safety checks of one run carried `cache_control` on the last
+  two transcript entries. The system prompt and all earlier blocks were identical from call to call. The recorded shape is
+  `tests/fixtures/auto-mode-check-shape.json`, and the provider's marker lands on it.
+- **The backend CLI forwards the marker** on the same block. It adds three of its own (two on the system prompt, one on
+  its environment block), all with the default TTL. That makes four, the API's limit, so a CLI update that adds one would
+  make the API refuse the request. This is why the retry exists.
 
 Not proven: a real cache hit, which needs a live call.
+
+**These requests may end.** The same CLI warns that sessions behind a gateway still use client-side classifier requests,
+that "these classifier requests will end", and that actions needing a check will then be asked about or denied unless the
+gateway implements <https://code.claude.com/docs/en/auto-mode-classifier-billing>. This fix does not cover that.
 
 **Known limit.** The CLI adds its own environment block, which names the random working directory. Where the model takes
 mid-conversation system messages the block follows the prompt (seen on Opus 5.5, 92 % of the calls on `claude#b`). On
@@ -60,5 +72,5 @@ from routes where ts > :start and lane like 'claude%' and tok_turns = 1 and inst
 group by 1, 2;
 ```
 
-Working: `cache_read` is well above `cache_write`. Still 0: see "not proven". A log line "refused the side query's cache
-marker" means the fallback is active.
+Working: `cache_read` is well above `cache_write`. Still 0: see "not proven". A log line "a side query failed
+with its cache marker" means the 15-minute pause is active.
