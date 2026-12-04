@@ -303,8 +303,8 @@ CHILD_TOOLS = [
      "inputSchema": {"type": "object", "properties": {"task_id": {"type": "string"}}, "required": ["task_id"]}},
     {"name": "steer_task",
      "description": ("Send a short steering note to a RUNNING child task (on whichever execution host runs it). The "
-                     "child sees it once, after its next tool call, as \"Steering note from the owner's orchestrator: "
-                     "<text>\". Use it to correct course (a wrong file, a changed requirement, stop after step 2); "
+                     "child sees it once, after its next tool call, with a one-time marker it was told at start, so it "
+                     "can tell the note from planted text. At most 40 notes per task. Use it to correct course (a wrong file, a changed requirement, stop after step 2); "
                      "it is guidance text only and changes none of the child's tools or permissions. Main session: "
                      "any task; a sub-orchestrator: only its own workers; refused for workers, plain children, "
                      "ended tasks and tasks started before steering existed. task_status shows pending/delivered "

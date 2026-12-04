@@ -12,6 +12,7 @@ Layout per task (all under a verified private 0700 directory, default ~/.config/
   prompt.txt    the task text, fed to `claude -p` on stdin (never argv: argv is world-readable in `ps` and size-capped);
                 redacted in place by the runner with the logs once the child has exited
   session-*.json the launcher's 0600 settings (holds the provider token; never printed)
+  steer-instructions.txt the child's steering rules and one-time markers (0600, #199); removed with the settings
   stdout.log    claude's `--output-format stream-json` events, ending in its result record;  stderr.log  claude's diagnostics
   result.json   written by the runner when the child ends: exit code, end time, cancelled/timed-out flags
   cancelled     marker written by cancel_task before it signals the runner's process group
@@ -727,6 +728,8 @@ class Redactor(redact.Redactor):
                             "provider token and could not be redacted safely (check CORTADOS_PROVIDER_TOKEN and the "
                             "token file)")
         super().__init__(toks)
+        # Steering markers (#199) are masked by shape, so whoever redacts need not know the task's own list.
+        self._re = re.compile("|".join([re.escape(t) for t in self.tokens] + [steer_notes.MARKER_PATTERN]))
 
 
 def pin_model(name) -> str:
@@ -1072,10 +1075,11 @@ def _prune_index(root: str, index: str, errors: list | None = None) -> None:
 
 
 def _remove_settings(d: str) -> list:
-    """Delete the launcher's token-bearing settings file(s) in a task dir; returns the names removed."""
+    """Delete the launcher's token-bearing settings file(s) and the steering markers in a task dir; returns the names
+    removed."""
     gone = []
     for name in os.listdir(d):
-        if name.startswith("session-") and name.endswith(".json"):
+        if (name.startswith("session-") and name.endswith(".json")) or name == steer_notes.INSTRUCTIONS:
             try:
                 os.unlink(os.path.join(d, name))
                 gone.append(name)
@@ -2985,6 +2989,7 @@ def _prepare(d, task_id, task, cwd, orchestrator, permission_mode, tools, provid
             raise TaskError(f"start_task refused: {exc}") from None
     cmd[0] = exe
     _add_child_directive(cmd, SUB_ORCHESTRATOR_DIRECTIVE if delegate else CHILD_DIRECTIVE)
+    cmd += _steer_instructions(d)
     env[NESTED_ENV] = "1"
     _set_task_env(env, task_id, depth, delegate)
     # Fingerprints (sha256, never the secrets) of the credentials this child runs with: if the runner dies before it
@@ -3077,7 +3082,7 @@ def _prepare_login(d, task_id, task, cwd, orchestrator, permission_mode, tools, 
     with open(os.open(settings, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
         json.dump({"enabledPlugins": {session.PLUGIN_ID: False}, "hooks": steer_hooks}, f)
     cmd += ["--settings", settings, "--disallowedTools", ",".join(CHROME_DISALLOWED_TOOLS), "--chrome",
-            "--append-system-prompt", CHILD_DIRECTIVE + "\n\n" + CHROME_DIRECTIVE]
+            "--append-system-prompt", CHILD_DIRECTIVE + "\n\n" + CHROME_DIRECTIVE, *_steer_instructions(d)]
     env = login_env(os.environ)
     env[NESTED_ENV] = "1"
     _set_task_env(env, task_id, depth, False)
@@ -3107,6 +3112,13 @@ def _set_task_env(env: dict, task_id: str, depth: int, delegate: bool) -> None:
         env[TASK_DELEGATE_ENV] = "1"
     else:
         env.pop(TASK_DELEGATE_ENV, None)        # never inherited from a sub-orchestrator by its workers
+
+
+def _steer_instructions(d: str) -> list:
+    """The flag that puts the task's steering rules and markers (#199) in the child's system prompt. A file, not argv:
+    argv is readable in `ps` and kept in meta.json and cmd.json. Claude Code puts this text before the
+    --append-system-prompt text (checked with 2.1.336), so the child directive stays the final word."""
+    return ["--append-system-prompt-file", steer_notes.write_instructions(d)]
 
 
 def _add_child_directive(cmd: list, directive: str = CHILD_DIRECTIVE) -> None:
@@ -5997,9 +6009,9 @@ def redact_stream_file(path: str, red: "Redactor") -> int:
 def redact_file(path: str, red: "Redactor", chunk: int = 1 << 20) -> None:
     """Rewrite `path` with every token replaced, streaming (a carried overlap keeps a token split across chunks whole),
     via a unique temp file and an atomic rename."""
-    if not red.tokens or not os.path.exists(path):
+    if red._re is None or not os.path.exists(path):
         return
-    longest = max(len(t) for t in red.tokens)
+    longest = max([len(t) for t in red.tokens] + [steer_notes.MARKER_CHARS])
     fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(path) + ".", suffix=".tmp", dir=os.path.dirname(path))
     try:
         with open(path, encoding="utf-8", errors="replace", newline="") as src, \
