@@ -42,6 +42,16 @@ class OAuthRefresh:
         with self._lock(server):
             return self._get(server)["access_token"]
 
+    def stored_parts(self, server):
+        """What of the stored record must never come back in a result: every credential leaf (access AND refresh
+        token, id token, client secret). An unreadable record refuses like the call itself (`not-signed-in`)."""
+        with self._lock(server):
+            current = self._get(server)
+        try:
+            return secret_parts(json.dumps(current))
+        except (TypeError, ValueError):
+            raise AdapterError("not-signed-in:" + server) from None
+
     def renew(self, server, rejected_access):
         with self._lock(server):
             current = self._get(server)
@@ -142,14 +152,18 @@ class HTTPAdapter:
         with self._lock:
             if self._closed:
                 raise AdapterError("task_revoked")
+            # Every credential this call saw, before and after a refresh: the upstream may echo either generation.
+            parts = set(self.oauth.stored_parts(self.server))
             access = self.oauth.access(self.server)
+            parts |= secret_parts(access)
             status, result = self._once(message, access)
             if status == 401:
                 access = self.oauth.renew(self.server, access)
+                parts |= secret_parts(access) | self.oauth.stored_parts(self.server)
                 status, result = self._once(message, access)
                 if status == 401:
                     raise AdapterError("not-signed-in:" + self.server)
-            return refuse_credentials(result, secret_parts(access))
+            return refuse_credentials(result, frozenset(parts))
 
     def revoke(self):
         with self._lock:
