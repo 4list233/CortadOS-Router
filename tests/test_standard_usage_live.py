@@ -140,8 +140,24 @@ class HardRulesStand(Base):
             for gone in ("underuse split", "paid-for frontier capacity", "switching margin"):
                 self.assertNotIn(gone, text)
 
+    def test_another_pools_expiring_credit_never_moves_a_session_inside_the_picked_pool(self):
+        # The split picked the pool; what Codex would lose at its reset (selection.expiring_soon_points) must not also
+        # decide whether a session on claude#b keeps its model.
+        self.state({"codex": 30, "claude": 30, "claude#b": 30})
+        key = next(f"k{i}" for i in range(50)
+                   if self.resolve(LIGHT, allowed=u143.SERVED, split_key=f"k{i}")["chosen"]["lane"] == "claude#b")
+        st = {"lane": "claude#b", "model": "claude-opus-5-5", "band": "R1", "pinned": False}
+        got = []
+        for expiring in (0, 60):
+            h = u143.health(**{l: -0.5 for l in ("codex", "claude", "claude#b")})
+            h["codex"]["expiring_pct"] = expiring
+            core.lane_health = lambda h=h: h
+            c = self.resolve(LIGHT, allowed=u143.SERVED, split_key=key, sticky=st)["chosen"]
+            got.append((c["lane"], c["model"]))
+        self.assertEqual(got, [("claude#b", "claude-opus-5-5")] * 2)
 
-LIGHT = u143.dec(steps=2, ambiguity=1, novelty=1, blast=1)            # D 5 code, R1: the API lane may take it
+
+LIGHT =u143.dec(steps=2, ambiguity=1, novelty=1, blast=1)            # D 5 code, R1: the API lane may take it
 API = core.API_LANE
 PACING_OFF = copy.deepcopy(u143._TABLE)
 PACING_OFF["selection"]["api_pacing"] = {**PACING_OFF["selection"]["api_pacing"], "enabled": False}
