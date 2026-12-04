@@ -34,7 +34,7 @@ logger = logging.getLogger(__name__)
 
 # The routing table's W-fast Claude route (tables/routing-table.json, lane `claude`): searching and summarising
 # results needs no deep reasoning, and the small model spends the least subscription quota per search.
-SEARCH_MODEL = "claude-haiku-4-5-20251001"
+SEARCH_MODEL = "claude-haiku-5-5"
 # A web search with a few fetches finishes well inside two minutes; past that the CLI is stuck, and the client (which
 # waits on this HTTP request) is better served by the explicit unavailable reply than by an open-ended wait.
 SEARCH_TIMEOUT_S = 120.0

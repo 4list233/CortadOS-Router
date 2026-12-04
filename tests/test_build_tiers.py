@@ -3,9 +3,11 @@ band refresh (docs/MODEL-BANDS-REFRESH-20261204.md). No network: the fetchers ar
 scores are temporary files under a throwaway CORTADOS_ROUTER_GENERATED."""
 from __future__ import annotations
 
+import contextlib
 import csv
 import datetime
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -119,6 +121,49 @@ class AntigravityReachTest(unittest.TestCase):
         self.assertEqual([r["model"] for r in ways["deepseek-v4-1-flash"] if r["lane"] == "cursor"], ["deepseek-v41-flash-1017-high"])
         self.assertEqual([r["model"] for r in ways["claude-sonnet-4-6"] if r["lane"] == "cursor"], ["claude-4.6-sonnet-medium"])
         self.assertEqual([r["model"] for r in ways["gemini-4-neon"] if r["lane"] == "cursor"], ["gemini-4-neon-high"])
+
+
+class QualityReferencesTest(unittest.TestCase):
+    """The build never falls back to the band labels for the task-quality cohort."""
+
+    def _build(self, refs, reach=None):
+        bt = _load("build_tiers")
+        with tempfile.TemporaryDirectory() as tmp:
+            tables, gen = Path(tmp) / "tables", Path(tmp) / "gen"
+            shutil.copytree(ROOT / "tables", tables)
+            gen.mkdir()
+            table = json.loads((tables / "routing-table.json").read_text())
+            cfg = table["tiering"]
+            cfg["band_references"] = cfg.pop("quality_references")      # the committed scores know these models
+            if refs is not None:
+                cfg["quality_references"] = cfg["band_references"] if refs == "pinned" else refs
+            (tables / "routing-table.json").write_text(json.dumps(table))
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(bt, "ROUTER", tables), \
+                    mock.patch.dict(os.environ, {"CORTADOS_ROUTER_GENERATED": str(gen)}), \
+                    mock.patch.object(bt, "reach", reach or bt.reach), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = bt.main(["--keep-sentiment"])
+            return code, err.getvalue(), sorted(p.name for p in gen.iterdir())
+
+    def test_pinned_cohort_builds(self):
+        code, err, written = self._build("pinned")
+        self.assertEqual(code, 0, err)
+        self.assertIn("model-scores.generated.json", written)
+
+    def test_missing_or_empty_setting_is_refused_before_any_write(self):
+        for refs in (None, {}, {"R1": [], "R2": [], "R3": [], "R4": []}, {"R4": ["claude-fable-5-1"]}):
+            with self.subTest(refs=refs):
+                code, err, written = self._build(refs)
+                self.assertEqual((code, written), (1, []))
+                self.assertIn("tiering.quality_references", err)
+                self.assertIn("add", err)
+
+    def test_cohort_outside_the_catalog_is_refused_before_any_write(self):
+        reach = lambda: {"claude-opus-5-5": [{"lane": "claude", "provider": "claude-cli", "model": "claude-opus-5-5"}]}
+        code, err, written = self._build("pinned", reach)
+        self.assertEqual((code, written), (1, []))
+        self.assertIn("tiering.quality_references", err)
 
 
 class CarryForwardTest(unittest.TestCase):

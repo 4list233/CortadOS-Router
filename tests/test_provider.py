@@ -5591,7 +5591,7 @@ class WholeSessionTests(EndpointHarness):
         # Main loop: sub/<fable> runs Fable and S1 is never asked.
         header, main = self.send({"model": self.fable, "tools": [READ_TOOL], "messages": [
             {"role": "user", "content": "plan the work"}]})
-        self.assertTrue(header.startswith("claude-cli/claude-fable-5-1"), header)
+        self.assertTrue(header.startswith("claude-cli/claude-fable-5-2"), header)
         self.assertEqual(main["content"], [{"type": "text", "text": "echo: plan the work"}])
         self.assertEqual(self.scored, [])
 
@@ -5633,7 +5633,7 @@ class WholeSessionTests(EndpointHarness):
         for i in range(2):
             header, r1 = first[i]
             self.assertTrue(header.startswith("claude-cli/"), header)
-            self.assertFalse(header.startswith("claude-cli/claude-fable-5-1"), header)
+            self.assertFalse(header.startswith("claude-cli/claude-fable-5-2"), header)
             self.assertEqual(r1["stop_reason"], "tool_use")
             uses = [b for b in r1["content"] if b["type"] == "tool_use"]
             self.assertEqual([u["name"] for u in uses], ["mcp__srv__tool"])   # back to the client by its own name

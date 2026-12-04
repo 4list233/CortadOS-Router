@@ -248,7 +248,7 @@ class SubscriptionPinTests(unittest.TestCase):
 
     def test_pin_below_the_band_still_runs(self):
         r = self.pin("sub/haiku")
-        self.assertEqual(r.get("model"), "claude-haiku-4-5-20251001")
+        self.assertEqual(r.get("model"), "claude-haiku-5-5")
 
     def test_unknown_model_is_a_client_error(self):
         r = self.pin("sub/gpt-9-imaginary")
@@ -391,7 +391,7 @@ class SubscriptionPinTests(unittest.TestCase):
         core.scored_candidates = lambda *a, **k: None
         try:
             r = core.resolve({"answers": None, "degraded": True, "engine": "s1", "engine_ms": 0}, execution=True,
-                             accounts_aware=True, allowed_routes=(("claude-cli", "claude-sonnet-5"), ("claude-cli#b", "claude-sonnet-5")))
+                             accounts_aware=True, allowed_routes=(("claude-cli", "claude-sonnet-5-5"), ("claude-cli#b", "claude-sonnet-5-5")))
         finally:
             core.scored_candidates = keep
         self.assertEqual(r["chosen"]["provider"], "claude-cli#b")
@@ -450,7 +450,7 @@ class SubscriptionPinTests(unittest.TestCase):
                                     "claude#b": {"ok": True, "scarcity": 0.6, "config_dir": "/x/b",
                                                  "pools": {"fable": {"ok": True, "scarcity": 0.6}}}}
         r = self.pin("sub/fable")
-        self.assertEqual((r["provider"], r["model"]), ("claude-cli#b", "claude-fable-5-1"))
+        self.assertEqual((r["provider"], r["model"]), ("claude-cli#b", "claude-fable-5-2"))
         self.assertEqual(r["route"]["skipped"][0]["pool"], "fable")
         # alone, the account with general-window room but a spent Fable pool is refused, not used
         core._vendor_accounts = lambda *a: [
@@ -458,7 +458,7 @@ class SubscriptionPinTests(unittest.TestCase):
         core.lane_health = lambda: {"claude": fable_spent}
         r = self.pin("sub/fable")
         self.assertIn("fable pool 100% used", r["error"])
-        self.assertIn("api/claude-fable-5-1", r["error"])
+        self.assertIn("api/claude-fable-5-2", r["error"])
 
     def test_refusal_names_stale_readings_and_does_not_suggest_the_api_pin_for_them(self):
         self.two_accounts()
@@ -583,10 +583,10 @@ class FriendlyPinTests(unittest.TestCase):
         self.assertEqual(routing.resolve_pin(core, "qwen3.8-27b-heretic-iq3xxs"), "qwen-27b")          # its tag
 
     def test_friendly_names_resolve_to_one_model(self):
-        for name, want in (("GPT 6.1", "gpt-6.1-sol"), ("gpt-6.1", "gpt-6.1-sol"), ("gpt 6.1 sol", "gpt-6.1-sol"),
+        for name, want in (("GPT 6.1 Sol", "gpt-6.1-sol"), ("gpt-6.1-sol", "gpt-6.1-sol"), ("gpt 6.1 sol", "gpt-6.1-sol"),
                            ("Sonnet 5", "claude-sonnet-5"), ("Opus 5.5", "claude-opus-5-5"), ("opus 5", "claude-opus-5"),
                            ("haiku 4.5", "claude-haiku-4-5-20251001"), ("fable 5.1", "claude-fable-5-1"),
-                           ("Claude Fable", "claude-fable-5-1"),
+                           ("Claude Fable 5.2", "claude-fable-5-2"),
                            ("ollama 27b q3km", "qwen3.8-27b-heretic-q3km"), ("local 14b", "qwen3-14b-q4km"),
                            ("ollama 27b iq3xxs", "qwen-27b"), ("q3km", "qwen3.8-27b-heretic-q3km")):
             self.assertEqual(routing.resolve_pin(core, name), want, name)
@@ -627,7 +627,7 @@ class FriendlyPinTests(unittest.TestCase):
         r = self.choose("sub/Sonnet 5")
         self.assertNotIn("error", r)
         self.assertEqual((r["provider"], r["model"], r["band"], r["pinned"]), ("claude-cli", "claude-sonnet-5", "pin", True))
-        r = self.choose("sub/GPT 6.1")
+        r = self.choose("sub/GPT 6.1 Sol")
         self.assertNotIn("error", r)
         self.assertEqual((r["provider"], r["model"], r["pinned"]), ("codex-cli", "gpt-6.1-sol", True))
 
@@ -638,7 +638,7 @@ class FriendlyPinTests(unittest.TestCase):
         self.assertIn("no other model was tried", r["error"])
 
     def test_a_friendly_pin_on_an_excluded_model_is_refused_as_the_excluded_model(self):
-        r = self.choose("sub/GPT 6.1", exclude_model="gpt-6.1-sol")
+        r = self.choose("sub/GPT 6.1 Sol", exclude_model="gpt-6.1-sol")
         self.assertTrue(r.get("client_error"))
         self.assertIn("sub/gpt-6.1-sol is the excluded model", r["error"])
 
@@ -654,7 +654,7 @@ class FriendlyPinTests(unittest.TestCase):
         import types
         from cortados_router.provider.server import Handler
         session = types.SimpleNamespace(route={"pinned": True, "model": "gpt-6.1-sol"})
-        self.assertIsNone(Handler._model_change(session, {"model": "sub/GPT 6.1"}))
+        self.assertIsNone(Handler._model_change(session, {"model": "sub/GPT 6.1 Sol"}))
         self.assertIsNone(Handler._model_change(session, {"model": "sub/gpt-6.1-sol"}))
         self.assertIn("fixed per conversation", Handler._model_change(session, {"model": "sub/gpt-6-sol"}))
         self.assertIn("fixed per conversation", Handler._model_change(session, {"model": "sub/GPT 6"}))   # ambiguous: no
@@ -1068,8 +1068,8 @@ class ExcludeModelTests(unittest.TestCase):
         r = self.choose("claude-opus-5-5, ,sonnet")
         self.assertNotIn("error", r)
         excluded = {m for _, m in self.seen["constraints"]["excluded_routes"]}
-        self.assertEqual(excluded, {"claude-opus-5-5", "claude-sonnet-5"})
-        self.assertEqual(self.seen["constraints"]["notes"], ["excluded by client: claude-opus-5-5, claude-sonnet-5"])
+        self.assertEqual(excluded, {"claude-opus-5-5", "claude-sonnet-5-5"})
+        self.assertEqual(self.seen["constraints"]["notes"], ["excluded by client: claude-opus-5-5, claude-sonnet-5-5"])
 
     def test_an_unmatched_listed_model_is_a_client_error(self):
         r = self.choose("claude-opus-5-5,no-such-model")
@@ -1089,7 +1089,7 @@ class ExcludeModelTests(unittest.TestCase):
         r = self.choose("opus,sonnet")
         self.assertTrue(r["client_error"])
         self.assertTrue(r["error"].endswith(
-            "(the client excluded claude-opus-5-5, claude-sonnet-5 via x-cortados-exclude-model)"))
+            "(the client excluded claude-opus-5-5, claude-sonnet-5-5 via x-cortados-exclude-model)"))
 
     def test_pin_on_the_second_listed_model_is_a_client_error(self):
         r = routing.choose(core, self.body("sub/opus"), client="claude-cli", conversation_id="c",
@@ -1108,10 +1108,9 @@ class ExcludeModelTests(unittest.TestCase):
 
 
 class SideQueryTests(unittest.TestCase):
-    """#162: Claude Code's auto-mode safety classifier sends a tool-less request naming a bare Claude model
-    (claude-sonnet-5). S1-routed like any one-shot it landed on the API credit lane (rejected upstream for days), a
-    Codex model or a local one, and Claude Code refused Bash with "claude-sonnet-5 is temporarily unavailable". It is
-    served as a subscription pin on the named Claude model, with Claude fallbacks, and never asks S1."""
+    """#162 regression using the current Sonnet default: a tool-less classifier naming a bare Claude model
+    is served as a subscription pin, with Claude fallbacks, rather than an API/local/Codex route.
+    Child-run classifiers retain their separate scored routing contract."""
 
     def setUp(self):
         self._keep = (core.STATE, core.lane_health, core.decide, core._vendor_accounts)
@@ -1129,7 +1128,7 @@ class SideQueryTests(unittest.TestCase):
         core.STATE, core.lane_health, core.decide, core._vendor_accounts = self._keep
 
     @staticmethod
-    def classifier(model="claude-sonnet-5", **extra):
+    def classifier(model="claude-sonnet-5-5", **extra):
         """The request shape of Claude Code 2.1.332's classifier stage 1 (querySource auto_mode)."""
         return {"model": model, "max_tokens": 64, "temperature": 1, "stop_sequences": ["</block>"], "stream": True,
                 "system": [{"type": "text", "text": "You judge whether an agent's action is safe."}],
@@ -1147,14 +1146,14 @@ class SideQueryTests(unittest.TestCase):
             with self.subTest(tools=bool(tools)), mock.patch.object(routing, "api_lane_pairs", return_value=[]):
                 r = self.choose(self.classifier(tools=tools), run_id="test-run-170")
             self.assertNotIn("error", r)
-            self.assertEqual(r["pin_demoted"], "claude-sonnet-5")
+            self.assertEqual(r["pin_demoted"], "claude-sonnet-5-5")
             self.assertNotEqual(r["band"], "pin")
             self.assertGreaterEqual(r["band"], "R2")
             self.assertEqual(r["provider"], "codex-cli")
             with sqlite3.connect(core.STATE / "router.db") as db:
                 row = db.execute("SELECT engine, hard_rules FROM routes WHERE turn_id=?", (r["route_id"],)).fetchone()
             self.assertNotEqual(row[0], "pin")
-            self.assertIn("pin_demoted: claude-sonnet-5", row[1])
+            self.assertIn("pin_demoted: claude-sonnet-5-5", row[1])
         self.assertTrue(self.scored)
 
     def test_child_family_floor_overrides_lower_window_without_vendor_restriction(self):
@@ -1179,7 +1178,7 @@ class SideQueryTests(unittest.TestCase):
         self.assertTrue(self.scored)
 
     def test_child_explicit_pin_is_unchanged(self):
-        r = self.choose(self.classifier(model="sub/claude-sonnet-5"), run_id="test-run-170")
+        r = self.choose(self.classifier(model="sub/claude-sonnet-5-5"), run_id="test-run-170")
         self.assertEqual(r["band"], "pin")
         self.assertNotIn("pin_demoted", r)
         self.assertEqual(self.scored, [])
@@ -1189,41 +1188,41 @@ class SideQueryTests(unittest.TestCase):
             r = self.choose(self.classifier(), run_id="test-run-170")
         self.assertEqual(r["band"], "pin")
         self.assertEqual(r["provider"], "claude-cli")
-        self.assertEqual(r["pin_demoted"], "claude-sonnet-5")
+        self.assertEqual(r["pin_demoted"], "claude-sonnet-5-5")
 
     def test_child_subscription_fallback_prefers_non_avoided_model(self):
         with mock.patch.object(routing.execution_routing, "select", return_value={"error": "lane unavailable"}):
-            r = self.choose(self.classifier(), run_id="test-run-170", avoid_model="claude-sonnet-5")
+            r = self.choose(self.classifier(), run_id="test-run-170", avoid_model="claude-sonnet-5-5")
         self.assertNotIn("error", r)
-        self.assertNotEqual(r["model"], "claude-sonnet-5")
+        self.assertNotEqual(r["model"], "claude-sonnet-5-5")
         self.assertNotIn("exclude_relaxed", r)
 
     def test_child_subscription_fallback_records_necessary_avoidance_relaxation(self):
         with mock.patch.object(routing.execution_routing, "select", return_value={"error": "lane unavailable"}), \
-                mock.patch.object(routing, "pinnable_models", return_value=[("claude-cli", "claude-sonnet-5")]):
+                mock.patch.object(routing, "pinnable_models", return_value=[("claude-cli", "claude-sonnet-5-5")]):
             r = self.choose(self.classifier(), run_id="test-run-170", avoid_model="sub/sonnet")
         self.assertNotIn("error", r)
-        self.assertEqual(r["model"], "claude-sonnet-5")
+        self.assertEqual(r["model"], "claude-sonnet-5-5")
         relaxed = r["exclude_relaxed"]
         self.assertEqual(relaxed["model"], r["model"])
-        self.assertEqual(relaxed["avoided"], ["claude-sonnet-5"])
+        self.assertEqual(relaxed["avoided"], ["claude-sonnet-5-5"])
         self.assertEqual(relaxed["reason"], "no other route available")
         with sqlite3.connect(core.STATE / "router.db") as db:
             row = db.execute("SELECT exclude_relaxed FROM routes WHERE turn_id=?", (r["route_id"],)).fetchone()
         self.assertEqual(json.loads(row[0]), relaxed)
 
     def test_the_classifier_request_runs_on_the_named_claude_model_without_s1_or_the_api_lane(self):
-        lanes = mock.Mock(return_value=[(routing.API_PROVIDER, "claude-sonnet-5")])
+        lanes = mock.Mock(return_value=[(routing.API_PROVIDER, "claude-sonnet-5-5")])
         with mock.patch.object(routing, "api_lane_pairs", lanes):
             r = self.choose(self.classifier())
         self.assertNotIn("error", r)
         self.assertEqual((r["provider"], r["model"], r["band"], r["pinned"], r["side_query"]),
-                         ("claude-cli", "claude-sonnet-5", "pin", True, "claude-sonnet-5"))
+                         ("claude-cli", "claude-sonnet-5-5", "pin", True, "claude-sonnet-5-5"))
         self.assertEqual(self.scored, [])                      # S1 never asked
         lanes.assert_not_called()                             # the API credit lane is never offered
         with sqlite3.connect(core.STATE / "router.db") as db:
             row = db.execute("SELECT engine, provider, model FROM routes WHERE turn_id=?", (r["route_id"],)).fetchone()
-        self.assertEqual(row, ("pin", "claude-cli", "claude-sonnet-5"))   # on record as any pin
+        self.assertEqual(row, ("pin", "claude-cli", "claude-sonnet-5-5"))   # on record as any pin
 
     def test_the_same_request_naming_cortados_is_still_routed_by_s1(self):
         # the contrast that reproduces #162's path: without a named model the one-shot is S1-routed and the API
@@ -1236,13 +1235,13 @@ class SideQueryTests(unittest.TestCase):
         lanes.assert_called_once()
 
     def test_side_query_model_reads_only_a_bare_claude_id_on_a_toolless_request(self):
-        self.assertEqual(routing.side_query_model({"model": "claude-sonnet-5"}), "claude-sonnet-5")
+        self.assertEqual(routing.side_query_model({"model": "claude-sonnet-5-5"}), "claude-sonnet-5-5")
         self.assertEqual(routing.side_query_model({"model": " Claude-Opus-5-5[1m] "}), "claude-opus-5-5")
         self.assertEqual(routing.side_query_model({"model": "claude-haiku-4-5-20251001"}), "claude-haiku-4-5-20251001")
-        for m in ("cortados", "cortados@R2", "sub/claude-sonnet-5", "api/claude-sonnet-5", "opus", "gpt-6.1-sol",
+        for m in ("cortados", "cortados@R2", "sub/claude-sonnet-5-5", "api/claude-sonnet-5-5", "opus", "gpt-6.1-sol",
                   "", None, 5, "claude-\nx"):
             self.assertIsNone(routing.side_query_model({"model": m}), m)
-        self.assertIsNone(routing.side_query_model({"model": "claude-sonnet-5", "tools": [{"name": "Read"}]}))
+        self.assertIsNone(routing.side_query_model({"model": "claude-sonnet-5-5", "tools": [{"name": "Read"}]}))
 
     def test_a_session_naming_a_claude_model_is_unchanged(self):
         # with tools it is a conversation, not a side query: routed as before
@@ -1251,39 +1250,39 @@ class SideQueryTests(unittest.TestCase):
         self.assertEqual(len(self.scored), 1)
 
     def test_a_codex_pinned_childs_classifier_goes_to_claude(self):
-        # the issue's case: the child's main loop is sub/gpt-6.1-sol; its classifier names claude-sonnet-5
+        # the issue's case: the child's main loop is sub/gpt-6.1-sol; its classifier names claude-sonnet-5-5
         main = routing.choose(core, {"model": "sub/gpt-6.1-sol", "tools": [{"name": "Bash"}],
                                      "messages": [{"role": "user", "content": "review"}]},
                               client="claude-cli", conversation_id="main", claude_bin="python3", codex_bin="python3")
         self.assertEqual(main["provider"], "codex-cli")
         r = self.choose(self.classifier())
-        self.assertEqual((r["provider"], r["model"]), ("claude-cli", "claude-sonnet-5"))
+        self.assertEqual((r["provider"], r["model"]), ("claude-cli", "claude-sonnet-5-5"))
 
     def test_an_unserved_classifier_model_falls_back_to_sonnet(self):
         r = self.choose(self.classifier(model="claude-sonnet-4-5"))
-        self.assertEqual((r["provider"], r["model"], r["side_query"]), ("claude-cli", "claude-sonnet-5", "claude-sonnet-4-5"))
+        self.assertEqual((r["provider"], r["model"], r["side_query"]), ("claude-cli", "claude-sonnet-5-5", "claude-sonnet-4-5"))
         self.assertEqual(self.scored, [])
 
     def test_a_named_haiku_model_never_serves_the_classifier(self):
         # fix round 1 (#162 review, P2): Haiku is served in the table, so a request naming it tried Haiku first. The
-        # minimum tier holds for the named model too: it starts at claude-sonnet-5.
+        # minimum tier holds for the named model too: it starts at claude-sonnet-5-5.
         served = {m for p, m in routing.pinnable_models(core) if p in routing.CLAUDE_PROVIDERS}
         self.assertIn("claude-haiku-4-5-20251001", served)        # the precondition the finding relied on
         pinned = mock.Mock(wraps=routing.choose_pinned)
         with mock.patch.object(routing, "choose_pinned", pinned):
             for name in ("claude-haiku-4-5-20251001", "claude-haiku-4-5", "Claude-Haiku-4-5-20251001[1m]"):
                 r = self.choose(self.classifier(model=name))
-                self.assertEqual((r["provider"], r["model"]), ("claude-cli", "claude-sonnet-5"), name)
+                self.assertEqual((r["provider"], r["model"]), ("claude-cli", "claude-sonnet-5-5"), name)
         self.assertNotIn("haiku", " ".join(c.args[2] for c in pinned.call_args_list))   # Haiku never even tried
         self.assertEqual(self.scored, [])
         # with Sonnet excluded it goes to Opus, never back to Haiku
-        r = self.choose(self.classifier(model="claude-haiku-4-5-20251001"), exclude_model="claude-sonnet-5")
+        r = self.choose(self.classifier(model="claude-haiku-4-5-20251001"), exclude_model="claude-sonnet-5-5")
         self.assertEqual(r["model"], "claude-opus-5-5")
         self.assertTrue(routing.side_query_below_tier("claude-haiku-4-5-20251001"))
-        self.assertFalse(routing.side_query_below_tier("claude-sonnet-5"))
+        self.assertFalse(routing.side_query_below_tier("claude-sonnet-5-5"))
 
     def test_an_excluded_model_is_skipped_for_the_next_fallback(self):
-        r = self.choose(self.classifier(), exclude_model="claude-sonnet-5")
+        r = self.choose(self.classifier(), exclude_model="claude-sonnet-5-5")
         self.assertEqual((r["provider"], r["model"]), ("claude-cli", "claude-opus-5-5"))
 
     def test_a_spent_account_moves_to_the_other_account_and_then_refuses_without_s1(self):
@@ -1298,13 +1297,13 @@ class SideQueryTests(unittest.TestCase):
         with mock.patch.object(routing, "api_lane_pairs", mock.Mock(side_effect=AssertionError("no API lane"))):
             r = self.choose(self.classifier())
         self.assertIn("error", r)
-        self.assertIn("sub/claude-sonnet-5", r["error"])          # the first model's own reason
+        self.assertIn("sub/claude-sonnet-5-5", r["error"])          # the first model's own reason
         self.assertFalse(r.get("client_error"))                   # a 503 Claude Code retries, not a 400
         self.assertEqual(self.scored, [])
 
     def test_an_unserved_name_with_no_fallback_left_is_not_a_client_error(self):
         r = self.choose(self.classifier(model="claude-imaginary-9"),
-                        exclude_model="claude-sonnet-5,claude-opus-5-5")
+                        exclude_model="claude-sonnet-5-5,claude-opus-5-5")
         self.assertIn("error", r)
         self.assertFalse(r.get("client_error"))
         self.assertEqual(self.scored, [])

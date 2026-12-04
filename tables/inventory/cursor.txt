@@ -254,3 +254,7 @@ kimi-k3-max - Kimi K3
 kimi-k2.7-code - Kimi K2.7 Code
 glm-5.2-high - GLM 5.2
 glm-5.2-max - GLM 5.2 Max
+
+gpt-6.1-terra-medium - GPT-6.1 Terra Medium
+
+gpt-6.2-sol-high - GPT-6.2 Sol High

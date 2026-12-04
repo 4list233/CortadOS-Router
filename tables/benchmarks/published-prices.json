@@ -18,6 +18,48 @@
     "gemini-4-hydrogen": {
       "input": 1.5,
       "output": 7.5
+    },
+    "claude-fable-5-2": {
+      "input": 8,
+      "output": 40,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "checked": "2026-12-04"
+    },
+    "claude-sonnet-5-5": {
+      "input": 2,
+      "output": 10,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "checked": "2026-12-04"
+    },
+    "claude-haiku-5-5": {
+      "input": 0.1,
+      "output": 0.5,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "checked": "2026-12-04",
+      "basis": "Standard rates for prompts up to 100k input tokens; a prompt over 100k (cache reads and writes included) pays the long_prompt rates for the whole request. Native route enabled after the owner-confirmed exact-model turn (routing-table native_claude_models).",
+      "long_prompt": {
+        "above_input_tokens": 100000,
+        "input": 0.5,
+        "output": 2.5
+      }
+    },
+    "gpt-6-1-terra": {
+      "input": 1,
+      "output": 5,
+      "source": "https://developers.openai.com/api/docs/pricing",
+      "checked": "2026-12-04"
+    },
+    "gpt-6-2-sol": {
+      "input": 2,
+      "output": 10,
+      "source": "https://developers.openai.com/api/docs/pricing",
+      "checked": "2026-12-04"
+    },
+    "gpt-6-2-astra": {
+      "input": 8,
+      "output": 40,
+      "source": "https://developers.openai.com/api/docs/pricing",
+      "checked": "2026-12-04"
     }
   }
 }

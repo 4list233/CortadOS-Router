@@ -15,8 +15,8 @@ from tests.test_provider import TOKEN, EndpointHarness
 from tests.test_route_pick import LOCAL_NODE, MS, OPUS, SOL, Catalogue, row
 
 # A model whose only reach row is Cursor's: never a provider candidate (routing.SERVED_PROVIDERS).
-CURSOR_ONLY = {"family": "claude-sonnet-5-5", "ceiling": False, "proxy": False, "index": {"general": 85.0, "code": 80.0},
-               "reach": [{"lane": "cursor", "provider": "cursor-cli", "model": "claude-sonnet-5-5"}]}
+CURSOR_ONLY = {"family": "cursor-only-fixture", "ceiling": False, "proxy": False, "index": {"general": 85.0, "code": 80.0},
+               "reach": [{"lane": "cursor", "provider": "cursor-cli", "model": "cursor-only-fixture"}]}
 MS_PLUS = {**MS, "models": MS["models"] + [CURSOR_ONLY],
            "local_models": [{"family": "qwen-27b", "thinking": "off", "index": {"general": 16.7},
                              "reach": [{"lane": "local", "provider": "ollama", "model": "qwen3.8-27b-heretic:q4"}]}]}
@@ -89,9 +89,9 @@ class CloudSectionTests(OptionsBase):
 
     def test_cursor_only_models_absent_and_counted(self):
         c = self.view("R3")["cloud"]
-        self.assertNotIn("claude-sonnet-5-5", [m["id"] for m in c["models"]] + [m["id"] for m in c["below_band"]])
+        self.assertNotIn("cursor-only-fixture", [m["id"] for m in c["models"]] + [m["id"] for m in c["below_band"]])
         self.assertEqual(c["not_served"]["count"], 1)
-        self.assertEqual(c["not_served"]["models"], ["claude-sonnet-5-5"])
+        self.assertEqual(c["not_served"]["models"], ["cursor-only-fixture"])
         self.assertIn("Cursor", c["not_served"]["why"])
 
     def test_face_floor_rows_flagged(self):

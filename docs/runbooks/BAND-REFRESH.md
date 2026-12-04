@@ -24,7 +24,8 @@ exports, starts the exported copy and waits.
 **A run.** `bin/refresh-tiers.sh` builds into `~/.cortados/table-refresh/last-run/stage`. The set is published only if:
 
 - every source is fresh, or carried forward and at most 180 days old, and none lost more than half its rows;
-- the tables are valid, every band has its references, and no bar is reachable only by unpriced models;
+- the tables are valid, every band has its label and quality references, `tiering.quality_references` names catalog
+  models (they cap the hardest-task bar, live and in the replay), and no bar is reachable only by unpriced models;
 - up to 3,000 decisions of the last 24 hours, replayed on copies with both table sets, move no lane by more than 10
   points, raise estimated cost by at most 10 %, and lose no route or price;
 - the chosen models keep their quality, measured on the CURRENT set's scale (so a source that inflates a weak family
@@ -34,7 +35,7 @@ exports, starts the exported copy and waits.
   see where that family's traffic goes);
 - the same quality holds per use case and band, so a small group (a rare use case, the top band) cannot collapse
   unseen in the total: a decision collapses when its new model is more than 10 points below the current set's bar for
-  it (the band's reference for that use case, or the earlier pick when that was lower; R0 has no reference and only the
+  it (the band's quality reference for that use case, or the earlier pick when that was lower; R0 has no reference and only the
   totals see it). A group is refused when 2 of its decisions collapse, or its only one. A cheaper model that still clears
   the bar is not a collapse, and a single outlier in a large group does not refuse the night. A use case and band with no
   recent decision is checked on a standard task shape per band (`PROBE_SHAPES`), replayed for every use case on both

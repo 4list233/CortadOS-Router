@@ -414,13 +414,40 @@ def model_scores() -> dict[str, Any] | None:
         return None
 
 
+def prompt_price(c: dict[str, Any], input_tokens: int) -> Any:
+    """A route's blended price for a prompt of `input_tokens`: the published long-prompt rate above its threshold
+    (Claude Haiku 5.5 bills a prompt over 100k input tokens, cache reads and writes included, at 5x), else the
+    standard one."""
+    above = c.get("price_long_above")
+    if above and c.get("price_long") and input_tokens > above:
+        return c["price_long"]
+    return c.get("price")
+
+
+_quality_cap_warned = False   # one warning per outage of the setting, not one per request
+
+
 def required_index(t: dict[str, Any], ms: dict[str, Any], use_case: str, D: int | None, band: str, *, best_available: float | None = None) -> float:
     """Continuous requirement: interpolate over D through the knots; never below the reference of the band the hard rules chose."""
-    refs = ms["reference_index"]
+    global _quality_cap_warned
+    refs = ms.get("quality_reference_index", ms["reference_index"])
     by_score = bool((t.get("selection") or {}).get("ceiling_by_score"))
     best = max((m["index"].get(use_case, m["index"]["general"]) for m in ms["models"] if by_score or not m["ceiling"]), default=100.0)
     if best_available is not None:
         best = best_available
+    if "quality_reference_index" in ms:
+        # The "best" knot means the best of the pinned quality cohort, as every other knot does: a newer, stronger
+        # model joining the catalog must not raise what the hardest tasks need (review of a4907e5: Fable 5.2 at 100
+        # took the D>=10 work Opus 5.5 cleared). Old catalogs keep the old meaning.
+        cohort = index_scale.quality_cohort(t, ms["models"])
+        if not cohort and not _quality_cap_warned:
+            print(f"router: {index_scale.QUALITY_REFERENCES_HELP}. Until then the hardest-task bar is capped at the "
+                  "catalog's highest quality reference.", file=_compat_sys.stderr, flush=True)
+        _quality_cap_warned = not cohort
+        # No usable cohort: cap at the highest quality reference the catalog itself carries. It was built from the pinned
+        # cohort, so it needs no setting, never follows a newer model, and is never below any other knot or band floor.
+        best = min(best, max(row.get(use_case, row["general"]) for row in (
+            [m["index"] for m in cohort] or refs.values())))
     val = lambda ref: best if ref in ("best_non_ceiling", "best") else refs[ref].get(use_case, refs[ref]["general"])
     knots = [(k["D"], val(k["ref"])) for k in t["selection"]["knots"]]
     d = knots[0][0] if D is None else max(knots[0][0], min(knots[-1][0], D))
@@ -457,7 +484,7 @@ def scored_candidates(t: dict[str, Any], band: str, use_case: str | None, accoun
             if r["provider"] not in KNOWN_PROVIDERS:
                 continue
             out.append({"lane": r["lane"], "provider": r["provider"], "model": r["model"], "family": m["family"], "index": m["index"].get(u, m["index"]["general"]),
-                        "general": m["index"]["general"], "price": m.get("price_1m_blended_usd"), "tokens_per_s": m.get("tokens_per_s"), "ceiling": m["ceiling"], "use_case": u, "tier": "scored", **({"pool": r["pool"]} if r.get("pool") else {}), **({"proxy": True} if m.get("proxy") else {})})
+                        "general": m["index"]["general"], "price": m.get("price_1m_blended_usd"), **({"price_long": m["price_1m_blended_long_usd"], "price_long_above": m["price_long_above_input_tokens"]} if m.get("price_1m_blended_long_usd") and m.get("price_long_above_input_tokens") else {}), "tokens_per_s": m.get("tokens_per_s"), "ceiling": m["ceiling"], "use_case": u, "tier": "scored", **({"pool": r["pool"]} if r.get("pool") else {}), **({"proxy": True} if m.get("proxy") else {})})
     if api_lane:
         # The same Claude models on Anthropic's pay-per-use API, spending only promotional credit (#114). One pool (the
         # grant's dollars), no accounts, no separately metered Fable week: so no `pool` and never account-expanded.
@@ -1422,6 +1449,8 @@ def lane_ceiling(lane: str, model: str = "", transport: str | None = None) -> in
     if transport is not None and transport in by_transport:
         return int(by_transport[transport])
     cx = _context_cfg().get("ceiling_tokens") or {}
+    # A published window (tiering.native_claude_models' published_context_tokens) is metadata, not a limit: the
+    # subscription CLI's window is the proven 200k until a large turn on it shows otherwise (review of a4907e5).
     if b == "claude" and "[1m]" in (model or ""):
         return int(cx.get("claude[1m]", 1000000))
     return int(cx.get(b, 200000))
@@ -1783,6 +1812,9 @@ def resolve(decision: dict[str, Any], unit_kind: str = "interactive", history_ch
     fit = input_fit or {}
     need = (int(fit['input_tokens']) if execution and fit.get('assembled') is True
             else max(turn_tokens(history_chars), int(fit.get('input_tokens') or 0)))
+    for c in cands:
+        if c.get("price_long_above"):
+            c["price"] = prompt_price(c, need)
     cx = _context_cfg()
     byte_caps = lane_byte_ceilings(cx)
     transport_rejected = set()
@@ -2006,6 +2038,21 @@ def resolve(decision: dict[str, Any], unit_kind: str = "interactive", history_ch
             else:
                 rules.append(f"ceiling_work: no frontier model available for {scored[0]['use_case']} at D={D}; "
                              "the index rule alone applies")
+        from cortados_router import current_models
+        current_cfg = sel.get("current_models") or {}
+        if current_cfg.get("enabled") is True and "quality_reference_index" in policy_scores:
+            try:
+                room = split_weighable_routes([c for c in cands if ok_of(c) and c["index"] >= target and admits(c)])
+            except Exception as exc:
+                room = []
+                rules.append(f"current models: capacity unavailable ({type(exc).__name__}); legacy fallback retained")
+            legacy = current_models.legacy_routes(cands, current_cfg, room)
+            for c in legacy:
+                if ok_of(c):
+                    ch_of[id(c)] = {**ch_of[id(c)], "ok": False,
+                                    "why": "superseded model; qualifying current model has standardized room"}
+            rules.append("current models: legacy skipped; qualifying current alternative has standardized room"
+                         if legacy else "current models: no legacy suppression (no qualifying current route with known room)")
         keep = []
         # Scale-aware catalogs distinguish index-estimated weight from a published price:
         # an unpriced model must not erase a cheap priced one. Legacy catalogs keep their grouping.
@@ -2685,7 +2732,11 @@ if __name__ == "__main__":
         d = decide(" ".join(sys.argv[2:])); r = resolve(d)
         print(json.dumps({"decision": d, "route": r}, indent=1)); print(footer(r, d))
     elif cmd == "table":
-        t = table(); print("table v", t.get("version"), "ok" if not _table_error else _table_error)
+        t, ms = table(), model_scores() or {}
+        # Checked here, not in validate_table: that runs inside live requests, which keep a safe cap instead (required_index).
+        if "quality_reference_index" in ms and not index_scale.quality_cohort(t, ms["models"]):
+            sys.exit(f"table v {t.get('version')} refused: {index_scale.QUALITY_REFERENCES_HELP}")
+        print("table v", t.get("version"), "ok" if not _table_error else _table_error)
     elif cmd == "standard":
         # Scarcity v2 (#147): each pool's standardized usage from the cached reading (cache-only; run it on a COPIED
         # CORTADOS_HOME, never the live one, per AGENTS.md).

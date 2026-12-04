@@ -21,6 +21,10 @@ is the long form.
   evidence and owner-only prerequisites: `docs/runbooks/CONTAINER-SPIKE-REPORT.md`,
   `docs/runbooks/CONTAINER-HOST-SETUP.md`. Air arm64 pilot run 2026-12-03; amd64 not run.
 - `cortados_router/` — router package. `core.py` resolve/decide (CLI: `table`, `decide`),
+  `current_models.py` owns the exact reviewed succession preference (no I/O; core supplies qualifying routes
+  with standardized room). Current band labels are separate from pinned task-quality references;
+  native additions are serving-gated. Contract/evidence: `docs/CURRENT-MODELS-20261204.md`;
+  tests: `tests/test_current_models.py`,
   `scarcity.py` quota reading via vendor CLIs (`scarcity_codex.py` parses Codex's `/status`; the agy probe runs through
   `agy_isolation.py`: allowlisted env, configured absolute binary, allowlists of agy 1.5.16's real config files (missing settings = first-run pending), the subscription proven from
   the tier on agy's start-up banner (`<email> (Google AI Pro)`, email scrubbed; confirmed 2026-11-24),

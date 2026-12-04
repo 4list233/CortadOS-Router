@@ -57,10 +57,12 @@ class Sources(unittest.TestCase):
 def good_set():
     scores = {"generated": "2026-12-04 03:20", "use_cases": {"code": "x"}, "policy_index_scale": {"general": .7, "code": .8},
               "reference_index": {b: {"general": 50, "code": 60} for b in ("R1", "R2")},
+              "quality_reference_index": {b: {"general": 50, "code": 60} for b in ("R1", "R2")},
               "models": [{"family": "f", "index": {"general": 70, "code": 80}, "price_1m_blended_usd": 2.0,
                           "reach": [{"provider": "codex-cli", "model": "f-1", "lane": "codex"}]}]}
     tiers = {"generated": "2026-12-04 03:20", "families": [{"family": "f", "band": "R2"}]}
-    return scores, tiers, {"tiering": {"band_references": {"R1": ["x"], "R2": ["y"]}}}
+    return scores, tiers, {"tiering": {"band_references": {"R1": ["x"], "R2": ["y"]}, "quality_references": {"R2": ["f"]}},
+                           "selection": {"ceiling_by_score": True}}
 
 
 class Tables(unittest.TestCase):
@@ -77,6 +79,9 @@ class Tables(unittest.TestCase):
                 "no band reference": lambda s, t: s["reference_index"].pop("R2"),
                 "reference use case": lambda s, t: s["reference_index"]["R1"].pop("code"),
                 "reference NaN": lambda s, t: s["reference_index"]["R1"].update(code=float("nan")),
+                "no quality references": lambda s, t: s.pop("quality_reference_index"),
+                "quality reference use case": lambda s, t: s["quality_reference_index"]["R2"].pop("code"),
+                "cohort not in the catalog": lambda s, t: s["models"][0].update(family="other"),
                 "index range": lambda s, t: s["models"][0]["index"].update(code=101),
                 "zero price": lambda s, t: s["models"][0].update(price_1m_blended_usd=0),
                 "no scale": lambda s, t: s.pop("policy_index_scale"),
@@ -91,6 +96,14 @@ class Tables(unittest.TestCase):
         s["models"][0]["price_1m_blended_usd"] = None
         self.assertTrue(br.sole_unpriced(s, served))
         self.assertEqual(br.sole_unpriced(s, set()), [])          # not served: carries no traffic
+
+    def test_unpriced_sole_route_is_judged_on_the_task_bar_not_the_band_label(self):
+        s = good_set()[0]
+        s["models"].append({"family": "new", "index": {"general": 99, "code": 99}, "price_1m_blended_usd": None,
+                            "reach": [{"provider": "codex-cli", "model": "new", "lane": "codex"}]})
+        for ref in s["reference_index"].values():
+            ref.update(general=95, code=95)                       # only the unpriced newcomer reaches the label
+        self.assertEqual(br.sole_unpriced(s, {("codex-cli", "f-1"), ("codex-cli", "new")}), [])
 
 
 def picks(codex, claude, cost=1.0, family="f"):
@@ -239,6 +252,14 @@ class GroupGuard(unittest.TestCase):
         self.assertEqual(br.guard(self.OLD, self.OLD, small, grouped(997) + grouped(3, band="R4", family="g"))[0], [])
         reflex = grouped(997) + grouped(3, band="R0")                  # a band without a reference sets no bar
         self.assertEqual(br.guard(self.OLD, self.OLD, reflex, grouped(997) + grouped(3, band="R0", family="weak"))[0], [])
+
+    def test_the_bar_is_the_pinned_quality_reference_not_the_band_label(self):
+        """The label moved up with the line-up (78); the router still asks R4 tasks for the cohort's 62."""
+        old = dict(self.OLD, quality_reference_index={"R4": {"general": 62, "code": 62}})
+        base = grouped(980) + grouped(20, band="R4")
+        new = grouped(980) + grouped(20, band="R4", family="mid")      # 60: 2 below the task bar, 18 below the label
+        self.assertEqual(br.guard(old, old, base, new)[0], [])
+        self.assertIn("code/R4: 20 of 20", " ".join(br.guard(self.OLD, self.OLD, base, new)[0]))
 
     def test_a_use_case_without_recent_decisions_is_checked_by_standard_shapes(self):
         base = grouped(1000)
@@ -679,6 +700,35 @@ class OneGeneration(unittest.TestCase):
                   mock.patch.object(core, "scores_path", side_effect=[a] + [b] * 500)):
             stack.enter_context(p)
         return seen
+
+    def test_current_models_rules_read_the_pinned_generation(self):
+        """The capped bar and the succession preference read set A too: set B, published after the first read, has neither
+        its quality references nor its model indexes used."""
+        from cortados_router import core
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        seed = json.loads((REPO / "tables" / br.SCORES).read_text())
+        a, b = d / "a.json", d / "b.json"
+        a.write_text(json.dumps(dict(seed, generated="A", quality_reference_index=seed["reference_index"])))
+        b.write_text(json.dumps(dict(seed, generated="B")))          # no quality references: the old, uncapped rules
+        real, seen, bars = core.model_scores, [], []
+
+        def spy():
+            got = real()
+            seen.append(got["generated"])
+            return got
+        need = core.required_index
+
+        def bar(t, ms, *args, **kw):
+            bars.append(ms["generated"])
+            return need(t, ms, *args, **kw)
+        with mock.patch.object(core, "model_scores", spy), mock.patch.object(core, "required_index", bar), \
+                mock.patch.object(core, "lane_health", lambda: {}), \
+                mock.patch.object(core, "scores_path", side_effect=[a] + [b] * 100):
+            r = core.resolve({"answers": self.ANSWERS, "degraded": False, "engine": "test", "engine_ms": 1})
+        self.assertEqual((set(seen), set(bars)), ({"A"}, {"A"}))
+        self.assertGreater(len(seen), 1)
+        self.assertTrue(any(x.startswith("current models:") for x in r["hard_rules"]), r["hard_rules"])
 
     def test_execution_select_reads_one_generation(self):
         """Review round 3: select() builds its candidates from model_scores() before resolve(); both read one set."""

@@ -10,6 +10,26 @@ from __future__ import annotations
 import math
 
 
+QUALITY_REFERENCES_HELP = (
+    "tiering.quality_references is missing, empty or names no eligible catalog model: add the pinned reference models "
+    "for R1, R2, R3 and R4 to routing-table.json, using family names from model-scores.generated.json")
+
+
+def _family_key(name: str) -> str:
+    """A quality-reference name as the catalog's family id (build_tiers.family: lower case, '.' and '_' as '-')."""
+    return name.strip().lower().replace(".", "-").replace("_", "-")
+
+
+def quality_cohort(table: dict, models: list) -> list:
+    """The catalog models tiering.quality_references names that may set the `best` knot; [] when the setting is unusable.
+    Shared by the live router, `core.py table` and build_tiers.py, so all three agree on what matches."""
+    refs = (table.get("tiering") or {}).get("quality_references")
+    names = {_family_key(f) for fams in (refs.values() if isinstance(refs, dict) else ())
+             if isinstance(fams, list) for f in fams if isinstance(f, str)}
+    by_score = bool((table.get("selection") or {}).get("ceiling_by_score"))
+    return [m for m in models if _family_key(m.get("family", "")) in names and (by_score or not m["ceiling"])]
+
+
 def _positive(value):
     if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
         raise ValueError("policy index scale needs finite positive numbers")

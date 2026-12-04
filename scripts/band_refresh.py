@@ -40,7 +40,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]      # in a run: the private export, never the live checkout (except the launcher)
 sys.path.insert(0, str(REPO))
-from cortados_router import paths, router_db  # noqa: E402
+from cortados_router import index_scale, paths, router_db  # noqa: E402
 
 # owner 2026-12-04: the most a refresh may move by itself in one night ...
 NIGHT = {"lane_points": 10.0, "cost_rise": 0.10,
@@ -123,16 +123,25 @@ def _num(x, lo, hi=math.inf) -> bool:
     return type(x) in (int, float) and math.isfinite(x) and lo <= x <= hi
 
 
+def task_references(scores):
+    """The per-band bars core.required_index holds tasks to: the pinned quality cohort's, not the band labels, which move
+    with the line-up. A catalog built before the cohort existed has only `reference_index`, and the router reads that."""
+    return scores.get("quality_reference_index", scores.get("reference_index")) or {}
+
+
 def check_tables(scores, tiers, table):
     problems = []
     uses = {"general", *scores.get("use_cases", {})}
     if not scores.get("models") or not tiers.get("families"):
         problems.append("tables: no models or no families")
-    for band in table["tiering"]["band_references"]:
-        ref = scores.get("reference_index", {}).get(band) or {}
-        bad = sorted(u for u in uses if not _num(ref.get(u), 0, 100))
-        if bad:
-            problems.append(f"tables: band {band} has no valid reference index for {', '.join(bad)}")
+    for key in ("reference_index", "quality_reference_index"):
+        for band in table["tiering"]["band_references"]:
+            ref = (scores.get(key) or {}).get(band) or {}
+            bad = sorted(u for u in uses if not _num(ref.get(u), 0, 100))
+            if bad:
+                problems.append(f"tables: band {band} has no valid {key} for {', '.join(bad)}")
+    if not index_scale.quality_cohort(table, scores.get("models") or []):      # the cap of the hardest-task bar
+        problems.append(f"tables: {index_scale.QUALITY_REFERENCES_HELP}")
     scale = scores.get("policy_index_scale") or {}
     if not scale or not all(_num(v, 1e-6) for v in scale.values()):
         problems.append("tables: policy_index_scale missing or invalid")
@@ -146,7 +155,7 @@ def check_tables(scores, tiers, table):
 def sole_unpriced(scores, served):
     """Bars (use case, band) that served models reach, but only models without a price."""
     out = []
-    for band, refs in scores["reference_index"].items():
+    for band, refs in task_references(scores).items():
         for use, need in refs.items():
             able = [m for m in scores["models"] if m["index"].get(use, 0) >= need
                     and any((r["provider"], r["model"]) in served for r in m["reach"])]
@@ -197,7 +206,7 @@ def guard(old_scores, new_scores, old_picks, new_picks, limits=NIGHT, accepted=(
         u = use if use in idx else "general"
         return idx[u] - shift.get(u, 0.0) if u in idx else None
 
-    refs = old_scores.get("reference_index") or {}
+    refs = task_references(old_scores)
 
     def collapsed(a, qa, qb):
         """The new pick is more than `collapse` points below the older set's bar: the band's reference, or qa if lower.

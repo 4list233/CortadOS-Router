@@ -127,6 +127,15 @@ class RefreshLeavesCheckoutCleanTest(unittest.TestCase):
             if src.is_file():
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src, dst)
+        # This is an output-location test, not a freshness test. Its deliberately old
+        # score seed cannot prove today's label references; use the pinned quality
+        # cohort, whose evidence is present in that seed. Missing current reference
+        # data still refuses in the build's dedicated regression tests.
+        table_path = self.repo / "tables/routing-table.json"
+        table = json.loads(table_path.read_text())
+        table["tiering"]["band_references"] = table["tiering"].get(
+            "quality_references", table["tiering"]["band_references"])
+        table_path.write_text(json.dumps(table))
         # No network in tests: the stub "fetches" by copying the committed seed to where the real fetch writes.
         _exe(self.repo / "tables/benchmarks/fetch_benchmarks.py",
              "import shutil, sys\nfrom pathlib import Path\nHERE = Path(__file__).resolve().parent\n"
