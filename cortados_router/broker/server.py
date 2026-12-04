@@ -28,7 +28,7 @@ import time
 from collections import Counter, namedtuple
 
 from cortados_router.broker import audit, manifest as broker_manifest, policy as broker_policy, rules as broker_rules
-from cortados_router.broker import sockets, tokens as broker_tokens
+from cortados_router.broker import refusals as broker_refusals, sockets, tokens as broker_tokens
 from cortados_router.broker.adapters import AdapterError, UpstreamPool
 
 MAX_BODY = 1024 * 1024              # 6: 413 over it
@@ -37,11 +37,14 @@ ASK_HOLD_S = 60                     # 5.2
 CALLS_PER_TASK = 8                  # 6: the 9th waits up to 10 s, then busy
 BUSY_WAIT_S = 10
 SWEEP_S = 30
-REFUSAL_BURST, REFUSAL_PER_S = 60, 1.0     # audited refusals per (listener, peer): a peer cannot fill the disk
+MAX_SESSIONS = 32                   # per token: 4 per concurrent call; past it the oldest session ends (404, re-initialize)
+MAX_SUMMARIES = 256                 # ended tasks whose counts stay for the runner's `summary`, read right after its revoke
+CLOSE_WAIT_S = 2                    # a revocation's answer waits this long for upstreams to close; a hung one closes later
 PROTOCOLS = ("2025-06-18", "2025-03-26")
 _STRIP = ("x-cortados-task", "x-forwarded-for", "forwarded", "x-real-ip")
 _ROUTE = re.compile(r"/mcp/([A-Za-z0-9][A-Za-z0-9_.-]{0,127})\Z")
 _SESSION = re.compile(r"[0-9a-f]{32}\Z")
+_LENGTH = re.compile(r"[0-9]{1,18}\Z")
 _JSON = [("Content-Type", "application/json"), ("Cache-Control", "no-store")]
 
 Config = namedtuple("Config", "relay_port tailnet_enabled tailnet_bind tailnet_port rules band_floor")
@@ -165,8 +168,7 @@ class Broker:
         self._sessions = {}             # session id -> (token_id, task_id, server)
         self._slots = {}                # task id -> BoundedSemaphore
         self._counts = {}               # task id -> Counter of decisions (summary)
-        self._buckets = {}              # (listener, peer) -> [tokens, last]
-        self.unaudited_refusals = 0
+        self.refusals = broker_refusals.Refusals(log, clock)
         self.closed = None
         self._on_close = on_close
         self._rpc_id = 0
@@ -197,61 +199,70 @@ class Broker:
                 pass
 
     def _task_ended(self, task_id, reason):
-        """A task's token ended: asks and grants expire, upstreams close, sessions go (5.2, 7)."""
+        """A task's token ended: upstreams fenced, then closed; asks and grants expire; sessions go (5.2, 7).
+
+        Closing runs on its own thread: an upstream that hangs would otherwise hold the runner's socket or the sweep."""
+        self.pool.fence(task_id)
+        closing = threading.Thread(target=self._close_upstreams, args=(task_id,), daemon=True, name="broker-close")
+        closing.start()
         self.policy.end_task(task_id, reason)
-        with self._mu:
-            for sid in [s for s, v in self._sessions.items() if v[1] == task_id]:
-                del self._sessions[sid]
+        self._forget_ended()
+        closing.join(CLOSE_WAIT_S)
+
+    def _close_upstreams(self, task_id):
         try:
             self.pool.revoke(task_id)
         except AdapterError:
-            pass        # the pool fenced the task before closing; a stuck upstream keeps only its slot
+            pass        # the task is fenced already; a stuck upstream keeps only its slot
+
+    def _forget_ended(self):
+        """Per-task state of ended tasks goes, also what a call still in flight left after the end (the sweep)."""
+        with self._mu:
+            tasks = set(self._slots) | set(self._counts) | {v[1] for v in self._sessions.values()}
+        ended = {t for t in tasks if self.tokens.ended(t)}      # for good: an ended task is never minted again (4.2)
+        with self._mu:
+            self._sessions = {s: v for s, v in self._sessions.items() if v[1] not in ended}
+            self._slots = {t: v for t, v in self._slots.items() if t not in ended}
+            for task_id in [t for t in self._counts if t in ended][:-MAX_SUMMARIES]:
+                del self._counts[task_id]
 
     def sweep(self):
         if self.closed is None:
             try:
                 self.tokens.expire_due()
                 self.policy.sweep()
+                self.refusals.sweep()
+                self._forget_ended()
             except audit.AuditError as exc:
                 try:
                     self._fail(exc)
                 except _Fatal:
                     pass
 
-    # -- audited refusals at a listener (6.4), bounded per peer
-    def _admit_audit(self, listener, peer):
-        now = time.monotonic()
-        with self._mu:
-            bucket = self._buckets.setdefault((listener, peer), [float(REFUSAL_BURST), now])
-            bucket[0] = min(REFUSAL_BURST, bucket[0] + (now - bucket[1]) * REFUSAL_PER_S)
-            bucket[1] = now
-            if bucket[0] < 1:
-                self.unaudited_refusals += 1
-                return False
-            bucket[0] -= 1
-            if len(self._buckets) > 4096:
-                self._buckets = {k: v for k, v in self._buckets.items() if now - v[1] < REFUSAL_BURST}
-            return True
+    # -- audited refusals at a listener (6.4): refusals.py keeps the budgets and counts what it does not record
+    @property
+    def unaudited_refusals(self):
+        return self.refusals.unaudited
 
-    def _refuse(self, listener, peer, status, reason, token=None, server=None):
-        if self._admit_audit(listener, peer):
-            fields = dict(call_id=audit.new_id(), decision="denied", reason=reason, peer_ip=_peer(peer))
-            if token is not None:
-                fields.update(task_id=token.task_id, token_id=token.token_id)
-            if server is not None:
-                fields["server"] = server
-            try:
-                self.log.append("call_decision", **fields)
-            except audit.AuditError as exc:
-                self._fail(exc)
-        return _refusal(status, reason)
+    def _refuse(self, listener, peer, status, reason, token=None, server=None, guess=False, extra=()):
+        """`token`: anything with the token_id and task_id the refusal belongs to (a Token or a TokenError)."""
+        try:
+            self.refusals.record(listener, _peer(peer), reason, guess=guess, server=server,
+                                 token_id=getattr(token, "token_id", None), task_id=getattr(token, "task_id", None))
+        except audit.AuditError as exc:
+            self._fail(exc)
+        return _reply(status, {"ok": False, "reason": reason}, extra)
 
     # -- HTTP (both listeners)
     def handle_http(self, listener, method, path, headers, body, peer_ip):
+        """`body` None: the listener did not read it (over the limit, or framed in a way it does not accept)."""
         try:
-            return self._http(listener, method, path, headers, body, peer_ip)
+            out = self._http(listener, method, path, headers, body, peer_ip)
         except _Fatal as exc:
-            return _refusal(503, str(exc))
+            out = _refusal(503, str(exc))
+        if listener == "tailnet" and path == "/health":     # 6.4: one boolean, whatever happened
+            return _reply(out[0], {"ok": out[0] == 200})
+        return out
 
     def _http(self, listener, method, path, headers, body, peer):
         if self.closed is not None:
@@ -265,7 +276,7 @@ class Broker:
             if key in h:
                 if listener == "tailnet" and key in _STRIP:
                     continue
-                return _refusal(400, "request_invalid")     # two Hosts or two Authorizations are never a guess
+                return self._refuse(listener, peer, 400, "request_invalid")     # two Hosts or two Authorizations are never a guess
             h[key] = str(value)
         if listener == "tailnet":
             for key in _STRIP:
@@ -274,9 +285,13 @@ class Broker:
             return self._refuse(listener, peer, 421, "host_header_refused")
         if "origin" in h:
             return self._refuse(listener, peer, 403, "origin_refused")
+        if "transfer-encoding" in h:
+            return self._refuse(listener, peer, 411, "request_invalid")
+        if not _LENGTH.match(h.get("content-length", "0")):
+            return self._refuse(listener, peer, 400, "request_invalid")
         if path == "/health":
             if method != "GET":
-                return _refusal(405, "http_route_refused")
+                return self._refuse(listener, peer, 405, "http_route_refused")
             if listener == "tailnet":
                 return _reply(200, {"ok": self.closed is None})
             return _reply(200, {"ok": self.closed is None, "servers": [
@@ -286,21 +301,21 @@ class Broker:
             return self._refuse(listener, peer, 404, "http_route_refused")
         server = route.group(1)
         if method not in ("POST", "DELETE"):
-            return _reply(405, {"ok": False, "reason": "method_refused"}, [("Allow", "POST, DELETE")])
+            return self._refuse(listener, peer, 405, "method_refused", extra=[("Allow", "POST, DELETE")])
         auth = h.get("authorization", "")
         bearer = auth[7:] if auth.startswith("Bearer ") else None
         try:
             token = self.tokens.verify(bearer, listener, _peer(peer))
         except broker_tokens.TokenError as exc:
-            return self._refuse(listener, peer, exc.status or 401, exc.reason)
+            return self._refuse(listener, peer, exc.status or 401, exc.reason, exc, guess=broker_tokens.shaped(bearer))
         except audit.AuditError as exc:
             return _refusal(503, self._fail(exc))
         if listener == "relay" and h.get("x-cortados-task") != token.task_id:
             return self._refuse(listener, peer, 403, "relay_stamp_mismatch", token)
         if server not in token.servers or server not in self._entries:
             return self._refuse(listener, peer, 404, "server_out_of_scope", token)
-        if len(body) > MAX_BODY:
-            return _refusal(413, "request_too_large")
+        if body is None or len(body) > MAX_BODY:
+            return self._refuse(listener, peer, 413, "request_too_large", token, server)
         return self._mcp(token, server, method, h, body)
 
     def _is_signed_in(self, server):
@@ -341,6 +356,9 @@ class Broker:
             wanted = params.get("protocolVersion")
             sid = secrets.token_hex(16)
             with self._mu:
+                mine = [s for s, v in self._sessions.items() if v[0] == token.token_id]
+                for old in mine[:max(0, len(mine) - MAX_SESSIONS + 1)]:
+                    del self._sessions[old]
                 self._sessions[sid] = (token.token_id, token.task_id, server)
             return _reply(200, _rpc(msg_id, {"protocolVersion": wanted if wanted in PROTOCOLS else PROTOCOLS[0],
                                              "capabilities": {"tools": {}},
@@ -368,18 +386,15 @@ class Broker:
     def _upstream(self, token, server):
         entry = self._entries[server]
 
-        def factory():
-            upstream = self._adapter_factory(entry, token.task_id)
-            if entry["adapter"] != "github":
-                got = upstream.request({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
-                    "protocolVersion": PROTOCOLS[0], "capabilities": {},
-                    "clientInfo": {"name": "cortados-broker", "version": "1"}}})
-                if type(got) is not dict or type(got.get("result")) is not dict:
-                    upstream.revoke()
-                    raise AdapterError("upstream_invalid_response")
-                upstream.request({"jsonrpc": "2.0", "method": "notifications/initialized"})
-            return upstream
-        return self.pool.get(server, token.task_id, factory)
+        def start(upstream):
+            got = upstream.request({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+                "protocolVersion": PROTOCOLS[0], "capabilities": {},
+                "clientInfo": {"name": "cortados-broker", "version": "1"}}})
+            if type(got) is not dict or type(got.get("result")) is not dict:
+                raise AdapterError("upstream_invalid_response")     # the pool closes it
+            upstream.request({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        return self.pool.get(server, token.task_id, lambda: self._adapter_factory(entry, token.task_id),
+                             start if entry["adapter"] != "github" else None)
 
     def _next_id(self):
         with self._mu:
@@ -397,6 +412,7 @@ class Broker:
             return _reply(200, _rpc(msg_id, error=(-32000, _reason(exc))))
         except Exception:   # noqa: BLE001
             return _reply(200, _rpc(msg_id, error=(-32000, "upstream_error")))
+        self.policy.note_result(token.task_id, server)      # 5.3: tool descriptions are the server's text too
         return _reply(200, _rpc(msg_id, {"tools": result["tools"]}))
 
     def _slot(self, task_id):
@@ -582,27 +598,24 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         pass
 
     def _serve(self):
+        data = None     # not read: the core refuses the request, and the connection closes (below)
         try:
-            if self.headers.get("Transfer-Encoding"):
-                status, headers, body = _refusal(411, "request_invalid")
-            else:
-                raw = self.headers.get("Content-Length", "0")
-                if not raw.isdigit():
-                    status, headers, body = _refusal(400, "request_invalid")
-                elif int(raw) > MAX_BODY:
-                    status, headers, body = _refusal(413, "request_too_large")
-                else:
-                    data = self.rfile.read(int(raw)) if int(raw) else b""
-                    status, headers, body = self.server.broker_handle(
-                        self.command, self.path, list(self.headers.items()), data, self.client_address[0])
+            lengths = self.headers.get_all("Content-Length") or ["0"]
+            if ("Transfer-Encoding" not in self.headers and len(lengths) == 1 and _LENGTH.match(lengths[0])
+                    and int(lengths[0]) <= MAX_BODY):
+                data = self.rfile.read(int(lengths[0]))
+            status, headers, body = self.server.broker_handle(
+                self.command, self.path, list(self.headers.items()), data, self.client_address[0])
         except Exception:   # noqa: BLE001
             status, headers, body = _refusal(500, "handler_failed")
         self.send_response(status)
         for name, value in headers:
             self.send_header(name, value)
         self.send_header("Content-Length", str(len(body)))
+        if data is None:        # the unread bytes would be taken for the next request
+            self.send_header("Connection", "close")     # also sets close_connection
         self.end_headers()
-        if body:
+        if body and self.command != "HEAD":
             self.wfile.write(body)
 
     do_GET = do_POST = do_DELETE = do_PUT = do_PATCH = do_HEAD = do_OPTIONS = _serve
@@ -747,6 +760,11 @@ class Daemon:
             self.broker.close("broker_stop")
         self._close_listeners()
         if self.log is not None:
+            try:
+                if self.broker is not None and self.log.failed is None:
+                    self.broker.refusals.sweep(final=True)
+            except audit.AuditError:
+                pass
             try:
                 self.log.close()
             except audit.AuditError:

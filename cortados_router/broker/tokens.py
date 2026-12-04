@@ -54,6 +54,11 @@ def new_bearer() -> str:
     return PREFIX + base64.urlsafe_b64encode(secrets.token_bytes(32)).rstrip(b"=").decode("ascii")
 
 
+def shaped(bearer) -> bool:
+    """A bearer value that could be a token (so refusing it is refusing a guess, not a stray request)."""
+    return isinstance(bearer, str) and bool(_SHAPE.match(bearer))
+
+
 def digest(bearer: str) -> str:
     return hashlib.sha256(bearer.encode("ascii")).hexdigest()
 
@@ -135,7 +140,7 @@ class Tokens:
 
     # -- verify (every HTTP request)
     def verify(self, bearer, listener, peer_ip) -> Token:
-        if not isinstance(bearer, str) or not _SHAPE.match(bearer):
+        if not shaped(bearer):
             raise TokenError("token_unknown")
         token_id, due = digest(bearer), None
         with self._mu:
