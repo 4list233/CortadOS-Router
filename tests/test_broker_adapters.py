@@ -182,6 +182,88 @@ class AdapterTests(unittest.TestCase):
         with self.assertRaisesRegex(AdapterError,"task_revoked"):
             pool.get("mail","task",lambda:None)
 
+    def test_pool_creates_outside_its_lock(self):
+        """F5: one slow factory holds up neither another task nor the fence, and its upstream is never handed out."""
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        made, got = [], []
+
+        class Fake:
+            closed = False
+
+            def revoke(self):
+                self.closed = True
+
+        def slow():
+            entered.set()
+            release.wait(10)
+            made.append(Fake())
+            return made[0]
+
+        def create():
+            try:
+                got.append(pool.get("mail", "slow", slow))
+            except AdapterError as exc:
+                got.append(str(exc))
+        pool = UpstreamPool()
+        creating = threading.Thread(target=create, daemon=True)
+        creating.start()
+        self.assertTrue(entered.wait(5))
+        others = [threading.Thread(target=pool.get, args=("mail", "other", Fake), daemon=True),
+                  threading.Thread(target=pool.revoke, args=("slow",), daemon=True)]
+        for thread in others:
+            thread.start()
+        for thread in others:
+            thread.join(2)
+            self.assertFalse(thread.is_alive())
+        release.set()
+        creating.join(5)
+        self.assertEqual(got, ["task_revoked"])
+        self.assertTrue(made[0].closed)
+
+    def test_http_revoke_does_not_wait_and_stops_queued_calls(self):
+        """F5: a call queued behind a slow one is refused once the task is revoked."""
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        sent = []
+
+        class OAuth:
+            def access(self, server):
+                return "access-token"
+
+            def stored_parts(self, server):
+                return frozenset()
+
+        adapter = HTTPAdapter("mail", "https://mail.example.invalid/mcp", OAuth())
+
+        def once(message, access):
+            sent.append(message["id"])
+            entered.set()
+            release.wait(10)
+            return 200, {"id": message["id"], "result": {}}
+        adapter._once = once
+        results = []
+
+        def call(i):
+            try:
+                results.append(adapter.request({"id": i}))
+            except AdapterError as exc:
+                results.append(str(exc))
+        first = threading.Thread(target=call, args=(1,), daemon=True)
+        first.start()
+        self.assertTrue(entered.wait(5))
+        second = threading.Thread(target=call, args=(2,), daemon=True)
+        second.start()
+        revoking = threading.Thread(target=adapter.revoke, daemon=True)
+        revoking.start()
+        revoking.join(2)
+        self.assertFalse(revoking.is_alive())
+        release.set()
+        first.join(5)
+        second.join(5)
+        self.assertEqual(sent, [1])
+        self.assertIn("task_revoked", results)
+
     def test_stdio_revoke_interrupts_hung_process(self):
         with tempfile.TemporaryDirectory() as root:
             root = os.path.realpath(root)

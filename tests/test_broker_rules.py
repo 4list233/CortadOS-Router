@@ -7,6 +7,7 @@ from tests.broker_fixtures import ADMIN, TASK, TASK2, manifest
 from tests.test_broker_policy import PolicyBase
 
 CANARY = "C0CANARYCHANNEL"
+SAME = "the same message"     # a confirm: always server: a rule covers the identical call only (F1)
 
 
 class RuleBase(PolicyBase):
@@ -21,8 +22,8 @@ class RuleBase(PolicyBase):
         return d
 
     def suggest(self, tok, server="slack", tool="post_message", channel=CANARY, times=3):
-        for i in range(times):
-            self.approve_shape(tok, server, tool, {"channel": channel, "text": "msg %d" % i})
+        for _ in range(times):
+            self.approve_shape(tok, server, tool, {"channel": channel, "text": SAME})
         return [s for s in self.policy.pending()["suggestions"] if s["server"] == server and s["tool"] == tool]
 
     def accepted(self, tok, **kw):
@@ -41,13 +42,13 @@ class Boundaries(RuleBase):
         self.assertEqual((got[0]["target"], got[0]["approvals_seen"]), ({"channel": CANARY}, 3))
         self.assertEqual(len(self.events_of("rule_suggested", rule_id=got[0]["rule_id"])), 1)
         self.assertEqual(self.book.list(), [])                          # a suggestion grants nothing
-        self.assertEqual(self.call(tok, "slack", "post_message", {"channel": CANARY, "text": "4th"}).decision, "ask")
+        self.assertEqual(self.call(tok, "slack", "post_message", {"channel": CANARY, "text": SAME}).decision, "ask")
 
     def test_counts_across_tasks_within_a_boot(self):          # OD-1 default
-        self.approve_shape(self.token(), "slack", "post_message", {"channel": CANARY, "text": "a"})
-        self.approve_shape(self.token(task=TASK2), "slack", "post_message", {"channel": CANARY, "text": "b"})
+        self.approve_shape(self.token(), "slack", "post_message", {"channel": CANARY, "text": SAME})
+        self.approve_shape(self.token(task=TASK2), "slack", "post_message", {"channel": CANARY, "text": SAME})
         self.approve_shape(self.token(task="t20261202174352-39d6cd06"), "slack", "post_message",
-                           {"channel": CANARY, "text": "c"})
+                           {"channel": CANARY, "text": SAME})
         self.assertEqual(len(self.policy.pending()["suggestions"]), 1)
 
     def test_accepted_rule_allows_identical_shape(self):
@@ -55,7 +56,7 @@ class Boundaries(RuleBase):
         rule_id = self.accepted(tok)
         rec = self.events_of("rule_accepted", rule_id=rule_id)[0]
         self.assertEqual((rec["approving_principal"], rec["principal"]), ("cortadosadmin", ADMIN))
-        d = self.call(tok, "slack", "post_message", {"channel": CANARY, "text": "anything else"})
+        d = self.call(tok, "slack", "post_message", {"channel": CANARY, "text": SAME})
         self.assertEqual((d.decision, d.reason, d.rule_id), ("allowed", "rule", rule_id))
         rec = self.events_of("call_decision", call_id=d.call_id)[0]
         self.assertEqual((rec["reason"], rec["rule_id"]), ("rule", rule_id))
@@ -81,7 +82,7 @@ class Boundaries(RuleBase):
                 self.assertIn(d.decision, ("ask", "denied"))
                 self.assertIsNone(d.rule_id)
         self.policy.note_result(TASK, "gmail")
-        d = self.call(tok, "slack", "post_message", {"channel": CANARY, "text": "tainted"})
+        d = self.call(tok, "slack", "post_message", {"channel": CANARY, "text": SAME})
         self.assertEqual((d.decision, d.rule_id), ("ask", None))
         self.assertEqual(len(self.events_of("rule_used")), 0)
 
@@ -96,16 +97,16 @@ class Boundaries(RuleBase):
         tainted = self.token(task=TASK2)
         self.policy.note_result(TASK2, "gmail")
         for i in range(3):
-            self.approve_shape(tainted, "slack", "post_message", {"channel": CANARY, "text": str(i)})
+            self.approve_shape(tainted, "slack", "post_message", {"channel": CANARY, "text": SAME})
         self.assertEqual(self.policy.pending()["suggestions"], [])
 
     def test_eleventh_use_asks(self):
         tok = self.token()
         rule_id = self.accepted(tok, server="slack", tool="edit_message")
         for i in range(10):
-            d = self.call(tok, "slack", "edit_message", {"channel": CANARY, "text": str(i)})
+            d = self.call(tok, "slack", "edit_message", {"channel": CANARY, "text": SAME})
             self.assertEqual(d.reason, "rule")
-        d = self.call(tok, "slack", "edit_message", {"channel": CANARY, "text": "11"})
+        d = self.call(tok, "slack", "edit_message", {"channel": CANARY, "text": SAME})
         self.assertEqual(d.decision, "ask")
         self.assertEqual(len(self.events_of("rule_expired", rule_id=rule_id)), 1)
         self.assertEqual(self.book.list(), [])
@@ -115,7 +116,7 @@ class Boundaries(RuleBase):
         rule_id = self.accepted(tok, server="slack", tool="edit_message")
         self.clock.advance(86400 + 1)
         tok = self.token(task=TASK2)
-        d = self.call(tok, "slack", "edit_message", {"channel": CANARY, "text": "late"})
+        d = self.call(tok, "slack", "edit_message", {"channel": CANARY, "text": SAME})
         self.assertEqual(d.decision, "ask")
         self.assertEqual(len(self.events_of("rule_expired", rule_id=rule_id)), 1)
 
@@ -124,7 +125,7 @@ class Boundaries(RuleBase):
         rule_id = self.accepted(tok, server="slack", tool="edit_message")
         self.book.remove(rule_id, ADMIN)
         self.assertEqual(len(self.events_of("rule_removed", rule_id=rule_id)), 1)
-        self.assertEqual(self.call(tok, "slack", "edit_message", {"channel": CANARY, "text": "x"}).decision, "ask")
+        self.assertEqual(self.call(tok, "slack", "edit_message", {"channel": CANARY, "text": SAME}).decision, "ask")
         with self.assertRaises(rules.RuleError) as caught:
             self.book.remove(rule_id, ADMIN)
         self.assertEqual(caught.exception.reason, "rule_not_found")
@@ -143,7 +144,7 @@ class Boundaries(RuleBase):
         rule_id = self.accepted(tok)
         self.policy = policy.Policy(manifest(), self.log, self.clock, rules=self.book, band_floor=None,
                                     band_source=lambda t: dict(self.band), state_dir=self.state)
-        d = self.call(tok, "slack", "post_message", {"channel": CANARY, "text": "x"})
+        d = self.call(tok, "slack", "post_message", {"channel": CANARY, "text": SAME})
         self.assertEqual((d.decision, d.reason), ("denied", "band_floor_unset"))
         self.assertEqual(self.book.list()[0]["uses_left"], 10)
         self.assertEqual(self.events_of("rule_used", rule_id=rule_id), [])
@@ -161,10 +162,77 @@ class Boundaries(RuleBase):
     def test_target_values_never_audited(self):
         tok = self.token()
         rule_id = self.accepted(tok, server="slack", tool="edit_message")
-        self.call(tok, "slack", "edit_message", {"channel": CANARY, "text": "x"})
+        self.assertEqual(self.call(tok, "slack", "edit_message", {"channel": CANARY, "text": SAME}).reason, "rule")
         self.book.remove(rule_id, ADMIN)
         self.assertNotIn(CANARY, self.audit_text())
         self.assertNotIn(TASK + CANARY, self.audit_text())
+
+
+class ConfirmAlwaysExact(RuleBase):
+    """F1: on a `confirm: always` server a rule covers the identical call, never just its declared targets."""
+
+    def accept_after(self, tok, server, tool, args):
+        for _ in range(3):
+            self.approve_shape(tok, server, tool, args)
+        found = [s for s in self.policy.pending()["suggestions"] if s["tool"] == tool]
+        self.assertEqual(len(found), 1)
+        self.book.accept(found[0]["rule_id"], ADMIN)
+        return found[0]
+
+    def test_any_changed_argument_asks(self):
+        tok = self.token()
+        args = {"to": "a@example.invalid", "body": "hi"}
+        suggestion = self.accept_after(tok, "gmail", "send", args)
+        self.assertEqual(self.call(tok, "gmail", "send", dict(args)).reason, "rule")
+        for changed in (dict(args, cc="evil@example.invalid"), dict(args, body="other"), dict(args, attachments=["x"]),
+                        {"to": "a@example.invalid"}):
+            with self.subTest(changed):
+                d = self.call(tok, "gmail", "send", changed)
+                self.assertEqual((d.decision, d.rule_id), ("ask", None))
+        self.assertEqual((suggestion["exact"], suggestion["args"]), (True, args))     # the owner saw what it covers
+
+    def test_every_confirm_always_server(self):
+        tok = self.token()
+        for server, tool, args in (("slack", "edit_message", {"channel": "C"}), ("drive", "upload", {"folder_id": "F"}),
+                                   ("tracker", "update", {"id": "7"})):
+            with self.subTest(server):
+                self.accept_after(tok, server, tool, args)
+                self.assertEqual(self.call(tok, server, tool, args).reason, "rule")
+                self.assertEqual(self.call(tok, server, tool, dict(args, extra=1)).decision, "ask")
+
+    def test_different_calls_never_add_up(self):
+        tok = self.token()
+        for i in range(4):
+            self.approve_shape(tok, "gmail", "send", {"to": "a@example.invalid", "body": str(i)})
+        self.assertEqual(self.policy.pending()["suggestions"], [])
+
+    def test_other_servers_keep_the_target_rule(self):
+        tok = self.token()
+        for i in range(3):
+            self.approve_shape(tok, "notes", "publish", {"page": "P", "text": str(i)})
+        suggestion = self.policy.pending()["suggestions"][0]
+        self.assertIs(suggestion["exact"], False)
+        self.book.accept(suggestion["rule_id"], ADMIN)
+        self.assertEqual(self.call(tok, "notes", "publish", {"page": "P", "text": "new"}).reason, "rule")
+
+
+class RemovedMidDecision(RuleBase):
+    def test_refused_and_audited(self):
+        """F6: the owner removes the rule between the match and its use."""
+        tok = self.token()
+        rule_id = self.accepted(tok)
+        real = self.book.match
+
+        def match(*a):
+            rule = real(*a)
+            self.book.remove(rule_id, ADMIN)
+            return rule
+        self.book.match = match
+        d = self.call(tok, "slack", "post_message", {"channel": CANARY, "text": SAME})
+        self.assertEqual((d.decision, d.reason, d.rule_id), ("denied", "rule_not_found", None))
+        rec = self.events_of("call_decision", call_id=d.call_id)[0]
+        self.assertEqual((rec["decision"], rec["reason"]), ("denied", "rule_not_found"))
+        self.assertEqual(self.events_of("rule_used"), [])
 
 
 if __name__ == "__main__":

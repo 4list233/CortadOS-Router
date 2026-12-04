@@ -3,6 +3,7 @@ expiry, revocation, listener binding. A real audit log on throwaway state; nothi
 import hashlib
 import hmac
 import re
+import threading
 import unittest
 from unittest import mock
 
@@ -84,8 +85,18 @@ class Mint(TokenBase):
     def test_one_live_token_per_task(self):
         self.mint()
         self.refused("request_invalid", self.mint)
-        self.tokens.revoke(TASK, "task_end", RUNNER)
+
+    def test_an_ended_task_never_gets_another_token(self):
+        """F8: its upstreams are fenced and its taint is gone, so a second token is refused, not silently useless."""
         self.mint()
+        self.tokens.revoke(TASK, "task_end", RUNNER)
+        self.refused("task_revoked", self.mint)
+        self.mint(task=TASK2, life=60)
+        self.clock.advance(61)
+        self.refused("task_revoked", self.mint, task=TASK2)         # past its life, not yet swept
+        self.tokens.expire_due()
+        self.refused("task_revoked", self.mint, task=TASK2)
+        self.assertEqual(len(self.events_of("token_minted")), 2)
 
     def test_untrusted_clock_refuses(self):
         self.mint()
@@ -191,6 +202,41 @@ class Verify(TokenBase):
         self.assertEqual(self.tokens.expire_due(), 1)
         self.assertEqual([r["reason"] for r in self.events_of("token_revoked")], ["expiry"])
         self.assertEqual(self.tokens.expire_due(), 0)
+
+    def test_slow_cleanup_never_blocks_another_task(self):
+        """F5: `on_revoke` closes upstreams, which can take minutes; no other task's verify or mint waits for it."""
+        started, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def slow(task, reason):
+            started.set()
+            release.wait(10)
+        self.tokens = tokens.Tokens(self.log, self.clock, servers=SERVERS, tailnet_enabled=True,
+                                    broker_principal={"role": "broker", "uid": 0}, on_revoke=slow)
+        mine, other = self.mint(), self.mint(task=TASK2)
+        revoking = threading.Thread(target=self.tokens.revoke, args=(TASK, "cancel", RUNNER), daemon=True)
+        revoking.start()
+        self.assertTrue(started.wait(5))
+        got = []
+        verifying = threading.Thread(target=lambda: got.append(self.tokens.verify(other, "relay", "127.0.0.1")),
+                                     daemon=True)
+        verifying.start()
+        verifying.join(2)
+        self.assertEqual([t.task_id for t in got], [TASK2])
+        self.refused("token_revoked", self.tokens.verify, mine, "relay", "127.0.0.1")
+        release.set()
+        revoking.join(5)
+
+    def test_dead_entries_are_bounded(self):
+        """F9: an ended token's entry goes; it stays refused."""
+        first = None
+        for i in range(tokens.MAX_DEAD + 5):
+            task = "t20261202174352-%08x" % i
+            bearer = self.mint(task=task)
+            first = first or bearer
+            self.tokens.revoke(task, "task_end", RUNNER)
+        self.assertLessEqual(len(self.tokens._by_id), tokens.MAX_DEAD)
+        self.refused("token_revoked", self.tokens.verify, first, "relay", "127.0.0.1")
 
     def test_token_never_in_repr_or_errors(self):
         bearer = self.mint()

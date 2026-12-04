@@ -1,5 +1,6 @@
 """Connector broker policy (#76 stage 2c, docs/CONNECTOR-BROKER.md 5.1-5.5): five classes on `connectors.decide`, exact-call
 approvals consumed once, confirm-always servers, the outward band floor, taint. Real audit log; fake band source."""
+import dataclasses
 import json
 import os
 import stat
@@ -236,6 +237,52 @@ class Approvals(PolicyBase):
         d = self.call(tok, "gmail", "send", {"to": 99})
         self.assertEqual((d.decision, d.reason), ("denied", "too_many_pending"))
         self.assertEqual(self.call(self.token(task=TASK2), "gmail", "send", {"to": 99}).decision, "ask")
+
+    def test_grant_belongs_to_the_token_that_asked(self):
+        """6.1: the exact task, hash, class AND token are rechecked when a grant is consumed."""
+        tok = self.token()
+        d = self.call(tok, "gmail", "draft", {"to": "a"})
+        other = dataclasses.replace(tok, token_id="e" * 64)
+        self.assertNotEqual(self.call(other, "gmail", "draft", {"to": "a"}).ask_id, d.ask_id)
+        self.approve(d)
+        got = self.call(other, "gmail", "draft", {"to": "a"})
+        self.assertEqual((got.decision, got.reason), ("denied", "approval_mismatch"))
+        self.assertEqual(self.events_of("approval_consumed"), [])
+        self.assertEqual(self.call(tok, "gmail", "draft", {"to": "a"}).decision, "allowed")
+
+    def test_an_ended_task_decides_nothing(self):
+        """F5: a call verified just before the revocation gets no decision, ask or rule after it."""
+        tok = self.token()
+        self.policy.end_task(TASK, "task_end")
+        for server, tool in (("gmail", "read_inbox"), ("gmail", "draft")):
+            d = self.call(tok, server, tool)
+            self.assertEqual((d.decision, d.reason), ("denied", "token_revoked"))
+        self.assertEqual(self.policy.pending()["asks"], [])
+
+    def test_an_ask_too_large_to_show_is_refused(self):
+        """F3: the owner decides on the whole call or not at all; nothing is cut."""
+        tok = self.token()
+        for tool, args in (("draft", {"to": "a", "body": "x" * 600000}), ("n" * 600000, {"to": "a"}),
+                           ("draft", {"to": "a", "body": "\u00e9" * 20000})):
+            d = self.call(tok, "gmail", tool, args)
+            self.assertEqual((d.decision, d.reason, d.ask_id), ("denied", "ask_too_large", None))
+        self.assertEqual(self.events_of("approval_requested"), [])
+        self.assertEqual(os.listdir(os.path.join(self.state, "asks")), [])
+
+    def test_pending_is_paged_and_whole(self):
+        """F3: every ask is reachable, each with its full arguments, and no page outgrows the socket."""
+        tok, want, seen, after = self.token(), [], [], 0
+        for i in range(20):
+            args = {"to": str(i), "body": "x" * 60000}
+            want.append((self.call(tok, "gmail", "draft", args).ask_id, args))
+        for _ in range(20):
+            page = self.policy.pending(after)
+            self.assertLess(len(json.dumps(page)), 1024 * 1024)
+            seen += [(a["ask_id"], a["args"]) for a in page["asks"]]
+            after = page["next"]
+            if after is None:
+                break
+        self.assertEqual(seen, want)
 
     def test_task_end_expires_asks_and_grants(self):
         tok = self.token()

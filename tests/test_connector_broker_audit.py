@@ -645,7 +645,7 @@ class Redaction(BrokerAuditBase):
             "audit_genesis token_minted token_revoked token_expired approval_requested approval_granted approval_denied "
             "approval_consumed approval_expired call_decision call_outcome secret_set secret_removed secret_outcome "
             "broker_start broker_stop broker_recovered audit_rotated audit_retained audit_repaired "
-            "rule_suggested rule_accepted rule_used rule_removed rule_expired".split()))
+            "rule_suggested rule_accepted rule_used rule_removed rule_expired refusals_suppressed".split()))
 
     def test_rule_records(self):
         """Round 6, 5.6: every step of a narrow rule is recorded by id and target hash, never by value."""
@@ -695,6 +695,20 @@ class Redaction(BrokerAuditBase):
                       dict(peer_ip="100.101.102.103"), dict(listener="lan")):
             with self.subTest(extra), self.assertRaises(audit.AuditRecordInvalid):
                 log.append("token_minted", **dict(mint, **extra))
+        self.kill(log)
+        self.ends_ok()
+
+    def test_suppressed_refusals(self):
+        """6.4: refusals over a budget are counted in the chain, per listener, peer and reason."""
+        self.init()
+        log = self.start()
+        good = dict(listener="relay", peer_ip="127.0.0.1", decision="counting", reason="token_unknown", count=3)
+        self.assertEqual(log.append("refusals_suppressed", **good)["count"], 3)
+        log.append("refusals_suppressed", listener="relay", decision="reopened", count=9)
+        for bad in (dict(good, count=-1), dict(good, count=True), dict(good, count="3"), dict(good, decision="allowed"),
+                    dict(good, reason="bot_read_only"), dict(good, listener="lan"), dict(good, server="gmail")):
+            with self.subTest(bad), self.assertRaises(audit.AuditRecordInvalid):
+                log.append("refusals_suppressed", **bad)
         self.kill(log)
         self.ends_ok()
 

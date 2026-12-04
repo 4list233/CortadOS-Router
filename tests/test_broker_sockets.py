@@ -142,6 +142,16 @@ class SocketTests(unittest.TestCase):
         self.assertNotIn(b"SECRET_CANARY", response)
         self.assertEqual(seen, [({"op":"secret_set","name":"service/key"},"SECRET_CANARY")])
 
+    def test_response_too_large_says_so(self):
+        """F3: the owner learns why, not a generic handler failure."""
+        server = SocketServer("/unused", "owner", 7, 0, 0, {"pending": lambda r: {"asks": "x" * 300}},
+                                      peer_uid_fn=lambda c: 7, max_bytes=256)
+        a, b = socket.socketpair()
+        with a:
+            a.sendall(b'{"op":"pending"}\n')
+            server.handle_connection(b)
+            self.assertEqual(json.loads(a.recv(4096)), {"ok": False, "reason": "response_too_large"})
+
     def test_handler_exception_is_fixed(self):
         left, right = socket.socketpair()
         def fail(request):

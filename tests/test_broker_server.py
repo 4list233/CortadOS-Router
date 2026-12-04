@@ -312,6 +312,177 @@ class Relay(ServerBase):
         self.assertEqual(set(body["servers"][0]), {"name", "kind", "signed_in"})
 
 
+class RefusalAudit(ServerBase):
+    """F2: a refusal is recorded or counted in the chain, and no one can use up another's budget."""
+    MSG = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+
+    def flood(self, n=200, **kw):
+        for _ in range(n):
+            self.http("POST", "/mcp/gmail", self.MSG, **kw)
+
+    def suppressed(self, **match):
+        return self.events_of("refusals_suppressed", **match)
+
+    def test_anonymous_refusals_hide_nothing(self):
+        token = self.mint()
+        self.flood()                                # no credential at all
+        self.flood(host="evil.example")
+        self.http("POST", "/mcp/gmail", self.MSG, token="cbt_" + "A" * 43)
+        self.http("POST", "/mcp/gmail", self.MSG, token=token, stamp=TASK2)
+        self.http("POST", "/mcp/slack", self.MSG, token=token)
+        self.assertEqual(len(self.events_of("call_decision", reason="relay_stamp_mismatch", task_id=TASK)), 1)
+        self.assertEqual(len(self.events_of("call_decision", reason="server_out_of_scope", task_id=TASK)), 1)
+        before = len(self.events_of("call_decision", reason="token_unknown"))
+        self.http("POST", "/mcp/gmail", self.MSG, token="cbt_" + "B" * 43)
+        self.assertEqual(len(self.events_of("call_decision", reason="token_unknown")), before + 1)
+
+    def test_one_task_cannot_hide_another(self):
+        mine, other = self.mint(), self.mint(task=TASK2)
+        self.flood(token=mine, stamp=TASK2)
+        self.flood(token="cbt_" + "A" * 43)
+        self.http("POST", "/mcp/gmail", self.MSG, token=other, stamp=TASK)
+        self.assertEqual(len(self.events_of("call_decision", reason="relay_stamp_mismatch", task_id=TASK2)), 1)
+
+    def test_a_tailnet_peer_cannot_hide_another(self):
+        self.flood(listener="tailnet", peer="100.90.1.9", token="cbt_" + "A" * 43)
+        self.http("POST", "/mcp/gmail", self.MSG, listener="tailnet", token="cbt_" + "A" * 43)
+        self.assertEqual(len(self.events_of("call_decision", reason="token_unknown", peer_ip=PEER_IP)), 1)
+
+    def test_suppression_is_counted_in_the_chain(self):
+        self.flood(100, token="cbt_" + "A" * 43)
+        audited = len(self.events_of("call_decision", reason="token_unknown"))
+        closed = self.suppressed(decision="closed")
+        self.assertEqual([(r["listener"], r["peer_ip"], r["reason"], r["count"]) for r in closed],
+                         [("relay", "127.0.0.1", "token_unknown", 1)])
+        self.clock.advance(25)                      # still closed: the periodic count
+        self.broker.sweep()
+        counting = self.suppressed(decision="counting")
+        self.assertEqual([(r["reason"], r["count"]) for r in counting], [("token_unknown", 100 - audited - 1)])
+        self.clock.advance(60)
+        self.broker.sweep()                         # reopened without another request
+        reopened = self.suppressed(decision="reopened")
+        self.assertEqual([r["count"] for r in reopened], [100 - audited])
+        self.flood(1, token="cbt_" + "A" * 43)
+        self.assertEqual(len(self.events_of("call_decision", reason="token_unknown")), audited + 1)
+        status = self.sock("owner", ADMIN_UID, {"op": "status"})
+        self.assertEqual(status["unaudited_refusals"], 100 - audited)
+
+    def test_a_flood_writes_a_bounded_number_of_records(self):
+        before = len(self.records())
+        self.flood(2000)
+        self.assertLess(len(self.records()) - before, 70)
+
+    def test_every_refusal_kind_is_audited(self):
+        token = self.mint()
+        cases = ((dict(headers=(("Authorization", "Bearer x"),)), "POST", b"{}", 400, "request_invalid"),
+                 (dict(headers=(("Host", RELAY_HOST),)), "POST", b"{}", 400, "request_invalid"),
+                 (dict(), "POST", b" " * (1024 * 1024 + 1), 413, "request_too_large"),
+                 (dict(), "PUT", b"{}", 405, "method_refused"))
+        for kw, method, body, code, reason in cases:
+            with self.subTest(reason=reason, kw=kw):
+                before = len(self.events_of("call_decision", reason=reason))
+                status, _, _ = self.http(method, "/mcp/gmail", body, token=token, **kw)
+                self.assertEqual(status, code)
+                self.assertEqual(len(self.events_of("call_decision", reason=reason)), before + 1)
+
+
+class Isolation(ServerBase):
+    def test_tools_list_taints(self):
+        """F4: an upstream's tool descriptions are outside content too."""
+        token = self.mint(servers=("gmail", "notes"))
+        self.rpc(token, "notes", "tools/list", session=self.session(token, "notes"))
+        self.assertFalse(self.broker.policy.tainted(TASK))          # content: owner
+        self.rpc(token, "gmail", "tools/list", session=self.session(token))
+        self.assertTrue(self.broker.policy.tainted(TASK))
+
+    def test_slow_upstream_blocks_no_other_task(self):
+        """F5: a hung upstream start, and a revocation during it, leave every other task working."""
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        real = self.adapters
+
+        def factory(entry, task_id):
+            upstream = real(entry, task_id)
+            if task_id == TASK:
+                request = upstream.request
+
+                def slow(message):
+                    entered.set()
+                    release.wait(20)
+                    return request(message)
+                upstream.request = slow
+            return upstream
+        self.broker._adapter_factory = factory
+        mine, other = self.mint(), self.mint(task=TASK2)
+        got = []
+        calling = threading.Thread(target=lambda: got.append(self.tool(mine, "gmail", "read_inbox", {})), daemon=True)
+        calling.start()
+        self.assertTrue(entered.wait(5))
+        revoking = threading.Thread(target=self.broker.tokens.revoke, args=(TASK, "cancel", self.broker.runner),
+                                    daemon=True)
+        revoking.start()
+        done = []
+        working = threading.Thread(target=lambda: done.append(
+            self.tool(other, "gmail", "read_inbox", {}, stamp=TASK2)), daemon=True)
+        working.start()
+        working.join(5)
+        self.assertEqual([r[2]["result"]["content"][0]["text"] for r in done], ["done"])
+        revoking.join(5)
+        self.assertFalse(revoking.is_alive())
+        self.assertTrue(all(u.revoked for u in real.made if u.task_id == TASK))
+        release.set()
+        calling.join(5)
+        self.assertEqual([c for c in real.calls() if c[1] == TASK], [])
+        self.assertTrue(got[0][2]["result"]["isError"])
+
+    def test_per_task_state_is_bounded(self):
+        """F9: sessions per token have a cap (the oldest goes), and an ended task leaves nothing growing."""
+        token = self.mint()
+        first = self.session(token)
+        last = [self.session(token) for _ in range(server.MAX_SESSIONS)][-1]
+        self.assertEqual(len(self.broker._sessions), server.MAX_SESSIONS)
+        self.assertEqual(self.rpc(token, "gmail", "ping", session=first)[0], 404)
+        self.assertEqual(self.rpc(token, "gmail", "ping", session=last)[0], 200)
+        for i in range(server.MAX_SUMMARIES + 5):
+            task = "t20261202174352-%08x" % i
+            bearer = self.mint(task=task)
+            self.tool(bearer, "gmail", "read_inbox", {}, stamp=task)
+            self.assertTrue(self.sock("mint", RUNNER_UID, {"op": "revoke", "task_id": task})["ok"])
+        self.broker.sweep()
+        self.assertEqual(len(self.broker._slots), 0)
+        self.assertLessEqual(len(self.broker._counts), server.MAX_SUMMARIES)
+        summary = self.sock("mint", RUNNER_UID, {"op": "summary", "task_id": task})     # read at revoke (6)
+        self.assertEqual(summary["calls"], {"allowed": 1})
+
+    def test_tailnet_health_says_nothing_else(self):
+        """F10: exactly {"ok": bool}, whatever the request or the broker's state."""
+        for method, kw in (("GET", {}), ("POST", {}), ("GET", dict(host="x")), ("GET", dict(headers=(("Origin", "x"),)))):
+            _, _, body = self.http(method, "/health", listener="tailnet", **kw)
+            self.assertEqual(set(body), {"ok"}, (method, kw))
+        self.broker.close("audit_write_failed:append")
+        _, _, body = self.http("GET", "/health", listener="tailnet")
+        self.assertEqual(body, {"ok": False})
+
+    def test_pending_survives_large_asks(self):
+        """F3: two calls with 600 KB of arguments, then the owner's `pending` still answers."""
+        token = self.mint()
+        sid = self.session(token)
+        for i in range(2):
+            _, _, body = self.tool(token, "gmail", "draft", {"to": str(i), "body": "x" * 600000}, session=sid)
+            self.assertIn("ask_too_large", body["result"]["content"][0]["text"])
+        for i in range(18):
+            self.tool(token, "gmail", "draft", {"to": str(i), "body": "x" * 60000}, session=sid)
+        seen, after = 0, None
+        while True:
+            page = self.sock("owner", ADMIN_UID, dict({"op": "pending"}, **({"after": after} if after else {})))
+            self.assertTrue(page["ok"], page)
+            seen, after = seen + len(page["asks"]), page["next"]
+            if after is None:
+                break
+        self.assertEqual(seen, 18)
+        self.assertEqual(self.sock("owner", ADMIN_UID, {"op": "status"})["pending"], 18)
+
+
 class Sockets(ServerBase):
     def test_child_socket_boundary(self):
         # the runner cannot approve or accept a rule; the admin cannot mint; the owner uid reaches neither
@@ -340,9 +511,9 @@ class Sockets(ServerBase):
         self.broker.close()
         cfg = dict(CONFIG, outward_band_floor="R0")
         self.broker = self.make_broker(cfg)
-        token = self.mint(servers=("slack",))
-        for i in range(3):      # three asks before any result: a run tainted by a result never counts (5.6)
-            self.tool(token, "slack", "post_message", {"channel": "C1", "text": str(i)})
+        token = self.mint(servers=("notes",))
+        for i in range(3):      # notes is not confirm: always, so a rule covers its declared target (5.6)
+            self.tool(token, "notes", "publish", {"page": "C1", "text": str(i)})
         for i in range(3):
             self.approve_pending()
         pending = self.sock("owner", ADMIN_UID, {"op": "pending"})
@@ -351,7 +522,7 @@ class Sockets(ServerBase):
                          "peer_uid_refused")
         self.assertTrue(self.sock("owner", ADMIN_UID, {"op": "rule_accept", "rule_id": rule_id})["ok"])
         self.assertEqual(len(self.sock("owner", ADMIN_UID, {"op": "rule_list"})["rules"]), 1)
-        _, _, body = self.tool(token, "slack", "post_message", {"channel": "C1", "text": "free"})
+        _, _, body = self.tool(token, "notes", "publish", {"page": "C1", "text": "free"})
         self.assertEqual(body["result"]["content"][0]["text"], "done")
         self.assertTrue(self.sock("owner", ADMIN_UID, {"op": "rule_remove", "rule_id": rule_id})["ok"])
         self.assertEqual(self.sock("owner", ADMIN_UID, {"op": "rule_remove", "rule_id": rule_id})["reason"],
@@ -522,6 +693,29 @@ class Daemon(Stage2cBase):
         self.assertEqual(resp.status, 404)
         resp.read()
         conn.close()
+
+    def test_unread_body_closes_the_connection(self):
+        """F7: what a refusal left unread is never taken for the next request."""
+        def factory(kind, host, port, handler):
+            return server.make_listener(kind, "127.0.0.1", 0, handler)
+        daemon = self.start_daemon(config={"listeners": {"relay": {"port": 8435}}}, listener_factory=factory)
+        daemon.start()
+        port = daemon.listeners[0].server_address[1]
+        smuggled = b"GET /health HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n\r\n" % port
+        for framing in (b"Content-Length: 2000000", b"Content-Length: x", b"Content-Length: \xb2",
+                        b"Transfer-Encoding: chunked", b"Content-Length: 0\r\nContent-Length: 9"):
+            with self.subTest(framing), socket.create_connection(("127.0.0.1", port), timeout=5) as conn:
+                conn.sendall(b"POST /mcp/gmail HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n" % port + framing + b"\r\n\r\n"
+                             + smuggled)
+                data = b""
+                while True:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    data += chunk
+                self.assertEqual(data.count(b"HTTP/1.1 "), 1, data)
+                self.assertNotIn(b" 200 ", data)
+                self.assertNotIn(b" 500 ", data)
 
     def test_audit_failure_closes_every_listener(self):
         def factory(kind, host, port, handler):
