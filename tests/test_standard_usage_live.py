@@ -58,8 +58,8 @@ class Base(u143.Base):
                                   for i in range(n))
         return {l: got[l] / n for l in ("codex", "claude", "claude#b", core.API_LANE)}
 
-    def rule(self, **kw):
-        r = self.resolve(R3_CODE, allowed=u143.SERVED, split_key="k1", **kw)
+    def rule(self, d=R3_CODE, allowed=u143.SERVED, **kw):
+        r = self.resolve(d, allowed=allowed, split_key="k1", **kw)
         return next((x for x in r["hard_rules"] if x.startswith("standard usage")), None)
 
 
@@ -139,6 +139,63 @@ class HardRulesStand(Base):
             text = " ".join(r["hard_rules"])
             for gone in ("underuse split", "paid-for frontier capacity", "switching margin"):
                 self.assertNotIn(gone, text)
+
+
+LIGHT = u143.dec(steps=2, ambiguity=1, novelty=1, blast=1)            # D 5 code, R1: the API lane may take it
+API = core.API_LANE
+PACING_OFF = copy.deepcopy(u143._TABLE)
+PACING_OFF["selection"]["api_pacing"] = {**PACING_OFF["selection"]["api_pacing"], "enabled": False}
+
+
+class ApiGrantPaced(Base):
+    """The API credit grant in the live split (owner 2026-12-03: the credit is spent on its planned pace): while
+    selection.api_pacing is on, its share is the one its pacing plan says it needs (core.api_pace, the same share
+    underuse_split paces it to), never its room; the subscriptions share the rest by room."""
+
+    def paced(self, used, h_left, burn, n=600):
+        self.audit_state(api_used=used, api_h_left=h_left, burns={(API, "grant"): burn})
+        return self.shares(LIGHT, n=n, allowed=u143.WITH_API)
+
+    def test_behind_pace_it_gets_the_share_its_plan_needs(self):
+        # 40 % used, 100 h left: needs 0.6 %/h, absorbing 0.1 -> share 0.6 / 0.7 (by room it would get under 1 %)
+        s = self.paced(40.0, 100.0, 0.1)
+        self.assertAlmostEqual(s[API], 0.6 / 0.7, delta=0.06)
+        self.assertIn(f"{API} 86%, paced", self.rule(LIGHT, allowed=u143.WITH_API))
+
+    def test_the_subscriptions_share_the_rest_by_room(self):
+        on = self.paced(40.0, 100.0, 0.1, n=900)
+        alone = self.shares(LIGHT, n=900, allowed=u143.SERVED)
+        ratio = lambda s: s["codex"] / (s["codex"] + s["claude"] + s["claude#b"])
+        self.assertAlmostEqual(ratio(on), ratio(alone), delta=0.08)
+        self.assertGreater(on["codex"], 0); self.assertGreater(on["claude#b"], 0)
+
+    def test_on_or_ahead_of_pace_no_forced_share(self):
+        for burn in (0.6, 0.7):                           # forecast 100 % and 110 %: it reaches its stop line on its own
+            self.assertEqual(self.paced(40.0, 100.0, burn, n=300)[API], 0.0)
+            self.assertIn(f"left out: {API} (on pace for its stop line", self.rule(LIGHT, allowed=u143.WITH_API))
+
+    def test_at_the_stop_line_or_past_its_last_counting_hour_nothing(self):
+        self.assertEqual(self.paced(100.0, 100.0, 0.1, n=300)[API], 0.0)
+        self.assertEqual(self.paced(50.0, -0.5, 0.1, n=300)[API], 0.0)
+
+    def test_missing_pacing_data_nothing_with_a_reason(self):
+        self.audit_state(api_used=40.0, api_h_left=100.0, burns={(API, "grant"): 0.1})
+        core._sc_mod.reading_freshness = lambda lane, v: (lane != API, False)      # the grant's pool still looks fresh
+        self.assertEqual(self.shares(LIGHT, n=300, allowed=u143.WITH_API)[API], 0.0)
+        self.assertIn(f"left out: {API} (no pacing data", self.rule(LIGHT, allowed=u143.WITH_API))
+        core._sc_mod.reading_freshness = lambda lane, v: (True, False)
+        core._sc_mod.recent_burn_rates = lambda *a, **k: 1 / 0                     # the pace computation failed
+        self.assertEqual(self.shares(LIGHT, n=300, allowed=u143.WITH_API)[API], 0.0)
+        r = self.resolve(LIGHT, allowed=u143.WITH_API, split_key="k1")
+        self.assertIn("api pacing: failed (ZeroDivisionError); the grant takes no paced share", r["hard_rules"])
+        self.assertIn(f"left out: {API} (no pacing data", self.rule(LIGHT, allowed=u143.WITH_API))
+
+    def test_pacing_off_the_grant_is_a_pool_weighed_by_room_as_before(self):
+        core.table = lambda: PACING_OFF
+        self.audit_state(api_used=40.0, api_h_left=100.0, burns={(API, "grant"): 0.1})
+        rule = self.rule(LIGHT, allowed=u143.WITH_API)
+        self.assertIn(f"{API} ", rule); self.assertIn("size grant", rule); self.assertNotIn("paced", rule)
+        self.assertLess(self.shares(LIGHT, n=300, allowed=u143.WITH_API)[API], 0.05)
 
 
 class SwitchOff(Base):

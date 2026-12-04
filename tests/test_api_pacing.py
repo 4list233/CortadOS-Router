@@ -195,6 +195,39 @@ class MoneyRules(PacingBase):
                                                         local=None), [])
 
 
+T_SPLIT = copy.deepcopy(T_ON)
+T_SPLIT["selection"]["standard_usage_split"] = {"enabled": True}        # the shipped table: pacing and the live split on
+
+
+class _LiveSplit:
+    """The same pacing with selection.standard_usage_split on (owner 2026-12-03; tests/test_standard_usage_live.py):
+    the grant's share of the split is the one its plan needs, the subscriptions share the rest by room. Mixed in
+    before a test class so its assertions run unchanged on the shipped table."""
+    TABLE = T_SPLIT
+
+    def setUp(self):
+        super().setUp()
+        from cortados_router import standard_usage as su
+        inputs = {"demand": su.demand_from_routes([], {}, self.now), "owner_pct_h": {}, "errors": [], "cost_factor": {}}
+        p = mock.patch.object(su, "inputs", return_value=inputs)
+        p.start(); self.addCleanup(p.stop)
+
+
+class PacingWithTheLiveSplit(_LiveSplit, Pacing):
+    def test_the_subscriptions_keep_their_own_proportions(self):
+        # their own proportions are now the room split's (T_OFF ranks by the rules the split replaces)
+        self.audit_state(api_used=40.0, api_h_left=100.0, burns={(core.API_LANE, "grant"): 0.4})
+        on = self.lanes(n=1500)
+        off = self.lanes(n=1500, allowed=SERVED)
+        share = lambda c: c["codex"] / (c["codex"] + c["claude#b"])
+        self.assertAlmostEqual(share(on), share(off), delta=0.06)
+        self.assertGreater(on["codex"], 0); self.assertGreater(on["claude#b"], 0)
+
+
+class MoneyRulesWithTheLiveSplit(_LiveSplit, MoneyRules):
+    pass
+
+
 class FlagOffIsV21(PacingBase):
     """The flag off decides exactly what table v21 decided, field for field, on the route tests' states and more."""
 
