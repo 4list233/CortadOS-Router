@@ -151,6 +151,9 @@ The owner must resolve this conflict before installation. Full figures remain in
   `tiering.quality_references` cohort, as every other knot already is. No weight, pin or tuned number. Old
   catalogs keep the old meaning. On the same copied-state replay, Fable picks fell to the reviewer's level and
   none had a cheaper qualifying route; Opus 5.5 takes the hard code work back.
+- **Unusable quality cohort.** With `quality_reference_index` in the catalog, `core.py table` and `build_tiers.py`
+  refuse a `tiering.quality_references` that is missing, empty or matches no catalog model. A running router warns
+  once and caps the hardest-task bar at the catalog's highest quality reference instead of removing the cap.
 - **Context window (medium).** Plain Claude 5.5 and Fable 5.2 ids keep the proven 200k subscription window.
 - **Rollback names (low).** Mid-rollback (previous tables, this code), `sub/sonnet`, `sub/haiku` and `sub/fable`
   fall back to the id each named before (`routing.SUB_ALIAS_PREVIOUS`) when the new one is not served.

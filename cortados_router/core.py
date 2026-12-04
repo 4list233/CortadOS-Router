@@ -377,11 +377,6 @@ def model_scores() -> dict[str, Any] | None:
         return None
 
 
-def _family_key(name: str) -> str:
-    """A quality-reference name as the catalog's family id (build_tiers.family: lower case, '.' and '_' as '-')."""
-    return name.strip().lower().replace(".", "-").replace("_", "-")
-
-
 def prompt_price(c: dict[str, Any], input_tokens: int) -> Any:
     """A route's blended price for a prompt of `input_tokens`: the published long-prompt rate above its threshold
     (Claude Haiku 5.5 bills a prompt over 100k input tokens, cache reads and writes included, at 5x), else the
@@ -392,8 +387,12 @@ def prompt_price(c: dict[str, Any], input_tokens: int) -> Any:
     return c.get("price")
 
 
+_quality_cap_warned = False   # one warning per outage of the setting, not one per request
+
+
 def required_index(t: dict[str, Any], ms: dict[str, Any], use_case: str, D: int | None, band: str, *, best_available: float | None = None) -> float:
     """Continuous requirement: interpolate over D through the knots; never below the reference of the band the hard rules chose."""
+    global _quality_cap_warned
     refs = ms.get("quality_reference_index", ms["reference_index"])
     by_score = bool((t.get("selection") or {}).get("ceiling_by_score"))
     best = max((m["index"].get(use_case, m["index"]["general"]) for m in ms["models"] if by_score or not m["ceiling"]), default=100.0)
@@ -403,12 +402,15 @@ def required_index(t: dict[str, Any], ms: dict[str, Any], use_case: str, D: int 
         # The "best" knot means the best of the pinned quality cohort, as every other knot does: a newer, stronger
         # model joining the catalog must not raise what the hardest tasks need (review of a4907e5: Fable 5.2 at 100
         # took the D>=10 work Opus 5.5 cleared). Old catalogs keep the old meaning.
-        cohort = {_family_key(f) for fams in ((t.get("tiering") or {}).get("quality_references") or {}).values()
-                  for f in fams}
-        top = [m["index"].get(use_case, m["index"]["general"]) for m in ms["models"]
-               if _family_key(m.get("family", "")) in cohort and (by_score or not m["ceiling"])]
-        if top:
-            best = min(best, max(top))
+        cohort = index_scale.quality_cohort(t, ms["models"])
+        if not cohort and not _quality_cap_warned:
+            print(f"router: {index_scale.QUALITY_REFERENCES_HELP}. Until then the hardest-task bar is capped at the "
+                  "catalog's highest quality reference.", file=_compat_sys.stderr, flush=True)
+        _quality_cap_warned = not cohort
+        # No usable cohort: cap at the highest quality reference the catalog itself carries. It was built from the pinned
+        # cohort, so it needs no setting, never follows a newer model, and is never below any other knot or band floor.
+        best = min(best, max(row.get(use_case, row["general"]) for row in (
+            [m["index"] for m in cohort] or refs.values())))
     val = lambda ref: best if ref in ("best_non_ceiling", "best") else refs[ref].get(use_case, refs[ref]["general"])
     knots = [(k["D"], val(k["ref"])) for k in t["selection"]["knots"]]
     d = knots[0][0] if D is None else max(knots[0][0], min(knots[-1][0], D))
@@ -2680,7 +2682,11 @@ if __name__ == "__main__":
         d = decide(" ".join(sys.argv[2:])); r = resolve(d)
         print(json.dumps({"decision": d, "route": r}, indent=1)); print(footer(r, d))
     elif cmd == "table":
-        t = table(); print("table v", t.get("version"), "ok" if not _table_error else _table_error)
+        t, ms = table(), model_scores() or {}
+        # Checked here, not in validate_table: that runs inside live requests, which keep a safe cap instead (required_index).
+        if "quality_reference_index" in ms and not index_scale.quality_cohort(t, ms["models"]):
+            sys.exit(f"table v {t.get('version')} refused: {index_scale.QUALITY_REFERENCES_HELP}")
+        print("table v", t.get("version"), "ok" if not _table_error else _table_error)
     elif cmd == "standard":
         # Scarcity v2 (#147): each pool's standardized usage from the cached reading (cache-only; run it on a COPIED
         # CORTADOS_HOME, never the live one, per AGENTS.md).

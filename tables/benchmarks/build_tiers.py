@@ -287,7 +287,12 @@ def main(argv: list[str] | None = None) -> int:
         nudge = ((sentiment.get(f) or {}).get(u) or {}).get("points", 0.0) if u != "general" else 0.0
         return round(min(100.0, max(0.0, raw + nudge * policy_scale[u])), 1)                     # 100 = the best model anyone has published results for, on this use case
     skills = {s: fit({k: v for k, v in bm.items() if k[1] == s}, cfg.get("ridge", 1.5))[0] for s in ("code", "agentic", "reasoning", "chat")}
-    missing = [m for ms in list(refs.values()) + list((cfg.get("quality_references") or {}).values())
+    # Never fall back to the band labels: they move with the line-up, the quality cohort must not.
+    quality_refs = cfg.get("quality_references")
+    if not isinstance(quality_refs, dict) or not all(quality_refs.get(b) for b in ("R1", "R2", "R3", "R4")):
+        print("tier build refused:", index_scale.QUALITY_REFERENCES_HELP, file=sys.stderr)
+        return 1
+    missing = [m for ms in list(refs.values()) + list(quality_refs.values())
                for m in ms if family(m) not in overall]
     if missing:
         print("reference models without benchmark data:", missing, file=sys.stderr)
@@ -332,7 +337,7 @@ def main(argv: list[str] | None = None) -> int:
                 seen.add((e["lane"], e.get("pool"))); tail.append({**e, "fail_up": True})
         return chosen + tail[:3]
     bands = {b: {k or "default": pick(b, k) for k in [None, *WORK_KIND_SKILLS]} for b in order}
-    ceiling_floor = min(overall[family(m)] for m in (cfg.get("quality_references") or refs)["R4"])
+    ceiling_floor = min(overall[family(m)] for m in quality_refs["R4"])
     ps = price_and_speed()
     scored = []
     for x in fams:
@@ -347,7 +352,9 @@ def main(argv: list[str] | None = None) -> int:
                        "index": {u: index(u, f) for u in ability}, "use_case_benchmarks": {u: evidence[u][f] for u in evidence}, "reach": x["reach"]})
     scored.sort(key=lambda m: -m["index"]["general"])
     refs_index = {b: {u: min(index(u, family(m)) for m in ms) for u in ability} for b, ms in refs.items()}
-    quality_refs = cfg.get("quality_references") or refs
+    if not index_scale.quality_cohort(table, scored):
+        print("tier build refused:", index_scale.QUALITY_REFERENCES_HELP, file=sys.stderr)
+        return 1
     quality_index = {b: {u: min(index(u, family(m)) for m in ms) for u in ability}
                      for b, ms in quality_refs.items()}
     local_ranked, local_unranked = local_proxies(overall, n_obs, index, list(ability), cfg.get("min_benchmarks", 3))

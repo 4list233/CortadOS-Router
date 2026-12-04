@@ -1,8 +1,18 @@
 """Current-model preference is conditional, never a quality or capacity bypass."""
-import unittest
+import contextlib
 import copy
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
 from unittest.mock import patch
 from cortados_router import current_models, core
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 class CurrentModels(unittest.TestCase):
@@ -126,10 +136,62 @@ class QualityCohortBest(unittest.TestCase):
         ms = {k: v for k, v in self.MS.items() if k != "quality_reference_index"}
         self.assertEqual(core.required_index(self.T, ms, "general", 10, "R3"), 100)
 
-    def test_no_scored_cohort_member_leaves_best_uncapped(self):
-        t = copy.deepcopy(self.T)
-        t["tiering"]["quality_references"] = {"R4": ["gone"]}
-        self.assertEqual(core.required_index(t, self.MS, "general", 10, "R3"), 100)
+    def _broken(self):
+        """Every way the setting can fail to name a catalog model."""
+        for label, refs in (("missing", None), ("empty", {}), ("empty bands", {"R3": [], "R4": []}),
+                            ("no match", {"R4": ["gone"]}), ("null band", {"R4": None}), ("not a map", ["top-1"])):
+            t = copy.deepcopy(self.T)
+            if refs is None:
+                del t["tiering"]["quality_references"]
+            else:
+                t["tiering"]["quality_references"] = refs
+            yield label, t
+
+    def test_unusable_cohort_keeps_a_safe_cap_and_warns_once(self):
+        for label, t in self._broken():
+            with self.subTest(label), patch.object(core, "_quality_cap_warned", False), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                for _ in range(3):
+                    self.assertEqual(core.required_index(t, self.MS, "general", 10, "R3"), 70)
+                self.assertEqual(core.required_index(t, self.MS, "general", 10, "R3", best_available=60), 60)
+                self.assertEqual(err.getvalue().count("tiering.quality_references"), 1)
+
+    def test_healthy_and_old_catalogs_do_not_warn(self):
+        old = {k: v for k, v in self.MS.items() if k != "quality_reference_index"}
+        with patch.object(core, "_quality_cap_warned", False), contextlib.redirect_stderr(io.StringIO()) as err:
+            core.required_index(self.T, self.MS, "general", 10, "R3")
+            for _, t in self._broken():
+                self.assertEqual(core.required_index(t, old, "general", 10, "R3"), 100)
+        self.assertEqual(err.getvalue(), "")
+
+    def test_table_command_refuses_an_unusable_cohort(self):
+        old = {k: v for k, v in self.MS.items() if k != "quality_reference_index"}
+        real = json.loads((ROOT / "tables/routing-table.json").read_text())
+        with tempfile.TemporaryDirectory() as tmp:
+            table, gen = Path(tmp) / "routing-table.json", Path(tmp) / "gen"
+            gen.mkdir()
+
+            def run(refs, ms):
+                real["tiering"].pop("quality_references", None)
+                if refs is not None:
+                    real["tiering"]["quality_references"] = refs
+                table.write_text(json.dumps(real))
+                (gen / "model-scores.generated.json").write_text(json.dumps(dict(ms, generated="2099-01-01 00:00")))
+                return subprocess.run(
+                    [sys.executable, "-B", str(ROOT / "cortados_router/core.py"), "table"], capture_output=True, text=True,
+                    env=dict(os.environ, CORTADOS_HOME=tmp, CORTADOS_ROUTING_TABLE=str(table),
+                             CORTADOS_ROUTER_GENERATED=str(gen), CORTADOS_SCARCITY_REFRESH="off"))
+
+            for refs in (None, {}, {"R4": ["gone"]}):
+                with self.subTest(refs=refs):
+                    r = run(refs, self.MS)
+                    self.assertNotEqual(r.returncode, 0, r.stdout)
+                    self.assertNotIn(" ok", r.stdout)
+                    self.assertIn("add", r.stderr)
+                    self.assertIn("tiering.quality_references", r.stderr)
+                    self.assertNotIn("Traceback", r.stderr)
+                    self.assertIn(" ok", run(refs, old).stdout)          # an old catalog does not use the setting
+            self.assertIn(" ok", run(self.T["tiering"]["quality_references"], self.MS).stdout)
 
 
 class LongPromptPrice(unittest.TestCase):
