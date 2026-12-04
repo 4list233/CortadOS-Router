@@ -119,7 +119,14 @@ def price_and_speed() -> dict[str, dict[str, float]]:
                 continue
             if v > 0:
                 acc[family(r["model_name_as_published"])][r["benchmark"]].append(v)
-    return {f: {k: round(statistics.median(v), 3) for k, v in d.items()} for f, d in acc.items()}
+    out = {f: {k: round(statistics.median(v), 3) for k, v in d.items()} for f, d in acc.items()}
+    # Reviewed primary-source Standard rates supersede carried AA prices.
+    published = json.loads((Path(__file__).parent / "published-prices.json").read_text())
+    for f, row in published["models"].items():
+        inp, output = index_scale._positive(row["input"]), index_scale._positive(row["output"])
+        out.setdefault(f, {}).update(price_1m_blended_3_to_1_usd=(3 * inp + output) / 4,
+                                     price_source=published["source"], price_checked=published["checked"])
+    return out
 
 
 def fit(benchmarks: dict, ridge: float = 1.5, with_difficulty: bool = False):
@@ -248,7 +255,11 @@ def main(argv: list[str] | None = None) -> int:
             ability[u][f] = num / den
             evidence[u][f] = n
     top = {u: max(v.values()) for u, v in ability.items()}
-    policy_scale = index_scale.calibrate(cfg["policy_index_anchor"], ability, top)
+    try:
+        policy_scale = index_scale.calibrate(cfg["policy_index_anchor"], ability, top)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     # community sentiment (tables/community/SPEC.md): a bounded nudge per (family, use case), applied to the use-case index only
     if keep_sentiment:
         try:
@@ -321,7 +332,8 @@ def main(argv: list[str] | None = None) -> int:
             continue
         pf = ps.get(f) or {}
         scored.append({"family": f, "benchmarks": n_obs[f], "proxy": x.get("proxy", False), "ceiling": overall[f] >= ceiling_floor,
-                       "price_1m_blended_usd": pf.get("price_1m_blended_3_to_1_usd"), "tokens_per_s": pf.get("output_tokens_per_second"), "ttft_s": pf.get("time_to_first_token_s"),
+                       "price_1m_blended_usd": pf.get("price_1m_blended_3_to_1_usd"),
+                       **({k: pf[k] for k in ("price_source", "price_checked")} if pf.get("price_source") else {}), "tokens_per_s": pf.get("output_tokens_per_second"), "ttft_s": pf.get("time_to_first_token_s"),
                        "index": {u: index(u, f) for u in ability}, "use_case_benchmarks": {u: evidence[u][f] for u in evidence}, "reach": x["reach"]})
     scored.sort(key=lambda m: -m["index"]["general"])
     refs_index = {b: {u: min(index(u, family(m)) for m in ms) for u in ability} for b, ms in refs.items()}
@@ -329,6 +341,8 @@ def main(argv: list[str] | None = None) -> int:
     _write_atomic(generated_dir() / "model-scores.generated.json", json.dumps({
         "generated": time.strftime("%Y-%m-%d %H:%M"), "scale": "index 100 = best published model on that use case (any vendor, reachable or not); from public benchmarks only",
         "use_cases": {u: v["what"] for u, v in uc["use_cases"].items()}, "use_case_benchmarks_missing_from_data": unknown,
+        "policy_face_cohort": [{"family": f, "baseline": v, "current": index("general", f)}
+                               for f, v in cfg.get("policy_face_cohort", {}).items() if f in ability["general"]],
         "policy_index_scale": policy_scale, "reference_index": refs_index, "models": scored, "unranked": [{"family": x["family"], "reach": x["reach"]} for x in fams if x.get("band") is None],
         "local_models": local_ranked, "local_unranked": local_unranked}, indent=1))
     cols = ["general", *uc["use_cases"]]

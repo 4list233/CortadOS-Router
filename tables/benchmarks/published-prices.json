@@ -1,0 +1,23 @@
+{
+  "source": "https://aistudio.google.com/docs/pricing",
+  "checked": "2026-12-04",
+  "basis": "Standard paid tier USD per million tokens; output includes thinking. List-price-equivalent accounting, not a claim of Cursor billing. Argon redirects to Carbon at Carbon rates effective 2026-12-15.",
+  "models": {
+    "gemini-4-neon": {
+      "input": 3,
+      "output": 15
+    },
+    "gemini-4-carbon": {
+      "input": 4,
+      "output": 20
+    },
+    "gemini-4-argon": {
+      "input": 4,
+      "output": 20
+    },
+    "gemini-4-hydrogen": {
+      "input": 1.5,
+      "output": 7.5
+    }
+  }
+}

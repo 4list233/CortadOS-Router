@@ -37,11 +37,33 @@ def points(scores: dict, value: float, use_case: str = "general") -> float:
 
 
 def calibrate(anchor: dict, ability: dict, top: dict) -> dict:
-    """Current unnudged anchor / its pinned legacy index, for each use case.
+    """Median reference-family ratio; a missing anchor refuses before publication."""
+    from statistics import median
+    models = anchor.get("models") or {anchor["family"]: anchor["index"]}
+    cases = set(ability) | {u for baseline in models.values() for u in baseline}
+    scales = {}
+    for u in sorted(cases):
+        ratios = []
+        for family, baseline in models.items():
+            try:
+                current = _positive(round(100.0 * ability[u][family] / _positive(top[u]), 1))
+                ratios.append(current / _positive(baseline[u]))
+            except (KeyError, ValueError, TypeError) as exc:
+                raise ValueError(f"policy calibration refused: {family} / {u} missing or invalid; previous tables retained") from exc
+        scales[u] = median(ratios)
+    return scales
 
-    Round the anchor as index() does: rebuilding the legacy inputs is identity.
-    Missing/zero anchor evidence refuses publication rather than guessing a scale.
+
+def face_floor(scores: dict, value: float) -> float:
+    """Cap the converted floor at the weakest still-scored legacy-admitted family.
+
+    The pinned cohort is independent of the current fit; no model-specific exception.
+    Missing metadata retains legacy behavior.
     """
-    family, baseline = anchor["family"], anchor["index"]
-    return {u: _positive(round(100.0 * values[family] / _positive(top[u]), 1))
-               / _positive(baseline[u]) for u, values in ability.items()}
+    floor = points(scores, value)
+    cohort = scores.get("policy_face_cohort", [])
+    for row in cohort:
+        baseline, current = _positive(row["baseline"]), _positive(row["current"])
+        if baseline >= value:
+            floor = min(floor, current)
+    return floor

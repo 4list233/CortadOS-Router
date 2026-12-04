@@ -3,7 +3,7 @@
 The benchmark scores and bands were rebuilt from public data on 2026-12-04. The tables in use were the committed
 seed, built 2026-11-24 from scores fetched 2026-10-13. The new tables are **not installed**: they were written to a
 separate staging directory (`CORTADOS_ROUTER_GENERATED`, outside the checkout and outside `~/.cortados`). Read
-the scale-safety follow-up below before installing. The original staging directory is unsafe with legacy runtime policy; use the rebuilt `band-refresh-20261204-safe` bundle only after deploying this branch's code.
+the scale-safety follow-up below before installing. The original staging directory is unsafe with legacy runtime policy; the `band-refresh-20261204-safe` bundle also failed independent review. The candidate is now `band-refresh-20261204-safe2`; see [review remediation](MODEL-BANDS-REFRESH-REMEDIATION-20261204.md). It is not release-approved.
 
 ## What was run
 
@@ -330,7 +330,7 @@ CORTADOS_HOME=$(mktemp -d) CORTADOS_SCARCITY_REFRESH=off python3 -B -m tests.ban
 | Gemini 4 Argon (Cursor) | 0 | 72 |
 | Gemini 4 Neon (Cursor) | 0 | 60 |
 
-Counts divided by 420 give model share. Lane shares: Cursor **59.05% -> 93.33%**, Codex **20.95% -> 0.95%**,
+**Historical no-usage synthetic experiment, NOT a prediction of live lane shares.** With no readings the standardized-capacity split cannot operate. Counts divided by 420 give model share. In that artificial fallback-only experiment: Cursor **59.05% -> 93.33%**, Codex **20.95% -> 0.95%**,
 Claude **20.00% -> 5.71%**. At 3,000 input + 1,000 output tokens per decision (matching blended 3:1 prices),
 old list-price-equivalent cost is **$7.7482**. New known-price subtotal is **$2.4608 for 360 calls**, plus
 **60 unpriced Neon calls**: total **$2.4608 + 0.24 x Neon's blended $/1M**. Do not claim a percentage saving or
@@ -349,7 +349,7 @@ Native-only lane shares: Codex **77.14% -> 68.57%**, Claude **22.86% -> 31.43%**
 list-price-equivalent **$10.6808 -> $11.4544 (+7.24%)**. The refresh changes relative capability and removes aged
 nudges, not only normalization; restoring units does not promise identical new-catalog routes or cheaper totals.
 
-### Final installation procedure (not executed)
+### Previous installation procedure (superseded by review remediation; not executed)
 
 1. Deploy this branch's runtime **first**, restart long-running router/provider processes under normal operator
    control, and run the full regression/integration gate before promotion (not run in this worker's scoped task).

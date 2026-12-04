@@ -64,10 +64,11 @@ class IndexScaleTests(unittest.TestCase):
         with patch.object(core, "model_scores", return_value=ms), patch.object(core, "lane_health", return_value={}):
             self.assertEqual(core.resolve(dec())["chosen"]["model"], "cheap")
             del ms["policy_index_scale"]
-            self.assertEqual(core.resolve(dec())["chosen"]["model"], "unpriced")
+            # Fix 1 intentionally also closes the legacy unpriced fallback.
+            self.assertEqual(core.resolve(dec())["chosen"]["model"], "cheap")
 
     def test_missing_anchor_refuses_build(self):
-        with self.assertRaises(KeyError):
+        with self.assertRaisesRegex(ValueError, "policy calibration.*absent.*general"):
             index_scale.calibrate({"family": "absent", "index": {"general": 50}},
                                   {"general": {"other": 2}}, {"general": 4})
         for value in (0, -1, True, float("nan"), float("inf")):

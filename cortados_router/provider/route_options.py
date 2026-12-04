@@ -111,7 +111,7 @@ def cloud_section(core, band: str, *, now: float | None = None) -> dict[str, Any
     sel = (core.table().get("selection") or {})
     face = _num(sel.get("interactive_min_general_index"))
     if face is not None:
-        face = index_scale.points(ms, face)
+        face = index_scale.face_floor(ms, face)
     served = routing.served_routes(core)                  # the provider's own allowlist (claude-cli, codex-cli)
     accounts = core._vendor_accounts("claude", "claude", "claude-cli")
     codex = routing.codex_accounts(core)
