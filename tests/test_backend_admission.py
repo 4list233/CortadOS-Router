@@ -945,10 +945,15 @@ class EndpointTests(EndpointBase):
     def test_the_rebuild_path_answers_a_full_cap_retryably_and_the_retry_works(self):
         with cap(1):
             code, raw, _ = self.ask("hi", conv="p")
+            self.assertEqual(code, 200, raw)
             s, = self.reg.sessions.values()
-            with self.reg._lock:
-                self.reg._retire_locked(s, time.time())
-            s.close()
+            with s.lock:                               # _retire_locked requires ownership of the turn
+                with self.reg._lock:
+                    self.assertTrue(self.reg._retire_locked(s, time.time()))
+                s.close()
+            # close() waits for the CLI root, not its MCP helper. Admission correctly
+            # charges that helper until it exits; establish empty capacity before filling it.
+            self.assertTrue(until(lambda: self.mb() == 0), self.reg.admission_view())
             self.fill(1)
             msgs = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": json.loads(raw)["content"]},
                     {"role": "user", "content": "back"}]
@@ -959,7 +964,9 @@ class EndpointTests(EndpointBase):
             self.assertNotEqual(hd.get("x-should-retry"), "false")
             for x in list(self.reg.sessions.values()):
                 self.reg.drop(x)
-            self.assertEqual(self.request(body, **h)[0], 200)
+            self.assertTrue(until(lambda: self.mb() == 0), self.reg.admission_view())
+            code, raw, _ = self.request(body, **h)
+            self.assertEqual(code, 200, raw)
 
     def test_a_real_backend_is_counted_until_its_process_is_gone(self):
         self.fill(1)
