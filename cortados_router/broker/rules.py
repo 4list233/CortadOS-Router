@@ -2,17 +2,21 @@
 
 After the owner approves the same call shape `suggest_after` times (3) the broker SUGGESTS a rule; only the owner's
 `rule_accept` on `owner.sock` makes one. A rule lets an identical shape run without asking, bounded: exact server and
-tool, every manifest-declared target field present with the identical canonical value, class `write` or `outward`
+tool, every manifest-declared target field present with the identical canonical value (on a `confirm: always` server:
+every ARGUMENT identical, the full call hash, so no cc, body or attachment is ever added unasked), class `write` or `outward`
 (never `destructive`, `spend` or an unknown tool), tier `owner-unattended`, run not tainted, `uses_left > 0`
 (`max_uses`, 10), not past `max_age_s` (24 h). Everything is in memory only: a restart forgets every rule, suggestion
 and count (D-B23). An outward rule-allowed call still needs the band floor (policy.py checks it before `use`).
 
 OD-1 is open; this module implements its written defaults: approvals count across tasks within one boot; "identical"
-means the declared target fields only; 3 / 10 / 24 h, owner-tunable within the bounds below.
+means the whole call on `confirm: always` servers and the declared target fields elsewhere; 3 / 10 / 24 h, owner-tunable
+within the bounds below.
 
 Audit: `rule_suggested`, `rule_accepted`, `rule_used`, `rule_removed`, `rule_expired`, each durable before the state
-change it records takes effect; `call_hash` on them is the SHA-256 of the canonical target values, never the values.
+change it records takes effect; `call_hash` on them is the SHA-256 of what the rule covers (the call, or its canonical
+target values), never the values.
 """
+import itertools
 import json
 import threading
 from collections import namedtuple
@@ -25,7 +29,22 @@ DEFAULTS = RulesConfig(3, 10, 86400)
 _BOUNDS = {"suggest_after": (2, 100), "max_uses": (1, 100), "max_age_s": (1, 7 * 86400)}
 RULE_TIER = "owner-unattended"
 RULE_CLASSES = ("write", "outward")      # 5.6: never destructive, spend or an unknown tool
-Shape = namedtuple("Shape", "server tool target key")   # target: {field: value}; key: canonical, hashable
+# target: {field: value}; covers: every argument on a `confirm: always` server, else None; key: canonical, hashable
+Shape = namedtuple("Shape", "server tool target covers key")
+PAGE_BYTES = 512 * 1024     # half owner.sock's 1 MiB answer: one page plus any single item (policy.MAX_SHOWN) still fits
+
+
+def page(items, after):
+    """(the (seq, value) pairs past `after` that fit one owner.sock answer, the cursor of the next page or None)."""
+    out, size = [], 0
+    for seq, value in sorted(items, key=lambda item: item[0]):
+        if seq <= after:
+            continue
+        size += len(json.dumps(value)) + 2
+        if out and size > PAGE_BYTES:
+            return out, out[-1][0]
+        out.append((seq, value))
+    return out, None
 
 
 class RuleError(Exception):
@@ -62,10 +81,10 @@ def _targets(manifest_value):
 
 
 class Rule:
-    __slots__ = ("rule_id", "shape", "target_hash", "uses_left", "deadline", "accepted_at")
+    __slots__ = ("rule_id", "seq", "shape", "target_hash", "uses_left", "deadline", "accepted_at")
 
-    def __init__(self, rule_id, shape, target_hash, uses_left, deadline, accepted_at):
-        self.rule_id, self.shape, self.target_hash = rule_id, shape, target_hash
+    def __init__(self, rule_id, seq, shape, target_hash, uses_left, deadline, accepted_at):
+        self.rule_id, self.seq, self.shape, self.target_hash = rule_id, seq, shape, target_hash
         self.uses_left, self.deadline, self.accepted_at = uses_left, deadline, accepted_at
 
     def __repr__(self):
@@ -78,14 +97,20 @@ class Rules:
             raise RuleError("config_invalid:rules")
         self._log, self._clock, self._config = log, clock, config
         self._targets = _targets(manifest_value)
+        self._exact = frozenset(s["name"] for s in manifest_value["servers"] if s.get("confirm") == "always")
+        self._seq = itertools.count(1)
         self._mu = threading.RLock()
         self._counts = {}           # shape key -> approvals seen this boot
-        self._suggested = {}        # rule_id -> (shape, target hash, approvals seen)
+        self._suggested = {}        # rule_id -> (shape, target hash, approvals seen, seq)
         self._rules = {}            # rule_id -> Rule
 
     @property
     def config(self):
         return self._config
+
+    def next_seq(self) -> int:
+        """The order `pending` and `rule_list` page by: one counter, so a cursor never skips or repeats an item."""
+        return next(self._seq)
 
     # -- shapes
     def shape(self, server, tool, args, cls):
@@ -100,13 +125,15 @@ class Rules:
             key = (server, tool, json.dumps(target, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
                                             allow_nan=False))
             connectors.call_hash(server, tool, target)      # the same value rules as an exact-call approval
+            if server in self._exact:
+                return Shape(server, tool, target, args, (server, tool, connectors.call_hash(server, tool, args)))
         except (TypeError, ValueError, RecursionError):
             return None
-        return Shape(server, tool, target, key)
+        return Shape(server, tool, target, None, key)
 
     @staticmethod
     def _hash(shape) -> str:
-        return connectors.call_hash(shape.server, shape.tool, shape.target)
+        return connectors.call_hash(shape.server, shape.tool, shape.target if shape.covers is None else shape.covers)
 
     @staticmethod
     def eligible(tier, tainted) -> bool:
@@ -119,7 +146,7 @@ class Rules:
         with self._mu:
             seen = self._counts.get(shape.key, 0) + 1
             self._counts[shape.key] = seen
-            busy = any(s.key == shape.key for s, _h, _n in self._suggested.values()) or any(
+            busy = any(s.key == shape.key for s, _h, _n, _q in self._suggested.values()) or any(
                 r.shape.key == shape.key for r in self._rules.values())
             if seen < self._config.suggest_after or busy:
                 return None
@@ -127,13 +154,16 @@ class Rules:
             target_hash = self._hash(shape)
             self._log.append("rule_suggested", rule_id=rule_id, server=shape.server, tool=shape.tool,
                              call_hash=target_hash)
-            self._suggested[rule_id] = (shape, target_hash, seen)
+            self._suggested[rule_id] = (shape, target_hash, seen, self.next_seq())
             return rule_id
 
     def suggestions(self):
+        """(seq, what the owner sees): an exact suggestion shows every argument it would let through unasked."""
         with self._mu:
-            return [{"rule_id": rid, "server": s.server, "tool": s.tool, "target": dict(s.target), "approvals_seen": n}
-                    for rid, (s, _h, n) in self._suggested.items()]
+            return [(seq, dict({"rule_id": rid, "server": s.server, "tool": s.tool, "target": dict(s.target),
+                                "approvals_seen": n, "exact": s.covers is not None},
+                               **({} if s.covers is None else {"args": s.covers})))
+                    for rid, (s, _h, n, seq) in self._suggested.items()]
 
     # -- owner ops (owner.sock, cortadosadmin only)
     def accept(self, rule_id, principal):
@@ -141,7 +171,7 @@ class Rules:
             found = self._suggested.get(rule_id) if isinstance(rule_id, str) else None
             if found is None:
                 raise RuleError("rule_not_found")
-            shape, target_hash, _seen = found
+            shape, target_hash, _seen, _seq = found
             if self._targets.get((shape.server, shape.tool)) is None:
                 raise RuleError("rule_refused:targets")
             approved_at = audit.utc(self._clock.wall())
@@ -150,7 +180,7 @@ class Rules:
                              approved_at=approved_at)
             del self._suggested[rule_id]
             self._counts.pop(shape.key, None)
-            self._rules[rule_id] = Rule(rule_id, shape, target_hash, self._config.max_uses,
+            self._rules[rule_id] = Rule(rule_id, self.next_seq(), shape, target_hash, self._config.max_uses,
                                         audit.Deadline(self._clock, self._config.max_age_s), approved_at)
             return rule_id
 
@@ -164,10 +194,19 @@ class Rules:
             del self._rules[rule_id]
 
     def list(self):
+        return [value for _seq, value in self._listed()]
+
+    def list_page(self, after=0) -> dict:
+        found, more = page(self._listed(), after)
+        return {"rules": [value for _seq, value in found], "next": more}
+
+    def _listed(self):
         with self._mu:
             self._sweep()
-            return [{"rule_id": r.rule_id, "server": r.shape.server, "tool": r.shape.tool, "target": dict(r.shape.target),
-                     "uses_left": r.uses_left, "accepted_at": r.accepted_at} for r in self._rules.values()]
+            return [(r.seq, {"rule_id": r.rule_id, "server": r.shape.server, "tool": r.shape.tool,
+                             "target": dict(r.shape.target), "exact": r.shape.covers is not None,
+                             "call_hash": r.target_hash, "uses_left": r.uses_left, "accepted_at": r.accepted_at})
+                    for r in self._rules.values()]
 
     # -- matching (policy.py, under its decision lock)
     def _expire(self, rule):

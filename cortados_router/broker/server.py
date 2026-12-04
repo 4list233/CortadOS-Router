@@ -517,8 +517,8 @@ class Broker:
 
     # -- owner.sock (cortadosadmin only). No op returns a stored value; secrets, sign-in and starts are stages 3-4.
     def owner_handlers(self):
-        def pending(_req):
-            return dict(self.policy.pending(), ok=True)
+        def pending(req):
+            return dict(self.policy.pending(req.get("after", 0)), ok=True)
 
         def approve(req):
             return self.policy.approve(req["ask_id"], req.get("class"), self.admin)
@@ -529,8 +529,8 @@ class Broker:
         def rule_accept(req):
             return {"ok": True, "rule_id": self.rules.accept(req["rule_id"], self.admin)}
 
-        def rule_list(_req):
-            return {"ok": True, "rules": self.rules.list()}
+        def rule_list(req):
+            return dict(self.rules.list_page(req.get("after", 0)), ok=True)
 
         def rule_remove(req):
             self.rules.remove(req["rule_id"], self.admin)
@@ -538,7 +538,7 @@ class Broker:
 
         def status(_req):
             return {"ok": True, "serving": self.closed is None, "live_tokens": self.tokens.live_count(),
-                    "pending": len(self.policy.pending()["asks"]), "rules": len(self.rules.list()),
+                    "pending": self.policy.pending_count(), "rules": len(self.rules.list()),
                     "band_floor": self.policy.band_floor, "unaudited_refusals": self.unaudited_refusals}
 
         def audit_verify(_req):

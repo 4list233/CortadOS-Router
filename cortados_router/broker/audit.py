@@ -252,10 +252,10 @@ class Deadline:
 FIELDS = ("v", "history_id", "seq", "wall_time", "event", "epoch", "genesis_mode", "prev_terminal_checkpoint", "segment",
           "anchor_seq", "anchor_hash", "repair", "task_id", "token_id", "principal", "tier", "scope", "expires_at",
           "listener", "peer_ip", "server", "tool", "call_hash", "call_id", "approval_id", "rule_id", "decision", "reason",
-          "approving_principal", "approved_at", "secret_name", "operation_id", "prev_hash", "record_hash")
+          "approving_principal", "approved_at", "secret_name", "operation_id", "count", "prev_hash", "record_hash")
 CALLER_FIELDS = ("task_id", "token_id", "principal", "tier", "scope", "expires_at", "listener", "peer_ip", "server", "tool",
                  "call_hash", "call_id", "approval_id", "rule_id", "decision", "reason", "approving_principal",
-                 "approved_at", "secret_name", "operation_id")
+                 "approved_at", "secret_name", "operation_id", "count")
 _NAME_FIELDS = ("server", "tool", "secret_name")
 _COMMON = frozenset({"v", "history_id", "seq", "wall_time", "event", "epoch", "prev_hash", "record_hash"})
 
@@ -290,7 +290,8 @@ _POLICY_TEXT = {
 # A request refused at a listener (6.4), possibly before any task, server or tool is known.
 _REQUEST_REFUSALS = frozenset(
     "token_unknown token_expired token_revoked broker_restarted server_out_of_scope relay_stamp_mismatch peer_ip_mismatch "
-    "listener_kind_mismatch host_header_refused origin_refused http_route_refused".split())
+    "listener_kind_mismatch host_header_refused origin_refused http_route_refused request_invalid request_too_large "
+    "method_refused".split())
 # Every fixed reason broker/adapters and gh_read_executor raise (tests/test_broker_contract.py).
 _UPSTREAM_REASONS = frozenset(
     "busy task_revoked method_refused request_too_large credential_pattern_in_output oauth_refresh_failed "
@@ -303,7 +304,8 @@ _UPSTREAM_REASONS = frozenset(
 _CALL_REASONS = frozenset(_POLICY_TEXT.values()) | _REQUEST_REFUSALS | _UPSTREAM_REASONS | frozenset(
     "policy_refused unknown_tool approval_mismatch approval_class_mismatch bot_no_connectors start_not_approved "
     "confirm_always "       # 5.5: a write-or-stronger call on a confirm-always server asks although decide allowed it
-    "start_approval_expired band_floor_unset band_unknown too_many_pending result_truncated rule clock_untrusted "
+    "start_approval_expired band_floor_unset band_unknown too_many_pending ask_too_large result_truncated rule "
+    "rule_not_found clock_untrusted "
     "secret_state_unknown store_unset store_unavailable broker_unreachable".split())
 _NAMED_REASONS = ("unknown_server", "not-signed-in", "secret_missing")      # <code>:<validated name>
 _APPROVAL_END = frozenset({"expiry", "task_end", "restart"})
@@ -380,7 +382,7 @@ _VALID = {
     "expires_at": _time_ok, "server": _name_ok, "tool": _name_ok, "call_hash": _matches(_HEX64),
     "call_id": _matches(_HEX32), "approval_id": _matches(_HEX32), "operation_id": _matches(_HEX32),
     "approving_principal": lambda v: isinstance(v, str) and v == "cortadosadmin", "approved_at": _time_ok,
-    "secret_name": _name_ok,
+    "secret_name": _name_ok, "count": _is_int,
 }
 
 _Spec = namedtuple("_Spec", "required optional decisions reasons")
@@ -411,6 +413,8 @@ _SPECS = {
     "call_decision": _spec("call_id decision",      # and _CALL, unless refused at the listener (_fields_ok)
                            "task_id server tool call_hash token_id principal approval_id rule_id peer_ip reason " + _BY,
                            ("allowed", "ask", "denied"), _CALL_REASONS),
+    "refusals_suppressed": _spec("listener decision count", "peer_ip reason task_id token_id",    # 6.4, refusals.py
+                                 ("closed", "counting", "reopened"), _REQUEST_REFUSALS),
     "call_outcome": _spec("task_id call_id decision", "token_id principal server tool call_hash approval_id reason",
                           ("succeeded", "failed", "unknown"), _CALL_REASONS),
     "secret_set": _spec("secret_name operation_id principal"),

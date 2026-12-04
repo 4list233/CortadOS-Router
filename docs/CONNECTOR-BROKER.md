@@ -1309,14 +1309,14 @@ the live evidence of §13 stage 4.
 | `host_header_refused` / `origin_refused` | `Host` not the listener's bind literal; an `Origin` header present (§6.4) | 421 / 403 |
 | `tailnet_bind_invalid` / `tailnet_bind_unavailable` / `tailnet_disabled` | configured `bind` outside `100.64.0.0/10` / `fd7a:115c:a1e0::/48`, a wildcard or a name; `EADDRNOTAVAIL` at bind or the address gone while serving; a `tailnet` mint while the listener is off | broker refuses to start / exits / mint refused |
 | `confirm_required:<server>` | a manifest entry of kind `email`, `slack` or `google-drive` without `confirm: always` (§5.5) | manifest refused at load |
-| `rule_not_found` / `rule_refused:<why>` | `rule_accept`/`rule_remove` of an unknown or expired suggestion; a suggestion whose shape fails §5.6 (undeclared targets, destructive/spend, tainted) | refused; nothing created |
+| `rule_not_found` / `rule_refused:<why>` | `rule_accept`/`rule_remove` of an unknown or expired suggestion; a rule removed or expired between its match and its use (the call is denied); a suggestion whose shape fails §5.6 (undeclared targets, destructive/spend, tainted) | refused; nothing created |
 | `config_invalid:<field>` | any other invalid broker or runner config field (`rules` bounds, `listeners`, limits) | daemon refuses to start |
 | `verify_args_refused` / `audit_unreadable` / `daemon_not_running` | `cortados-broker-verify` given any argument; the verifier run by a principal that cannot open the audit paths; the admin CLI's `audit verify` with no daemon (§6.1) | exit 1, nothing read / exit 1 / exit 1 with the offline command printed |
 | `store_unset` / `store_unavailable` | no `store`; keychain locked or file dir wrong mode | broker refuses to start / to serve |
 | `secret_missing:<profile>/<name>` | manifest references an absent secret | manifest refused at load |
 | `gh_read_config_invalid` / `gh_read_repo_not_allowed` / `gh_read_not_found` / `gh_read_rate_limited` / `gh_read_too_large` / `credential_pattern_in_output` / `gh_read_error` | executor (§7.3) | tool error |
 | `band_floor_unset` / `band_below_floor:<band>` / `band_unknown` | approved outward call without a passing floor | denied; shadow line |
-| `too_many_pending` | 21st pending ask | denied |
+| `too_many_pending` / `ask_too_large` | 21st pending ask / a call that needs the owner but is over 64 KiB as `pending` shows it (§5.2) | denied |
 | `confirm_always` | a `write`-or-stronger call on a `confirm: always` server that `decide` allowed (§5.5; stage 2c) | ask; the `call_decision` reason |
 | `ask_not_found` / `approval_class_mismatch` / `approval_mismatch` | `approve`/`deny` of an unknown, expired or already answered ask; a destructive/spend approval without its `--class` typed back, or any other class than the ask's; a grant whose task, server, tool, hash or class differs from the call (§5.2; stage 2c) | refused, nothing granted / the call denied, nothing consumed |
 | `invalid_call` / `busy` | `tools/call` arguments outside the exact-call encoding (non-JSON values, surrogates); a 9th concurrent call of a task after 10 s (§6) | denied, nothing dispatched / JSON-RPC `-32000` |

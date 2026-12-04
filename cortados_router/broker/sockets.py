@@ -163,13 +163,13 @@ MINT_SCHEMA = {
     "health": (set(), set()),
 }
 OWNER_SCHEMA = {
-    "pending": (set(), set()), "approve": ({"ask_id"}, {"class"}),
+    "pending": (set(), {"after"}), "approve": ({"ask_id"}, {"class"}),
     "deny": ({"ask_id"}, {"reason"}), "secret_set": ({"name"}, set()),
     "secret_list": (set(), set()), "secret_remove": ({"name"}, {"force"}),
     "login_start": ({"server"}, set()), "login_finish": (set(), set()),
     "start_approve": ({"task_id"}, set()), "start_deny": ({"task_id"}, set()),
     "status": (set(), set()), "audit_verify": (set(), set()), "rule_accept": ({"rule_id"}, set()),
-    "rule_list": (set(), set()), "rule_remove": ({"rule_id"}, set()),
+    "rule_list": (set(), {"after"}), "rule_remove": ({"rule_id"}, set()),
 }
 
 
@@ -201,7 +201,7 @@ def validate_request(request, kind):
                      all(type(v) is str and bool(v) for v in value) and len(set(value)) == len(value))
         elif key == "expires_at":
             valid = type(value) in (int, float) and math.isfinite(value) and value > 0
-        elif key in ("number", "per_page", "page"):
+        elif key in ("number", "per_page", "page", "after"):
             valid = type(value) is int and value > 0
         elif key == "force":
             valid = type(value) is bool
@@ -337,10 +337,10 @@ class SocketServer:
                 response = (handler(request, secret=secret) if request["op"] == "secret_set"
                             else handler(request))
                 wire = json.dumps(response, allow_nan=False).encode("utf-8")
-                if len(wire) > self.max_bytes:
-                    raise SocketError("response_too_large")
             except Exception:
                 raise SocketError("handler_failed") from None
+            if len(wire) > self.max_bytes:
+                raise SocketError("response_too_large")
         except (socket.timeout, TimeoutError):
             wire = b'{"ok":false,"reason":"request_timeout"}'
         except SocketError as exc:

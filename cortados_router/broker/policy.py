@@ -29,12 +29,13 @@ from dataclasses import dataclass
 from typing import Optional
 
 from cortados_router import connectors
-from cortados_router.broker import audit, manifest as broker_manifest
+from cortados_router.broker import audit, manifest as broker_manifest, rules as broker_rules
 
 BANDS = ("R0", "R1", "R2", "R3")
 OUTWARD = ("outward", "destructive", "spend", "unknown")    # 5.1: everything `decide` sees as outward
 ASK_TTL_S = 15 * 60         # 5.2: pending asks and grants
 MAX_PENDING = 20            # 5.2: per task
+MAX_SHOWN = 64 * 1024       # 5.2: one ask as the owner sees it. More is no reviewable call and would fill `pending`.
 BAND_MAX_AGE_S = 30 * 60    # 5.4: an older band is unknown
 ASKS_DIR = "asks"
 SHADOW = "band-shadow.jsonl"
@@ -64,7 +65,7 @@ class Decision:
 
 class _Ask:
     __slots__ = ("ask_id", "task_id", "token_id", "tier", "server", "tool", "cls", "call_hash", "args", "tainted",
-                 "unknown_tool", "confirm_always", "created_at", "deadline", "wall_cap")
+                 "unknown_tool", "confirm_always", "created_at", "deadline", "wall_cap", "seq")
 
     def __init__(self, **kw):
         for k, v in kw.items():
@@ -141,6 +142,7 @@ class Policy:
         self._asks = {}             # ask_id -> _Ask
         self._grants = {}           # (task_id, call_hash) -> _Grant
         self._tainted = set()       # task ids (5.3: never cleared)
+        self._ended = set()         # task ids whose token ended: never decided again (ids only, kept for the boot)
 
     @property
     def band_floor(self):
@@ -184,6 +186,8 @@ class Policy:
             return Decision(decision=decision, reason=reason, call_hash=digest, **dict(base, **{
                 k: v for k, v in extra.items() if k in ("ask_id", "approval_id", "rule_id")}))
 
+        if token.task_id in self._ended:        # verified just before its token ended
+            return done("denied", "token_revoked")
         if server not in token.servers:
             return done("denied", "server_out_of_scope")
         if token.tier == "bot":
@@ -207,15 +211,18 @@ class Policy:
             refused = self._band(token.task_id) if cls in OUTWARD else None
             if refused:
                 return done("denied", refused)
-            self._rules.use(rule, token.task_id, call_id)
+            try:
+                self._rules.use(rule, token.task_id, call_id)
+            except broker_rules.RuleError as exc:       # removed or expired since the match: nothing was used
+                return done("denied", exc.reason)
             return done("allowed", "rule", rule_id=rule.rule_id)
 
-        # a grant for this exact call: same task, same [server, tool, args], same class; consumed once (5.2)
+        # a grant for this exact call: same task and token, same [server, tool, args], same class; consumed once (5.2)
         grant = self._grants.get((token.task_id, call_hash))
         if grant is not None:
             ask = grant.ask
-            if (ask.task_id, ask.server, ask.tool, ask.call_hash, ask.cls) != (
-                    token.task_id, server, tool, call_hash, cls):
+            if (ask.task_id, ask.token_id, ask.server, ask.tool, ask.call_hash, ask.cls) != (
+                    token.task_id, token.token_id, server, tool, call_hash, cls):
                 return done("denied", "approval_mismatch")
             refused = self._band(token.task_id) if cls in OUTWARD else None
             if refused:
@@ -229,12 +236,14 @@ class Policy:
 
         # the owner must approve: one pending ask per exact call
         for ask in self._asks.values():
-            if ask.task_id == token.task_id and ask.call_hash == call_hash:
+            if (ask.task_id, ask.token_id, ask.call_hash) == (token.task_id, token.token_id, call_hash):
                 return done("ask", ask_reason, ask_id=ask.ask_id)
         if sum(1 for a in self._asks.values() if a.task_id == token.task_id) >= self._max_pending:
             return done("denied", "too_many_pending")
         try:
             ask = self._new_ask(token, server, tool, args, cls, call_hash, tainted, confirm)
+        except PolicyError as exc:
+            return done("denied", exc.reason)
         except OSError:
             return done("denied", "policy_refused")     # the private ask file or the shadow line could not be written
         return done("ask", ask_reason, ask_id=ask.ask_id)
@@ -245,7 +254,9 @@ class Policy:
         ask = _Ask(ask_id=audit.new_id(), task_id=token.task_id, token_id=token.token_id, tier=token.tier,
                    server=server, tool=tool, cls=cls, call_hash=call_hash, args=json.loads(json.dumps(args)),
                    tainted=tainted, unknown_tool=cls == "unknown", confirm_always=confirm, created_at=audit.utc(now),
-                   deadline=audit.Deadline(self._clock, self._ttl, cap), wall_cap=cap)
+                   deadline=audit.Deadline(self._clock, self._ttl, cap), wall_cap=cap, seq=self._rules.next_seq())
+        if len(json.dumps(ask.public())) > MAX_SHOWN:
+            raise PolicyError("ask_too_large")      # the owner sees the whole call or is not asked; nothing is cut
         if cls in OUTWARD:
             self._shadow_line(ask)
         path = os.path.join(self._asks_dir, ask.ask_id)
@@ -345,11 +356,19 @@ class Policy:
             self._changed.notify_all()
             return {"ok": True, "ask_id": ask.ask_id}
 
-    def pending(self) -> dict:
+    def pending(self, after=0) -> dict:
+        """One page of asks and rule suggestions, oldest first; `next` is the `after` of the next page, or None."""
         with self._mu:
             self._sweep()
-            return {"asks": [a.public() for a in sorted(self._asks.values(), key=lambda a: a.created_at)],
-                    "suggestions": self._rules.suggestions()}
+            items = [(a.seq, a) for a in self._asks.values()] + self._rules.suggestions()
+            found, more = broker_rules.page([(seq, v.public() if isinstance(v, _Ask) else v) for seq, v in items], after)
+            return {"asks": [v for _seq, v in found if "ask_id" in v],
+                    "suggestions": [v for _seq, v in found if "ask_id" not in v], "next": more}
+
+    def pending_count(self) -> int:
+        with self._mu:
+            self._sweep()
+            return len(self._asks)
 
     def wait_for_grant(self, ask_id, timeout_s) -> bool:
         """5.2: the MCP call holds up to `ask_hold_s` for the owner; True once this ask became a grant."""
@@ -371,9 +390,10 @@ class Policy:
 
     # -- ends
     def end_task(self, task_id, reason):
-        """The task's token ended: its asks and grants die with it (5.2)."""
+        """The task's token ended: its asks and grants die with it (5.2) and nothing is decided for it again."""
         why = "expiry" if reason == "expiry" else "task_end"
         with self._mu:
+            self._ended.add(task_id)
             for ask in [a for a in self._asks.values() if a.task_id == task_id]:
                 self._expire_ask(ask, why)
             for key in [k for k in self._grants if k[0] == task_id]:
