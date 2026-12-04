@@ -681,9 +681,12 @@ class PushOnPassTests(_Base):
         self.assert_held_unpushed(d, rec, "skipped:branch_mismatch")
 
     def test_unsafe_clone_config_is_refused(self):
+        # a path in this test's own directory that does not exist: git opens include.path, so a shared path such as
+        # /tmp/x would make the test depend on what another program left there (#182)
+        private = os.path.join(self.tmp, "no-such-path")
         for i, (key, value) in enumerate((("credential.helper", "!cat >/dev/null"), ("core.sshCommand", "true"),
-                                          ("url./tmp/x.insteadOf", self.url), ("include.path", "/tmp/x"),
-                                          ("remote.origin.pushurl", "/tmp/x"), ("core.fsmonitor", "true"))):
+                                          (f"url.{private}.insteadOf", self.url), ("include.path", private),
+                                          ("remote.origin.pushurl", private), ("core.fsmonitor", "true"))):
             with self.subTest(key=key):
                 d, rec = self.task(tid=f"t2026110812030{i}-0000003{i}")
                 self.commit(rec)
@@ -693,6 +696,31 @@ class PushOnPassTests(_Base):
                     self.assert_held_unpushed(d, rec, "skipped:git_config")
                 finally:
                     git("config", "--local", "--unset-all", key, cwd=rec["repo_dir"])
+
+    def test_unparseable_clone_config_is_refused_and_settled_to_held(self):
+        d, rec = self.task()
+        self.commit(rec)
+        self.verdict(d, rec=rec)
+        common = git("rev-parse", "--git-common-dir", cwd=rec["repo_dir"]).strip()
+        config = os.path.join(rec["repo_dir"], common, "config")
+        with open(config) as f:
+            original = f.read()
+        try:
+            with open(config, "a") as f:
+                f.write("\n[unterminated\n")
+            out = self.assert_held_unpushed(d, rec, "skipped:git_config")
+            self.assertEqual(out["reason_code"], "clone_protection_failed", out)
+            self.assertIn("could not protect the clone", out["reason"])
+            self.assertIn("bad config", out["reason"])
+            self.assertFalse(os.path.exists(rec["path"]))
+            self.assertTrue(os.path.isdir(out["path"]))
+            self.assertEqual(os.path.dirname(out["path"]), os.path.join(self.root, "held"))
+            self.assertNotIn("settle_deferred", out)
+            self.assertEqual(ws.read_index(self.root)[rec["task_id"]]["state"], "held")
+            self.assertTrue(os.path.isfile(os.path.join(out["path"], "work.txt")))
+        finally:
+            with open(config, "w") as f:
+                f.write(original)
 
     # --- push URL provenance (#161 review round 3) -----------------------------------------------------------------
 

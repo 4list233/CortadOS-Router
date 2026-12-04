@@ -20,15 +20,28 @@ Threat-model boundary: the margin covers pipe latency and normal scheduling betw
 shim's stdin reader timestamping it. A host stall of >= CLI_MARGIN_S that freezes this shim's reader while the CLI keeps
 running is out of scope: no userspace code in a separate process can bound its own scheduling, and a host-wide stall
 freezes the CLI's timer just as well (see timeouts.py).
+(c) Retries change the timing of failing closed, never the rule (post-mortem 2026-12-02: a single failed loopback
+    connect, a full listen backlog, killed nine paid conversations). Only a failure of connect() itself, refused or
+    timed out, is retried: no byte of the request had been sent, so the provider cannot have seen it and a retry
+    cannot repeat an effect. It is proven by where the error was raised (_ConnectStageConnection.connect), never
+    guessed from the error's type, and never on a redirect. Any other failure may have been delivered: the shim
+    aborts at once, as it does when the tries are used up, and SIGKILLs the owner if the abort is unconfirmed. The
+    abort follows the same retry rule inside its own ABORT_TIMEOUT_S; the deadline thread of (b) runs independently
+    of both, so a retry can never outlast the call's deadline.
+(d) The reason is on disk before the kill: _log_event appends one metadata-only line (no tool name, arguments, error
+    text or credential) to CORTADOS_PROVIDER_SHIM_LOG, outside the scratch dir, waiting at most LOG_WAIT_S; a full or
+    hung disk never stops or meaningfully delays the kill.
 Cleanup survives owner death: on stdin EOF (the killed CLI closes our stdin) main() joins the abort for a bounded time
 and reports an unconfirmed abort on stderr; independently, the provider removes a conversation whose CLI exited.
 """
 import collections
 import heapq
+import http.client
 import queue
 import json
 import os
 import signal
+import socket
 import sys
 import threading
 import time
@@ -57,6 +70,19 @@ if not 0 < CALL_TIMEOUT_S < float("inf"):
 ABORT_TIMEOUT_S = float(os.environ.get("CORTADOS_PROVIDER_ABORT_TIMEOUT_S") or 120)
 if not 0 < ABORT_TIMEOUT_S < float("inf"):
     raise ValueError("CORTADOS_PROVIDER_ABORT_TIMEOUT_S must be positive and finite")
+
+# Connect-stage retries (module docstring (c)). A connect to a full loopback backlog failed after about 7 s on the Air, so
+# 10 s lets the OS report first; the waits cover a short stall without hiding a provider that is down: refused
+# connects give up after 9 s, timed-out ones after at most 39 s, for the call and again for the abort.
+CONNECT_TRIES = 3
+CONNECT_BACKOFF_S = (3.0, 6.0)
+CONNECT_TIMEOUT_S = 10.0
+_pause = time.sleep
+_clock = time.monotonic
+# The kept kill log (docstring (d)); unset (the shim run by hand) the lines go to stderr.
+LOG_PATH = os.environ.get("CORTADOS_PROVIDER_SHIM_LOG") or ""
+LOG_WAIT_S = 1.0                # the longest a kill waits for its log line; far inside the CLI margin
+LOG_MAX_BYTES = 1024 * 1024     # then the file becomes <file>.1 (one kept), so a crash loop cannot fill the disk
 
 # Claude may issue sibling calls together. Never make a later call spend its CLI timeout queued behind an earlier
 # HTTP request: every call's absolute deadline is anchored at the time the stdin reader read its line, before any parsing or queueing.
@@ -107,15 +133,130 @@ def _safe_error(text):
     return escape_controls(text, SAFE_ERROR_CAP)
 
 
-def _abort(gateway, session, token):
+class _ConnectStageError(OSError):
+    """connect() failed: no byte of the request was sent. `retryable` when it was refused or timed out."""
+
+    def __init__(self, cause):
+        super().__init__(str(cause))
+        self.cause = cause
+        # socket.timeout is its own class before Python 3.10
+        self.retryable = isinstance(cause, (ConnectionRefusedError, TimeoutError, socket.timeout))
+
+
+class _ConnectStageConnection(http.client.HTTPConnection):
+    def connect(self):
+        whole = self.timeout
+        if isinstance(whole, (int, float)):
+            self.timeout = min(whole, CONNECT_TIMEOUT_S)
+        try:
+            super().connect()
+        except OSError as exc:
+            raise _ConnectStageError(exc) from exc
+        finally:
+            self.timeout = whole
+        if isinstance(whole, (int, float)):
+            self.sock.settimeout(whole)         # the connect bound must not cut the wait for the tool's result
+
+
+class _ConnectStageHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        # A redirect's follow-up request: the original was delivered, so its connect failure is not a "nothing sent".
+        return self.do_open(http.client.HTTPConnection if req.unverifiable else _ConnectStageConnection, req)
+
+
+def install_transport():
+    """Make this process's urlopen report connect-stage failures. Without it nothing is retried (fails closed)."""
+    urllib.request.install_opener(urllib.request.build_opener(_ConnectStageHandler))
+
+
+def _post(req, budget, info):
+    """Send `req` and return its decoded reply, retrying connect-stage failures only, all inside `budget` seconds."""
+    started = _clock()
+    for attempt in range(CONNECT_TRIES):
+        info["attempts"] = attempt + 1
+        try:
+            with urllib.request.urlopen(req, timeout=budget - (_clock() - started)) as resp:
+                return json.loads(resp.read())
+        except urllib.error.URLError as exc:
+            reason = exc.reason
+            if not (isinstance(reason, _ConnectStageError) and reason.retryable) or attempt + 1 >= CONNECT_TRIES:
+                raise
+            wait = CONNECT_BACKOFF_S[attempt]
+            if _clock() - started + wait >= budget:
+                raise
+            _pause(wait)
+            if _clock() - started >= budget:    # the pause overslept
+                raise
+
+
+def _failure(exc, info, started):
+    """Describe a failed request for the log: types and numbers only, never the error's text."""
+    cause = exc.reason if isinstance(getattr(exc, "reason", None), BaseException) else exc
+    stage = "maybe-delivered"
+    if isinstance(cause, _ConnectStageError):
+        stage, cause = "connect", cause.cause
+    elif isinstance(exc, (urllib.error.HTTPError, KeyError, ValueError, AttributeError)):
+        stage = "reply"
+    info.update(stage=stage, error=type(cause).__name__, errno=getattr(cause, "errno", None),
+                http_status=getattr(exc, "code", None), elapsed_s=round(_clock() - started, 3))
+
+
+def _append_log(line):
+    """Append one line to the kept log; an OSError is the caller's to report."""
+    os.makedirs(os.path.dirname(LOG_PATH), mode=0o700, exist_ok=True)
+    try:
+        if os.stat(LOG_PATH).st_size >= LOG_MAX_BYTES:
+            os.replace(LOG_PATH, LOG_PATH + ".1")
+    except FileNotFoundError:
+        pass                                    # the first line, or another shim just rotated it
+    fd = os.open(LOG_PATH, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        os.write(fd, line.encode())             # one write: lines of concurrent shims do not interleave
+    finally:
+        os.close(fd)
+
+
+def _log_event(event, session, **fields):
+    """Record why this shim is about to end its conversation. Never raises; waits at most LOG_WAIT_S."""
+    try:
+        line = json.dumps({"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "event": event,
+                           "session": str(session)[:8], "shim_pid": os.getpid(), "owner_pid": os.getppid(),
+                           **fields}) + "\n"
+
+        def write():
+            try:
+                if LOG_PATH:
+                    _append_log(line)
+                    return
+                why = ""
+            except Exception as exc:
+                why = f" (log unwritable: {type(exc).__name__})"
+            try:
+                sys.stderr.write(f"cortados-bridge{why}: {line}")
+                sys.stderr.flush()
+            except (OSError, ValueError):
+                pass                            # no stderr either: nowhere left to say it
+        writer = threading.Thread(target=write, daemon=True, name="cortados-mcp-log")
+        writer.start()
+        writer.join(LOG_WAIT_S)
+    except Exception:
+        pass                                    # e.g. no thread can start under load: the kill must still happen
+
+
+def _abort(gateway, session, token, info=None):
     """Ask the server to close the backend, returning only once closure is confirmed."""
+    info = {} if info is None else info
+    started = _clock()
     body = json.dumps({"session": session, "abort": True}).encode()
     req = urllib.request.Request(gateway.rstrip("/") + "/bridge/call", data=body, method="POST",
                                  headers={"content-type": "application/json", "x-cortados-token": token})
     try:
-        with urllib.request.urlopen(req, timeout=ABORT_TIMEOUT_S) as resp:
-            return json.loads(resp.read()).get("closed") is True
-    except (urllib.error.URLError, OSError, ValueError, AttributeError):
+        closed = _post(req, ABORT_TIMEOUT_S, info).get("closed") is True
+        if not closed:
+            info.update(stage="reply", error="not-closed", elapsed_s=round(_clock() - started, 3))
+        return closed
+    except (urllib.error.URLError, OSError, ValueError, AttributeError) as exc:
+        _failure(exc, info, started)
         return False
 
 
@@ -160,11 +301,19 @@ def _forward(gateway, session, token, params):
                        "arguments": params.get("arguments") or {}}).encode()
     req = urllib.request.Request(gateway.rstrip("/") + "/bridge/call", data=body, method="POST",
                                  headers={"content-type": "application/json", "x-cortados-token": token})
+    info, started = {}, _clock()
     try:
-        with urllib.request.urlopen(req, timeout=CALL_TIMEOUT_S) as resp:
-            return json.loads(resp.read())["result"]
+        reply = _post(req, CALL_TIMEOUT_S, info)
+        if not isinstance(reply, dict):
+            raise ValueError("bridge reply must be a JSON object")
+        return reply["result"]
     except (urllib.error.URLError, OSError, KeyError, ValueError) as exc:
-        if not _abort(gateway, session, token):
+        _failure(exc, info, started)
+        # Before the abort: a confirmed abort closes the CLI first, and its death can end this shim before the reply.
+        _log_event("call-failed-aborting", session, **info)
+        abort_info = {}
+        if not _abort(gateway, session, token, abort_info):
+            _log_event("kill-owner", session, **info, abort=abort_info)
             _terminate_owner()
         return {"content": [{"type": "text", "text": _safe_error(f"cortados bridge: tool call failed: {exc}")}], "isError": True}
 
@@ -196,6 +345,7 @@ class _Dispatcher:
         self._failed = False                # set once; from then on nothing is written for any call
         self._overflow = False              # set by submit()/register()/signal_overflow(); the deadline thread fails closed on it
         self._failing = False               # a fail closed was decided but _fail_closed has not yet set _failed
+        self._claimed = False               # one thread runs _fail_closed (it logs, then kills)
         threading.Thread(target=self._watch, daemon=True, name="cortados-mcp-deadlines").start()
         for i in range(MAX_IN_FLIGHT if workers is None else workers):
             threading.Thread(target=self._work, daemon=True, name=f"cortados-mcp-worker-{i}").start()
@@ -264,7 +414,8 @@ class _Dispatcher:
                 self._answered_locked(call)
 
     def _expired_locked(self, call):
-        return self._failed or call["state"] == "expired" or self._clock() >= call["deadline"]
+        # _failing too: nothing is published while the decided kill writes its (bounded) log line.
+        return self._failed or self._failing or call["state"] == "expired" or self._clock() >= call["deadline"]
 
     def _answered_locked(self, call):
         del self._live[call["seq"]]
@@ -334,8 +485,14 @@ class _Dispatcher:
 
     def _fail_closed(self):
         with self._cond:
-            if self._failed:
-                return
+            if self._failed or self._claimed:
+                return                      # the claiming thread kills: its log wait is bounded and cannot raise
+            self._claimed = self._failing = True
+            stage = "overflow" if self._overflow else "deadline"
+            oldest = min((c["deadline"] for c in self._live.values()), default=None)
+            elapsed = None if oldest is None else round(self._clock() - (oldest - CALL_TIMEOUT_S), 3)
+        _log_event("kill-owner", self._session, stage=stage, elapsed_s=elapsed)     # outside the lock: the reader takes it
+        with self._cond:
             # Kill first, under the lock every writer checks: no write can be decided between the kill and the flag,
             # and any write already past its check lands on a dead owner. Never write a synthetic MCP result.
             _kill_owner()
@@ -389,6 +546,7 @@ def _read_stdin(stream, inbox, dispatcher, clock=time.monotonic):
 
 def main(argv):
     gateway, session, tools_path = argv[1], argv[2], argv[3]
+    install_transport()
     token = os.environ.get("CORTADOS_PROVIDER_BRIDGE_TOKEN", "")
     with open(tools_path) as f:
         tools = [{"name": t["name"], "description": t.get("description", ""),

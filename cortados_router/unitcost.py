@@ -82,8 +82,17 @@ def _pool_of(runtime: str, model: str) -> str | None:
 
 WINDOW_POOL = {("claude", "week (all models)"): "claude:all", ("claude", "week (fable)"): "claude:fable", ("codex", "week"): "codex:all",
                ("antigravity", "week (gemini)"): "antigravity:gemini", ("antigravity", "week (claude-gpt)"): "antigravity:claude-gpt",
+               # Cursor's included month is the pool both its model sub-pools draw on: the lane's main pool (#170,
+               # standard_usage.MAIN_INFO_LANES), learned as cursor:all from its own meter
+               ("cursor", "month (included, both pools)"): "cursor:all",
                ("cursor", "month (Cursor models: Grok, Composer, Auto)"): "cursor:cursor-models", ("cursor", "month (other models: Claude, GPT, Gemini …)"): "cursor:other-models"}
 _WINDOW_POOL_CI = {(lane, window.lower()): pool for (lane, window), pool in WINDOW_POOL.items()}
+# Stateless vendor lanes (provider/vendor_lane.py: Cursor) write no usage.db row; their tokens are the routes row's
+# tok_* columns (core.log_tokens, per backend turn), read from router.db as if they were ledger rows.
+ROUTES_TOKEN_LANES = ("cursor",)
+# A pool whose work also moves the lane's main meter: Fable's week is inside the account's all-models week (#143), and
+# both Cursor model sub-pools draw on the included month (#170).
+ALSO_MAIN_SUBS = ("fable", "cursor-models", "other-models")
 
 
 def learn(days: int = 14) -> dict:
@@ -116,6 +125,7 @@ def learn(days: int = 14) -> dict:
                                  (since,)).fetchall()
         finally:
             c.close()
+    rows.extend(_routes_token_rows(since))
     # Scarcity v2 step 1 (#147): the same intervals also learn each pool's size in $-eq per 1 % (standard_usage: API
     # list-price dollars of the weighted tokens), next to tokens_per_pct, which stays as it was. Unpriced models add
     # nothing to the $-eq sum (counted in eq_unpriced_rows), so eq_per_pct is a lower bound like tokens_per_pct.
@@ -128,15 +138,21 @@ def learn(days: int = 14) -> dict:
         p = pool_of(rt, model, lane)
         if p and tok:
             tokens[p].append((ts, int(tok)))
+            # Work that also moves the lane's main meter (ALSO_MAIN_SUBS) explains both.
+            acct, _, sub = p.partition(":")
+            on = [p, acct + ":all"] if sub in ALSO_MAIN_SUBS else [p]
             e = standard_usage.eq_usd(prices.get(str(model or "")), standard_usage.weighted_tokens(i, o, cr, cw))
-            if e is None:
-                unpriced[p] += 1
-            else:
-                eqs[p].append((ts, e))
+            for q in on:
+                if e is None:
+                    unpriced[q] += 1
+                else:
+                    eqs[q].append((ts, e))
+                if q != p and sub != "fable":        # Fable's tokens stay out of the account's tokens_per_pct, as before
+                    tokens[q].append((ts, int(tok)))
     out = {}
     for p, pts in series.items():
         pts.sort()
-        num = den = eq = 0.0
+        num = den = 0.0
         n = 0
         for (t0, u0), (t1, u1) in zip(pts, pts[1:]):
             d = u1 - u0
@@ -146,18 +162,80 @@ def learn(days: int = 14) -> dict:
             if tok <= 0:
                 continue
             num += tok; den += d; n += 1                    # weighted by Δ%: Σtokens / Σ%
-            eq += sum(e for ts, e in eqs.get(p, []) if t0 < ts <= t1)
+        # The $-eq size is Σ work ÷ Σ movement over SPANS of consecutive readings bounded by resets (the meter fell),
+        # unattributable jumps (over 40 points) and gaps over 6 h; within a span every reading counts, also those where
+        # the whole-percent meter did not move, because the meter steps late: the work of one interval shows in a later
+        # one. Per interval (as before the live split) the flat intervals' work was dropped and every pool read low; per
+        # interval counting their work but dropping the later step with no work of ours in it (the split's first fix)
+        # read high (review round 1 of the split, finding 3). Within a span only the work before the LAST observed step
+        # counts: work after it has not moved the meter yet. Movement with no work of ours is the owner's direct use of
+        # the login; counted in the movement, it keeps the figure a lower bound (`lower_bound`), never above the truth.
+        # tokens_per_pct above stays per interval because the old ranking reads it.
+        eq, eq_moved = _span_eq(pts, eqs.get(p, []))
         latest = pts[-1][1] if pts else None
         if den > 0:
             tpp = num / den
             out[p] = {"tokens_per_pct": round(tpp), "capacity_tokens": round(100 * tpp), "remaining_tokens": round((100 - latest) * tpp) if latest is not None else None,
                       "latest_used_pct": latest, "intervals": n, "pct_covered": round(den, 1), "confidence": "rough" if den >= 5 else "weak", "lower_bound": True,
                       # scarcity v2 (#147): $-eq per 1 % over the same intervals; a lower bound for the same reason
-                      "eq_per_pct": round(eq / den, 3) if eq > 0 else None, "eq_unpriced_rows": unpriced.get(p, 0)}
+                      "eq_per_pct": round(eq / eq_moved, 3) if eq_moved > 0 else None, "eq_unpriced_rows": unpriced.get(p, 0)}
             # never "good": provider-only ledger, so tokens_per_pct undercounts (see the module caveat)
         else:
             out[p] = {"tokens_per_pct": None, "intervals": 0, "confidence": "none", "latest_used_pct": latest}
     OUT.write_text(json.dumps({"learned_at": time.strftime("%Y-%m-%d %H:%M"), "days": days, "pools": out}, indent=1))
+    return out
+
+
+def _span_eq(pts: list[tuple[float, float]], work: list[tuple[float, float]]) -> tuple[float, float]:
+    """(Σ $-eq of work, Σ meter movement) over the reset-bounded spans of `pts` (sorted (ts, used %) readings): a span
+    ends where the meter fell, jumped more than 40 points or the readings are more than 6 h apart; within a span the
+    movement is from its first reading to the last reading where the meter rose, and the work is every `work` row
+    (ts, $-eq) sent in that stretch. A span whose meter never rose, or with no work of ours, adds nothing."""
+    eq = moved = 0.0
+    start = 0
+    bounds = [i for i in range(1, len(pts)) if pts[i][1] < pts[i - 1][1] or pts[i][1] - pts[i - 1][1] > 40
+              or pts[i][0] - pts[i - 1][0] > 6 * 3600] + [len(pts)]
+    for end in bounds:
+        span = pts[start:end]
+        start = end
+        last = max((j for j in range(1, len(span)) if span[j][1] > span[j - 1][1]), default=None)
+        if last is None:
+            continue
+        sent = sum(e for ts, e in work if span[0][0] < ts <= span[last][0])
+        if sent > 0:
+            eq += sent
+            moved += span[last][1] - span[0][1]
+    return eq, moved
+
+
+def _routes_token_rows(since: float) -> list:
+    """The routes rows of ROUTES_TOKEN_LANES after `since`, in the ledger's row shape (ts, runtime, model, tokens, lane,
+    input, output, cache read, cache write). No router.db, no routes table or no tok_* columns is no data; a database
+    that cannot be read gives none either (the learner's secondary source: the pool then keeps its prior)."""
+    db = STATE / "router.db"
+    if not db.exists():
+        return []
+    from cortados_router import router_db
+    out: list = []
+    try:
+        c = router_db.reader(db, timeout=2)
+    except sqlite3.Error:
+        return out
+    try:
+        cols = {r[1] for r in c.execute("PRAGMA table_info(routes)")}
+        if not {"ts", "lane", "model", "tok_input", "tok_output", "tok_cache_read", "tok_cache_write"} <= cols:
+            return out
+        for ts, lane, model, i, o, cr, cw in c.execute(
+                "SELECT ts, lane, model, tok_input, tok_output, tok_cache_read, tok_cache_write FROM routes "
+                "WHERE ts > ? AND tok_input IS NOT NULL", (since,)):
+            base = (lane or "").split("#", 1)[0]
+            if base in ROUTES_TOKEN_LANES:
+                i, o, cr, cw = (int(x or 0) for x in (i, o, cr, cw))
+                out.append((ts, base, model, i + o + cr + cw, lane, i, o, cr, cw))
+    except sqlite3.Error:
+        pass
+    finally:
+        c.close()
     return out
 
 

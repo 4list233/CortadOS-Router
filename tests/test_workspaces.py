@@ -1484,6 +1484,40 @@ class CleanupTests(_Base):
         self.assertEqual(report["repaired"], [held])
         self.assert_valid_held_worktree(held, sha, repo_dir)
 
+    def test_cleanup_moves_a_deferred_task_with_an_unparseable_clone_config_to_held(self):
+        """#182: a settle deferred before the clone's config broke must not stay in active/ either."""
+        rec = self.prepare(TID, repo=self.origin)
+        with open(os.path.join(rec["path"], "w.txt"), "w") as f:
+            f.write("unpublished\n")
+        ws.update_index(self.root, {**rec, "settle_deferred": True, "error": "not settled yet"})
+        config = os.path.join(rec["repo_dir"], ".git", "config")
+        with open(config, "a") as f:
+            f.write("\n[unterminated\n")
+        with open(config, "rb") as f:
+            broken = f.read()
+        report = ws.cleanup_archive(self.root)
+        self.assertEqual(report["settled"], [TID])
+        done = ws.read_index(self.root)[TID]
+        held = os.path.join(self.root, "held", TID)
+        self.assertEqual((done["state"], done["path"]), ("held", held))
+        self.assertEqual(done["reason_code"], "clone_protection_failed")
+        self.assertIn("cannot be parsed", done["reason"])
+        self.assertIn(config, done["reason"])
+        self.assertNotIn("settle_deferred", done)
+        self.assertTrue(os.path.exists(os.path.join(held, "w.txt")))
+        with open(config, "rb") as f:
+            self.assertEqual(f.read(), broken)          # never rewritten or "repaired"
+
+    def test_a_transient_clone_protection_failure_stays_deferred(self):
+        """#182 covers an unparseable config only: a timeout or a config lock is retried by the next cleanup."""
+        rec = self.prepare(TID, repo=self.origin)
+        for exc in (ws.GitTimeoutError("git config did not finish within 60 s"),
+                    ws.WorkspaceError("could not lock config file .git/config: File exists")):
+            with self.subTest(exc=str(exc)), mock.patch.object(ws, "protect_clone", side_effect=exc):
+                out = ws.settle(rec, self.root)
+                self.assertEqual((out["state"], out["settle_deferred"]), ("active", True))
+                self.assertTrue(os.path.isdir(rec["path"]))
+
     def test_settle_waits_for_the_cleanup_lock_and_defers_when_it_stays_held(self):
         """#93 finding 3: settle()'s move takes cleanup.lock (bounded). Busy: the folder stays in active/, marked
         settle_deferred, and the next cleanup settles it with a correct registry."""

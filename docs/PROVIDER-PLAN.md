@@ -30,6 +30,19 @@ Stateless vendor lanes: Messages-only wiring, fail-closed auto/pin switches and 
   longer: shim HTTP budget + 120 s abort budget + 120 s startup/scheduling slack, preventing CLI-synthesized
   tool errors before backend shutdown. Provider timeout settings support legacy `WANGCAI_*` aliases through
   `compat.getenv()`; resolved values are explicitly passed to the standalone shim.
+- Shim transport failures (post-mortem 2026-12-02). The rule is unchanged: a bridged call whose delivery is uncertain
+  ends the conversation; it is never repeated and never answered with a made-up result the model could continue on.
+  Only its timing changed. A `POST /bridge/call` whose `connect()` was refused or timed out (no request byte sent, so
+  no effect to repeat) is tried 3 times, 3 s and 6 s apart, each connect bounded at 10 s; so is the abort before the
+  SIGKILL, inside its own 120 s budget. Worst case 39 s before the abort and 39 s before the kill if every connect
+  times out (9 s each if refused). Any failure after `connect()`, a redirect, any other connect error and the last try
+  abort and kill as before, and the per-call deadline thread is unaffected. The listen backlog is 128.
+- Who killed a backend: the shim appends one JSON line (event, stage `connect` / `maybe-delivered` / `reply` /
+  `deadline` / `overflow`, error type, errno, HTTP status, attempts, elapsed, pids, 8-character session id; no text) to
+  `$CORTADOS_HOME/logs/mcp-shim.log` (0600, 1 MiB plus one `.1`) before it aborts (`call-failed-aborting`) and before
+  it kills (`kill-owner`), waiting at most 1 s for the disk. The provider log has `conversation <id>: closed
+  (reason=…, backend=…)`, and `cortados bridge <id>: backend closed (exit=…)`, with a warning when `close()` itself
+  had to SIGKILL. A `signal 9` with none of these lines (nor `did not read its input`, or a failed log write) points outside.
 - A conversation whose requests carry the `x-cortados-run-id` of a child task that has not ended (no `finished` /
   `cancelled` event in this host's `child-tasks.jsonl`; a run logged elsewhere counts as running) is reaped only after
   the effective tool window, not `IDLE_S` (#132 item 6 (b)): its child may sit out a long background job between turns.
@@ -63,7 +76,10 @@ Stateless vendor lanes: Messages-only wiring, fail-closed auto/pin switches and 
   returns are rebuilt as above. Only when none qualifies is it a 503. Tool waits, running turns, identity-less
   conversations and those whose lineage used its rebuilds (or with `REBUILD_MAX` 0) are never evicted: their return
   would be the terminal rebuild-limit 400. A request that found a conversation just before it was retired gets the
-  closed-while-waiting 409; its identical retry recovers it. Log line: `closing idle conversation <id> under capacity pressure (...)`.
+  closed-while-waiting 409; its identical retry recovers it. Since `docs/BACKEND-ADMISSION.md` the cap also bounds the
+  weight of every resident backend (one-shots, searches, vendor turns, closing ones), a child run's opening may as a
+  last step retire a conversation that waits on a tool result (recovered without using a rebuild), a refusal carries
+  `Retry-After`, and a value below 4 stops the provider at startup. Log line: `closing idle conversation <id> under capacity pressure (...)`.
 - `CORTADOS_PROVIDER_TURN_TIMEOUT_S` (1800 s): bounds one backend model turn, not execution of client tools.
   Streaming turns already send Anthropic `ping` SSE events every 10 s. Non-streaming clients must allow the whole
   backend turn in their own read timeout. Socket reads/writes are bounded at 120 s to release stalled connections.

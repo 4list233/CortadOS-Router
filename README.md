@@ -203,6 +203,15 @@ The hard rules come first and cannot be out-voted (`core.resolve`):
 
 **Local models in the table.** A model on the owner's Ollama node has no published scores, so `tables/local-models.json` (`index_proxies`) names its published base model and a deduction, and the builder writes a proxy index (base family index × (1 − deduct), `proxy: true`, with its provenance) to the generated file's separate `local_models` list. Today: `Qwen27b_heretic` as `qwen-27b` (thinking off; Qwen3.8 27B non-reasoning −10 %) and `qwen-27b-think` (thinking on; Qwen3.8 27B reasoning −10 %, only when `max_tokens` ≥ 4096). The provider places a variant wherever it clears S1's required index (never outward, blast-radius-3, R3/R4 or degraded work; not while its node is busy or unavailable); a local lane spends no quota, so it wins where it qualifies. `docs/LOCAL-RESOURCES.md`, "Local models in selection (published proxy index)".
 
+**Which subscription (owner 2026-12-03).** Subscriptions are never compared by % used or raw tokens. Every pool with a qualifying route takes part, in proportion to how many requests like this one it can still afford per hour before its reset:
+
+```
+share = cost of the request on the model this pool would run ÷ the pool's size per 1 %
+room  = (stop line − used %) ÷ share ÷ hours to reset
+```
+
+The size is measured: list-price dollars of the work sent against how far the pool's own meter moved (`unitcost.py` `eq_per_pct`, over spans of readings bounded by resets, so a whole-percent step that shows late still counts against the work before it; Cursor's included month the same way from its routes rows, its plan's $20 standing until it is measured). The cost is the model's price times the tokens a request measurably takes there (`standard_usage.cost_factors`). The stop line is the router's own (99 %, 100 % while a manual reset credit is held); the used % is the reading's plus what the provider's ledger shows sent since it, over the reading's own horizon, so an old or held reading never gains room. When no pool has known room, a pool known to be at its stop line or behind its 5-hour gate never comes back ahead of a qualifying route whose room is unknown; only when every qualifying pool is known exhausted does the old ranking stand, serving to the same stop lines as before. Every decision records the shares, the pools without room and whether each size was learned or is a prior. `selection.standard_usage_split.enabled: false` in `tables/routing-table.json` turns it off at the next decision, without a restart. While it is on, the underuse split, `ceiling_underuse`, the API pacing share and the switching margin below do not decide, and `cost` only orders the fallback when no pool can be weighed.
+
 **Cost.**
 
 ```
@@ -265,8 +274,8 @@ tests/                     stdlib unittest suite; tests/integration needs a Herm
 ## Quickstart
 
 ```bash
-# tests and table (stdlib only, no network, no CLIs opened)
-python3 -B -m unittest discover -s tests -t .
+# tests and table (stdlib only, no network, no CLIs opened); one full suite at a time per host (#110)
+python3 -B scripts/suite_slot.py run -- python3 -B -m unittest discover -s tests -t .
 python3 -B cortados_router/core.py table                 # -> table v 17 ok
 
 # a routing decision, changing nothing (needs S1 reachable; the switches protect live state + subscriptions)
@@ -1001,7 +1010,8 @@ older checkout that does not confirm it adds a warning to the result; `docs/LOCA
   time a cleanup sees it, so it is kept 30 days from then, never deleted at once. The report carries counts only:
   `recovery_refs_expired`, `recovery_refs_dated`. `settle()`
   moves under `cleanup.lock` (waits at most 60 s; past it the folder stays in `active/` marked `settle_deferred` and
-  the next cleanup settles it; `task_status` then reports the index's settled record). Lock order: clone lock -> `cleanup.lock` -> `index.lock`. `integrations/launchd/com.cortados.archive-cleanup.plist` runs it daily on
+  the next cleanup settles it; `task_status` then reports the index's settled record). A clone whose git config cannot be parsed
+  settles its task to `held/` unassessed (`clone_protection_failed`, the reason names the config; owner 2026-12-03, #182). Lock order: clone lock -> `cleanup.lock` -> `index.lock`. `integrations/launchd/com.cortados.archive-cleanup.plist` runs it daily on
   the Air; task startup never runs cleanup, so starting a task is not delayed by cleanup locks or remote fetches.
 - `chrome: true` on a `gui` host runs the child as a per-task LaunchAgent in the desktop session
   (`launchctl bootstrap gui/<uid> <task dir>/launchd.plist`, label `com.cortados.task.<task_id>`, booted out when the
@@ -1193,6 +1203,69 @@ run, 512 runs) and forgotten on a provider restart. Each lifecycle event (`start
 and duration, `cancelled`) is also appended as one JSON line to `$CORTADOS_HOME/child-tasks.jsonl` (default
 `~/.cortados`): task id, cwd, orchestrator, permission mode, chrome flag, status and timings; never the prompt or a
 secret.
+
+**Kills are scoped to owned process groups (#110).** Several sessions on one host each run child tasks, probes and
+test suites at once, so the rule for every kill is: only processes the killer owns, i.e. a process group it created with
+`start_new_session` (its id cannot be reissued while the leader is unreaped or the group has members), or a recorded
+group whose leader still carries the recorded start time
+(`child_tasks._stop_recorded_child`, `s1/overnight.group_is_ours`); `child_tasks._killpg` refuses group id 0 (the
+caller's own group), 1 and negatives outright. Never by command-line pattern (known exceptions below). In the usage-probe
+reaper (`probe_reaper.reap`, `sweep_stale`) every individual pid signalled from a listing goes through `_signal_verified`, which re-reads start times right before the signal (SIGTERM, SIGKILL and the
+kill by working directory inside the probe's own private folder) and skips a pid that was reissued meanwhile. A check that
+cannot be made signals nobody, is retried, and is reported; the folder then keeps a record and the next stale sweep ends
+those same processes. Residual limits (the moment between check and signal, `lstart`'s one second) are in its docstring.
+
+**#110 is PARTIAL: its killer is not proven.** The report (full-suite runs on the Air dying with "exit 144" and no
+unittest summary, 2026-11-13) was not reproduced from the suite: `tests/test_concurrent_suites.py` runs two lanes of the
+process-signalling modules, each in its own process group with a canary whose command line reads like the suite, and both
+finish untouched. The kill paths the suites reach were re-read on 2026-12-02; none could be shown to reach another run.
+Left open, none demonstrated as the cause:
+- `s1/nightly.sh --stop` with no live run in its pid file falls back to a host-wide `pkill -f "mlx_lm lora"`. The suite's
+  `--stop` tests start from a live run, and a suite's own command line does not match. The pid-file stop itself has no
+  start-time check.
+- `child_tasks._stop_group` and `studio_capacity._stop_group` may signal a group up to one poll (0.1 s / 0.05 s) after it
+  was last seen alive with its leader already reaped; `s1/outcome/containment.py` signals pids from one `ps` / `lsof`
+  listing, and the group after its leader was reaped. To reach a stranger, the host would have to run through the whole
+  pid space (about 100,000 processes) inside that window, so no real-process red test was written for them.
+- An agent session that stops suites by pattern (`pkill -f "unittest discover"`) ends every session's suite, and any shell
+  whose command line holds the pattern. An earlier worker reported such commands; nothing in this repository shows one ran
+  on 2026-11-13, or which signal "exit 144" stands for there.
+
+No code here can stop such a `pkill`. So: stop a suite by the pid you started (or the tool's own task stop), never with
+`pkill`/`killall`/`kill $(pgrep …)` on a pattern.
+
+### One full suite at a time per host
+
+`python3 -B scripts/suite_slot.py run [--label TEXT] [--max-wait SECONDS] [--grace SECONDS] -- COMMAND...` (#110; stdlib,
+macOS and Linux) waits for the host's one slot, runs the command in its own process group and returns its exit code
+(128+n for a death by signal n). Reason: on 2026-12-02 up to a dozen suites shared the Air, each slower than the gate's
+limit, and `pgrep` wait loops matched their own shells. `suite_slot.py status` prints owner and queue as JSON.
+
+- **Authority:** an exclusive `flock` on `~/.config/cortados/suite-slot/slot.lock` (home from the password database, so a
+  throwaway `CORTADOS_HOME` or `HOME` cannot make a second slot; `CORTADOS_SUITE_SLOT_DIR` is for tests only). Folder 0700,
+  files 0600, no symlinks, else exit 125 and nothing runs. Never delete its files by hand: a run refuses a replaced lock.
+  `owner.json` never decides who holds the slot; with the lock free, status calls it `stale`.
+- **Queue:** first come, first served; a waiter holds a flock on its ticket, so a dead waiter is skipped. Waiting defaults
+  to **4 h (14400 s)** (owner decision 2026-12-03), preventing indefinite waits on a busy host. Configure seconds with
+  `CORTADOS_SUITE_SLOT_MAX_WAIT`; `--max-wait SECONDS` takes precedence. Values must be finite and non-negative.
+  Timeout exits 75 without running the command, reporting `suite slot busy after 4 h` (or the configured seconds)
+  and the owner. This wait limit does not shorten a running suite or its fail-closed process cleanup.
+- **End:** TERM/INT to the wrapper goes to the command's group; what is left gets SIGKILL after `--grace` (10 s). The same
+  clean-up ends leftovers of a finished command (its exit code stands). A guard process ends the group if the wrapper is
+  SIGKILLed. A process that left the group (its own session) neither holds the slot nor is ended. Killing wrapper and
+  guard at once leaves the command running without the slot.
+- **Fail closed:** the slot stays held until a process listing confirms the group empty (a failed listing is not "empty"),
+  also after a SIGKILL of the wrapper. There is no time limit, only a line every 30 s with what is left. The way out is
+  the operator's: end the named processes, or as a last resort SIGKILL the tool's remaining processes (wrapper and, if it
+  lives, guard; the line gives the pid), which frees the slot unconfirmed.
+- **Stdin:** inherited, but a terminal is replaced by `/dev/null`: the command's group is not the terminal's foreground
+  group, so a read would stop it for ever (SIGTTIN) with the slot held. A command that opens `/dev/tty` is not covered.
+- **Nested:** a run inside a held slot proves itself with `CORTADOS_SUITE_SLOT_TOKEN` and its process group (the guarded
+  one in `owner.json`) and starts at once, in the same group. From another group or session it waits in the queue, so a
+  suite that waits for such a run of its own needs `--max-wait` on it.
+- **Gate:** with `CSTACK_STEP_WAIT_FILE` naming an existing file, `{"state":"waiting","at":…}` and
+  `{"state":"running","at":…}` lines are appended, so the Stack stop gate can leave the wait out of its step timeout. The
+  command itself does not see the variable. A run that stops while waiting leaves only `waiting`.
 
 ### Nested tasks: sub-orchestrators (one more layer)
 
@@ -1509,7 +1582,7 @@ view"), which is where the dashboard's Usage and Live tabs read hardware; nothin
 
 **Known limits:** pointing a whole session at the provider (`cortados`, `sub/`, `api/`) needs the Claude Code CLI, not the desktop app (the routed-subagents mod runs under both); a routed subagent has built-in tools only (no MCP, no browser) and runs under a 10-minute cap; worktree-isolated, remote, forked and named subagents pass through unrouted, not through the provider; and a Codex client on `/v1/responses` cannot use a `sub/`/`api/` pin (refused with 400) — it always routes through `cortados`.
 
-**Tests:** `python3 -B -m unittest discover -s tests -t .` runs **2069 tests, OK, 7 skipped** (2026-11-08) (the Hermes integration suite, which needs an importable Hermes). The tests pin a benchmark catalog (`tests/fixtures/`), so the nightly table refresh cannot break them.
+**Tests:** `python3 -B scripts/suite_slot.py run -- python3 -B -m unittest discover -s tests -t .` runs **2069 tests, OK, 7 skipped** (2026-11-08) (the Hermes integration suite, which needs an importable Hermes). The tests pin a benchmark catalog (`tests/fixtures/`), so the nightly table refresh cannot break them.
 
 ## License
 
@@ -1684,6 +1757,17 @@ also carry `hardware` (cpu/gpu busy %, memory bytes, 1-min load, disk free %, ch
 the served model's name, the pipeline's hold flags `no-promote` / `no-train-tonight` / `nightly-stop` /
 `sweep-requested`, a pending candidate's reason slug) and `orchestrator` (the host's main Claude Code sessions' own
 tokens, below); docs/PROVIDER-PLAN.md ("Live view") has the full schema.
+
+A host reports a child run that ended with `POST /v1/cortados/runs/ended` `{"run_id": "<task id>"}` (owner token, or a
+client token with the `run:ended` scope, which opens nothing else and is bound to one host: it ends only runs that ran
+there, 403 otherwise; the owner token ends any run): the provider closes every backend of that run within
+60 s and refuses its later requests. `child_tasks.py` sends it with the host's heartbeat token once the child's process
+group is gone, and `task_status` says how it went (`run_ended`). Contract and rollout: docs/RUN-ENDED.md.
+
+Backend admission (docs/BACKEND-ADMISSION.md): `CORTADOS_PROVIDER_MAX_SESSIONS` (default 128, minimum 4) bounds held
+conversations and, at 255 MB each, the weight of every resident backend; `CORTADOS_PROVIDER_MIN_FREE_MB` (default 0, off)
+refuses new backends below that much available memory. A refusal is a 503 with `Retry-After`; child runs' tool-less
+permission-classifier queries have 8 reserved slots. `GET /v1/cortados/live` shows it all as `admission`.
 
 **The heartbeat sender** (`cortados_router/live_heartbeat.py`, stdlib) runs on each host every 60 s from a LaunchAgent.
 It reports the configured launchd jobs from `launchctl print gui/<uid>/<label>` (running / ok / idle / failed / stopped,
