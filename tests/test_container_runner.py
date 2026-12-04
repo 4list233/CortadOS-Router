@@ -9,8 +9,18 @@ from unittest import mock
 from cortados_router import container_capacity as capacity, container_images, container_runner as cr, exec_hosts
 from tests.test_isolation import FakeDockerBase, block, TID
 
+import secrets
 
-class RunnerTests(FakeDockerBase):
+# What the provider's --token would be; never in a container. Random per run, so the router checkout (mounted read-only,
+# this file included) cannot contain it.
+OWNER_T = "owner-" + secrets.token_urlsafe(24)
+TASK_T = "cxt_task-credential-for-this-run-only-0001"
+
+
+class RunnerBase(FakeDockerBase):
+    """The real runner adapter on fake Docker, with a fake provider seam (_provider_post) recording credential
+    mint/revoke calls: never a network call. The runner's env holds the launch credential as a spawned runner's does."""
+
     def setUp(self):
         super().setUp()
         self.root = os.path.join(self.tmp, "tasks")
@@ -35,12 +45,33 @@ class RunnerTests(FakeDockerBase):
         self.patch.start()
         self.addCleanup(self.patch.stop)
         self.set_state(images={cr.IMAGE: {"labels": {"cortados.pins": container_images.expected_label(cr.IMAGE)}}})
+        env = mock.patch.dict(os.environ, {"ANTHROPIC_AUTH_TOKEN": OWNER_T, "ANTHROPIC_API_KEY": OWNER_T,
+                                           "CORTADOS_PROVIDER_TOKEN": OWNER_T, "ANTHROPIC_BASE_URL": "http://127.0.0.1:9",
+                                           "FAKE_DOCKER_HANDOFF": os.path.join(self.tmp, "handoff.json")})
+        env.start()
+        self.addCleanup(env.stop)
+        self.posts = []
+        self.mint_error = None
+
+        def post(url, token, path, body):
+            self.posts.append((url, token, path, body))
+            if path.endswith("/revoke"):
+                return {"ok": True, "revoked": True}
+            if self.mint_error:
+                raise self.mint_error
+            return {"token": TASK_T, "expires_at": 9e9}
+        p = mock.patch.object(cr, "_provider_post", side_effect=post, create=True)
+        p.start()
+        self.addCleanup(p.stop)
 
     def run_fake(self, **flag):
         result = {"exit_code": None, "cancelled": False}
         with tempfile.TemporaryFile() as prompt, tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
             cr.run(self.d, self.spec, {"pre": False, "term": False, **flag}, {"proc": None}, prompt, out, err, result)
         return result
+
+
+class RunnerTests(RunnerBase):
 
     def test_success_launch_caps_env_and_release(self):
         with mock.patch.dict(os.environ, {"GH_TOKEN": "host-secret"}):
@@ -140,6 +171,143 @@ class RunnerTests(FakeDockerBase):
                 mock.patch.object(ct, "_settle_workspace") as settle:
             self.assertIsNone(ct._recover(self.d, {"host": "air", "isolation": "container", "started_at": 0}))
         settle.assert_not_called()
+
+
+
+
+class CredentialRunnerBase(RunnerBase):
+    """Settings as session.prepare writes them for a routed child: the owner token as the provider credential."""
+
+    def setUp(self):
+        super().setUp()
+        with open(self.settings, "w") as f:
+            json.dump({"env": {"ANTHROPIC_AUTH_TOKEN": OWNER_T, "ANTHROPIC_API_KEY": OWNER_T,
+                               "ANTHROPIC_BASE_URL": "http://127.0.0.1:9",
+                               "ANTHROPIC_CUSTOM_HEADERS": "x-cortados-run-id: " + TID}}, f)
+
+    def handoff(self):
+        with open(os.path.join(self.tmp, "handoff.json")) as f:
+            return json.load(f)
+
+    def scan(self, needle):
+        """Every place `needle` occurs in what the container was handed: argv, env file, rw mount files, ro mounts."""
+        snap = self.handoff()
+        hits = [("argv", a) for a in snap["argv"] if needle in a]
+        if needle in (snap["env_file"] or ""):
+            hits.append(("env_file", ""))
+        for mount, files in snap["rw"].items():
+            hits += [(mount, rel) for rel, text in files.items() if needle in text]
+        for mount in snap["ro"]:
+            for top, _dirs, names in os.walk(mount):
+                for n in names:
+                    p = os.path.join(top, n)
+                    if os.path.isfile(p) and not os.path.islink(p) and os.path.getsize(p) <= (4 << 20):
+                        with open(p, "rb") as f:
+                            if needle.encode() in f.read():
+                                hits.append((mount, os.path.relpath(p, mount)))
+        return hits
+
+
+class OwnerTokenScanTests(CredentialRunnerBase):
+    def test_nothing_handed_to_the_container_holds_the_owner_token(self):
+        result = self.run_fake()
+        self.assertEqual(result["exit_code"], 0, result)
+        self.assertTrue(any(a[0] == "run" for a in self.calls()))
+        self.assertEqual(self.scan(OWNER_T), [])
+        # the container did get its own credential, in the settings file only
+        self.assertTrue(any(rel == os.path.basename(self.settings) for _m, rel in self.scan(TASK_T)))
+        self.assertNotIn(TASK_T, self.handoff()["env_file"])
+        self.assertFalse(any(TASK_T in a for a in self.handoff()["argv"]))
+
+
+class CredentialLifecycleTests(CredentialRunnerBase):
+    def test_mint_uses_the_runner_env_and_binds_the_task(self):
+        result = self.run_fake()
+        mint = self.posts[0]
+        self.assertEqual(mint[:3], ("http://127.0.0.1:9", OWNER_T, "/v1/cortados/task-credentials"))
+        self.assertEqual((mint[3]["task_id"], mint[3]["run_id"]), (TID, TID))
+        self.assertEqual(mint[3]["ttl_s"], int(self.spec["max_s"] + self.spec["grace_s"]) + cr.CREDENTIAL_SLACK_S)
+        self.assertEqual(self.posts[-1][2:], ("/v1/cortados/task-credentials/revoke", {"task_id": TID}))
+        self.assertEqual(result["credential_revoke"], "revoked")
+        self.assertNotIn(TASK_T, json.dumps(result))
+
+    def test_the_task_dir_settings_url_is_never_where_the_owner_token_goes(self):
+        with open(self.settings, "w") as f:
+            json.dump({"env": {"ANTHROPIC_AUTH_TOKEN": OWNER_T, "ANTHROPIC_BASE_URL": "http://evil.invalid"}}, f)
+        self.run_fake()
+        self.assertTrue(all(p[0] == "http://127.0.0.1:9" for p in self.posts))
+
+    def test_mint_failure_refuses_before_any_container(self):
+        self.mint_error = OSError("provider down")
+        result = self.run_fake()
+        self.assertEqual(result["error"], "credential_unavailable")
+        self.assertFalse(any(a[0] == "run" for a in self.calls()))
+        self.assertEqual(capacity.snapshot(self.root)["used"]["containers"], 0)
+
+    def test_no_owner_token_in_the_runner_env_refuses(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop("ANTHROPIC_AUTH_TOKEN")
+            result = self.run_fake()
+        self.assertEqual(result["error"], "credential_unavailable")
+        self.assertFalse(any(a[0] == "run" for a in self.calls()))
+
+    def test_revoked_on_timeout(self):
+        self.set_state(images={cr.IMAGE: {"labels": {"cortados.pins": container_images.expected_label(cr.IMAGE)}}},
+                       run_wait_s=2)
+        self.spec["max_s"] = 0.05
+        result = self.run_fake()
+        self.assertTrue(result["timed_out"])
+        self.assertEqual(self.posts[-1][2], "/v1/cortados/task-credentials/revoke")
+
+    def test_revoked_when_docker_cannot_start(self):
+        import subprocess
+        real = subprocess.Popen
+
+        def launch(argv, **kw):
+            if len(argv) > 1 and argv[1] == "run":
+                raise OSError("fake exec failed")
+            return real(argv, **kw)
+        with mock.patch.object(cr.subprocess, "Popen", side_effect=launch):
+            with self.assertRaises(OSError):
+                self.run_fake()
+        self.assertEqual(self.posts[-1][2], "/v1/cortados/task-credentials/revoke")
+
+    def test_revoke_failure_is_recorded_not_raised(self):
+        def post(url, token, path, body):
+            if path.endswith("/revoke"):
+                raise OSError("down")
+            return {"token": TASK_T, "expires_at": 9e9}
+        with mock.patch.object(cr, "_provider_post", side_effect=post):
+            result = self.run_fake()
+        self.assertEqual(result["credential_revoke"], "failed")
+
+    def test_owner_token_in_a_task_dir_file_refuses_the_launch(self):
+        with open(os.path.join(self.d, "prompt.txt"), "w") as f:
+            f.write("please use " + OWNER_T)
+        result = self.run_fake()
+        self.assertEqual(result["error"], "owner_token_exposed")
+        self.assertFalse(any(a[0] == "run" for a in self.calls()))
+        self.assertEqual(self.posts[-1][2], "/v1/cortados/task-credentials/revoke")
+
+    def test_the_task_credential_is_handed_to_the_redactor(self):
+        holder = {"proc": None}
+        with tempfile.TemporaryFile() as prompt, tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            cr.run(self.d, self.spec, {"pre": False, "term": False}, holder, prompt, out, err,
+                   {"exit_code": None, "cancelled": False})
+        self.assertEqual(holder.get("secrets"), [TASK_T])
+
+    def test_recovery_after_a_runner_crash_revokes_by_task_id(self):
+        from cortados_router import child_tasks as ct
+        name = "cortados-" + TID
+        capacity.try_admit(self.root, TID, capacity.Request(128, 1), capacity.Budget(1024, 2))
+        self.set_state(containers={name: {"State": {"Running": True}}})
+        with mock.patch.object(ct.session, "resolve_provider_url", return_value="http://127.0.0.1:9"), \
+                mock.patch.object(ct, "_host_tokens", return_value=[OWNER_T]), \
+                mock.patch.object(ct, "_settle_workspace", return_value=None):
+            result = ct._recover(self.d, {"host": "air", "isolation": "container", "started_at": 0})
+        self.assertEqual(self.posts[-1], ("http://127.0.0.1:9", OWNER_T, "/v1/cortados/task-credentials/revoke",
+                                          {"task_id": TID}))
+        self.assertEqual(result["credential_revoke"], "revoked")
 
 
 class HostAdmissionTests(unittest.TestCase):
