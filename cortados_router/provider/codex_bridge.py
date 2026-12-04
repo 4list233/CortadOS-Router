@@ -252,6 +252,7 @@ class CodexSession:
     _turn_throttled = False
     _turn_began = 0.0
     _model: str | None = None
+    _fatal: BridgeError | None = None
     _initialized = False                                # the app-server answered `initialize`: it accepted its home
     _start_by = float("inf")                            # time.time() by which its start-up must end (start_limit)
     _start_limit = timeouts.START_TOTAL_S
