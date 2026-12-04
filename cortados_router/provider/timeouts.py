@@ -28,6 +28,10 @@ def client_wait_s(tokens):
     return min(120.0, 60.0 + 10.0 * max(0, math.ceil((tokens - 50_000) / 50_000)))
 
 
+# The same bound for every other moved one-shot: route_task's own wait (subagent_mcp.DEFAULT_TIMEOUT_S), the shortest known.
+ONE_SHOT_WAIT_S = 300.0
+
+
 def effective_tool_wait(idle_s, tool_wait_s):
     return max(idle_s, tool_wait_s)
 

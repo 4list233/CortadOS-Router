@@ -97,8 +97,12 @@ LATE_RESULT_CHARS = 20000
 # the re-route's S1 (4 s), both backends' starts (2 s) and a 5-15 s replacement answer must fit. Measured over 5 days
 # (2,641 Codex safety checks): 26 of the 2,496 that answered within a minute (1.0 %) took longer than this. A turn
 # that is streaming (any event resets the clock) is never cut.
-ONE_SHOT_STALL_S = 25.0
-# The same limit once the model refused or stalled ANOTHER turn after this one began: the waiters are given up together
+CHECK_STALL_S = 25.0
+# The limit of every other movable turn (a route_task subtask, a summary; #191): past the CLI's first visible 429 (63-71 s),
+# so a throttle is seen as one, and short enough that a replacement still answers inside timeouts.ONE_SHOT_WAIT_S. Of the
+# 15,082 such Codex turns in router.db, 56 (0.4 %) took longer in all.
+ONE_SHOT_STALL_S = 90.0
+# A safety check's limit once the model refused or stalled ANOTHER turn after it began: the waiters are given up together
 # instead of each waiting out its own. Not zero: the throttle is intermittent, and 96 % of sol's answers come within 15 s,
 # so one slow answer never cuts siblings that are about to finish.
 COOLING_STALL_S = 15.0
@@ -107,7 +111,7 @@ logger = logging.getLogger(__name__)
 
 class CodexThrottled(ThrottledTurn):
     """The Codex app-server reported a request-rate refusal (429) or a capacity error mid-turn, or went quiet for
-    ONE_SHOT_STALL_S, on a tool-less one-shot: the bridge gives the turn up at once (the app-server would retry after
+    its stall limit, on a tool-less one-shot: the bridge gives the turn up at once (the app-server would retry after
     65 s and then every 600 s, up to 29 minutes seen live) and the server serves it once on another route."""
 
     TEXT = {"rate_limit": "the Codex backend reported a rate limit (429) mid-turn on a tool-less turn; not waiting for "
@@ -224,6 +228,7 @@ class CodexSession:
     # tests' bare sessions) is never movable and clears nothing.
     route: dict[str, Any] | None = None
     _one_shot = False
+    safety_check = False                                # ClientTurn.safety_check, set by the registry
     _turn_throttled = False
     _turn_began = 0.0
     _model: str | None = None
@@ -779,8 +784,8 @@ class CodexSession:
         deadline = time.time() + timeout
         settle_until: float | None = None               # set once a call is pending: sibling calls arrive together
         # A movable turn (the burst limit above) is given up when the app-server sends nothing at all for
-        # ONE_SHOT_STALL_S (COOLING_STALL_S once the model refused another turn since this one began); every event,
-        # content or not, resets the clock, so a streaming answer is never cut.
+        # ONE_SHOT_STALL_S (a safety check: CHECK_STALL_S, or COOLING_STALL_S once the model refused another turn since it
+        # began); every event, content or not, resets the clock, so a streaming answer is never cut.
         quiet_from = time.time() if self._movable() else None
         if self._turn_id in self._ended:
             shown = {b["id"] for b in blocks if b["type"] == "tool_use"}
@@ -809,8 +814,10 @@ class CodexSession:
             wait = min(settle_until, deadline) - now if settle_until else deadline - now
             early = False
             if quiet_from is not None:
-                early = cooldown.refused_since(*self._lane_model(), self._turn_began)
-                stall_s = min(COOLING_STALL_S, ONE_SHOT_STALL_S) if early else ONE_SHOT_STALL_S
+                early = self.safety_check and cooldown.refused_since(*self._lane_model(), self._turn_began)
+                stall_s = CHECK_STALL_S if self.safety_check else ONE_SHOT_STALL_S
+                if early:
+                    stall_s = min(COOLING_STALL_S, stall_s)
                 wait = min(wait, quiet_from + stall_s - now, 0.5)     # 0.5: another turn's refusal is seen promptly
             try:
                 kind, msg = self._next_event(max(wait, 0))
