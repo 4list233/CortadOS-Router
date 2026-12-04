@@ -734,6 +734,7 @@ class CooldownRoutingTests(unittest.TestCase):
             self.assertNotIn("error", r)
             self.assertEqual(r["provider"].split("#")[0], "claude-cli")
             self.assertFalse(r.get("pinned"))
+            self.assertTrue(r.get("side_query_fallback_allowed"))
             self.assertGreaterEqual(r["band"], routing.child_model_band(core, "claude-sonnet-5", side_query=True))
             rules, _ = self.hard_rules(r)
             self.assertTrue(any("safety_content_filter" in rule for rule in rules))
@@ -743,6 +744,18 @@ class CooldownRoutingTests(unittest.TestCase):
                 routing.choose(core, classifier(["may ls run?"]), run_id="run-b",
                                client="claude-cli", conversation_id="other-run")
                 self.assertNotIn("safety_claude", choose.call_args.kwargs)
+
+    def test_remembered_safety_check_does_not_rearm_a_retry(self):
+        with mock.patch.object(safety_filter, "_runs", safety_filter.OrderedDict()):
+            safety_filter.prefers_claude("run-a", remember=True)
+            for flags in ({}, {"side_query_fallback": True}, {"safety_claude": True}):
+                with self.subTest(flags=flags):
+                    r = routing.choose(core, classifier(["may ls run?"]), run_id="run-a",
+                                       client="claude-cli", conversation_id="retry",
+                                       claude_bin="python3", codex_bin="python3", **flags)
+                    self.assertNotIn("error", r)
+                    self.assertEqual(r["provider"].split("#")[0], "claude-cli")
+                    self.assertEqual(r.get("side_query_fallback_allowed"), not flags)
 
     def test_safety_filter_has_no_codex_or_haiku_escape(self):
         with mock.patch.object(routing, "served_routes", return_value=(
