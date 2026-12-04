@@ -162,7 +162,29 @@ class BurstEndpointTests(unittest.TestCase):
         header, reply = self.raw(self.one_shot("stall: may `ls` run?"))
         self.assertLess(time.time() - t0, 5.0)                                         # ONE_SHOT_STALL_S, not the turn timeout
         self.assert_served_elsewhere("stall", header, reply)
-        self.assertFalse(cooldown.cooling("codex", "gpt-test"))                        # a stall is no rate-limit evidence
+        self.assertTrue(cooldown.cooling("codex", "gpt-test"))          # the next check must not wait on it again
+        [e] = cooldown.entries()
+        self.assertEqual((e["kind"], e["strikes"]), ("stall", 1))
+        self.assertLessEqual(e["left_s"], cooldown.STALL_BASE_S)         # the short first window: one slow answer is weak evidence
+
+    def test_waiting_one_shots_are_given_up_early_once_the_model_cools(self):
+        with mock.patch.object(codex_bridge, "ONE_SHOT_STALL_S", 30.0), \
+                mock.patch.object(codex_bridge, "COOLING_STALL_S", 1.0):
+            threading.Timer(1.5, cooldown.note, ("codex", "gpt-test", "rate_limit")).start()
+            t0 = time.time()
+            header, reply = self.raw(self.one_shot("stall: may `ls` run?"))
+        self.assertLess(time.time() - t0, 5.5)                           # neither its own 30 s nor the turn timeout
+        self.assert_served_elsewhere("stall", header, reply)
+        [e] = cooldown.entries()
+        self.assertEqual((e["kind"], e["strikes"]), ("rate_limit", 1))   # an early give-up adds no evidence
+
+    def test_a_turn_begun_after_the_refusal_keeps_its_full_limit(self):
+        cooldown.note("codex", "gpt-test", "rate_limit")
+        with mock.patch.object(codex_bridge, "ONE_SHOT_STALL_S", 2.5), \
+                mock.patch.object(codex_bridge, "COOLING_STALL_S", 0.2):
+            t0 = time.time()
+            self.raw(self.one_shot("stall: may `ls` run?"))
+        self.assertGreaterEqual(time.time() - t0, 2.5)                   # the probe, or the last route left
 
     def test_the_replacement_keeps_the_clients_own_exclusions(self):
         header, reply = self.raw(self.one_shot("throttle: may `ls` run?"),
@@ -218,6 +240,15 @@ class BurstEndpointTests(unittest.TestCase):
         cooldown.note("codex", "gpt-test", "rate_limit")
         self.raw({"tools": [READ_TOOL], "messages": [{"role": "user", "content": "hi"}]})
         self.assertFalse(cooldown.cooling("codex", "gpt-test"))
+
+
+class ClientWaitTests(unittest.TestCase):
+    def test_a_moved_safety_check_fits_the_clients_shortest_wait(self):
+        # docs/CODEX-BURST-LIMIT.md "What the client waits": S1 for the request and for its re-route (3-4 s each), both
+        # backends' starts (about 2 s together) and a replacement answer (5-15 s) inside 60 s.
+        self.assertLessEqual(4 + 2 + codex_bridge.ONE_SHOT_STALL_S + 4 + 15, 60)
+        self.assertGreaterEqual(codex_bridge.ONE_SHOT_STALL_S, 20)       # not so short that normal answers are cut
+        self.assertLess(codex_bridge.COOLING_STALL_S, codex_bridge.ONE_SHOT_STALL_S)
 
 
 class ThrottleKindTests(unittest.TestCase):
@@ -278,6 +309,70 @@ class CooldownTests(unittest.TestCase):
         self.assertFalse(cooldown.cooling("codex", "m", now=1201.0))
         self.assertFalse(cooldown.clear("codex", "m"))
         self.assertEqual(cooldown.note("codex", "m", "capacity", now=1300.0), cooldown.BASE_S)   # strikes reset too
+
+    def test_a_stall_cools_for_a_shorter_first_window_and_lengthens_if_it_repeats(self):
+        windows, t = [], 1000.0
+        for _ in range(6):
+            windows.append(cooldown.note("codex", "m", "stall", now=t))
+            t += windows[-1]
+        self.assertEqual(windows, [60.0, 120.0, 240.0, 480.0, 600.0, 600.0])
+
+    def test_one_herd_of_refusals_is_one_strike(self):
+        for i in range(5):
+            cooldown.note("codex", "m", "stall", now=1000.0 + i)
+        [e] = cooldown.entries(now=1004.0)
+        self.assertEqual((e["strikes"], e["left_s"]), (1, 60.0))
+        cooldown.note("codex", "m", "rate_limit", now=1010.0)            # harder evidence lengthens the same strike
+        cooldown.note("codex", "m", "stall", now=1011.0)                 # and weaker evidence never shortens it
+        [e] = cooldown.entries(now=1010.0)
+        self.assertEqual((e["kind"], e["strikes"], e["left_s"]), ("rate_limit", 1, 120.0))
+
+    def test_only_a_turn_begun_after_the_refusal_clears_it(self):
+        cooldown.note("codex", "m", "stall", now=1000.0)
+        self.assertFalse(cooldown.clear("codex", "m", since=990.0))      # admitted before the throttle: says nothing
+        self.assertTrue(cooldown.cooling("codex", "m", now=1001.0))
+        self.assertTrue(cooldown.clear("codex", "m", since=1001.0))
+        self.assertFalse(cooldown.cooling("codex", "m", now=1001.0))
+
+    def test_after_the_window_one_probe_at_a_time_returns(self):
+        cooldown.note("codex", "m", "stall", now=1000.0)
+        first, second = object(), object()
+        self.assertEqual(cooldown.avoid(first, now=1030.0), ["m"])       # cooling: nobody
+        self.assertEqual(cooldown.avoid(first, now=1060.0), [])          # over: one caller probes
+        self.assertEqual(cooldown.avoid(second, now=1060.0), ["m"])      # the rest stay off it
+        cooldown.release(first, None)                                    # it was routed elsewhere: the probe is free
+        self.assertEqual(cooldown.avoid(second, now=1061.0), [])
+        cooldown.release(second, ("codex", "m"))                         # it took the model: the probe stays out
+        self.assertEqual(cooldown.avoid(first, now=1062.0), ["m"])
+        self.assertEqual(cooldown.avoid(first, now=1061.0 + cooldown.PROBE_LEASE_S), [])   # a lost probe is replaced
+        cooldown.clear("codex", "m")
+        self.assertEqual(cooldown.avoid(second, now=1130.0), [])         # a clean probe lets everyone back
+
+    def test_a_failed_probe_cools_the_model_for_longer(self):
+        cooldown.note("codex", "m", "stall", now=1000.0)
+        probe = object()
+        self.assertEqual(cooldown.avoid(probe, now=1060.0), [])
+        cooldown.release(probe, ("codex", "m"))
+        self.assertEqual(cooldown.note("codex", "m", "stall", now=1085.0), 120.0)
+        self.assertEqual(cooldown.avoid(object(), now=1200.0), ["m"])
+        self.assertEqual(cooldown.avoid(object(), now=1205.0), [])
+
+    def test_an_unused_record_is_forgotten(self):
+        cooldown.note("codex", "m", "stall", now=1000.0)
+        self.assertEqual(cooldown.avoid(object(), now=1000.0 + cooldown.MEMORY_S + 1), [])
+        self.assertEqual(cooldown.avoid(object(), now=1000.0 + cooldown.MEMORY_S + 1), [])
+
+    def test_concurrent_callers_get_one_probe(self):
+        cooldown.note("codex", "m", "stall", now=1000.0)
+        got, gate = [], threading.Barrier(8)
+
+        def ask():
+            gate.wait()
+            got.append(cooldown.avoid(object(), now=1060.0))
+        ts = [threading.Thread(target=ask) for _ in range(8)]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+        self.assertEqual(sorted(got), [[]] + [["m"]] * 7)
 
     def test_entries_describe_the_state_for_the_record(self):
         cooldown.note("codex", "m", "capacity", now=1000.0)
@@ -349,6 +444,31 @@ class CooldownRoutingTests(unittest.TestCase):
         r = routing.choose(core, body, client="claude-cli", conversation_id="pin", claude_bin="python3", codex_bin="python3")
         self.assertNotIn("error", r)
         self.assertEqual((r["model"], r["pinned"]), (served[0], True))
+
+    def test_when_the_window_ends_one_request_returns_and_the_rest_stay_off(self):
+        free = self.choose("free")
+        lane, model = free["route"]["chosen"]["lane"], free["model"]
+        cooldown.note(lane, model, "stall", now=time.monotonic() - cooldown.STALL_BASE_S)      # the window just ended
+        got = []
+        for i in range(3):
+            routing.execution_routing._scores.clear()
+            got.append(self.choose(f"after-{i}"))
+        self.assertEqual([routing.model_key(r["model"]) == routing.model_key(model) for r in got], [True, False, False])
+        cooldown.clear(lane, model)
+        routing.execution_routing._scores.clear()
+        self.assertEqual(self.choose("clean")["model"], model)
+
+    def test_a_request_routed_elsewhere_gives_its_probe_back(self):
+        free = self.choose("free")
+        lane, model = free["route"]["chosen"]["lane"], free["model"]
+        cooldown.note(lane, model, "stall", now=time.monotonic() - cooldown.STALL_BASE_S)
+        routing.execution_routing._scores.clear()
+        self.assertNotEqual(self.choose("elsewhere", exclude_model=model)["model"], model)
+        with mock.patch.object(routing.execution_routing, "select", side_effect=RuntimeError("boom")), \
+                self.assertRaises(RuntimeError):
+            self.choose("failed")
+        routing.execution_routing._scores.clear()
+        self.assertEqual(self.choose("probe")["model"], model)
 
     def test_the_cool_down_marks_no_usage(self):
         from cortados_router import scarcity
