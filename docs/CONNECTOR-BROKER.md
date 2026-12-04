@@ -253,6 +253,9 @@ whose switch is on, §15).
 - **Life**: `expires_at = started_at + max_s + 900 s` (cap 3 h or 6 h, plus 15 min for the runner's settle; ENG-10: shorter
   and a task at its cap loses its last calls while settling; longer leaves a usable token around for nothing). Revoked by
   the runner principal at task end, on cancel, and by its daily sweep for any final task; a dead runner's token expires.
+  **One token per task, ever**: after it ended, a mint for the same task id is refused `task_revoked` (its upstreams are
+  fenced for good; a fresh start has a fresh task id). A broker restart forgets which tasks ended; the runner never
+  re-mints after one (§6.2).
 - **Verification**: digest compare; expired, revoked or unknown → 401 without `WWW-Authenticate` (no OAuth flow against
   the broker); other server → 404.
 - **Binding** (defence in depth; the task identity is **always** the mint record's `task_id`, never a header):
@@ -348,12 +351,15 @@ Share/invite/grant are `outward` (§14 D-B5).
    `--class` are refused. Pending asks and grants expire after 15 min or at task/token end, whichever is earlier;
    both use monotonic deadlines in the current process. A denied ask writes `approval_denied` before acknowledging.
 4. At most 20 pending asks per task (`too_many_pending`); asks and approvals die with the task. The 15-min window bounds stale authorization without requiring immediate owner response; shorter disrupts review, longer leaves abandoned grants usable.
+   The owner sees the whole call or is not asked: a call over 64 KiB as `pending` shows it is denied `ask_too_large`,
+   never cut. `pending` and `rule_list` answer in pages (`after`: the previous page's `next`), so no set of asks can
+   outgrow the socket's 1 MiB answer.
 5. No approval widens a tier; nothing in a tool result, prompt or manifest can create one; the only writer is `owner.sock`.
 
 ### 5.3 Taint
 
 `connectors.mark_external_read` after the first result from a server whose `content` is `external` (**the default when
-absent**); never cleared; shown on every pending ask and recorded in the export (`connector_taint: true`).
+absent**), a `tools/list` result included; never cleared; shown on every pending ask and recorded in the export (`connector_taint: true`).
 
 ### 5.4 The outward band floor: fail closed until the shadow is read
 
@@ -393,6 +399,10 @@ After the owner approves the same call shape **three** times, the broker **sugge
   fields** (`"targets": ["recipient"]`, `["channel"]`, `["folder_id"]`, … per tool in manifest v2: the argument names
   that say *where* an action lands). A tool with no `targets` declared, or a call missing one of them, never counts and
   can never be covered by a rule.
+- **On a `confirm: always` server the rule covers the identical call only** (security review 2026-12-04): every argument,
+  by the full call hash of §5.2. With target fields alone, a rule for `send {to: X}` also let through an added `cc`, another
+  body and attachments unasked. Three approvals count only for the identical call, and the suggestion shows all its
+  arguments (`exact: true`). This is the **strict default until the owner decides OD-1**; other servers keep the target rule.
 - **Suggestion**: on the third `approval_granted` of the same shape within the current broker boot, the broker appends a
   `rule_suggested` audit event and shows `{rule_id, server, tool, target: {field: value}, approvals_seen: 3}` under
   `pending` (`cortados-broker-admin pending` prints it beside the asks). The suggestion grants nothing: the fourth
@@ -415,7 +425,8 @@ After the owner approves the same call shape **three** times, the broker **sugge
   max_age_s: 86400}`; absent → these values; `suggest_after` ≥ 2, `max_uses` ≤ 100, `max_age_s` ≤ 7 days, else
   `config_invalid:rules`). The **interpretation** (whether approvals count across tasks or within one task; whether
   "identical values" means every argument or only the declared target fields; whether `calendar` and `notes` join the
-  confirm-always kinds) is an **open owner decision** (§14.1 OD-1); this text implements the reading above until decided.
+  confirm-always kinds) is an **open owner decision** (§14.1 OD-1); this text implements the reading above until decided (the whole call on
+  confirm-always servers, the declared targets elsewhere).
 - `test_narrow_rule_boundaries` (stage 2, `tests/test_broker_rules.py`, §13.1).
 
 ## 6. The HTTP MCP interface
@@ -424,7 +435,7 @@ After the owner approves the same call shape **three** times, the broker **sugge
 |---|---|
 | Transport | MCP Streamable HTTP (`2025-06-18`; `2025-03-26` accepted). `POST /mcp/<server>` with one JSON-RPC message; plain JSON responses (no SSE). `GET` → 405. `DELETE` ends the session. Two data-plane listeners, both serving **only** `/mcp/<server>` and `/health`: the **relay** listener on `127.0.0.1:8435` (always), and the **tailnet** listener on one explicit configured tailnet address (OFF by default, §6.4). Any other path on either → 404 `http_route_refused`; mint, approve, rules, secrets and sign-in exist only on the unix sockets. |
 | Auth | `Authorization: Bearer cbt_…`; the token's record decides the task, the listener kind and (tailnet) the peer address (§4.2). 401 (no `WWW-Authenticate`) `token_unknown`/`token_expired`/`token_revoked`/`broker_restarted`; 404 `server_out_of_scope`; 403 `relay_stamp_mismatch` (relay), `peer_ip_mismatch`, `listener_kind_mismatch`, `origin_refused`; 421 `host_header_refused`. |
-| Session | `Mcp-Session-Id` on `initialize`, bound to token and server; foreign id → 404; sessions end with the token. |
+| Session | `Mcp-Session-Id` on `initialize`, bound to token and server; foreign id → 404; sessions end with the token; at most 32 per token, the oldest ends first. |
 | Methods | `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`; everything else `-32601` (§14 D-B9). |
 | `tools/list` | Pass-through of the upstream list (names `mcp__<server>__<tool>` as today); an unreachable upstream lists nothing and says why in the task's events. |
 | `tools/call` | `decide(...)` → `deny`: tool error with the core's fixed reason; `ask`: §5.2; `allow`: adapter. Results over `result_max_bytes = 256 KiB` truncated and marked (ENG-10: the provider's request budgets are the same order). `upstream_timeout_s = 120` (under the CLI's MCP tool timeout). |
@@ -482,14 +493,15 @@ Closed record schema (non-applicable fields are null, never arbitrary caller str
 | `server, tool, call_hash, call_id, approval_id` | Validated bounded names, SHA-256 of canonical `[server, tool, args]` (the policy's exact-call encoding); broker-generated correlation ids |
 | `decision, reason, approving_principal, approved_at` | Allowlisted decision and fixed reason code; authenticated `cortadosadmin` identity and grant time on grant/consume and linked decisions, never a caller's claim |
 | `listener, peer_ip, rule_id` | The token's listener kind and bound peer (`token_minted`); the accepted socket's address on a listener decision (§6.4); the generated id of a narrow rule (§5.6), on `call_decision` exactly when `reason` is `rule` |
+| `count` | `refusals_suppressed` only (§6.4): how many refusals the record stands for. Added to record version 1 before any host had an audit history |
 | `secret_name, operation_id, prev_hash, record_hash` | Validated profile/name only for secret changes; generated operation id; previous record hash; SHA-256 of canonical record excluding `record_hash` |
 
 Event vocabulary: `audit_genesis`, `token_minted`, `token_revoked`, `token_expired`, `approval_requested`,
 `approval_granted`, `approval_denied`, `approval_consumed`, `approval_expired`, `call_decision`, `call_outcome`,
 `secret_set`, `secret_removed`, `secret_outcome`, `broker_start`, `broker_stop`, `broker_recovered`, `audit_rotated`,
-`audit_retained`, `audit_repaired`, and (round 6, §5.6) `rule_suggested`, `rule_accepted`, `rule_used`, `rule_removed`,
-`rule_expired` (fields: `rule_id` as a generated id, `server`, `tool`, the SHA-256 of the canonical target values as
-`call_hash`, approving principal and time on `rule_accepted`; never the values). `audit_genesis` is `seq: 0` of a history and is written only by
+`audit_retained`, `audit_repaired`, `refusals_suppressed` (§6.4), and (round 6, §5.6) `rule_suggested`, `rule_accepted`, `rule_used`, `rule_removed`,
+`rule_expired` (fields: `rule_id` as a generated id, `server`, `tool`, the SHA-256 of the canonical target values, or of the
+whole call on a confirm-always server, as `call_hash`, approving principal and time on `rule_accepted`; never the values). `audit_genesis` is `seq: 0` of a history and is written only by
 `cortados-broker audit init` (plain, called by install §11.3 step 8, or `--after-loss` by the owner), never by the
 daemon; besides the common fields (`v`, `history_id`, `seq`, `wall_time`, `event`, `epoch: 0`, `prev_hash: null`,
 `record_hash`) it carries exactly `genesis_mode` and `prev_terminal_checkpoint`, every other field null. Token mint events include validated scope/tier/expiry metadata, never a token. Revocations
@@ -851,7 +863,17 @@ HTTP, on either listener). Request handling on the tailnet listener, in order:
 4. Token: record present, not expired/revoked → else 401 (§6 Auth); `listener == "tailnet"` → else 403
    `listener_kind_mismatch`; `getpeername()` address equals `peer_ip` exactly → else 403 `peer_ip_mismatch`;
    `<server>` in scope → else 404 `server_out_of_scope`. Then the same session, policy, audit and adapter path as the
-   relay listener. Every refusal is audited as `call_decision: denied` with the fixed reason and the peer address.
+   relay listener. Every refusal is audited as `call_decision: denied` with the fixed reason and the peer address, and
+   with the task when the token presented is one the broker minted; within the budget below.
+
+**Refusal budget** (`broker/refusals.py`). Each audited refusal is an fsynced record, so each caller has a budget of 60,
+refilled at 1/s: per listener, peer **and** group (the presented token's digest when the broker minted it; token-shaped
+guesses; everything else), because every task on the relay listener shares one peer address. No caller can use up
+another's. A spent budget stays closed until it is full again. Meanwhile refusals are counted into the chain as
+`refusals_suppressed` `{listener, peer_ip, reason, count, decision}`: `closed` (the first), `counting` (per reason, every 20 s
+when the sweep or a request comes by, and at a graceful stop) and `reopened` (the total). A crash loses the counts not yet
+written; a `closed` without its `reopened` shows that. Duplicate headers and bad framing (400, 411), an oversized body
+(413) and a wrong method (405) are refusals like any other. A refusal that left the body unread closes the connection.
 
 The same `Host` rule applies on the relay listener (`127.0.0.1:8435`, which the relay sets), and `/health` there keeps
 its richer body because only the relay reaches it.
@@ -868,7 +890,9 @@ and tested in stage 2, the remote runner that would place such a token on anothe
 ## 7. Adapters
 
 One upstream per (server, task), created on first call, ended at revoke; `max_upstreams = 16` (2 × the default sandbox
-slots; a new task's first call waits as in §6).
+slots; a new task's first call waits as in §6). Making, starting and closing an upstream holds no lock another task needs. A
+revocation fences the task first (no upstream is handed out or used for a new call), then closes; its answer waits at most
+2 s for that. A call already sent to an HTTP upstream ends by its own deadline and is audited.
 
 ### 7.1 Remote MCP over HTTP (`adapters/mcp_http.py`): centralized OAuth
 
@@ -1335,10 +1359,10 @@ the live evidence of §13 stage 4.
 | `broker_restarted` | old token or unresolved dispatched call after recovery | 401; task fails, no automatic re-mint; call outcome unknown, no retry |
 | `clock_untrusted` | wall rollback across persisted audit time, or a within-boot forward jump > 24 h (L18, L19) | no new mints/grants and no pruning until owner correction; no expiry extension; audit appends continue |
 | `secret_state_unknown` | uncompleted secret operation at crash or uncertain CLI outcome | no injection of affected name; explicit owner reconciliation |
-| `request_invalid` / `invalid_json` / `request_incomplete` / `request_timeout` / `request_too_large` / `response_too_large` / `op_unavailable` / `handler_failed` | a socket request that is malformed, missing a field, slow or too large; an op with no handler in this daemon; a handler error (§4.3) | refused with the code only; nothing of the request is repeated |
+| `request_invalid` / `invalid_json` / `request_incomplete` / `request_timeout` / `request_too_large` / `response_too_large` / `op_unavailable` / `handler_failed` | a socket request (or, for the first and `request_too_large`, an HTTP request: 400 / 411 / 413) that is malformed, missing a field, slow or too large; an op with no handler in this daemon; a handler error (§4.3) | refused with the code only; nothing of the request is repeated |
 | `socket_bind_failed` / `socket_accept_failed` | the socket cannot be bound (another live daemon holds the directory's lock) or the listener failed | the owning daemon does not serve |
 | `manifest_invalid` / `manifest_projection_invalid` / `secret_reference_invalid` / `upstream_url_invalid` | a manifest outside the closed v2 schema (incl. `kind`), a secret reference outside §8.1's pattern, a non-HTTPS or credentialed URL | manifest refused at load |
-| `task_revoked` / `method_refused` / `oauth_refresh_failed` / `stdio_command_invalid` / `stdio_start_failed` | adapter (§7): the task's token has ended; a method outside the surface; the one refresh failed; a server program that fails its owner/mode check or does not start | tool error |
+| `task_revoked` (also: a mint for a task whose token ended, §4.2) / `method_refused` (also: HTTP 405) / `oauth_refresh_failed` / `stdio_command_invalid` / `stdio_start_failed` | adapter (§7): the task's token has ended; a method outside the surface; the one refresh failed; a server program that fails its owner/mode check or does not start | tool error |
 | `upstream_unavailable` / `upstream_closed` / `upstream_too_large` / `upstream_cleanup_failed` / `upstream_invalid_json` / `upstream_invalid_response` / `upstream_invalid_session` / `upstream_redirect_refused` | adapter (§7): what the upstream did; never its text | tool error |
 | `gh_read_request_invalid` / `gh_read_busy` / `gh_read_timeout` / `gh_read_invalid_json` / `gh_read_binary_invalid` / `gh_read_socket_invalid` / `gh_read_unavailable` / `gh_read_owner_uid_refused` | executor or its client (§7.3) | tool error |
 | `checkpoint_invalid` / `checkpoint_unreadable` / `checkpoint_transition_refused` / `helper_failed` | the checkpoint helper's refusal (§6.1), or no usable answer from it | the daemon fails closed with `audit_write_failed:<phase>` |
@@ -1424,7 +1448,7 @@ are injectable. Each test names its module and stage, and appears in that stage'
 - `test_socket_directory_access` (§4.3; `tests/test_broker_sockets.py`): on a permission-aware fake filesystem acting as each principal in turn -> `cortadosrunner` can connect to `/var/run/cortados-broker-mint/mint.sock` and cannot stat, list or traverse `/var/run/cortados-broker-owner/`; `cortadosadmin` the reverse; the owner uid reaches only `/var/run/cortados-runner/`; `cortadosbroker` reaches `gh-read.sock` only; a directory that is a symlink, has another owner, group or mode, or holds a second entry (another socket, a file, a subdirectory) -> the owning daemon refuses `socket_dir_invalid:<path>` at start and stops accepting if it appears later; the pre-round-6 shared layout (`mint.sock` and `owner.sock` in one directory) is refused by both.
 - `test_offline_verify_principal_access` (§6.1; `tests/test_connector_broker_audit.py`): the verifier's `verify-offline` mode on the fake filesystem -> as fake root: verifies (0 / 3 / 1 with the fixed reason), the set of paths opened is exactly `/var/db/cortados-broker/` and `<broker state>/audit/` and their entries, every open is `O_RDONLY | O_NOFOLLOW`, no path is opened for writing and the state tree is byte-identical; the store path, the broker config and every socket are never opened; as fake `cortadosadmin` or the owner uid: every audit open is refused by the fake filesystem and the result is `audit_unreadable` with nothing read further; `argv` of length > 1 (any argument, including `--help`) -> `verify_args_refused` before any open; an environment with `PYTHONPATH`, `AUDIT_DIR` or any variable set changes nothing; while a fake daemon holds the lock -> `audit_locked`.
 - `test_confirmation_rule` (§5.5; `tests/test_broker_policy.py`): a manifest with `kind: email` (and `slack`, `google-drive`) lacking `confirm: always` -> `confirm_required:<server>` at load, daemon not started; with it -> `read` tools follow `decide` (allowed at `owner-unattended`, denied at `bot`), `write` becomes `ask` with `confirm_always: true` although `decide` said allow, `outward`/`destructive`/`spend`/unknown ask as before; a `deny` stays `deny`; the approval is consumed once and the second identical call asks again; a `kind: other` server with `confirm: always` behaves the same; one without it keeps the plain five-class behaviour; `calendar`/`notes` without it load (OD-1 pending).
-- `test_narrow_rule_boundaries` (§5.6; `tests/test_broker_rules.py`): a confirm-always `slack` server whose `post_message` declares `targets: ["channel"]` -> two approvals of the same channel: no suggestion; the third: `rule_suggested` audited and shown in `pending`, no rule exists, the fourth identical call still asks; `rule_accept` from the owner uid or `cortadosrunner` -> `peer_uid_refused`, from `cortadosadmin` -> `rule_accepted`, the rule exists; an identical call -> allowed with `reason: rule`, `rule_id` on `call_decision`, `rule_used` audited, `uses_left` 9; a call to another channel, another tool, another server, with the target field missing, on a tool without `targets`, of class `destructive`/`spend`, an unknown tool, on a tainted run, by a `bot` or `outcome-loop` tier -> no match, asks (or denies) as without the rule, and no suggestion counts for those shapes; the 11th use -> asks, `rule_expired`; fake clock + 24 h -> expired; `rule_remove` -> `rule_removed`, the next call asks; a restart -> `rule_list` empty, the counter at zero; an `outward` rule-allowed call with the floor unset -> `band_floor_unset`; `rules: {suggest_after: 1}` or `{max_uses: 1000}` in the config -> `config_invalid:rules`; the values of the target fields never appear in any audit record (canary).
+- `test_narrow_rule_boundaries` (§5.6; `tests/test_broker_rules.py`): a confirm-always `slack` server whose `post_message` declares `targets: ["channel"]` -> two approvals of the identical call: no suggestion; the third: `rule_suggested` audited and shown in `pending`, no rule exists, the fourth identical call still asks; `rule_accept` from the owner uid or `cortadosrunner` -> `peer_uid_refused`, from `cortadosadmin` -> `rule_accepted`, the rule exists; an identical call -> allowed with `reason: rule`, `rule_id` on `call_decision`, `rule_used` audited, `uses_left` 9; a call with any other argument (added, changed or missing), another channel, another tool, another server, with the target field missing, on a tool without `targets`, of class `destructive`/`spend`, an unknown tool, on a tainted run, by a `bot` or `outcome-loop` tier -> no match, asks (or denies) as without the rule, and no suggestion counts for those shapes; the 11th use -> asks, `rule_expired`; fake clock + 24 h -> expired; `rule_remove` -> `rule_removed`, the next call asks; a restart -> `rule_list` empty, the counter at zero; an `outward` rule-allowed call with the floor unset -> `band_floor_unset`; `rules: {suggest_after: 1}` or `{max_uses: 1000}` in the config -> `config_invalid:rules`; the values of the target fields never appear in any audit record (canary).
 - `test_no_secret_release` (§8.5; `tests/test_broker_sockets.py`): `secret_get`, `env_release`, `secret_export`, `secret_show` on `owner.sock` (as `cortadosadmin`), `mint.sock` (as `cortadosrunner`) and `start.sock` (as the owner) -> `unknown_op`; `GET`/`POST` `/secrets/<name>`, `/env`, `/mcp/<server>/env` on both listeners -> `http_route_refused` / 404; a planted canary value in the store appears in no response, log or audit record.
 
 Stage 2 acceptance command (table command plus new cases):
@@ -1538,12 +1562,14 @@ the full suite and future test modules are not claimed as executed here.
 | D-B43 | Remote minting for tailnet consumers (round 6) | Not in stages 2–4: the Air's `cortadosrunner` is the only minter, for sandboxes it starts; the tailnet listener and its bindings are built and tested in stage 2 regardless; the delivery path for a token to another host's runner is OD-3 | Deliver through the `--remote` ssh channel (an owner-uid process on the Air would hold the token); a mint route on the tailnet listener | Both put the token or the mint capability where G3 forbids it; deciding the channel is the owner's |
 | D-B44 | Checkpoint helper transport (integration, 2026-12-03) | A root LaunchDaemon on its own `checkpoint.sock`, peer uid `cortadosbroker`, two closed ops | A setuid helper; a sudoers rule for `cortadosbroker`; a checkpoint the broker may write | A setuid program or a sudo rule gives the credential holder a root process to start; a broker-writable checkpoint protects nothing. The same socket rules as every other principal boundary apply |
 | D-B45 | Credentials in upstream answers (integration, 2026-12-03) | Refuse the whole result, `credential_pattern_in_output` | Mask the value and pass the rest | A mask hides one spelling and passes the next; a server that repeats its key is one the owner should look at |
+| D-B46 | Narrow rules on confirm-always servers (security review, 2026-12-04) | The full call hash, as the strict default until OD-1 is decided | Declared target fields only | Target fields let an added `cc`, body or attachment out unasked |
+| D-B47 | Refusals past the audit budget (security review, 2026-12-04) | Counted into the chain per caller and reason | A counter in memory; one budget per peer | Unauthenticated noise hid token guessing from the log for every task |
 
 ### 14.1 Open owner decisions (each needs an issue with `needs-owner`; reported here, filed by the orchestrator)
 
 | # | Decision | Default until decided | Where |
 |---|---|---|---|
-| OD-1 | Narrow rules' interpretation: do the 3 approvals count across tasks within a boot or within one task; is "identical values" every argument or only the declared target fields; do `calendar` and `notes` join the confirm-always kinds; are 3 / 10 / 24 h the right defaults | Across tasks within a boot; target fields only; `email`, `slack`, `google-drive` only; 3 / 10 / 24 h, owner-tunable within the §5.6 bounds | §5.5, §5.6, D-B39, D-B40 |
+| OD-1 | Narrow rules' interpretation: do the 3 approvals count across tasks within a boot or within one task; is "identical values" every argument or only the declared target fields; do `calendar` and `notes` join the confirm-always kinds; are 3 / 10 / 24 h the right defaults | Across tasks within a boot; **every argument on confirm-always servers** (strict default, D-B46), target fields only elsewhere; `email`, `slack`, `google-drive` only; 3 / 10 / 24 h, owner-tunable within the §5.6 bounds | §5.5, §5.6, D-B39, D-B40 |
 | OD-2 | Releasing a raw stored env value into a task or container (whether at all; if so, under which approval, scope and audit) | Not built; no op exists | §8.5, D-B41 |
 | OD-3 | How a runner on another tailnet host obtains a `tailnet` token without an owner-uid process on the Air holding it (a `cortadosrunner` principal per host with its own ssh identity to the Air's runner principal; or no remote consumers) | Not built; the tailnet listener exists, off, and only the Air's runner mints | §6.4, §10.5, D-B43 |
 | OD-4 | `tailscale serve` instead of a direct bind, should the owner want HTTPS on the tailnet or MagicDNS names for consumers | Direct bind on the validated address | §6.4, D-B35 |

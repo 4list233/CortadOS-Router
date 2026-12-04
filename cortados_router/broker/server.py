@@ -385,6 +385,8 @@ class Broker:
 
     def _upstream(self, token, server):
         entry = self._entries[server]
+        if self.tokens.ended(token.task_id):        # true from the start of a revocation, before the pool's fence
+            raise AdapterError("task_revoked")
 
         def start(upstream):
             got = upstream.request({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
@@ -618,7 +620,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         if body and self.command != "HEAD":
             self.wfile.write(body)
 
-    do_GET = do_POST = do_DELETE = do_PUT = do_PATCH = do_HEAD = do_OPTIONS = _serve
+    def __getattr__(self, name):        # every verb reaches the core, so a refused one is audited like any other
+        if name.startswith("do_"):
+            return self._serve
+        raise AttributeError(name)
 
 
 class _Listener(http.server.ThreadingHTTPServer):

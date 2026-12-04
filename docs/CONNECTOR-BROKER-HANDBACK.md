@@ -83,6 +83,32 @@ results over 256 KiB instead of truncating; OAuth refresh's `secret_set` intent 
 over 64 characters; per-token 0600 record files (not built: the `token_minted` record is the metadata, D in
 `decisions.tsv`); the band source (`routes:band`, stage 4).
 
+### Security review of 2c: fixes (task `t20261204062839-deb9618f`, 2026-12-04, worker; not yet verified or reviewed)
+
+All ten findings and the token check held when reproduced. Red tests: `766be13` and the later "(fails)" commit.
+
+| Finding | Now |
+|---|---|
+| F1 rule lets through a changed call | On confirm-always servers a rule covers the identical call (D-B46, strict default until OD-1) |
+| F2 hidden refusals | `refusals.py`: a budget per caller, the rest counted in the chain (D-B47); 400, 405, 411 and 413 audited |
+| F3 `pending` unusable | Over 64 KiB as shown: `ask_too_large`. `pending` and `rule_list` are paged |
+| F4 `tools/list` | Taints the run |
+| F5 slow upstream | No lock held over an upstream; a revoked task is fenced first |
+| F6 rule removed mid-decision | Denied `rule_not_found`, audited |
+| F7 keep-alive desync | The connection closes when the body was not read |
+| F8 second token for a task | Refused `task_revoked` |
+| F9 unbounded state | 32 sessions per token; slots, counts and dead tokens are pruned |
+| F10 tailnet `/health` | Only `{"ok": bool}` |
+| 6.1 token compare | A grant is consumed only by the token that asked |
+
+What the owner will notice: on email, Slack and Drive a rule needs three approvals of the identical call, and a run that has
+read outside content never counts, so such rules will be rare. File uploads over 64 KiB that need approval are refused.
+
+Left as is:
+- A broker restart forgets which tasks ended; the runner must not re-mint after one (6.2 already says so).
+- Ids of ended tasks (about 100 bytes each) stay in memory until restart: they are the fence.
+- The band source (stage 4) is called under the policy lock, so it needs a short timeout there.
+
 ## What remains (as written before stage 2c)
 
 **Stage 2c** (nothing built):
