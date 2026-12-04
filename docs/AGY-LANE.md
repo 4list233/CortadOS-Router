@@ -1,5 +1,132 @@
 # The Antigravity (agy) lane (#144)
 
+## 2026-12-04: 1.5.23 review blocked; binary changed to 1.5.24 during review
+
+**Outcome: keep both versions refused.** No version/schema/env/prompt guard change is retained.
+This is not evidence that 1.5.23 is unsafe; the required signed-in banner and complete
+`/usage` pager could not be verified. No model turn was sent. Automatic routing stays off;
+the owner configuration was not changed. The older status sections below are historical;
+the stateless adapter now exists (see [STATELESS-VENDOR-LANES.md](STATELESS-VENDOR-LANES.md)).
+
+Read-only survey on the Air, worker `t20261204085544-99cd69a1`:
+
+- Initial `prepare` ran the existing settings/dotenv/env checks and then refused **1.5.23**.
+  Binary: 234,095,040 bytes; SHA-256
+  `11b89f933b5657a42eb487f3ba20ede6520441989d89776a4a30a41ceb4b7744`.
+- Real settings still match the existing schemas: `trustedWorkspaces: list[str]`;
+  `plugins.swarm.enabled: bool` (**false**, so the served adapter's extra swarm check is satisfied);
+  empty MCP config; absent Gemini CLI settings; empty regular migration marker; default project
+  with `id: str`, `name: str`, `projectResources: {}`. Values/accounts were not printed.
+- Static binary evidence: both `Logged in as %s.` and `Your Plan: %s` are present.
+  Format strings are **not** a substitute for signed-in screen evidence.
+- A temporary candidate `1.5.23: BANNER_PLAN_LINE` entry allowed the review through
+  `scarcity._antigravity → agy_isolation.prepare → tui_capture`. All other guards stayed
+  unchanged. `CORTADOS_HOME` was a fresh 0700 `agy-review-*` directory under the already
+  trusted CortadOS ancestor, never the live router home; `CORTADOS_SCARCITY_REFRESH=off`.
+  The production capture's callbacks were observed for counts only, not replaced with permissive checks.
+- The real boot refused **not-logged-in**, rule **login-method-picker**, at **0.17 s**:
+  `ready_seen=false`, `trust_prompt_seen=false`, notices 1, signing-in 1,
+  account/logged-in/plan lines all 0. **Nothing was typed**, including no `/usage`.
+  This reproduces the documented Background-session login limitation; it does not prove the
+  provider's GUI-session login is broken. Deny-all worked on this observed prompt.
+- The next attempt to read `--help`, again through `prepare`, refused **1.5.24 before help ran**.
+  The installed binary had changed during the review (consistent with the self-updater);
+  new SHA-256 `2a55687111c4328a8bcc21357c89f830f4af594a7e69925024f2b0fe7538c0f9`.
+  The candidate entry was removed. A final unmodified `prepare` again refused 1.5.24.
+- A read-only look at the live cache found `error_kind=unsupported-version`,
+  `fetched_at=null`, `windows=[]`. **Current Gemini weekly/five-hour and Claude-GPT
+  weekly/five-hour usage are all unknown**, not zero. No live state was written by the
+  review scripts; agy itself can write its own vendor store/update itself on start.
+
+### Stop the update cycle: proposal only
+
+The 1.5.23 binary contains the exact marker **`AGY_CLI_DISABLE_AUTO_UPDATE`** adjacent to
+updater messages. The [official CLI reference](https://antigravity.google/docs/cli/reference)
+(read 2026-12-04) documents manual `agy update` but no automatic-update disable setting or
+version-pinning option. No accepted value or effect was verified; the guarded help request
+never ran. Do **not** put it in the shared router env file
+(`AGY_*` there deliberately refuses) or widen `ENV_ALLOW` on this evidence.
+
+Safer proposal: after a GUI-session review of an exact version and its checksum, install a
+separate root-owned, versioned copy outside the writable vendor/cache directories. For example,
+**only after VERSION and EXPECTED_SHA are the independently reviewed artifact**:
+
+```sh
+# Proposal, NOT executed. SOURCE is a retained, checksum-verified reviewed binary.
+sudo install -d -o root -g wheel -m 0755 /usr/local/libexec/cortados-agy/VERSION
+sudo install -o root -g wheel -m 0555 SOURCE /usr/local/libexec/cortados-agy/VERSION/agy
+shasum -a 256 /usr/local/libexec/cortados-agy/VERSION/agy  # must equal EXPECTED_SHA
+```
+
+Verify parent directories are root-owned and not user-writable too; file mode 0555 alone
+does not prevent replacement through a writable parent. Configure **both** the sampler's
+absolute `--agy-bin` (or `CORTADOS_AGY_BIN`) and the serving config's `antigravity.binary`
+to that exact copy; no symlink to the self-updating install. Then verify the GUI-context
+probe succeeds, the checksum stays unchanged after start, and attempted updating fails
+without preventing usage/serving. Keep the version gate. No copy, permissions, service restart,
+environment change or config edit was performed here. Neither 1.5.23 nor 1.5.24 is approved
+by this review; obtain signed-in evidence before choosing either.
+
+### Is auto:true useful now?
+
+**No: leave it false.** Besides the unreviewed installed version, the shipped
+`context.ceiling_tokens.antigravity = 0` still prevents automatic selection. The flag alone
+does not lift that containment; changing that ceiling needs a separate owner decision.
+The live lane switches read `auto=false, pins=true`, timeout 300 s, no model subset.
+
+If the version/login and fit prerequisites are separately satisfied, auto admits
+**/v1/messages text turns only**: no declared tools, no tool-use/tool-result history,
+no required tool choice, no media/unsupported renderer content, and the **entire rendered
+prompt ≤180,000 UTF-8 bytes**. Non-degraded S1 must give a band, outward exactly false,
+and integer blast radius 0 or 1. It chooses eligible table models under the usual routing
+rules, not every model merely listed by agy. Explicit `sub/agy:` pins retain the text-tool
+bridge, bypass S1 admission, and do not bypass isolation/version/inventory checks.
+
+The served process uses plan mode plus the macOS Seatbelt boundary, a fresh workdir,
+hard timeout, preflight (including real workdir dotenv), and swarm-off check. This is
+**not a claim that agy has no internal tools**: plan mode is not deny-all. The profile
+permits vendor/keychain/cache reads, vendor/cache writes, HTTPS and some loopback, and
+execution of agy/security/sh. The probe's deny-all keystroke policy is a separate boundary.
+Risks remain: version drift, unavailable GUI Keychain login, changed JSON/pager formats,
+model inventory drift, input truncation pending renewed measurements, quota errors,
+multi-turn quota amplification, and saved conversations if cleanup fails. Automatic
+retryable failures have one cloud fallback; a failed explicit pin does not fall back.
+A quota reading alone would not verify new-version headless serving or sandbox behaviour.
+
+### Worker verification (not independent acceptance)
+
+Base `05904a8`; documentation-only final diff. The complete affected-module run:
+
+```sh
+CORTADOS_HOME=$(mktemp -d) CORTADOS_SCARCITY_REFRESH=off python3 -B -m unittest -v $(
+  rg -l -i 'agy|antigravity|vendor_lane|vendor_sandbox' tests/test*.py |
+  tr '/' '.' |
+  python3 -c 'import sys; print(" ".join(s.strip().removesuffix(".py") for s in sys.stdin))'
+)
+CORTADOS_HOME=$(mktemp -d) CORTADOS_SCARCITY_REFRESH=off python3 -B -m unittest tests.test_text_tools
+```
+
+- 30 matched modules: **1048 tests, OK, 5 skipped**, 1194.410 s, exit 0.
+  Four skips require Node for the fake reaper CLI; one is a lane-cleanup fixture
+  deliberately runnable only inside its test lanes.
+- Shared text-tool renderer/parser: **54 tests, OK**, 0.003 s, exit 0.
+  Combined final runs: **1102 collected, 1097 passed, 5 skipped, 0 failures/errors**.
+- Two earlier aggregate attempts were terminated by tool deadlines (120 s and 1200 s).
+  The interrupted 1200 s attempt emitted **three failure markers** before termination,
+  without a final traceback/count report. No production/test code changed between attempts;
+  these did not recur in the complete verbose run. Do not treat the interrupted attempts
+  as passing or as diagnosed/resolved defects.
+- `git diff --check`: clean. Tracker drift check: clean at start and before handback.
+- Full suite intentionally **not run**, per this task's explicit scope. No model call,
+  full router verification skill run, independent verifier/reviewer, deploy or config change.
+  Independent acceptance/review belongs to the parent task, not this worker.
+
+Next authorized review must run the same guarded probe in the owner's GUI session using
+a throwaway home under an already trusted ancestor, pin the actual version first, and
+capture only scrubbed banner/pager evidence. Never answer a trust or login prompt from
+the probe, and never substitute live `~/.cortados` as its state directory.
+
+
 Status after PR A (2026-11-24): the lane's **quota is read and shown**, honestly. It is **not routed**:
 `tables/budgets.json` keeps `ceiling_tokens.antigravity = 0` (the 2026-10-04 containment), so `live.lane_enabled` is
 False and `core.resolve`'s fit gate refuses every agy route. The provider serves no agy backend
