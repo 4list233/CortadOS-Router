@@ -60,6 +60,8 @@ import uuid
 
 VERSION = os.environ.get("FAKE_CODEX_VERSION", "0.163.0")
 LOG = os.environ.get("FAKE_CODEX_LOG")
+# #198: JSON {method: {"code", "message"} | "hang" | "exit"}: how the app-server fails that request
+START_FAIL = json.loads(os.environ.get("FAKE_CODEX_START_FAIL") or "{}")
 SLOW_SIBLING_S = 0.6                        # longer than bridge.SETTLE_S (0.3), shorter than codex_bridge.CODEX_SETTLE_S
 ENV_KEYS = ("OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_BASE_URL", "ANTHROPIC_BASE_URL",
             "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "CODEX_HOME")
@@ -397,6 +399,14 @@ def main():
         if msg is None:
             return
         mid, method, params = msg.get("id"), msg.get("method"), msg.get("params") or {}
+        failure = START_FAIL.get(method)                # FAKE_CODEX_START_FAIL
+        if failure == "hang":
+            continue
+        if failure == "exit":
+            sys.exit(1)
+        if failure:
+            out({"id": mid, "error": failure})
+            continue
         if method == "initialize":
             state["experimental"] = bool((params.get("capabilities") or {}).get("experimentalApi"))
             out({"id": mid, "result": {"userAgent": "fake-codex/0.163.0", "codexHome": os.environ.get("CODEX_HOME", "~/.codex"),
