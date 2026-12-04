@@ -115,6 +115,12 @@ Only configure credits that the owner confirms are still unused. Set
 previous window's entry. A reset that restarts the week moves that end and makes
 an old entry count for nothing, with a display-only explanation.
 
+Format only, with made-up values (the date is a placeholder, not a real window end):
+
+```json
+{"codex:all": {"manual_resets": 1, "manual_resets_until": "2099-01-01T00:00:00Z"}}
+```
+
 Re-check the weekly epoch and lane identity before applying any policy. No
 independent Fable reset entitlement is assumed. Live reset counts, account
 identities and window timestamps are deliberately not published here.
