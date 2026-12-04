@@ -20,13 +20,22 @@ every other keeps off the model until a turn begun after the last refusal comple
 
 A whole LANE cools the same way when its backend fails to start (#198, kind "start", the model LANE): the outage is the
 lane's, not one model's. Only a backend that starts there clears it (Registry._new), so one probe at a time finds out.
+A lane's probe is owned by its start-up, not by a clock (#198 review): the decision that took it holds it for
+START_PROBE_LEASE_S at most until its backend begins to start; from then on every start in flight on the lane
+(`starting`) keeps all other decisions off it until that start ends, whatever it takes, and its end settles the probe
+on every path: a start clears the record, an outage renews the window (the server's `note`), anything else gives the
+probe back. A probe whose decision never starts a backend is given back by `drop_claims`; a start that hangs is
+outlived by START_HOLD_S, the bounded fallback if its owner dies.
 """
 from __future__ import annotations
 
+import contextlib
 import logging
 import threading
 import time
 from typing import Any
+
+from cortados_router.provider import timeouts
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +44,11 @@ STALL_BASE_S = 60.0     # first stall: one slow answer must not cost a healthy m
                         # its probe and the window doubles from there
 START_BASE_S = 60.0     # a backend that failed to start: the outages seen (2026-12-02, 2026-12-04) come and go within minutes
 PROBE_LEASE_S = 60.0    # a probe that reported nothing by then is replaced: S1 + start + the stall limit take under 40 s
+# A lane probe's hold from its routing decision to its backend's start: routing, admission and the whole bounded start-up
+# (timeouts.START_TOTAL_S) fit in it, so it lapses only when the decision's owner is gone.
+START_PROBE_LEASE_S = timeouts.START_TOTAL_S + 60.0
+# A start in flight keeps its lane's probe this long at most: longer than any bounded start-up, only a dead owner reaches it.
+START_HOLD_S = timeouts.START_TOTAL_S + 30.0
 MAX_S = 600.0           # the vendor's own retry cadence, the longest window the evidence supports
 MEMORY_S = 2 * MAX_S    # a refusal this long after the last one is a new episode: the window starts over
 KINDS = ("rate_limit", "capacity", "stall", "start")
@@ -42,6 +56,8 @@ LANE = "*"              # in place of a model: every model of the lane
 
 _lock = threading.Lock()
 _state: dict[tuple[str, str], dict[str, Any]] = {}       # (lane, model) -> {until, last, strikes, kind, probe}
+_starts: dict[str, dict[object, float]] = {}             # lane -> {start in flight: monotonic deadline}
+_claims = threading.local()                              # .lanes: {lane: probe token} this thread routed to, not yet started
 
 
 def _now(now: float | None) -> float:
@@ -117,11 +133,59 @@ def avoid(token: object, *, now: float | None = None) -> list[tuple[str, str]]:
         for key, rec in list(_state.items()):
             if t - rec["last"] > MEMORY_S:
                 del _state[key]                             # a past episode nobody probed
-            elif t < rec["until"] or (rec["probe"] and t < rec["probe"][1] and rec["probe"][0] is not token):
+            elif (t < rec["until"] or (rec["probe"] and t < rec["probe"][1] and rec["probe"][0] is not token)
+                    or (key[1] == LANE and _start_live(key[0], t))):
                 out.add(key)
             else:
-                rec["probe"] = (token, t + PROBE_LEASE_S)
+                rec["probe"] = (token, t + (START_PROBE_LEASE_S if key[1] == LANE else PROBE_LEASE_S))
     return sorted(out)
+
+
+def _start_live(lane: str, t: float) -> bool:
+    """Under _lock: whether a backend start on `lane` is in flight (and within its START_HOLD_S)."""
+    return any(t < until for until in (_starts.get(lane) or {}).values())
+
+
+def _thread_claims() -> dict[str, object]:
+    lanes = getattr(_claims, "lanes", None)
+    if lanes is None:
+        lanes = _claims.lanes = {}
+    return lanes
+
+
+@contextlib.contextmanager
+def starting(lane: str):
+    """Around one backend start-up on `lane` (Registry._new): while it runs no other decision probes the lane, however
+    long it takes (START_HOLD_S at most), and the lane probe this thread's routing decision took for it is settled at its
+    end: given back unless the start cleared the record (a backend started) or an outage renewed it."""
+    token = _thread_claims().pop(lane, None)
+    mine = object()
+    with _lock:
+        _starts.setdefault(lane, {})[mine] = time.monotonic() + START_HOLD_S
+    try:
+        yield
+    finally:
+        with _lock:
+            held = _starts.get(lane) or {}
+            held.pop(mine, None)
+            if not held:
+                _starts.pop(lane, None)
+            rec = _state.get((lane, LANE))
+            if token is not None and rec is not None and rec["probe"] and rec["probe"][0] is token:
+                rec["probe"] = None
+
+
+def drop_claims() -> None:
+    """Give back every lane probe this thread's routing took and no start-up used (the request ended or chose
+    otherwise before a backend started): the next decision may probe at once, not after START_PROBE_LEASE_S."""
+    lanes = _thread_claims()
+    claimed = list(lanes.items())
+    lanes.clear()
+    with _lock:
+        for lane, token in claimed:
+            rec = _state.get((lane, LANE))
+            if rec is not None and rec["probe"] and rec["probe"][0] is token:
+                rec["probe"] = None
 
 
 def release(token: object, chosen: tuple[str, str] | None) -> None:
@@ -131,6 +195,10 @@ def release(token: object, chosen: tuple[str, str] | None) -> None:
         for key, rec in _state.items():
             if key not in kept and rec["probe"] and rec["probe"][0] is token:
                 rec["probe"] = None
+        lane_rec = _state.get((chosen[0], LANE)) if chosen else None
+        owned = lane_rec is not None and lane_rec["probe"] and lane_rec["probe"][0] is token
+    if owned:                                               # its start-up takes the probe over (`starting`)
+        _thread_claims()[chosen[0]] = token
 
 
 def clear(lane: str, model: str, *, since: float | None = None) -> bool:
@@ -151,3 +219,5 @@ def reset() -> None:
     """Tests only."""
     with _lock:
         _state.clear()
+        _starts.clear()
+    _thread_claims().clear()

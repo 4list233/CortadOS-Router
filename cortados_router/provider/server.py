@@ -70,10 +70,10 @@ from cortados_router.provider import (admission, anthropic_wire, clients, cooldo
                                       search_lane, sensitive_notice, work_split)
 from cortados_router.provider.bridge import (BackendUnavailable, BridgeError, BridgeSession, ToolWaitExpired, TurnError,
                                              claude_env, exit_text, marker_allowed, pause_marker)
-from cortados_router.provider.codex_bridge import CodexSession
+from cortados_router.provider.codex_bridge import CodexSession, start_limit as codex_start_limit
 from cortados_router.provider import transcripts
-from cortados_router.provider.timeouts import (IDLE_S, ONE_SHOT_WAIT_S, TOOL_WAIT_S, TURN_TIMEOUT_S, client_wait_s,
-                                               effective_tool_wait)
+from cortados_router.provider.timeouts import (IDLE_S, ONE_SHOT_WAIT_S, START_TOTAL_S, TOOL_WAIT_S, TURN_TIMEOUT_S,
+                                               client_wait_s, effective_tool_wait, first_start_s)
 
 DEFAULT_PORT = 8432                                     # next to S1's 8431
 # A turn covers the model's thinking until it finishes or asks for a tool; long agentic turns run minutes.
@@ -822,6 +822,35 @@ def _one_shot_until(arrived: float, turn, body: dict[str, Any], wire: "Wire") ->
     """When (monotonic) a one-shot's client stops waiting: a safety check by its own formula, any other ONE_SHOT_WAIT_S."""
     return arrived + (client_wait_s(routing.request_fit(wire.routing_body(body))["input_tokens"])
                       if turn.safety_check else ONE_SHOT_WAIT_S)
+
+
+class AttemptBudget:
+    """The lanes one client request may try beyond its first route (#198 review): ONE budget shared by every path that
+    tries another lane, the start failover (Handler._open_conversation), the quota, burst and safety-filter move
+    (Handler._quota_fallback) and a child side query's subscription fallback (Handler._child_side_query). Made once per
+    request at its entry (do_POST), never by _messages, which the side-query fallback calls again.
+    A start outage spends the request's one further attempt: the lane it moved to is the last, so a 429, a used-up quota,
+    a content filter or any failure there is the request's answer (a login or isolation refusal included, never hidden
+    behind a third lane). Without a start outage every move keeps its own rules, as before #198."""
+
+    def __init__(self) -> None:
+        self.spent: list[str] = []                      # "start", "quota", "side_query", in order
+
+    def allows(self, kind: str) -> bool:
+        if "start" in self.spent:
+            return False
+        return not self.spent if kind == "start" else True
+
+    def spend(self, kind: str) -> None:
+        self.spent.append(kind)
+
+
+def _attempt_budget(handler: Any) -> AttemptBudget:
+    """`handler`'s request's AttemptBudget (made at the request's entry; a handler driven without one gets its own)."""
+    budget = getattr(handler, "_budget", None)
+    if budget is None:
+        budget = handler._budget = AttemptBudget()
+    return budget
 
 
 def _ledger_turn(session: Any, usage: dict | None) -> None:
@@ -1586,9 +1615,12 @@ class Registry:
             codex_login = os.path.realpath(os.path.abspath(os.path.expanduser(home)))
             kw["codex_home"] = codex_login
         t0 = time.monotonic()
-        s = factory(self, **kw)
-        if route and not isinstance(s, LocalSession):   # the lane starts backends again (#198)
-            cooldown.clear(str(_route_lane(route)), cooldown.LANE, since=t0)
+        lane = _route_lane(route) if route else None
+        # #198 review: the start-up owns its lane's probe for as long as it runs; no second tester meanwhile.
+        with cooldown.starting(str(lane)) if lane else contextlib.nullcontext():
+            s = factory(self, **kw)
+            if lane and not isinstance(s, LocalSession):    # the lane starts backends again (#198)
+                cooldown.clear(str(lane), cooldown.LANE, since=t0)
         s.codex_login = codex_login
         s.safety_check = turn.safety_check          # codex_bridge's silence limit
         s.route, s.route_logged, s.system = route, False, turn.system
@@ -3585,6 +3617,7 @@ class Handler(BaseHTTPRequestHandler):
             run_id = self._run_id()[0]
             if run_id and self.server.registry.run_is_ended(run_id):
                 return self._run_ended_refusal(w)       # before any routing or spend
+            self._budget = AttemptBudget()              # this request's, side-query fallback included (#198 review)
             with run_procs.scope(self.server.registry, run_id):
                 if w is ANTHROPIC and run_id and routing.side_query_model(body):
                     self._child_side = True             # this request only: a connection serves many
@@ -4313,10 +4346,12 @@ class Handler(BaseHTTPRequestHandler):
                 route[ASKED_PICK_KEY] = routing.pick_request_key(
                     self.headers.get(routing.PICK_HEADER), self.headers.get(routing.BAND_HEADER), body.get("model"))
         try:
-            return self._own_first_turn(reg.new(
-                turn, keep=not one_shot, route=route, scope=scope, wire_path=self.path.split("?")[0],
-                admitted=bool(reg.router and not one_shot), client=self._client(),
-                **({"seed": seed} if seed is not None else {}), **({"backend": backend} if backend is not None else {})))
+            with codex_start_limit(self._start_bound(turn, body, wire, route, one_shot=one_shot, failed=failed)):
+                return self._own_first_turn(reg.new(
+                    turn, keep=not one_shot, route=route, scope=scope, wire_path=self.path.split("?")[0],
+                    admitted=bool(reg.router and not one_shot), client=self._client(),
+                    **({"seed": seed} if seed is not None else {}),
+                    **({"backend": backend} if backend is not None else {})))
         except AdmissionRefused as exc:
             return self._admission_refused(exc, wire)
         except UnservedProvider as exc:
@@ -4335,11 +4370,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._start_refused(route, exc, wire, f"the request was moved here because {failed[1]}")
             if route.get("pinned"):
                 return self._start_refused(route, exc, wire, "the model is pinned, so no other lane was tried")
-            if self._start_retried or getattr(self, "_side_query_fallback", False):
+            if not _attempt_budget(self).allows("start") or getattr(self, "_side_query_fallback", False):
                 return self._start_refused(route, exc, wire, "this request was already moved once")
             if one_shot and time.monotonic() >= _one_shot_until(self._arrived, turn, body, wire):
                 return self._start_refused(route, exc, wire, "its client's wait is over, so no other lane was tried")
-            self._start_retried = True
+            _attempt_budget(self).spend("start")
             if backend is not None:
                 reg.release_transient(backend)          # the next attempt reserves its own
             return self._open_conversation(
@@ -4349,6 +4384,19 @@ class Handler(BaseHTTPRequestHandler):
         except BridgeError as exc:                  # the backend refused to start (version pin, isolation, login)
             logger.warning("backend start failed: %s", exc)
             return self._error(502, "api_error", str(exc), wire, reason=failure_diagnostic(exc))
+
+    def _start_bound(self, turn, body: dict[str, Any], wire: Wire, route: dict | None, *, one_shot: bool,
+                     failed) -> float | None:
+        """The bound on this backend's whole start-up (#198 review; codex_bridge.start_limit). A movable one-shot (routed,
+        not pinned) has its client's wait to fit: its first start gets timeouts.first_start_s of it, so a lane that does
+        not start leaves the rest for the one move (a safety check's 60 s included); its second start what is left of
+        it. Anything else: timeouts.START_TOTAL_S (None)."""
+        if not one_shot or not route or route.get("pinned"):
+            return None
+        left = _one_shot_until(self._arrived, turn, body, wire) - time.monotonic()
+        if failed is None:
+            return first_start_s(left)
+        return min(START_TOTAL_S, max(1.0, left))
 
     def _start_note(self, route: dict, exc: BackendUnavailable, what: str, rid: Any = None) -> None:
         """One routes row's record of a backend that did not start: fixed text, the typed cause and ids only."""
@@ -4745,13 +4793,28 @@ class Handler(BaseHTTPRequestHandler):
                 if key in (session.route or {}):
                     route = {**route, key: session.route[key]}
             return route
+        budget = _attempt_budget(self)
+        if not budget.allows("quota"):
+            # #198 review: this turn already runs on the lane a start outage moved it to, the request's last attempt.
+            # The error stands (a safety check gets it, never an approval); no side-query fallback follows either.
+            self._side_query_fallback_allowed = False
+            logger.warning("%s on route %s is not moved: the request was already moved once (backend_start)",
+                           type(error).__name__, (session.route or {}).get("route_id"))
+            return None
         try:
-            return quota_move.move(reg, session, turn, body, wire, error, choose=choose,
-                                   timeout=timeout, one_shot=one_shot, until=until)
+            moved = quota_move.move(reg, session, turn, body, wire, error, choose=choose,
+                                    timeout=timeout, one_shot=one_shot, until=until)
         except quota_move.QuotaUnavailable:
+            budget.spend("quota")
             if until is not None and time.monotonic() >= until:
                 self._side_query_fallback_allowed = False
             raise
+        else:
+            if moved is not None:
+                budget.spend("quota")
+            return moved
+        finally:
+            cooldown.drop_claims()                      # on the turn's worker thread, where the move routed
 
     def _refusal_fallback(self, session, turn, body: dict[str, Any], result, *, created: bool, one_shot: bool,
                           wire: Wire, why_out: list[str] | None = None):
@@ -5072,8 +5135,12 @@ class Handler(BaseHTTPRequestHandler):
             failed = failed or b"event: error" in events
             if body.get("stream"):
                 failed = failed or b"event: message_stop" not in events
-            if failed and self._side_query_fallback_allowed:
+            if failed and self._side_query_fallback_allowed and not _attempt_budget(self).allows("side_query"):
+                logger.info("side query: no subscription fallback: this request already moved off a lane that did "
+                            "not start (#198)")
+            elif failed and self._side_query_fallback_allowed:
                 logger.info("pin_demoted: scored side-query lane failed; trying Claude subscription")
+                _attempt_budget(self).spend("side_query")
                 self._side_query_fallback = True
                 try:
                     return self._messages(body, wire)
@@ -5088,11 +5155,11 @@ class Handler(BaseHTTPRequestHandler):
         `fork_hold` holds a Fork's join gate (Registry.fork_gate) from the gated lookup until the conversation is
         opened; it is released there, and on every other way out of the request here."""
         self._transients = []
-        self._start_retried = False                     # one further attempt per request after a failed start (#198)
         try:
             with contextlib.ExitStack() as fork_hold:
                 return self._messages_held(body, wire, fork_hold)
         finally:
+            cooldown.drop_claims()                      # a lane probe this request routed to and never started
             for b in self._transients:                  # every way out of the request, a handler bug included
                 s = b.session
                 if s is not None and b.running():

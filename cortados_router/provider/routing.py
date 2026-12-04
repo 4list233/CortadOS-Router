@@ -1849,6 +1849,21 @@ def _choose_route(core, body: dict[str, Any], *, probe: object, client: str, con
     avoid_routes = [[p, r] for p, r in constraints["allowed_routes"]
                     if (any(model_key(r) == model_key(m) for m in avoided_models) or cooling_pair(p, r))
                     and [p, r] not in strict_routes]
+    # #198 review: a start outage may be the whole service's, not one account's. The one further attempt after it keeps
+    # off the service's other accounts too while a route of another service is allowed; when none of those qualifies,
+    # soft_fallback gives up this wider avoidance first, before the failed lane's own.
+    service_wide: list[list[str]] = []
+    retry_lane = body.get(AVOID_LANE_KEY) if isinstance(body.get(AVOID_LANE_KEY), str) else None
+    if retry_lane:
+        service = retry_lane.split("#", 1)[0]
+
+        def same_service(provider) -> bool:
+            lane = provider_lane(provider)
+            return bool(lane) and lane.split("#", 1)[0] == service
+        live = [[p, r] for p, r in constraints["allowed_routes"] if [p, r] not in strict_routes]
+        if any(not same_service(p) for p, _ in live):
+            service_wide = [x for x in live if same_service(x[0]) and x not in avoid_routes]
+            avoid_routes += service_wide
     relaxed: dict[str, Any] | None = None       # set when the avoidance was given up (recorded on the routes row)
     if avoid_routes:
         constraints["excluded_routes"] = strict_routes + avoid_routes
@@ -1860,6 +1875,9 @@ def _choose_route(core, body: dict[str, Any], *, probe: object, client: str, con
                          + ", ".join(shown_pin(m) for m in cooling_models))
         if down_lanes:
             notes.append("avoided (a backend failed to start): lane " + ", ".join(shown_pin(x) for x in down_lanes))
+        if service_wide:
+            notes.append("avoided (another account of the service whose backend failed to start): lane "
+                         + ", ".join(sorted({shown_pin(str(provider_lane(p))) for p, _ in service_wide})))
         constraints["notes"] = notes
 
     def relax(reason: str) -> None:
@@ -1948,6 +1966,19 @@ def _choose_route(core, body: dict[str, Any], *, probe: object, client: str, con
         # avoiding select failed). Otherwise the avoiding answer stands.
         if not avoid_routes or relaxed is not None or not (r.get("error") or not _clears_band(r)):
             return r
+        if service_wide:
+            # Another account of the failed lane's service, before the failed lane itself: kept off only as long
+            # as another service could serve.
+            avoiding = constraints["excluded_routes"]
+            narrow = [x for x in avoid_routes if x not in service_wide]
+            constraints["excluded_routes"] = strict_routes + narrow
+            alt = select(log=False)
+            if (not alt.get("error") and [alt.get("provider"), alt.get("model")] in service_wide
+                    and (r.get("error") or _clears_band(alt))):
+                constraints["notes"] = list(constraints.get("notes") or []) + [
+                    "service avoidance relaxed: no route of another service qualifies"]
+                return select(**({"route_id": r["route_id"]} if r.get("route_id") else {}))
+            constraints["excluded_routes"] = avoiding
         avoiding = constraints["excluded_routes"]
         constraints["excluded_routes"] = list(strict_routes)
         probe = select(log=False)

@@ -32,6 +32,21 @@ def client_wait_s(tokens):
 ONE_SHOT_WAIT_S = 300.0
 
 
+# #198 review: the whole start-up of a backend (every handshake request together, not each one's own HANDSHAKE_S) is
+# bounded, so a lane that does not start gives the turn back in time to move it once. A conversation's start (and any
+# start a request has no shorter wait for) gets START_TOTAL_S; the FIRST start of a movable one-shot gets
+# START_SHARE of its client's wait (timeouts.client_wait_s for a safety check, ONE_SHOT_WAIT_S otherwise), at most
+# START_TOTAL_S and at least START_MIN_S, so the rest of that wait is left for one start and answer on another lane.
+START_TOTAL_S = 90.0
+START_SHARE = 1 / 3
+START_MIN_S = 10.0
+
+
+def first_start_s(wait_left):
+    """The start-up bound of a movable one-shot's first backend, given the seconds its client still waits."""
+    return min(START_TOTAL_S, max(START_MIN_S, wait_left * START_SHARE))
+
+
 def effective_tool_wait(idle_s, tool_wait_s):
     return max(idle_s, tool_wait_s)
 
