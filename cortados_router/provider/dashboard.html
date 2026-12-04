@@ -714,6 +714,7 @@ function renderSubs(box, s) {
         (isNum(w.resets_in_h) ? " · resets in " + (w.resets_in_h < 1 ? Math.round(w.resets_in_h * 60) + " min" : w.resets_in_h.toFixed(1) + " h") : "")));
       add(r, el("span", "p", pct(w.left_pct)), meter(w.left_pct, w.stale || l.stale));
       add(d, r);
+      if (w.manual_reset_status) add(d, el("div", "sub", w.manual_reset_status));
     });
     add(P.body, d);
   });
@@ -748,7 +749,8 @@ function renderApiCredit(box, s) {
   if (m) add(P.body, el("div", "sub", join(["this month " + money(m.used_usd) + " of the " + money(m.limit_usd) + " org limit",
     isNum(s.headroom_usd) ? money(s.headroom_usd) + " left before the stop line" : null,
     isNum(s.reserved_usd) && s.reserved_usd > 0 ? money(s.reserved_usd) + " reserved in flight" : null])));
-  if (s.expiring_soon) add(P.body, el("div", "sub", "grant expiring within " + s.prefer_within_days + " days: local-eligible work is preferred onto the API"));
+  if (s.expiring_soon) add(P.body, el("div", "sub", "grant pacing target" + (g && isNum(g.spend_by) ? " " + new Date(g.spend_by * 1000).toLocaleString() : "") +
+    " (preference starts " + s.prefer_within_days + " days before): local-eligible work is preferred onto the API"));
   (s.grants || []).forEach(x => add(P.body, el("div", "sub", join([x.name, money(x.amount_usd),
     x.expires_at ? "expires " + new Date(x.expires_at * 1000).toLocaleString() : null, x.counting ? "counting" : "not counting"]))));
   add(box, P.p);
@@ -1031,6 +1033,15 @@ function renderLive(d) {
   if (d.api_credit) { const a = d.api_credit; add(ov, tile("API credit", a.on ? (isNum(a.pct_used) ? a.pct_used.toFixed(0) + "% used" : "on") : "off",
     a.on ? join([a.alert_level ? "alert " + a.alert_level + "%" : null, a.grant && isNum(a.grant.expires_in_h) ? "expires in " + (a.grant.expires_in_h / 24).toFixed(1) + " d" : null]) : (a.reason || ""),
     !a.on || a.alert_level >= 80 ? "warn" : null)); }
+  if (d.admission && isNum(d.admission.cap)) { const a = d.admission, r = a.refused || {}, m = a.memory || {};
+    const no = (r.capacity || 0) + (r.memory || 0) + (r.overlap || 0) + (r.side_lane || 0);
+    add(ov, tile("Backends", (isNum(a.conversations) ? a.conversations : "?") + " / " + a.cap,
+      join([(isNum(a.mb) ? a.mb : "?") + " of " + a.limit_mb + " MB", a.tool_waiting ? a.tool_waiting + " waiting on tools" : null,
+        a.opening ? a.opening + " opening" : null, a.closing ? a.closing + " closing" : null,
+        a.side_lane && a.side_lane.in_use ? "side lane " + a.side_lane.in_use + "/" + a.side_lane.slots : null,
+        no ? no + " refused since " + new Date(a.refused_since * 1000).toLocaleTimeString() : null,
+        m.state === "low" ? "memory low" : m.state === "unknown" ? "memory unknown" : null]),
+      m.state === "low" ? "warn" : null)); }
   add(ov, tile("Host heartbeats", (o.hosts_with_heartbeat || 0) + " / " + hosts.length,
     hosts.filter(h => h.heartbeat_state === "none").map(h => h.name).join(", ") ? "none yet: " + hosts.filter(h => h.heartbeat_state === "none").map(h => h.name).join(", ") : "all reporting"));
   add(box, ov);
@@ -1146,7 +1157,8 @@ function render(d) {
     add(c, el("div", "big", pct(l.left_pct)), bar(l.left_pct));
     (l.windows || []).forEach(w => { const left = (typeof w.headroom_pct === "number") ? w.headroom_pct : w.left_pct;
       add(c, el("div", "sub", (w.window || "window") + (w.pool && w.pool !== "all" ? " [" + w.pool + "]" : "") + ": " + pct(left) + " left" +
-        (w.resets_at ? " · resets " + w.resets_at : "") + (w.stale ? " (stale)" : ""))); });
+        (w.resets_at ? " · resets " + w.resets_at : "") + (w.stale ? " (stale)" : "")));
+      if (w.manual_reset_status) add(c, el("div", "sub", w.manual_reset_status)); });
     Object.entries(l.pools || {}).forEach(([p, v]) => add(c, el("div", "sub", "pool " + p + ": " + pct(v) + " left")));
     add(c, el("div", "sub", "sample " + age(l.sample_age_s) + " old" + (l.stale ? " (stale)" : "")));
     if (l.state) add(c, el("div", "sub err", l.state));

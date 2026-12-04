@@ -92,7 +92,13 @@ is the long form.
   integrations/office-claw3d/FLOORS-DESIGN.md §8; metadata-only floors per routing session, fed by the
   `x-cortados-session/-project/-device/-task-title` headers, child-tasks.jsonl and `POST /v1/cortados/office/heartbeat`);
   `clients.py` holds the scoped per-client tokens (`clients.json`, hashes + named scopes: `office:read`, `live:read`,
-  `live:heartbeat`, a heartbeat client bound to one `host`; the owner token is checked first and unchanged). `live.py` builds `GET /v1/cortados/live` (one
+  `live:heartbeat`, a heartbeat client bound to one `host`, `run:ended`; the owner token is checked first and unchanged).
+  A child run's end closes all its backends within 60 s: `POST /v1/cortados/runs/ended`, `run_procs.py` (a run's processes),
+  `Registry.release_run` and the reaper tick; its sender on every host is `cortados_router/run_ended.py` (`run-ended.json` in
+  the task dir, `run_ended` in the result; contract, semantics and rollout in `docs/RUN-ENDED.md`).
+  `admission.py` is backend admission's weights, records and memory floor; `Registry` decides (`reserve_opening`,
+  `reserve_transient`, the rebuild overlap, the side-query lane): one cap, `CORTADOS_PROVIDER_MAX_SESSIONS`, over every
+  resident backend until its process is gone (docs/BACKEND-ADMISSION.md, tests `tests/test_backend_admission.py`). `live.py` builds `GET /v1/cortados/live` (one
   metadata-only snapshot of running child tasks, routed conversations, routed calls, subscriptions, S1 and hosts, each
   section with its own `as_of`/`status`/`errors`, composed from the office, tasks and usage views) and validates
   `POST /v1/cortados/live/heartbeat` (host job states, e.g. the Studio's S1 jobs); the dashboard's Live tab and the
@@ -124,7 +130,11 @@ is the long form.
 
 ## Commands
 - Full suite (run before calling any change done):
-  `CORTADOS_HOME=$(mktemp -d) python3 -B -m unittest discover -s tests -t .`
+  `CORTADOS_HOME=$(mktemp -d) python3 -B scripts/suite_slot.py run -- python3 -B -m unittest discover -s tests -t .`
+  `suite_slot.py` (#110) runs one full suite per host: it waits, first come first served, for a kernel lock
+  (`python3 -B scripts/suite_slot.py status` shows owner and queue), so run it in the background and never wait with
+  `pgrep` loops or lock files of your own. To give up, send TERM to the `suite_slot.py` pid you started. Focused runs
+  need no slot. Tests: `tests/test_suite_slot.py`; README "One full suite at a time per host".
   The throwaway home is still the rule (the live `~/.cortados` state). The suite itself forces
   `CORTADOS_SCARCITY_REFRESH=off` and guards `pty.fork` against every vendor CLI (`tests/__init__.py`, #171), so the
   switch is no longer needed for safety; setting it in the shell as well stays recommended (it also covers ad-hoc
@@ -135,6 +145,9 @@ is the long form.
   excluded from PATH). The README's "155 / 1 failing" is stale.
 - Provider tests alone (fakes only; no vendor CLI is opened):
   `python3 -B -m unittest tests.test_provider tests.test_provider_codex tests.test_provider_responses tests.test_provider_routing tests.test_responses_wire`
+  Stop a suite only by the pid you started (or your tool's own task stop), never by a command-line pattern (`pkill -f
+  "unittest discover"`, `killall`, `kill $(pgrep …)`): a pattern also ends every other session's suite on the host
+  (#110, README "Kills are scoped to owned process groups").
 - Table check: `python3 -B cortados_router/core.py table` → `table v <N> ok`
 - Provider endpoint with both backends (every conversation spends subscription quota: start it only when asked):
   `CORTADOS_PROVIDER_TOKEN=<token> python3 -B -m cortados_router.provider.server [--port 8432] [--claude-bin claude] [--codex-bin codex] [--codex-home <dir>] [--fixed-model <claude model>]`
@@ -181,7 +194,11 @@ into the handback / PR. Codex and Cursor: read that file and follow it the same 
   branches — named `task/t<task id>` or recorded for the clone in the workspace index `<root>/index.jsonl`, any state —
   are exempt from the unmerged-branch finding and shown as a count in the header line, never silently; a missing index
   exempts nothing, a malformed one warns and exempts nothing. Exit 0 clean, 1 drift, 2 the check could not run; a
-  failed check is never a clean result. Tests: `tests/test_tracker_check.py` (fakes only, no GitHub call).
+  failed check is never a clean result. With non-empty `CSTACK_GATE_BRANCH` (#184), finding (b) checks only
+  that branch; merged open issues (a) and Live status age (c) remain visible as non-blocking warnings, because
+  global drift is not the worker's doing. Empty/unset (including detached HEAD) keeps the global behavior.
+  Read/parse failures still exit 2. Bare branch names followed by prose punctuation `, ; . ) :` count as mentions.
+  Tests: `tests/test_tracker_check.py` (fakes only, no GitHub call).
 
 ## Standards for every task
 Owner rule 2026-11-28: every build task follows the owner's engineering standard
@@ -193,7 +210,7 @@ leaves the gates out gets work without them).
   every outward effect (push, post, send, deploy, issue edits) named.
 - An acceptance check with a runnable command.
 - The standard's gates, named in the brief: spec with that acceptance check → focused tests → the full suite
-  (`python3 -B -m unittest discover -s tests -t .`) → review by a different task than the builder (any model;
+  (`python3 -B scripts/suite_slot.py run -- python3 -B -m unittest discover -s tests -t .`) → review by a different task than the builder (any model;
   task identity is what must differ, LIFECYCLE.md REVIEW). The builder never approves its own work.
 - The task's Stack role (LIFECYCLE.md §2: worker, verifier, reviewer, ...). Once Stack stage 1 (#133) is live, build
   tasks are started with a Stack profile/role through `start_task`; until then the role is stated in the brief.

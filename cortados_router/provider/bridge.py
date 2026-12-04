@@ -14,6 +14,7 @@ import logging
 import queue
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
+from cortados_router import paths
+from cortados_router.provider import run_procs
 from cortados_router.provider.anthropic_wire import log_ids, log_safe, log_text, shown_name
 from cortados_router.provider.child_env import backend_env
 from cortados_router.provider.timeouts import (
@@ -47,6 +50,7 @@ SETTLE_S = 0.3
 # orchestrator_usage recognises by this prefix so a routed turn is not counted again as orchestrator work.
 SCRATCH_PREFIX = "cortados-bridge-"
 SCRATCH_WORK = "work"
+CLOSE_WAIT_S = 5                # how long close() lets the CLI exit on stdin EOF before SIGKILL
 logger = logging.getLogger(__name__)
 
 # The headless backend runs in an empty scratch dir on the provider's machine, and its CLI tells the model so: Claude
@@ -73,6 +77,20 @@ SCRATCH_REFUSED = ("cortados: not run. This call names {name}, the relay backend
 # not retry it on a fallback model; the CLI's own detector also reads an assistant frame with stop_reason "refusal",
 # which run_turn checks as well. This bridge passes no --fallback-model, so a refusal always reaches it.
 REFUSAL_EVENT = "model_refusal_no_fallback"
+
+
+def exit_text(code: Any) -> str:
+    """A backend's returncode for a log line: which signal ended it, when one did."""
+    if code is None:
+        return "running"
+    if not isinstance(code, int):
+        return "unknown"
+    if code >= 0:
+        return f"code {code}"
+    try:
+        return f"signal {-code} ({signal.Signals(-code).name})"
+    except ValueError:
+        return f"signal {-code}"
 
 
 def names_scratch(args: Any, scratch: Path) -> bool:
@@ -114,10 +132,11 @@ class ToolWaitExpired(BridgeError):
     """The client did not return a tool result inside its post-reply window."""
 
 
-def write_line(proc: subprocess.Popen, line: str, timeout: float, who: str) -> None:
+def write_line(proc: subprocess.Popen, line: str, timeout: float, who: str, *, conversation_id: str) -> None:
     """Write one line to a child's stdin under a deadline. A child that stops reading stdin would block the write
     forever once the pipe buffer fills, so the write runs on its own thread and the child is killed if it misses the
     deadline. The one owner of that rule for both bridges (the Claude CLI and the Codex app-server)."""
+    started = time.monotonic()
     failed: list[BaseException] = []
 
     def write():
@@ -131,6 +150,8 @@ def write_line(proc: subprocess.Popen, line: str, timeout: float, who: str) -> N
     writer.start()
     writer.join(max(timeout, 0))
     if writer.is_alive():
+        logger.warning("conversation %s: backend SIGKILL reason=input-write-timeout elapsed=%.3fs",
+                       conversation_id[:8], time.monotonic() - started)
         proc.kill()
         raise BridgeError(f"{who} did not read its input within {timeout:.0f}s; killed")
     if failed:
@@ -166,6 +187,7 @@ class BridgeSession:
         # independent of the shim's abort, which may never be sent if the shim dies with its owner.
         self._exited = False
         self._closing = False
+        self._exit_logged = False
         self._exit_handler: Callable[[Any], None] | None = None
         self.dir = Path(tempfile.mkdtemp(prefix=SCRATCH_PREFIX, dir=scratch_root))
         self._stderr = None
@@ -186,6 +208,8 @@ class BridgeSession:
                             "CORTADOS_PROVIDER_TURN_TIMEOUT_S": str(TURN_TIMEOUT_S),
                             "CORTADOS_PROVIDER_CALL_SLACK_S": str(CALL_SLACK_S),
                             "CORTADOS_PROVIDER_ABORT_TIMEOUT_S": str(ABORT_TIMEOUT_S),
+                            # Outside the scratch dir, which close() deletes: why the shim killed its CLI must outlive it.
+                            "CORTADOS_PROVIDER_SHIM_LOG": str(paths.state_dir() / "logs" / "mcp-shim.log"),
                             # The shim's deadline, verbatim from timeouts.py (the same constant MCP_TOOL_TIMEOUT
                             # below is derived from), so the two can never drift apart.
                             "CORTADOS_PROVIDER_CALL_TIMEOUT_S": repr(CALL_TIMEOUT_S)}}}}))
@@ -207,6 +231,7 @@ class BridgeSession:
                 self._stderr.close()
             shutil.rmtree(self.dir, ignore_errors=True)
             raise BridgeError(f"cannot start {prefix[0]!r} as the headless Claude CLI: {exc}") from exc
+        run_procs.track(self.proc, "claude")            # ended with its run, published or not (docs/RUN-ENDED.md)
         threading.Thread(target=self._read_stdout, daemon=True, name=f"cortados-bridge-{self.id[:8]}").start()
 
     # ------------------------------------------------------------------ CLI side
@@ -244,7 +269,7 @@ class BridgeSession:
         """Write one user message, under write_line's deadline rule."""
         self.last_used = time.time()
         write_line(self.proc, json.dumps({"type": "user", "message": {"role": "user", "content": content}}) + "\n",
-                   timeout, "the headless CLI")
+                   timeout, "the headless CLI", conversation_id=self.id)
 
     # ------------------------------------------------------------------ shim side
     def wait_result(self, tool_use_id: str, timeout: float) -> dict[str, Any]:
@@ -304,6 +329,7 @@ class BridgeSession:
         "refusal"), so the server can apply its refusal fallback; otherwise "end_turn" or "tool_use"."""
         blocks: list[dict[str, Any]] = []
         refused = False
+        quota_refused = False
         usage: dict[str, int] = {}
         pending: set[str] = set()                        # tool_use ids of this turn, not yet answered
         blocked_on: str | None = None
@@ -333,6 +359,8 @@ class BridgeSession:
             if ev.get("type") == "system" and ev.get("subtype") == REFUSAL_EVENT:
                 refused = True
             if ev.get("type") == "assistant":
+                if ev.get("error") in ("rate_limit", "rate_limit_error", "usage_limit"):
+                    quota_refused = True
                 msg = ev.get("message") or {}
                 usage = msg.get("usage") or usage
                 if msg.get("stop_reason") == "refusal":
@@ -392,6 +420,8 @@ class BridgeSession:
                     # A refusal is the model's answer, not a backend failure, even when the CLI marks the result an
                     # error: the conversation stays usable and the server decides what the client sees.
                     return blocks, "refusal", usage or ev.get("usage") or {}
+                if quota_refused:
+                    raise BridgeError("the headless CLI reported an error: usage_limit_reached")
                 if ev.get("is_error"):
                     raise BridgeError("the headless CLI reported an error: "
                                       f"{log_text(ev.get('result') or ev.get('subtype'))}")
@@ -402,15 +432,24 @@ class BridgeSession:
         self.bridge_token = None                        # revoked: the shim's calls are refused from here on
         with self._cv:
             self._closing = True                        # an exit we caused is not an unexpected exit
+        killed = ""
         try:
             if self.proc.poll() is None:
                 self.proc.stdin.close()
                 try:
-                    self.proc.wait(timeout=5)
+                    self.proc.wait(timeout=CLOSE_WAIT_S)
                 except subprocess.TimeoutExpired:
+                    logger.warning("cortados bridge %s: the CLI did not exit %ss after its stdin closed; "
+                                   "close() sent SIGKILL", self.id[:8], CLOSE_WAIT_S)
+                    killed = ", killed by close()"
                     self.proc.kill()
                     self.proc.wait(timeout=5)
         finally:
+            with self._cv:
+                first, self._exit_logged = not self._exit_logged, True
+            if first:                                   # close() can run twice (an abort, then the failed turn)
+                logger.info("cortados bridge %s: backend closed (exit=%s%s)", self.id[:8],
+                            exit_text(self.proc.poll()), killed)
             for pipe in (self.proc.stdin, self.proc.stdout):
                 try:
                     if pipe:

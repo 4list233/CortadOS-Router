@@ -1064,14 +1064,22 @@ class LiveSectionTests(unittest.TestCase):
         st = {"on": True, "reason": None, "alert_level": 50, "pct_used": 52.5, "headroom_usd": 85.0,
               "reserved_usd": 1.0, "open_reservations": 1, "expiring_soon": True, "prefer_within_days": 3.0,
               "grant": {"amount_usd": 200.0, "used_usd": 105.0, "left_usd": 95.0, "stop_line_usd": 190.0,
-                        "expires_at": now + 7200},
+                        "expires_at": now + 7200, "spend_by": now + 3600},
               "month": {"limit_usd": 200.0, "used_usd": 105.0, "stop_line_usd": 190.0, "resets_at": now + DAY},
               "grants": [{"name": "g", "amount_usd": 200.0, "expires_at": now + 7200, "counting": True}]}
         sec = live.api_credit_section(st, now)
         self.assertEqual((sec["status"], sec["on"], sec["alert_level"], sec["grant"]["expires_in_h"]),
                          ("ok", True, 50, 2.0))
         self.assertTrue(sec["expiring_soon"])
+        self.assertEqual(sec["grant"]["spend_by"], now + 3600)
         self.assertEqual(live.api_credit_section(None, now)["status"], "error")
+
+    def test_the_dashboard_calls_the_preference_deadline_a_pacing_target_and_shows_it(self):
+        html = (Path(live.__file__).parent / "dashboard.html").read_text()
+        line = html[html.index("if (s.expiring_soon)"):].split(";", 1)[0]
+        self.assertIn("grant pacing target", line)      # spend_by is not an expiry
+        self.assertIn("g.spend_by", line)
+        self.assertNotIn("grant expiring", html)
 
     def test_collect_publishes_it_and_a_failure_is_its_own_error(self):
         args = dict(now=time.time(), child_events=lambda: [], office_view=lambda ev: {}, tasks_view=lambda: {},

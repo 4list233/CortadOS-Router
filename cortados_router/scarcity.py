@@ -179,9 +179,15 @@ def _plain(raw: bytes) -> str:
 
 # The probe's PTY size (tui_capture sets it with TIOCSWINSZ).
 _PTY_ROWS, _PTY_COLS = 60, 160
-# The workspace-trust prompt as tui_capture detects it. answer_trust=True (claude / codex / cursor, unchanged from main)
-# sends one Enter for it; the agy lane never answers it (#144 fix round 5): it refuses `workspace_not_trusted` instead.
-_TRUST_PROMPT = r"trust (this|the contents)|Trust this workspace"
+# The workspace-trust prompt as tui_capture detects it. answer_trust=True (claude / codex / cursor)
+# answers it once (Down first when the selector is on "No, exit", then Enter); the agy lane never answers it
+# (#144 fix round 5): it refuses `workspace_not_trusted` instead.
+_TRUST_PROMPT = r"trust\s+(this|the\s+contents)|Trust\s+this\s+workspace"
+# Composer glyphs are painted in the installed CLIs, unlike Codex's old "Model:" label.
+# Keep a positive marker AND raw-mode/quiet checks; a raw dialog is not a composer.
+_CLAUDE_READY = r"(?:^|[\r\n])[ \t]*❯[^\n\r]*"
+_CODEX_READY = r"(?i)model: +(?!loading)\S+|›\s*Ask\s+Codex\s+to\s+do\s+anything"
+_INPUT_DIALOG = r"(?i)Enter\s+to\s+(?:confirm|select)|press\s+the\s+key\s+shown"
 
 
 def _boot_failure_kind(text: str) -> str:
@@ -522,11 +528,19 @@ def tui_capture(argv: list[str], command: str, done: str, env: dict[str, str], b
         if eof:
             mark = len(buf)
             return ""
+        def _trust_yes() -> None:
+            # Claude Code 2.1.3xx defaults its trust prompt to "No, exit": Enter alone declines and the CLI quits.
+            # Move the selector to "Yes, I trust this folder" first (2026-12-03 hotfix; captured live on the Air).
+            if re.search(r"\u276f\s*No,\s*exit", _plain(buf)):
+                send(b"\x1b[B", "Down (select Yes, trust)")
+                pump(1.5, quiet_s=0.5, mark=len(buf))
+            send(b"\r", "Enter (workspace trust)")
+
         if answer_trust and trust_seen():
             stage = "trust"
             if wait_input and not wait_until(reads_input) and not eof:
                 raise ProbeNotReady("the CLI never read input at its trust prompt; nothing was typed")
-            send(b"\r", "Enter (workspace trust)")
+            _trust_yes()
             pump(boot_s, until=ready, mark=len(buf))      # a fresh window, as on main (#144 fix round 6)
             startup_chars = len(_plain(buf))
             ready_seen = bool(ready and _screen_has(ready, _plain(buf)))
@@ -543,7 +557,7 @@ def tui_capture(argv: list[str], command: str, done: str, env: dict[str, str], b
             ok = wait_until(composer)
             if not ok and not eof and answer_trust and not answered and trust_seen() and reads_input():
                 stage, answered = "trust", True          # painted only after the boot read: answered once, here
-                send(b"\r", "Enter (workspace trust)")
+                _trust_yes()
                 ok = wait_until(composer)
             if eof:
                 mark = len(buf)
@@ -603,10 +617,12 @@ def tui_capture(argv: list[str], command: str, done: str, env: dict[str, str], b
                                trust_prompt_seen=trust_seen())
             if eof and stage in {"boot", "trust"}:
                 diagnostics["boot_failure"] = _boot_failure_kind(_plain(buf))
-        _reaper.reap(pid, fd, reap_root, my_dir if reap_root is not None else None, claim=reap_claim)  # one claim shared with the exit-time reaper (#144 round 8)
+        left = _reaper.reap(pid, fd, reap_root, my_dir if reap_root is not None else None, claim=reap_claim)  # one claim shared with the exit-time reaper (#144 round 8)
         if on_reaped is not None:
             on_reaped(pid)
-        if own_dir:
+        if left and diagnostics is not None:
+            diagnostics["cleanup_incomplete"] = list(left)
+        if own_dir and not left:                 # incomplete: the folder stays for the stale sweep (probe_reaper, #110)
             try:
                 os.rmdir(my_dir)
             except OSError:
@@ -862,7 +878,8 @@ def _claude(prev: dict[str, Any] | None = None, config_dir: str | None = None) -
 
     def once(attempt: int, deadline: float) -> dict[str, Any]:
         text = tui_capture(["claude", "--strict-mcp-config"], "/usage", r"% used[\s\S]*% used", env, run_s=25,
-                           nudge=None if attempt else nudge, wait_input=True, retype=False, deadline=deadline)
+                           nudge=None if attempt else nudge, ready=_CLAUDE_READY, dialog=_INPUT_DIALOG,
+                           wait_input=True, retype=False, deadline=deadline)
         # bars up to an hour old, shown because the endpoint refused this read: not a fresh reading
         if re.search(r"last-known\s+usage", text, re.I):
             raise ProbeRateLimited("claude /usage shows last-known figures only")
@@ -1747,7 +1764,7 @@ def _codex_probe(env: dict[str, str], binary: str, missing_bin: str | None, note
         if Path(binary).with_name("codex-code-mode-host").is_file():
             args.append("--no-daemon")
         text = tui_capture(args, "/status", r"limit: \[[^\]]*\]\s+\d+%\s+left", env, boot_s=20,
-                           ready=r"(?i)model: +(?!loading)\S+", diagnostics=diagnostic,
+                           ready=_CODEX_READY, dialog=_INPUT_DIALOG, diagnostics=diagnostic,
                            wait_input=True, retype=False, deadline=deadline)
         if not text.strip():
             # Metadata only: distinguish startup exit from an unresponsive TUI
@@ -1896,9 +1913,10 @@ def agy_pool(model: str) -> str:
 
 
 def _roll(wins: list[dict[str, Any]]) -> dict[str, Any]:
+    from cortados_router.manual_resets import spent
     tight = select_binding(wins)      # the binding window (reading_state.select_binding: the one rule the hold binds with too, #170 round 3)
     return {"scarcity": tight["scarcity"] if tight else None, "tightest": tight, "expiring_pct": min([w.get("expiring_pct", 0) for w in wins if not w["window"].startswith("5-hour")], default=0),   # only if EVERY long window it draws on has spare
-            "spent": any(w["used_pct"] >= 99 for w in wins)}
+            "spent": any(spent(w) for w in wins)}
 
 
 def _pool_windows(wins: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
@@ -1951,9 +1969,10 @@ def _held_pools(lane: str, wins: list[dict[str, Any]], now: float) -> dict[str, 
         elif binding is not None and any(binding is w for w in live):
             pools[p] = {**_spent_is_one(_roll(live)), "expiring_pct": 0}
         else:
-            spent = [w for w in live if w["used_pct"] >= 99]
-            if spent:
-                pools[p] = {"scarcity": None, "tightest": spent[0], "expiring_pct": 0, "spent": True}
+            from cortados_router.manual_resets import spent
+            full = [w for w in live if spent(w)]
+            if full:
+                pools[p] = {"scarcity": None, "tightest": full[0], "expiring_pct": 0, "spent": True}
     return _overflow(lane, pools)
 
 
@@ -2026,10 +2045,13 @@ def sample(force: bool = False, only: list[str] | None = None, *, serial: bool =
 _write_lock = threading.Lock()
 
 
-def _write_cache(update: dict[str, Any], stamp: float | None, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+def _write_cache(update: dict[str, Any], stamp: float | None, extra: dict[str, Any] | None = None,
+                 *, exhausted: tuple[str, float, dict] | None = None) -> dict[str, Any]:
     """Merge the lanes this run sampled onto whatever is on disk NOW and write atomically. Two samplers can run at once
     (the managed local refresh never waits for the vendor probes), so neither may write back the lanes it read at its
-    start. `stamp` sets the top-level fetched_at; None keeps the one on disk."""
+    start. `stamp` sets the top-level fetched_at; None keeps the one on disk. `exhausted` (lane, the observed sample's
+    fetched_at, manual_resets.attribute_refusal) records a vendor refusal only while that sample is still the one on
+    disk: the caller reads the returned cache to learn whether it was written."""
     STATE.mkdir(parents=True, exist_ok=True)
     with _write_lock, open(STATE / "scarcity-write.lock", "w") as lockf:
         fcntl.flock(lockf, fcntl.LOCK_EX)
@@ -2037,6 +2059,22 @@ def _write_cache(update: dict[str, Any], stamp: float | None, extra: dict[str, A
             disk = json.loads(CACHE.read_text())
         except Exception:
             disk = {"fetched_at": 0, "lanes": {}}
+        from cortados_router.manual_resets import merge_refusal, observe
+        for lane, rec in list(update.items()):
+            # A failed or skipped probe republishes the reading it started from: it is no new sample, so it must not
+            # erase a refusal recorded on that same sample meanwhile.
+            kept = (disk.get("lanes") or {}).get(lane) or {}
+            if (kept.get("vendor_exhausted") and rec.get("fetched_at") is not None
+                    and rec.get("fetched_at") == kept.get("fetched_at")):
+                update = {**update, lane: {**rec, "vendor_exhausted": kept["vendor_exhausted"]}}
+        if exhausted is not None:
+            lane, fetched, refusal = exhausted
+            latest = (disk.get("lanes") or {}).get(lane) or {}
+            if latest.get("fetched_at") == fetched:
+                update = {**update, lane: {**latest, "vendor_exhausted":
+                                           merge_refusal(latest.get("vendor_exhausted"), refusal)}}
+        update = {lane: observe(lane, rec, (disk.get("lanes") or {}).get(lane, {}), time.time())
+                  for lane, rec in update.items()}
         out = {**disk, **(extra or {}), "lanes": {**(disk.get("lanes") or {}), **update}}
         if stamp is not None:
             out["fetched_at"] = stamp
@@ -2268,6 +2306,10 @@ def lane_scarcity(max_reading_age_s: int = 6 * 3600, *, refresh: bool = True, ho
     now = time.time()
     managed_local = bool(_env_get("CORTADOS_LOCAL_RESOURCES_CONFIG"))
     for lane, v in (current(refresh=refresh).get("lanes") or {}).items():
+        from cortados_router.manual_resets import project
+        projected = project(lane, v, now)
+        if projected is not v:
+            v = finish(lane, projected)
         state = reading_state(lane, v, max_reading_age_s, now)
         fresh, failed = state["fresh"], state["failed"]
         held = bool(hold and state["held"])

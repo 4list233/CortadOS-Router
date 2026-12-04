@@ -73,7 +73,7 @@ if __name__ == "__main__" and not __package__:
     # environment (it would shadow `tests`, `s1`, `cortados_router` in unrelated repos); put the root on sys.path here.
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from cortados_router import exec_hosts, hosting_control, paths, redact, session, stack, task_admission, steer as steer_notes, workspaces  # noqa: E402
+from cortados_router import exec_hosts, hosting_control, paths, redact, run_ended, session, stack, task_admission, steer as steer_notes, workspaces  # noqa: E402
 from cortados_router.safe_text import escape_controls, quoted  # noqa: E402
 from cortados_router.provider import routing as _routing  # noqa: E402  (model names only; session loads it anyway)
 
@@ -3010,6 +3010,94 @@ def classify(res: dict) -> str:
     return "failed"
 
 
+def _run_ended_begin(d: str) -> str:
+    """docs/RUN-ENDED.md: the run of `d` is over; its signal is owed from here. Never raises into a task's ending."""
+    try:
+        meta = _read_json(os.path.join(d, "meta.json")) or {}
+        return run_ended.begin(d, lane=meta.get("lane"), alive=lambda: _run_ended_alive(d))
+    except Exception as exc:
+        _stderr(f"run ended: not recorded: {type(exc).__name__}")
+        return "owed"
+
+
+def _run_ended_alive(d: str):
+    """_child_group_alive, except that a group whose leader is provably another process (its start time differs from the
+    recorded one) is gone: the id is not reissued while the child's own group exists."""
+    alive = _child_group_alive(d)
+    if alive is True:
+        rec = _read_json(os.path.join(d, "child.json"))
+        start = rec.get("start")
+        now_start = _proc_start(rec["pgid"])
+        if isinstance(start, str) and isinstance(now_start, str) and now_start != start:
+            return False
+    return alive
+
+
+# After a recovery killed the group: how long its members may take to disappear before the signal waits for a retry.
+RUN_ENDED_GONE_WAIT_S = 3.0
+
+
+def _run_ended_gone_wait(d: str) -> None:
+    end = time.monotonic() + RUN_ENDED_GONE_WAIT_S
+    while time.monotonic() < end and _run_ended_alive(d) is True:
+        time.sleep(0.05)
+
+
+def _run_ended_retry(d: str, res: dict | None = None):
+    """Deliver the signal of a finished task (result record `res`) if it is still owed. Bounded
+    (run_ended.POST_TIMEOUT_S, its backoff)."""
+    try:
+        return run_ended.retry(d, alive=lambda: _run_ended_alive(d), fallback=res)
+    except Exception:
+        return None
+
+
+# A task's id carries its start time; a run lasts at most 6 h and its signal is given up 6 h later.
+RUN_ENDED_FLUSH_AGE_S = 24 * 3600
+RUN_ENDED_FLUSH_MAX = 2000
+RUN_ENDED_FLUSH_S = 15.0        # the heartbeat job runs every 60 s: a slow provider must not hold it up
+
+
+def flush_run_ended() -> dict:
+    """The 60 s path (live_heartbeat.main) and the daily pass: deliver what this host's recent tasks still owe. A task
+    without a result goes through _state (so _recover: a dead runner's surviving group is stopped, the result recorded
+    and the signal made owed; a live runner holds the task lock and is left alone). Returns {state: n} of what it
+    touched. Never raises, creates no directory."""
+    out: dict[str, int] = {}
+    try:
+        root = tasks_dir()
+        cutoff = time.time() - RUN_ENDED_FLUSH_AGE_S
+        names = sorted((n for n in os.listdir(root) if TASK_ID_RE.fullmatch(n)), reverse=True)[:RUN_ENDED_FLUSH_MAX]
+    except OSError:
+        return out
+    end = time.monotonic() + RUN_ENDED_FLUSH_S
+    for name in names:
+        if time.monotonic() > end:
+            break
+        d = os.path.join(root, name)
+        try:
+            if time.mktime(time.strptime(name[1:15], "%Y%m%d%H%M%S")) < cutoff:
+                break                                   # newest first
+            if not os.path.exists(os.path.join(d, "child.json")):
+                continue                                # a remote stub, or nothing ever ran here
+            if os.path.exists(os.path.join(d, "result.json")):
+                res = None
+                if run_ended.state(d) is None:          # no record: its write failed, or a task from before the feature
+                    res = _read_json(os.path.join(d, "result.json"))
+            else:
+                res = _state(d)[2]
+                if res is None:
+                    continue                            # running
+            if run_ended.pending(d, res) is None:
+                continue
+            got = _run_ended_retry(d, res)
+            if got:
+                out[got] = out.get(got, 0) + 1
+        except Exception as exc:                        # one odd task must not keep the others' signals
+            _stderr(f"run ended: {name} skipped: {type(exc).__name__}")
+    return out
+
+
 def _recover(d: str, meta: dict):
     """No result.json yet: None while the task runs, else the result of a runner that died without writing one. The
     whole check-and-write runs holding the task lock, so it is serialized against the runner and other recoverers."""
@@ -3047,6 +3135,8 @@ def _recover(d: str, meta: dict):
         res["child_cleanup"] = child
         if meta.get("delegate"):
             _children_report(d, res)            # a failed sub-orchestrator: its workers are cancelled (owner default)
+        _run_ended_gone_wait(d)
+        res["run_ended"] = _run_ended_begin(d)  # posted by status()/list/the flush, outside this lock
         res["logs_unredacted"] = True           # the runner never redacted them; see status()
         res["workspace"] = _settle_workspace(d)  # the child is stopped: its folder is archived or held, never left behind
         # Its run export waits for the logs: status() exports it once it may release them (_release_recovered_logs),
@@ -3157,6 +3247,7 @@ def status(task_id, red=None, provider_url="", token="", deadline=None) -> dict:
         out["host"] = stub["host"]
         return out
     state, meta, res = _state(d)
+    ended_signal = _run_ended_retry(d, res) if res is not None else None
     withheld = bool(res and res.get("logs_unredacted")) and not _release_recovered_logs(d, meta, res, red)
     started = meta.get("started_at") or os.path.getmtime(d)
     ended = (res or {}).get("ended_at")
@@ -3178,6 +3269,8 @@ def status(task_id, red=None, provider_url="", token="", deadline=None) -> dict:
         out["workspace"] = {**meta["workspace"], "state": "preparing" if state == "running" else "not created"}
     if state == "running" and os.path.exists(os.path.join(d, QUEUED_MARKER)):
         out["phase"] = "queued: waiting for the host's Chrome (one browser task at a time)"
+    if state == "running" and os.path.exists(os.path.join(d, "unreaped.json")):
+        out.update(phase="unreaped", reason="child not reaped after SIGKILL; workspace retained")
     if state == "running":
         out["last_output_at"] = _last_output_at(d)    # progress signal for --watch (None until the child has written)
     if meta.get("depth"):
@@ -3216,6 +3309,8 @@ def status(task_id, red=None, provider_url="", token="", deadline=None) -> dict:
         if res.get("timed_out"):
             out["timed_out"] = True
         out["settings_removed"] = bool(res.get("settings_removed"))
+        if ended_signal or res.get("run_ended"):
+            out["run_ended"] = ended_signal or res["run_ended"]
         if o:
             text = o.get("result")
             text = text if isinstance(text, str) else ""
@@ -3820,6 +3915,8 @@ def list_recent(n=20, ids=None) -> list:
             by_host.setdefault(meta["host"], []).append(tid)
             rows.append({"task_id": tid, "host": meta["host"], "state": "unknown"})   # filled in from the host below
             continue
+        if res is not None:
+            _run_ended_retry(os.path.join(root, tid), res)
         rows.append({"task_id": tid, "state": state, "cwd": meta.get("cwd"), "orchestrator": meta.get("orchestrator"),
                      **({"tombstone": True} if (res or {}).get("tombstone") is True else {}),
                      "task_preview": meta.get("task_preview"), "host": meta.get("host"),
@@ -4436,10 +4533,11 @@ def _stack_push(d: str, ws: dict, push_url=None):
         return workspaces.push_result("failed:error", f"{type(exc).__name__}: {exc}")
 
 
-def _settle_workspace(d: str, push_url=None):
+def _settle_workspace(d: str, push_url=None, unreaped: bool = False):
     """Move the task's workspace out of active/ (workspaces.settle) once the child is over, and record it in the
     host's index.jsonl. `push_url`: the Stack push's URL as this runner decided it at start (_prepare_run); a settle
-    without it (recovery by another process) pushes nothing (`skipped:url_unverified`) and holds the work. Idempotent: a folder already settled (or a task with none) is left alone. Returns the
+    without it (recovery by another process) pushes nothing (`skipped:url_unverified`) and holds the work. `unreaped`: the runner saw its child unreaped (its
+    marker may not have been written). Idempotent: a folder already settled (or a task with none) is left alone. Returns the
     workspace record, or None when the task has no managed workspace. Never raises: the task's result stands."""
     ws = _read_json(os.path.join(d, WORKSPACE_FILE))
     spec = _read_json(os.path.join(d, "cmd.json")) or {}
@@ -4449,11 +4547,14 @@ def _settle_workspace(d: str, push_url=None):
     if ws.get("state") != "active":
         return ws
     try:
-        push = _stack_push(d, ws, push_url)
+        unreaped = unreaped or os.path.exists(os.path.join(d, "unreaped.json"))
+        # An unreaped incident is never auto-pushed/archived, even after supervision
+        # finally reaps it: retain the workspace for inspection.
+        push = None if unreaped else _stack_push(d, ws, push_url)
         if push is not None:
             ws = {**ws, **push}
             _write_json(os.path.join(d, WORKSPACE_FILE), ws)    # the push happened: record it before the move
-        ws = workspaces.settle(ws, root, writers_alive=lambda: _child_group_alive(d))
+        ws = workspaces.settle(ws, root, writers_alive=lambda: unreaped or _child_group_alive(d))
         _write_json(os.path.join(d, WORKSPACE_FILE), ws)
         workspaces.update_index(root, {**ws, "settled_from": "runner" if ws.get("state") != "active" else None})
     except (OSError, workspaces.WorkspaceError) as exc:
@@ -5223,7 +5324,11 @@ def _runner_router_run(meta: dict, task_id: str) -> dict:
 # --- runner (detached child process) -------------------------------------------------------------------------------
 
 def _killpg(pgid: int, sig) -> bool:
-    """Signal claude's process group; False once the group is empty."""
+    """Signal claude's process group; False once the group is empty. Only a real group id of a child we started with
+    start_new_session: 0 (the runner's own group, i.e. the session that started it and everything in it), 1 (launchd)
+    and negatives are refused unsignalled (#110: every kill is scoped to a process group we made)."""
+    if not isinstance(pgid, int) or isinstance(pgid, bool) or pgid <= 1:
+        return False
     try:
         os.killpg(pgid, sig)
         return True
@@ -5324,17 +5429,59 @@ def _stop_recorded_child(d: str, grace: float) -> str:
     return "child group stopped"
 
 
-def _stop_group(proc, pgid: int, grace: float) -> None:
+# How long a child may take to be reaped after SIGKILL. Delivery takes milliseconds; a process that survives this is in
+# an uninterruptible kernel wait or could not be signalled at all, and waiting longer would hold the runner forever.
+KILL_REAP_S = 10
+
+
+def _stop_group(proc, pgid: int, grace: float) -> bool:
     """SIGTERM claude's process group, wait up to `grace` for claude and the rest of the group to exit, then SIGKILL the
-    group; claude is reaped either way."""
-    _killpg(pgid, signal.SIGTERM)
+    group; claude is reaped either way. When the group signal is not delivered (_killpg refused the id, EPERM), claude
+    itself is signalled instead: our own unreaped Popen, whose pid cannot have been reissued. False when claude was
+    still not reaped KILL_REAP_S after SIGKILL (the wait is bounded, #110 review)."""
+    if not _killpg(pgid, signal.SIGTERM) and proc.poll() is None:
+        proc.terminate()
     end = time.monotonic() + grace
     while time.monotonic() < end:
         if proc.poll() is not None and not _killpg(pgid, 0):
-            return
+            return True
         time.sleep(0.1)
-    _killpg(pgid, signal.SIGKILL)               # escalate: something ignored SIGTERM
-    proc.wait()
+    if not _killpg(pgid, signal.SIGKILL) and proc.poll() is None:    # escalate: something ignored SIGTERM
+        proc.kill()
+    try:
+        proc.wait(timeout=KILL_REAP_S)
+    except subprocess.TimeoutExpired:
+        return False
+    return True
+
+
+STOP_RETRY_S = 1.0          # between stop attempts that failed outright: a raising attempt has no wait of its own
+
+
+def _try_stop_group(proc, pgid: int, grace: float, d: str, result: dict) -> bool:
+    """_stop_group for a runner that must not end while its child runs: an attempt that raises (logged once, kept in the
+    result) has only reaped the child when the Popen says so."""
+    try:
+        return _stop_group(proc, pgid, grace)
+    except Exception as exc:
+        if "stop_error" not in result:
+            result["stop_error"] = f"stopping the child failed: {type(exc).__name__}: {exc}"
+            log_event("task_stop_failed", task_id=os.path.basename(d), error=type(exc).__name__)
+        time.sleep(STOP_RETRY_S)
+        return proc.returncode is not None
+
+
+def _mark_unreaped(d: str, pid: int, result: dict) -> bool:
+    """Write unreaped.json (status's phase; the hold a later process reads). False when it could not be written: logged
+    once and kept in the result."""
+    try:
+        _write_json(os.path.join(d, "unreaped.json"), {"reason": "unreaped", "pid": pid})
+        return True
+    except OSError as exc:
+        if "unreaped_marker_error" not in result:
+            result["unreaped_marker_error"] = f"could not write unreaped.json: {type(exc).__name__}: {exc}"
+            log_event("task_unreaped_marker_failed", task_id=os.path.basename(d), error=type(exc).__name__)
+        return False
 
 
 LAUNCH_TOKEN_KEYS = ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "CORTADOS_PROVIDER_TOKEN")
@@ -5836,6 +5983,7 @@ def _run(d: str, lock_fd=None) -> int:
                                     start_new_session=True, preexec_fn=_child_record_writer(d))
             holder["proc"] = proc
             pgid = proc.pid
+            reaped = True
             steer_seen, steer_next = set(), 0.0     # before the try: the final _log_deliveries below always has them
             try:
                 if flag["pre"]:
@@ -5854,16 +6002,28 @@ def _run(d: str, lock_fd=None) -> int:
                             result["timed_out"] = True
                             result["error"] = (f"child exceeded {max_s} s ({spec.get('max_s_env') or MAX_S_ENV}) "
                                                "and was terminated")
-                        _stop_group(proc, pgid, grace)
+                        reaped = _stop_group(proc, pgid, grace)
                         break
                     time.sleep(0.1)
                 if _killpg(pgid, 0):
                     # On EVERY exit (clean, crash, stop): a tool process left in claude's group would be orphaned.
-                    _stop_group(proc, pgid, grace)
+                    reaped = _stop_group(proc, pgid, grace)
             except BaseException as exc:
                 # Anything failing after the spawn (even writing child.pid) must not orphan claude: stop its group first.
                 result["error"] = f"runner error after the child started: {type(exc).__name__}: {exc}"
-                _stop_group(proc, pgid, grace)
+                reaped = _try_stop_group(proc, pgid, grace, d, result)
+            if not reaped:
+                note = f"the child (pid {proc.pid}) was still not reaped {KILL_REAP_S} s after SIGKILL; it may still run"
+                result["error"] = "; ".join(x for x in (result.get("error"), note) if x)
+                result["unreaped"] = True
+                # A timed-out wait is not an exit. Keep the runner lock and workspace
+                # in place, with credentials/logs untouched, until our Popen is reaped.
+                # Each stop attempt is bounded; supervision itself must outlive the child. Nothing in this loop may
+                # raise: the marker is only what others read, so a failed write is recorded and tried again.
+                marked = False
+                while not reaped:
+                    marked = marked or _mark_unreaped(d, proc.pid, result)
+                    reaped = _try_stop_group(proc, pgid, grace, d, result)
             result["exit_code"] = proc.returncode
             result["cancelled"] = flag["term"]
             _log_deliveries(d, steer_seen)     # a note the child took in its last moments
@@ -5883,6 +6043,9 @@ def _run(d: str, lock_fd=None) -> int:
         # The settings file holds the provider token; once the child has exited (normally, cancelled or timed out)
         # nothing needs it, so it does not stay at rest. (A SIGKILLed runner cannot do this; _state() does it then.)
         result["settings_removed"] = _remove_settings(d)
+    # The run is over (its group stopped above, the last attempt included): owed to the provider from here, durably, so
+    # a runner that dies below still leaves it to _recover or the heartbeat's flush (docs/RUN-ENDED.md).
+    result["run_ended"] = _run_ended_begin(d)
     # Redact the child's stored output with the exact launch credentials while the runner still has them: a later
     # status call only knows the token file as it is THEN (it may have been replaced or removed).
     red = Redactor([t for t in _launch_tokens() if len(t) >= MIN_TOKEN_LEN])
@@ -5937,6 +6100,7 @@ def _run(d: str, lock_fd=None) -> int:
     except RecordError:
         meta = {}
     router_run = _runner_router_run(meta, os.path.basename(d))
+    result["run_ended"] = _run_ended_retry(d, {**result, "ended_at": time.time()}) or result["run_ended"]
     builders = _run_builders(router_run)
     if builders is not None:
         # #95: kept with the result (the provider forgets runs on restart), so a later start_task(review_of=<this id>)
@@ -5957,7 +6121,7 @@ def _run(d: str, lock_fd=None) -> int:
         _children_report(d, result)
     # The child is over: its workspace leaves active/ (archive/ when pushed or no repository, else held/) before the
     # result is published, so a caller that sees the final state also sees where the folder went.
-    ws = _settle_workspace(d, push_url)
+    ws = _settle_workspace(d, push_url, unreaped=bool(result.get("unreaped")))
     if ws is not None:
         result["workspace"] = ws
     # Free text of the result redacted on disk with the launch credentials too: a late export only knows the
@@ -5986,6 +6150,7 @@ def _run(d: str, lock_fd=None) -> int:
     except OSError:
         pass                                    # the export line stands; prune finds it by id and marks it then
     os.close(lock_fd)                           # release only after result.json exists
+    run_ended.linger(d, alive=lambda: _run_ended_alive(d), fallback=result)
     return 0
 
 
@@ -6157,6 +6322,7 @@ def cleanup_main(argv: list) -> int:
     except TaskError as exc:                    # the tasks dir itself is unusable: reported, the archive pass stands
         report["unconfirmed_starts"] = {"errors": [str(exc)]}
         report["errors"].append(f"unconfirmed starts not reconciled: {exc}")
+    report["run_ended"] = flush_run_ended()
     print(json.dumps({"root": root, **report}, indent=2))
     return 1 if report["errors"] else 0
 

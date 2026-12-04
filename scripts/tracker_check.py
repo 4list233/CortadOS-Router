@@ -20,7 +20,12 @@ work, tracked by its task record and its orchestrator, not by an issue). No inde
 exemption; an unreadable or malformed index prints a warning and exempts nothing (that direction can only add
 findings, never a false clean).
 
-Exit codes: 0 clean, 1 drift found, 2 the check itself failed (gh or git unavailable, auth missing, unparsable
+With non-empty CSTACK_GATE_BRANCH, (b) checks only that branch; (a) and (c) are non-blocking warnings because
+global tracker drift is not the worker's doing (#184). Empty/unset keeps the global check (including detached HEAD).
+Read/parse failures still fail closed. Bare branch mentions may end with prose punctuation: comma, semicolon,
+period, closing parenthesis or colon; punctuation inside a longer name is not a delimiter.
+
+Exit codes: 0 clean (or only global warnings in gate mode), 1 drift found, 2 the check itself failed (gh or git unavailable, auth missing, unparsable
 output). A failure never prints a clean result, so a caller gating a merge on this script cannot mistake a broken
 check for a passing one. Stdlib only. Run: `python3 -B scripts/tracker_check.py` (add `--today YYYY-MM-DD` to pin the
 date, `--repo`, `--tracker`, `--main`).
@@ -93,6 +98,7 @@ class Report:
     orphan_branches: list[str]
     live_status_date: dt.date | None
     live_status_age_days: int | None
+    gate_branch: str | None = None
 
     @property
     def stale(self) -> bool:
@@ -100,7 +106,7 @@ class Report:
 
     @property
     def clean(self) -> bool:
-        return not self.merged_but_open and not self.orphan_branches and not self.stale
+        return not self.orphan_branches and (bool(self.gate_branch) or (not self.merged_but_open and not self.stale))
 
     def lines(self) -> list[str]:
         out = ["(a) open issues whose branch is merged to main:"]
@@ -112,6 +118,12 @@ class Report:
         else:
             flag = "  WARNING: older than %d days" % MAX_LIVE_STATUS_AGE_DAYS if self.stale else ""
             out.append(f"(c) Live status dated {self.live_status_date.isoformat()}, {self.live_status_age_days} day(s) old{flag}")
+        if self.gate_branch:
+            out.insert(0, f"gate branch: {self.gate_branch} (only this branch gates finding (b))")
+            if self.merged_but_open:
+                out.append("WARNING (a): merged open issues are outside the worker's responsibility")
+            if self.stale:
+                out.append("WARNING (c): tracker freshness is outside the worker's responsibility")
         out.append("result: clean" if self.clean else "result: drift found")
         return out
 
@@ -140,18 +152,17 @@ def parse_live_status_date(body: str) -> dt.date | None:
 
 
 # Split only on characters forbidden anywhere in a Git ref (git check-ref-format).
-# All remaining characters, including Unicode and punctuation, may continue a name.
+# Remaining characters may continue a name; mentions() also accepts trailing prose punctuation.
 _BRANCH_TOKEN_SEPARATOR = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]+")
 
 
 def mentions(text: str, branch: str) -> bool:
     """Match complete ref-name tokens, or an explicitly backtick-delimited name."""
-    # Do not strip sentence punctuation from bare names: even trailing commas can
-    # belong to a valid branch. Treat foo. and foo, as ambiguous and report drift
-    # rather than a false clean. Backticks make prose mentions such as `foo`,
-    # explicit; strip only punctuation outside a complete code token, never inside.
+    # Trailing prose punctuation counts as a delimiter (#184), but punctuation
+    # inside a longer ref must not hide an orphan (foo,bar does not mention foo).
+    # Check exact tokens first so punctuation-bearing refs still match themselves.
     for token in _BRANCH_TOKEN_SEPARATOR.split(text or ""):
-        if token == branch:
+        if token == branch or token.rstrip(",;.)") == branch:
             return True
         quoted = re.fullmatch(r"`([^`]+)`[.,;!)]*", token)
         if quoted and quoted.group(1) == branch:
@@ -251,20 +262,21 @@ def _malformed(lineno: int, why: str) -> str:
     return f"warning: workspace index line {lineno} is malformed ({why}); no branch is exempt through the index"
 
 
-def build_report(issues: list[Issue], branches: Branches, tracker_body: str, today: dt.date) -> Report:
+def build_report(issues: list[Issue], branches: Branches, tracker_body: str, today: dt.date,
+                 gate_branch: str | None = None) -> Report:
     merged_but_open = sorted(
         (i.number, i.title, i.branch) for i in issues
         if i.branch and i.branch in (branches.merged | branches.empty)
     )
     corpus = [f"{i.title}\n{i.body}" for i in issues]
     orphans = sorted(b for b in branches.unmerged - branches.exempt
-                     if not any(mentions(text, b) for text in corpus))
+                     if (not gate_branch or b == gate_branch) and not any(mentions(text, b) for text in corpus))
     live = parse_live_status_date(tracker_body)
     age = (today - live).days if live else None
     # A future date cannot establish freshness (bad tracker data or a bad clock).
     if age is not None and age < 0:
         raise CheckError(f"Live status date {live.isoformat()} is in the future relative to {today.isoformat()}")
-    return Report(merged_but_open, orphans, live, age)
+    return Report(merged_but_open, orphans, live, age, gate_branch)
 
 
 # ---- runners (subprocess; replaced by fakes in tests) ----
@@ -366,7 +378,7 @@ def main(argv: list[str] | None = None, gh: Runner = run, git: Runner = run, out
         issues = fetch_open_issues(gh, args.repo)
         tracker_body = fetch_tracker_body(gh, args.repo, args.tracker)
         branches = fetch_branches(git, args.main, read_index)
-        report = build_report(issues, branches, tracker_body, today)
+        report = build_report(issues, branches, tracker_body, today, os.environ.get("CSTACK_GATE_BRANCH") or None)
     except (CheckError, ValueError) as exc:
         print(f"tracker check FAILED: {exc}", file=err)
         return 2

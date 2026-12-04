@@ -266,6 +266,17 @@ class PollTests(unittest.TestCase):
         self.assertEqual(json.loads(sc.CACHE.read_text())["fetched_at"], now[0])
 
 
+class HoldPoolClockTests(unittest.TestCase):
+    def test_hold_pool_cases_pass_when_the_suite_reaches_them_an_hour_after_import(self):
+        # A full suite can run for more than FUTURE's hour before these cases, whose fixtures date from import.
+        for age in (0, 3601, 7 * 86400):
+            with self.subTest(age=age), patch.object(sc.time, "time", return_value=NOW + age):
+                result = unittest.TestResult()
+                unittest.defaultTestLoader.loadTestsFromTestCase(HoldPoolTests).run(result)
+                self.assertGreater(result.testsRun, 0)
+                self.assertEqual([str(case) for case, _ in result.failures + result.errors], [])
+
+
 NOW = time.time()
 PAST, FUTURE = NOW - 1, NOW + 3600
 
@@ -290,6 +301,10 @@ class HoldPoolTests(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         p = patch.dict("os.environ", {"CORTADOS_SCARCITY_REFRESH": "off", "CORTADOS_LOCAL_RESOURCES_CONFIG": ""})
+        p.start()
+        self.addCleanup(p.stop)
+        # PAST and FUTURE date from this module's import; a full suite can reach these cases more than an hour later.
+        p = patch.object(sc.time, "time", return_value=NOW)
         p.start()
         self.addCleanup(p.stop)
 

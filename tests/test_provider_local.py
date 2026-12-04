@@ -496,6 +496,9 @@ class LocalPinTests(LocalHarness):
             def readline(self):
                 return self._f.readline()
 
+            def close(self):
+                pass
+
         class Conn:
             def __init__(self, raw):
                 self.raw, self.sock = raw, mock.Mock()

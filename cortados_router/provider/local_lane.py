@@ -1084,26 +1084,38 @@ def serve(handler, body: dict[str, Any], node: dict[str, Any], model: dict[str, 
           echo_model: str, reply: list | None = None, auto_routed: bool = False,
           bind_reason: str | None = None, hook: bool = False, conversation: str | None = None,
           reroute: bool = False, commit: Callable[[list], None] | None = None, cloud_ok: bool = False) -> str:
-    """_serve, counted in the node's in-flight turns (busy) while it runs."""
+    """_serve, counted in the node's in-flight turns (busy) until the turn is over for the node. The count is given back
+    BEFORE the bytes that complete the answer reach the client (#182): after them, a client that opens its next
+    conversation at once raced this thread and found the node busy with a turn already over (a local route pick
+    refused, the index route taken elsewhere). Released once, here at the latest."""
     with _inflight_lock:
         _inflight[node["node"]] = _inflight.get(node["node"], 0) + 1
-    try:
-        return _serve(handler, body, node, model, echo_model=echo_model, reply=reply, auto_routed=auto_routed,
-                      bind_reason=bind_reason, hook=hook, conversation=conversation, reroute=reroute,
-                      commit=commit, cloud_ok=cloud_ok)
-    finally:
+    released = False
+
+    def release() -> None:
+        nonlocal released
+        if released:
+            return
+        released = True
         with _inflight_lock:
             left = _inflight.get(node["node"], 1) - 1
             if left > 0:
                 _inflight[node["node"]] = left
             else:
                 _inflight.pop(node["node"], None)
+    try:
+        return _serve(handler, body, node, model, echo_model=echo_model, reply=reply, auto_routed=auto_routed,
+                      bind_reason=bind_reason, hook=hook, conversation=conversation, reroute=reroute,
+                      commit=commit, cloud_ok=cloud_ok, release=release)
+    finally:
+        release()
 
 
 def _serve(handler, body: dict[str, Any], node: dict[str, Any], model: dict[str, Any], *,
            echo_model: str, reply: list | None = None, auto_routed: bool = False,
            bind_reason: str | None = None, hook: bool = False, conversation: str | None = None,
-           reroute: bool = False, commit: Callable[[list], None] | None = None, cloud_ok: bool = False) -> str:
+           reroute: bool = False, commit: Callable[[list], None] | None = None, cloud_ok: bool = False,
+           release: Callable[[], None]) -> str:
     """Relay one turn to the node's /v1/messages and the answer back to the client. Returns the outcome: "completed"
     (a whole message or a parsed message_stop), "rejected" (the node answered an HTTP error, relayed as-is),
     "unreachable" (503 sent), or "incomplete" (the stream broke). The response names `echo_model` (what the client
@@ -1147,7 +1159,11 @@ def _serve(handler, body: dict[str, Any], node: dict[str, Any], model: dict[str,
     NODE_ERROR unanswered when node_error_reroutes allows it (`reroute`, auto-routed, `cloud_ok`: every sensitivity
     detector cleared the request, and a COST-profile `bind_reason`), so
     the server routes the opening turn elsewhere; otherwise it is relayed as before. Only an answer whose status line
-    came back before anything was written moves: a stream that breaks after its first byte stays "incomplete"."""
+    came back before anything was written moves: a stream that breaks after its first byte stays "incomplete".
+
+    `release` gives the node's in-flight count back (serve): called once the node has nothing more to do for this turn
+    (it sent message_stop, or it answered or was given up on and is disconnected: `over`) and before the write that
+    ends the answer, whatever that answer is (#182)."""
     reply = [] if reply is None else reply
     # Every automatic move, and every turn of a local route pick (the orchestrator profiles, E8): effect_boundary.fenced.
     fence = (effect_boundary.Boundary.for_turn(bind_reason, body, hook=hook, conversation=conversation)
@@ -1163,10 +1179,23 @@ def _serve(handler, body: dict[str, Any], node: dict[str, Any], model: dict[str,
     # way. A pinned model (the person's choice) and a client that asked for thinking get the reply as the node sent it.
     guard = auto_routed and (not client_asked_thinking(body) or bool(model.get("thinking_forced_off")))
     conn = _connection(node["base_url"], node["connect_timeout_s"])
+    resp = None
+
+    def over() -> None:
+        """The relay reads nothing more of this turn: disconnect from the node, then give its count back. In that
+        order, because a node the relay gave up on (a stall, a blocked call) runs the turn until its client is gone.
+        The response is closed too: http.client hands it the socket of a `connection: close` answer, which conn.close()
+        then leaves open."""
+        if resp is not None:
+            resp.close()
+        conn.close()
+        release()
+
     try:
         try:
             conn.connect()
         except (OSError, http.client.HTTPException) as exc:
+            over()
             _refused(handler, 503, "overloaded_error", "the local node is unreachable")
             _send_json(handler, 503, _error("overloaded_error", auto_routed_unavailable(
                        node, model, f"unreachable ({type(exc).__name__}: {exc}); it may be asleep or busy")
@@ -1181,6 +1210,7 @@ def _serve(handler, body: dict[str, Any], node: dict[str, Any], model: dict[str,
                                   **_auth(node)})
             resp = conn.getresponse()
         except (OSError, http.client.HTTPException) as exc:
+            over()
             # Connected, so the node is awake: it (or its gate) refused or dropped the request.
             _refused(handler, 503, "overloaded_error", "the local node refused or dropped the request")
             _send_json(handler, 503, _error("overloaded_error", auto_routed_unavailable(
@@ -1191,6 +1221,7 @@ def _serve(handler, body: dict[str, Any], node: dict[str, Any], model: dict[str,
             return "unreachable"
         if resp.status == 401:                                   # the gate's refusal is the provider's problem,
             _bounded_read(resp)                                  # not the client's: a 503 that says so
+            over()
             _refused(handler, 503, "overloaded_error", "the local gate refused the provider's token")
             _send_json(handler, 503, _error("overloaded_error", auto_routed_unavailable(
                        node, model, "refusing the provider's token (401: the provider's token file does not match the "
@@ -1199,6 +1230,7 @@ def _serve(handler, body: dict[str, Any], node: dict[str, Any], model: dict[str,
             return "unreachable"
         if resp.status != 200:
             raw = _bounded_read(resp)
+            over()
             busy_answer = _gate_busy_answer(raw) if resp.status == 529 else None
             if busy_answer is not None:                          # the gate's admission limit: retryable, nothing ran
                 _note_gate(node, busy_answer.get(GATE_KEY))
@@ -1276,7 +1308,10 @@ def _serve(handler, body: dict[str, Any], node: dict[str, Any], model: dict[str,
             return "rejected"
         if not body.get("stream"):
             try:
-                raw = resp.read()
+                try:
+                    raw = resp.read()
+                finally:
+                    over()
                 msg = json.loads(raw)
             except (OSError, http.client.HTTPException, ValueError) as exc:
                 # A read timeout lands here too (the node stalled past read_timeout_s on a non-streaming answer).
@@ -1304,12 +1339,14 @@ def _serve(handler, body: dict[str, Any], node: dict[str, Any], model: dict[str,
             if not _send_json(handler, 200, msg):
                 return "incomplete"                              # the client left: the server undoes the commit
             return "completed" if complete else "incomplete"
-        started = committed = False
+        started = committed = done = starved = False
 
         def write(chunks: list) -> bool:
             """Send the stream's headers (once) and `chunks`; False when the client has left. Chunks written once
             message_stop was seen (`done`) are the ones that complete the answer: `commit` runs first (#117)."""
             nonlocal started, committed
+            if done:
+                release()                                # before message_stop's event reaches the client (#182)
             if chunks and done and not committed and commit is not None:
                 commit(reply)                            # before message_stop's event reaches the client
                 committed = True
@@ -1331,7 +1368,6 @@ def _serve(handler, body: dict[str, Any], node: dict[str, Any], model: dict[str,
 
         if not boundary and not write([]):              # a pin streams as before: headers first
             return "incomplete"
-        done = starved = False
         pending: list = []                               # one SSE event's lines, written when its blank line arrives
         # The effect boundary (auto-routed turns only): `held` keeps events back while a tool-call block is open
         # (`call`) and, before anything was written, while only message_start / ping have arrived.
@@ -1393,6 +1429,7 @@ def _serve(handler, body: dict[str, Any], node: dict[str, Any], model: dict[str,
                     held.extend(pending)
         except (OSError, http.client.HTTPException):
             pass                                                 # the node stalled past read_timeout_s or dropped
+        over()                                                   # nothing more is read; the writes below end the answer
         if blocked:
             return _blocked(handler, blocked, stream_started=started, profile=getattr(fence, "profile", None))
         if boundary:
@@ -1414,4 +1451,4 @@ def _serve(handler, body: dict[str, Any], node: dict[str, Any], model: dict[str,
             return "incomplete"                                  # the end of the answer never reached the client
         return "completed" if done else "incomplete"
     finally:
-        conn.close()
+        over()
