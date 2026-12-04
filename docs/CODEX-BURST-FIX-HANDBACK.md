@@ -83,3 +83,48 @@ claim that the entire router has passed those gates. No verification skill/setti
 
 Review the exact-pair matching in soft relaxation/recording and the internal fallback keyword forwarding.
 Confirm the single-account behavior, client exclusions, chosen S1 band, and budget context propagation remain intact.
+
+## Review round 2 (2026-12-04): a broken Claude config failed Codex requests during a cool-down
+
+**Finding (independent review, blocking).** 589bc8d's account-scoped cool-down match in
+`routing._choose_route` named each allowed route's lane through `_accounts_by_provider(core)`, which reads
+`accounts.json`'s `claude` section and raises `AccountsConfigError` when it is broken. The call was unguarded and ran
+whenever any cool-down was active, so two healthy Codex accounts + an active Codex cool-down + a broken `claude`
+section made `routing.choose()` raise (HTTP 503). At 5444413 the same request routed to the healthy account.
+
+**Root cause.** `cortados_router/provider/routing.py:1801` (at 589bc8d): an unrelated vendor's account config was
+read to name a Codex lane. The lookup added nothing: both `core._vendor_accounts` (Claude) and
+`codex_accounts.load` (Codex) build lane `<base lane>[#id]` from provider `<base provider>[#id]`, so the lane is a
+pure function of the provider name. Checked for every provider that can reach `allowed_routes` (`served_routes`:
+`claude-cli[#id]`, `codex-cli[#id]`, `cursor-cli`, `agy-cli`) and for every cool-down key (only the Codex bridge
+writes them, from the route's chosen lane: `codex`, `codex#id`). The old `replace("-cli", "")` fallback was wrong
+only for `agy-cli` (lane `antigravity`, not `agy`), and harmlessly, since no cool-down is keyed on it.
+
+**Fix.** The lane now comes from the provider name alone through one pure helper, `routing.provider_lane`
+(`claude-cli` -> `claude`, `codex-cli#b` -> `codex#b`, any other provider -> None, which never matches a
+cool-down key). It is the mapping `server._route_lane` already used; that function now calls the helper, so there is
+one copy. No catch was added: nothing on the path can raise. The exact (lane, model) match, the model-wide
+review-independence avoidance and the rest of 589bc8d are unchanged.
+
+**Other new calls checked** (`git diff 5444413..589bc8d`): `cooldown.avoid`, the `exclude_route` append, the relax
+probe's `[provider, model] in avoid_routes`, `quota_move`'s `exclude_route` tuple, the server's `choose` and the
+S1 deadline loop read no vendor's account config. The two other `_accounts_by_provider` callers in `routing.py` (route
+pick and the excluded-route check) predate 589bc8d and are inside `except Exception` refusal paths.
+
+**Test.** `tests.test_codex_accounts.SelectionTests.test_burst_cooling_survives_a_broken_claude_accounts_section`
+(two subtests: `claude` not a list; a `claude` account without `config_dir`), through `routing.choose`. Red on
+589bc8d (committed alone as 661c3fc: 2 errors, `AccountsConfigError` from `routing.py:1801`), green with the fix.
+
+```
+CORTADOS_HOME=<mktemp -d> CORTADOS_VENDOR_LANES_CONFIG=/nonexistent CORTADOS_SCARCITY_REFRESH=off
+  python3 -B -m unittest tests.test_codex_burst_limit tests.test_quota_move_admission tests.test_codex_accounts
+  tests.test_provider_routing tests.test_review_avoid
+Ran 250 tests in 51.445s
+OK
+
+python3 -B -m unittest tests.test_provider
+Ran 395 tests in 305.395s
+OK
+```
+
+The full suite and the independent review remain with the orchestrator's separate tasks.

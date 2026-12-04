@@ -109,6 +109,19 @@ def _base_provider(p: str) -> str:
     return (p or "").split("#", 1)[0]
 
 
+# Served provider -> its scarcity / cool-down lane. Only the CLIs that carry per-account lanes are named; the account
+# suffix carries over (core._vendor_accounts and codex_accounts.load build `<lane>#<id>` from `<provider>#<id>`).
+PROVIDER_LANES = {"claude-cli": "claude", "codex-cli": "codex"}
+
+
+def provider_lane(provider: str) -> str | None:
+    """The lane a served provider draws on, from its name alone: `codex-cli#b` -> `codex#b`, `claude-cli` -> `claude`;
+    None for a provider without one here. Pure, so no vendor's accounts config can make it raise."""
+    base, _, acct = (provider or "").partition("#")
+    lane = PROVIDER_LANES.get(base)
+    return f"{lane}#{acct}" if lane and acct else lane
+
+
 def workload_hint(raw: Any) -> str | None:
     """The x-cortados-workload header as a mode of WORKLOAD_MODES (case-insensitive), or None: absent, empty or an
     unknown value, which is ignored (logged, never refused: a hint must not fail a request)."""
@@ -1798,10 +1811,10 @@ def _choose_route(core, body: dict[str, Any], *, probe: object, client: str, con
         constraints.setdefault("excluded_routes", []).append(list(exclude_route))
     strict_routes = list(constraints.get("excluded_routes") or [])
     all_avoided = avoided_models + cooling_models
-    accounts = _accounts_by_provider(core) if cooling_routes else {}
+    # The lane comes from the provider's name, never from accounts.json: reading the accounts here let a broken Claude
+    # section fail a Codex request during a Codex cool-down (review of 589bc8d, docs/CODEX-BURST-FIX-HANDBACK.md).
     def cooling_pair(provider, model):
-        lane = (accounts.get(provider) or {}).get("lane") or provider.replace("-cli", "", 1)
-        return (lane, model) in cooling_routes
+        return (provider_lane(provider), model) in cooling_routes
     avoid_routes = [[p, r] for p, r in constraints["allowed_routes"]
                     if (any(model_key(r) == model_key(m) for m in avoided_models) or cooling_pair(p, r))
                     and [p, r] not in strict_routes]

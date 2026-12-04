@@ -792,7 +792,7 @@ class RunRecords:
         return out
 # Route provider -> scarcity lane, for a route that does not carry its resolved candidate's lane. (The anthropic-api
 # lane is not here: an api/-pinned request never has a route and reveals its % in _serve_api_lane instead.)
-_PROVIDER_LANES = {"claude-cli": "claude", "codex-cli": "codex"}
+# The mapping is routing.provider_lane's (one copy, shared with the cool-down match).
 # Lanes whose cached reading carries no login identity, so it cannot be confirmed to be the executing login's: the
 # Codex /status sample runs on the sampler's CODEX_HOME, the backend on --codex-home / CODEX_HOME / ~/.codex. Their
 # reveal names the model only, never another login's %.
@@ -805,9 +805,7 @@ def _route_lane(route: dict) -> str | None:
     chosen = (route.get("route") or {}).get("chosen") or {}
     if chosen.get("lane"):
         return chosen["lane"]
-    base, _, acct = (route.get("provider") or "").partition("#")
-    lane = _PROVIDER_LANES.get(base)
-    return f"{lane}#{acct}" if lane and acct else lane
+    return routing.provider_lane(route.get("provider") or "")
 
 
 def _ledger_turn(session: Any, usage: dict | None) -> None:
