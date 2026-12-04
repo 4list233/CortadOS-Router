@@ -126,6 +126,11 @@ def price_and_speed() -> dict[str, dict[str, float]]:
         inp, output = index_scale._positive(row["input"]), index_scale._positive(row["output"])
         out.setdefault(f, {}).update(price_1m_blended_3_to_1_usd=(3 * inp + output) / 4,
                                      price_source=row.get("source", published["source"]), price_checked=row.get("checked", published["checked"]))
+        long = row.get("long_prompt")
+        if long:                                           # a published higher rate for prompts over a length
+            li, lo = index_scale._positive(long["input"]), index_scale._positive(long["output"])
+            out[f].update(price_1m_blended_long_usd=(3 * li + lo) / 4,
+                          price_long_above_input_tokens=int(index_scale._positive(long["above_input_tokens"])))
     return out
 
 
@@ -337,7 +342,8 @@ def main(argv: list[str] | None = None) -> int:
         pf = ps.get(f) or {}
         scored.append({"family": f, "benchmarks": n_obs[f], "proxy": x.get("proxy", False), "ceiling": overall[f] >= ceiling_floor,
                        "price_1m_blended_usd": pf.get("price_1m_blended_3_to_1_usd"),
-                       **({k: pf[k] for k in ("price_source", "price_checked")} if pf.get("price_source") else {}), "tokens_per_s": pf.get("output_tokens_per_second"), "ttft_s": pf.get("time_to_first_token_s"),
+                       **({k: pf[k] for k in ("price_source", "price_checked")} if pf.get("price_source") else {}),
+                       **({k: pf[k] for k in ("price_1m_blended_long_usd", "price_long_above_input_tokens")} if pf.get("price_1m_blended_long_usd") else {}), "tokens_per_s": pf.get("output_tokens_per_second"), "ttft_s": pf.get("time_to_first_token_s"),
                        "index": {u: index(u, f) for u in ability}, "use_case_benchmarks": {u: evidence[u][f] for u in evidence}, "reach": x["reach"]})
     scored.sort(key=lambda m: -m["index"]["general"])
     refs_index = {b: {u: min(index(u, family(m)) for m in ms) for u in ability} for b, ms in refs.items()}

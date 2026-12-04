@@ -946,7 +946,7 @@
     "ref": "best"
    }
   ],
-  "_knots": "#143 (owner 2026-11-23): S1 compresses the top of the scale (it never answered 3 on ambiguity, novelty or blast radius in a week of 3,044 code and planning calls), so D was at most 9, or 10 with the outward floor, and the old R4 (D 11) and best (D 12) knots never fired. R4 now at D 9 and best at D 10, where S1's hardest answers land; R3 moves to D 8 because knots must rise strictly. D 8 now requires the R3 reference (was two thirds of the way from R2 to R3): that is the Opus-class bar gpt-6.1-sol clears on every use case.",
+  "_knots": "#143 (owner 2026-11-23): S1 compresses the top of the scale (it never answered 3 on ambiguity, novelty or blast radius in a week of 3,044 code and planning calls), so D was at most 9, or 10 with the outward floor, and the old R4 (D 11) and best (D 12) knots never fired. R4 now at D 9 and best at D 10, where S1's hardest answers land; R3 moves to D 8 because knots must rise strictly. D 8 now requires the R3 reference (was two thirds of the way from R2 to R3): that is the Opus-class bar gpt-6.1-sol clears on every use case. With a catalog carrying quality_reference_index, `best` is the best model of tiering.quality_references (core.required_index): a newer, stronger model joining the catalog does not raise what the hardest tasks need (review of a4907e5, 2026-12-04).",
   "scarcity_points": 30,
   "lane_tiebreak": [
    "local",

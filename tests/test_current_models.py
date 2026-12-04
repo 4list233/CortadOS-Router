@@ -19,7 +19,9 @@ class CurrentModels(unittest.TestCase):
                 self.assertIn(model, ways)
                 self.assertIn(("claude-cli", model), served)
                 self.assertEqual(routing.resolve_pin(core, model), model)
-                self.assertEqual(core.lane_ceiling("claude", model), 1000000)
+                # #186 review: the published 1M window is unproven on the subscription; keep 200k.
+                self.assertEqual(core.lane_ceiling("claude", model), 200000)
+                self.assertEqual(core.lane_ceiling("claude", model + "[1m]"), 1000000)
         self.assertEqual(search_lane.SEARCH_MODEL, expected["haiku"])
         self.assertEqual(routing.SIDE_QUERY_FALLBACKS[0], expected["sonnet"])
 
@@ -99,3 +101,67 @@ class CurrentModels(unittest.TestCase):
               "models": [{"index": {"general": 100}, "ceiling": False}]}
         self.assertEqual(core.required_index(t, ms, "general", 3, "R1"), 20)
         self.assertEqual(core.required_index(t, ms, "general", 9, "R3"), 60)
+
+
+class QualityCohortBest(unittest.TestCase):
+    """Review of a4907e5 (finding HIGH): a new model must not raise the "best" knot above the pinned quality cohort."""
+    T = {"tiering": {"quality_references": {"R3": ["mid-1"], "R4": ["top.1", "other-4"]}},
+         "selection": {"ceiling_by_score": True, "knots": [{"D": 3, "ref": "R3"}, {"D": 9, "ref": "R4"},
+                                                          {"D": 10, "ref": "best"}]}}
+    MS = {"reference_index": {"R3": {"general": 50}, "R4": {"general": 70}},
+          "quality_reference_index": {"R3": {"general": 50}, "R4": {"general": 70}},
+          "models": [{"family": "newest", "index": {"general": 100}, "ceiling": True},
+                     {"family": "top-1", "index": {"general": 80}, "ceiling": True},
+                     {"family": "other-4", "index": {"general": 72}, "ceiling": True},
+                     {"family": "mid-1", "index": {"general": 50}, "ceiling": False}]}
+
+    def test_best_knot_is_the_best_cohort_model(self):
+        self.assertEqual(core.required_index(self.T, self.MS, "general", 10, "R3"), 80)
+
+    def test_available_best_is_capped_by_the_cohort_but_may_be_lower(self):
+        self.assertEqual(core.required_index(self.T, self.MS, "general", 10, "R3", best_available=100), 80)
+        self.assertEqual(core.required_index(self.T, self.MS, "general", 10, "R3", best_available=75), 75)
+
+    def test_old_catalog_keeps_the_old_best(self):
+        ms = {k: v for k, v in self.MS.items() if k != "quality_reference_index"}
+        self.assertEqual(core.required_index(self.T, ms, "general", 10, "R3"), 100)
+
+    def test_no_scored_cohort_member_leaves_best_uncapped(self):
+        t = copy.deepcopy(self.T)
+        t["tiering"]["quality_references"] = {"R4": ["gone"]}
+        self.assertEqual(core.required_index(t, self.MS, "general", 10, "R3"), 100)
+
+
+class LongPromptPrice(unittest.TestCase):
+    """Review of a4907e5 (LOW): Haiku 5.5 bills prompts over 100k input tokens at five times the rate."""
+
+    def test_published_haiku_long_prompt_tier(self):
+        from tests.test_build_tiers import _load
+        p = _load("build_tiers").price_and_speed()["claude-haiku-5-5"]
+        self.assertEqual(p["price_1m_blended_3_to_1_usd"], .2)
+        self.assertEqual(p["price_1m_blended_long_usd"], 1.0)
+        self.assertEqual(p["price_long_above_input_tokens"], 100000)
+
+    def test_route_price_follows_prompt_length(self):
+        c = {"price": .2, "price_long": 1.0, "price_long_above": 100000}
+        self.assertEqual(core.prompt_price(c, 100000), .2)
+        self.assertEqual(core.prompt_price(c, 100001), 1.0)
+        self.assertEqual(core.prompt_price({"price": 4}, 900000), 4)
+
+
+class RollbackAliases(unittest.TestCase):
+    """Review of a4907e5 (LOW): sub/sonnet, sub/haiku and sub/fable keep working with the previous tables."""
+
+    def test_short_name_falls_back_to_previous_served_id(self):
+        from cortados_router.provider import routing
+        old = {("claude-cli", "claude-sonnet-5"), ("claude-cli", "claude-haiku-4-5-20251001"),
+               ("claude-cli", "claude-fable-5-1"), ("claude-cli", "claude-opus-5-5")}
+        for alias, prev in (("sonnet", "claude-sonnet-5"), ("haiku", "claude-haiku-4-5-20251001"),
+                            ("fable", "claude-fable-5-1"), ("opus", "claude-opus-5-5")):
+            with self.subTest(alias=alias):
+                self.assertEqual(routing.served_alias(routing.SUB_ALIASES[alias], old), prev)
+        new = old | {("claude-cli", m) for m in routing.SUB_ALIASES.values()}
+        for m in routing.SUB_ALIASES.values():
+            self.assertEqual(routing.served_alias(m, new), m)
+        # Only the alias targets fall back; any other unserved id stays as named and is refused by the caller.
+        self.assertEqual(routing.served_alias("claude-sonnet-5-5-x", old), "claude-sonnet-5-5-x")

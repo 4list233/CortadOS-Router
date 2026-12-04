@@ -39,7 +39,7 @@ capacity calculation. The new pure `current_models.legacy_routes` owns only the 
   tuple. New entries are enabled after owner-confirmed exact-model turns. Cursor Fable remains excluded.
 - Codex inventory matches the installed CLI's model/list, removing no-longer-listed native ids.
   Existing API credit pricing already covers all new Claude models; it was not duplicated or changed.
-  Context/output/default-effort specifications are recorded on native Claude entries. Current native Claude windows are 1M; other vendors retain their transport ceilings.
+  Context/output/default-effort specifications are recorded on native Claude entries as published metadata only. The subscription CLI keeps the proven 200k window for every native Claude model (only an explicit `[1m]` id gets 1M) until one large turn on the subscription proves more; other vendors retain their transport ceilings.
   API tier guards and Codex's refusal of auto-delegating effort settings remain unchanged.
 - Native aliases now name Opus 5.5, Sonnet 5.5, Haiku 5.5 and Fable 5.2.
   Side-query fallback starts with Sonnet 5.5; search uses Haiku 5.5.
@@ -81,13 +81,17 @@ Published standard prices, USD/million input/output (checked 2026-12-04):
 
 Primary sources:
 - https://platform.claude.com/docs/en/about-claude/pricing
-- https://platform.claude.com/docs/en/models/overview — all three Claude models: 1M context,
-  128k max output, adaptive thinking; default efforts high/high/medium.
+- https://platform.claude.com/docs/en/models/overview — all three Claude models: 1M context on the API,
+  128k max output, adaptive thinking; default efforts high/high/medium. The API window is not used as the
+  subscription limit (see above).
 - https://developers.openai.com/api/docs/pricing
 - Existing Gemini standard rates and source remain as reviewed in the safe2 remediation.
 
 Per-model source overrides in published-prices.json prevent attributing Claude/GPT prices to Google.
-Haiku's >100k prompt prices are .5/2.5; the existing API credit guard reserves at that upper tier.
+Haiku 5.5 bills a prompt over 100k input tokens (cache reads and writes included) at .5/2.5 for the whole request,
+five times the standard rate (blended 1.0). `published-prices.json` records that tier as `long_prompt`;
+`build_tiers.py` writes it to the catalog and `core.resolve` prices a Haiku route at it when the turn's input is
+over 100k. The existing API credit guard reserves at that upper tier.
 Subscription accounting retains its existing list-price-equivalent convention, not a billing claim.
 
 ## Fitted bands
@@ -129,15 +133,32 @@ label to R3. No manual adjustment was made.
 
 ## Copied-state replay
 
-Full evidence is private: `~/CortadOS/band-refresh-20261204-current/EVIDENCE.md`.
+Full evidence is kept privately, outside the repository.
 No usage, pool sizes, projected pool loads, per-account figures or request volumes are published.
 Baseline and candidate use identical copied decision shapes, usage and ledger state, frozen time,
 recorded exclusions and live vendor switches (Cursor on, Antigravity off), with refresh off.
 No stickiness, live cooldown or API selection simulation; no live state was changed.
-**Replay acceptance: FAIL — Codex does not exceed Claude.** Legacy share falls to zero and
-estimated cost falls about 22%, but the native-enabled candidate shifts the majority to Claude.
+**Replay acceptance: FAIL — Codex does not exceed Claude.** Legacy share falls to zero, but the
+native-enabled candidate shifts the majority to Claude.
 No quality threshold, capacity weight or vendor preference was tuned to force the requested split.
 The owner must resolve this conflict before installation. Full figures remain in the private evidence.
+
+## Review fixes (review of a4907e5)
+
+- **Hardest-task bar (high).** The `best` knot (D 10) took the best model in the catalog, so adding Fable 5.2
+  raised it to Fable's own index and only Fable cleared it. With a catalog carrying `quality_reference_index`,
+  `core.required_index` now caps that knot, and the "best available route" bar, at the best model of the pinned
+  `tiering.quality_references` cohort, as every other knot already is. No weight, pin or tuned number. Old
+  catalogs keep the old meaning. On the same copied-state replay, Fable picks fell to the reviewer's level and
+  none had a cheaper qualifying route; Opus 5.5 takes the hard code work back.
+- **Context window (medium).** Plain Claude 5.5 and Fable 5.2 ids keep the proven 200k subscription window.
+- **Rollback names (low).** Mid-rollback (previous tables, this code), `sub/sonnet`, `sub/haiku` and `sub/fable`
+  fall back to the id each named before (`routing.SUB_ALIAS_PREVIOUS`) when the new one is not served.
+- **Haiku notes and long-prompt price (low).** See the prices above.
+
+Load balance between plans still follows the existing split: equal pace by standardized remaining capacity. The
+two Claude accounts together hold most of the remaining capacity, so Codex can stay below both combined; each
+account is compared with Codex on its own.
 
 ## Verification and outstanding gates
 
@@ -158,7 +179,7 @@ CORTADOS_HOME=$(mktemp -d) CORTADOS_VENDOR_LANES_CONFIG=/nonexistent CORTADOS_SC
  tests.test_router_context tests.test_route_pick tests.test_dashboard
 ```
 
-Final focused result: **749 tests, OK, no skips** (334.896 s), including `tests.test_provider`
+Final focused result after the review fixes: **756 tests, OK, no skips** (338 s), including `tests.test_provider`
 and affected routing, picker, context and dashboard modules. `core.py table`: **table v 28 ok**
 for seed and candidate selection. `git diff --check`: clean. A final comment-only cleanup was
 followed by **126 routing tests, OK**. Test fixtures tied to shorthand/default models migrate
@@ -172,8 +193,8 @@ Independent review: PENDING — worker does not approve itself.
 
 ## Candidate, install and rollback
 
-Candidate only: `~/CortadOS/band-refresh-20261204-current`; safe2 is unchanged.
-Artifact hashes are in the private candidate directory’s regenerated SHA256SUMS.
+Candidate only, in a private candidate directory; the previous candidate is unchanged.
+Artifact hashes are in that directory's regenerated SHA256SUMS.
 
 **Do not install yet.** Resolve the failed vendor-share criterion first. After independent review,
 full suite and verify-router pass on the exact

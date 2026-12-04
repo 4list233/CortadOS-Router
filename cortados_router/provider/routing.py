@@ -804,6 +804,17 @@ SUB_DEFAULT = "claude-opus-5-5"
 # Short names a person types (`claude --model sub/opus`); each must name a model the tables serve on claude-cli.
 SUB_ALIASES = {"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5", "haiku": "claude-haiku-5-5",
                "fable": "claude-fable-5-2"}
+# The id each alias named before 2026-12-04. Mid-rollback (previous tables restored before the previous code), the new
+# id is not served yet; the short name then means the previous model rather than failing (review of a4907e5).
+SUB_ALIAS_PREVIOUS = {"claude-sonnet-5-5": "claude-sonnet-5", "claude-haiku-5-5": "claude-haiku-4-5-20251001",
+                      "claude-fable-5-2": "claude-fable-5-1"}
+
+
+def served_alias(model: str, pinnable) -> str:
+    """`model` when served; an alias target that is not served but whose previous id is, that previous id."""
+    served = {m for _, m in pinnable}
+    prev = SUB_ALIAS_PREVIOUS.get(model)
+    return prev if model not in served and prev in served else model
 
 
 # A pinned model name the provider may echo in its own text: printable (str.isprintable rejects newline, CR, ESC, NUL
@@ -1088,6 +1099,7 @@ def choose_pinned(core, body: dict[str, Any], model: str, *, client: str, conver
             return {"router": execution_routing.ROUTER, "error": f"sub/{model}: {exc}"}
         codex_rows = []
     pinnable = pinnable_models(core)
+    model = served_alias(model, pinnable)
     provider = next((p for p, m in pinnable if m == model), None)
     if provider is None:
         if local_error:
