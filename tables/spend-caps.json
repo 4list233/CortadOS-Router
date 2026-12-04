@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "_doc": "Spend caps per CortadOS Stack profile, in $-eq per task (with its workers) and per local day on one execution host (#137, docs/COST-CONTROLS.md). DISABLED. [ESCALATE] owner to decide: (1) whether caps exist at all: the Stack's D-17 (LIFECYCLE.md, 2026-11-22) says 'no spending caps', the same day issue #137 proposed them; (2) the numbers; (3) which of the old profiles each current profile takes its numbers from. Nothing under `proposed` is read by code. To switch on: copy the confirmed entries to `profiles`, the confirmed old names to `aliases`, set enabled true, and raise `version` by one on every change (a task records the version it ran under). An entry is exactly {per_item_usd, per_day_usd, reason}; null leaves that side uncapped; a profile without an entry is uncapped.",
+  "enabled": false,
+  "aliases": {},
+  "profiles": {},
+  "proposed_aliases": {
+    "infra-strict": "built-to-last",
+    "quant": "built-to-last",
+    "webapp-fast": "ship-fast",
+    "client": "business",
+    "admin": "business"
+  },
+  "proposed": {
+    "built-to-last": {
+      "per_item_usd": 15,
+      "per_day_usd": 60,
+      "reason": "Recommended: the issue's infra-strict and quant numbers (15/60, identical), the two old profiles this strict one replaces."
+    },
+    "ship-fast": {
+      "per_item_usd": 3,
+      "per_day_usd": 20,
+      "reason": "Recommended: the issue's webapp-fast numbers (3/20)."
+    },
+    "business": {
+      "per_item_usd": 8,
+      "per_day_usd": 40,
+      "reason": "Recommended: the issue's client numbers (8/40), the higher of the two old profiles it would cover (admin was 2/10), so client work is not stopped at an admin limit."
+    }
+  }
+}

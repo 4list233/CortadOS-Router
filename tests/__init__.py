@@ -1,7 +1,56 @@
+import atexit
 import os
 from pathlib import Path
 import shutil
 import tempfile
+
+# #188: one temp root for the whole suite, removed when the suite process exits. The tests call mkdtemp some 290 times
+# and most never clean up; with the stop gate running the suite after every task the Air's $TMPDIR reached 1.14 M
+# entries, slow enough that `ls` ran past two minutes (docs/POSTMORTEM-AIR-OVERLOAD-2026-12-02.md §4). Rather than
+# chase every call site (and every future one), the default temp dir of this process AND of every child it starts
+# (TMPDIR in the environment: the fake CLIs, the nested suites, python -c helpers) is a fresh directory under the
+# machine's temp dir, and that one directory is deleted at exit, after failures too (atexit runs on sys.exit and on
+# an uncaught exception; not on SIGKILL, which leaves the root for the next run's eye, never silently). This must
+# come before the first mkdtemp below so the module-level fixtures land inside it as well.
+#
+# The root's name is short on purpose: a unix socket path is capped at 104 bytes on macOS (sun_path) and the host's
+# $TMPDIR (/var/folders/xx/.../T) already costs about 50 of them, so the root adds one segment of prefix + mkdtemp's
+# 8 characters + '/', 12 at most. HOST_TMP is kept as the OS gives it (not realpath'd: /private/var/... is longer).
+HOST_TMP = tempfile.gettempdir()           # the machine's temp dir as the suite started (the only place the root may be)
+SUITE_TMP_PREFIX = "cs-"
+SUITE_TMP_ROOT = tempfile.mkdtemp(prefix=SUITE_TMP_PREFIX, dir=HOST_TMP)
+tempfile.tempdir = SUITE_TMP_ROOT          # every mkdtemp / mkstemp / TemporaryDirectory / NamedTemporaryFile of this process
+os.environ["TMPDIR"] = SUITE_TMP_ROOT      # ... and of every process it starts (Python's gettempdir reads TMPDIR first)
+_SUITE_PID = os.getpid()
+
+
+def remove_tmp_root(root: str, host_tmp: str = HOST_TMP) -> bool:
+    """Delete `root`, but only a directory this suite could have created: a real directory (never a symlink, never
+    followed) directly inside `host_tmp`, named with SUITE_TMP_PREFIX. Anything else is left alone and False returned;
+    never raises (a cleanup must not turn a passed suite into a traceback). Nothing outside the root is ever touched."""
+    try:
+        parent = os.path.dirname(os.path.realpath(root))
+        if os.path.realpath(host_tmp) != parent or os.path.dirname(root) != host_tmp:
+            return False
+        if not os.path.basename(root).startswith(SUITE_TMP_PREFIX):
+            return False
+        if os.path.islink(root) or not os.path.isdir(root):
+            return False
+        shutil.rmtree(root, ignore_errors=True)        # a file a straggling child holds open still goes with the directory
+        return not os.path.lexists(root)
+    except OSError:
+        return False
+
+
+def _cleanup_suite_tmp() -> None:
+    # Only the process that made the root removes it: a forked child that exits through sys.exit runs these handlers
+    # too, and must not pull the root from under the suite still running in its parent.
+    if os.getpid() == _SUITE_PID:
+        remove_tmp_root(SUITE_TMP_ROOT)
+
+
+atexit.register(_cleanup_suite_tmp)
+SUITE_TMP_CLEANUP_REGISTERED = True
 
 # #88: isolate before importing any router module: core caches TABLES at import.
 # paths.tables_dir documents CORTADOS_ROUTER_TABLES. Copy shipped data, excluding
@@ -95,6 +144,13 @@ def _guarded_tasks_dir() -> str:
 
 _child_tasks.tasks_dir = _guarded_tasks_dir
 
+# #76: the connector broker's audit state. paths.py refuses its production paths whenever unittest is loaded; the suite's
+# default is this throwaway pair (tests/test_connector_broker_audit.py PathsGuard).
+from cortados_router.broker import paths as _broker_paths  # noqa: E402
+
+_broker_paths.OVERRIDE = (os.path.join(tempfile.mkdtemp(prefix="cortados-test-broker-root-"), "db"),
+                          tempfile.mkdtemp(prefix="cortados-test-broker-state-"))
+
 # #171: no test opens a vendor CLI. scarcity.current() starts a background `/usage` probe of claude / codex /
 # cursor-agent / agy (the owner's REAL subscriptions) whenever the reading on disk is "due", and a throwaway
 # CORTADOS_HOME is always due; core.resolve reads it on every scored decision (core._pool_size, _expected_loss_pct,
@@ -122,7 +178,7 @@ import sys as _sys  # noqa: E402
 
 _real_pty_fork = _pty.fork
 VENDOR_SPAWN_REFUSED = []     # argv[0] of every refused spawn, in order
-_FAKE_CLI_ROOTS = tuple(os.path.realpath(p) for p in (tempfile.gettempdir(), "/tmp"))
+_FAKE_CLI_ROOTS = tuple(os.path.realpath(p) for p in (SUITE_TMP_ROOT, HOST_TMP, "/tmp"))   # #188: the suite root first
 
 
 def _is_test_fake(argv0) -> bool:

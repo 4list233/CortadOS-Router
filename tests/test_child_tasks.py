@@ -2145,7 +2145,11 @@ class ChildTaskTests(ChildTaskBase):
         holders = sorted(str(p.relative_to(root)) for p in root.rglob("*.py")
                          if any(isinstance(n, ast.Constant) and n.value == ct.BOT_ORIGIN
                                 for n in ast.walk(ast.parse(p.read_text()))))
-        self.assertEqual(holders, ["child_tasks.py"])
+        # The standalone broker must not import the router (CONNECTOR-BROKER.md §13).
+        # Its independent refusal constant must agree; no other duplicate is allowed.
+        from cortados_router.broker import tokens
+        self.assertEqual(tokens.BOT_ORIGIN, ct.BOT_ORIGIN)
+        self.assertEqual(holders, ["broker/tokens.py", "child_tasks.py"])
 
     def test_remote_task_records_its_origin_on_the_host(self):
         self._air()
@@ -3419,6 +3423,50 @@ class ChildTaskTests(ChildTaskBase):
                 mock.patch.object(ct, "_remove_settings", return_value=True) as removed:
             ct._run(d)
         return attempts, settle
+
+    def test_an_unreaped_child_stopped_at_its_spend_cap_is_supervised_and_reported(self):
+        """#137's stop uses the supervised stop; a cancel during it replaces the cap's reason, never the unreaped note."""
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                tid, d = self._manual_task("ok")
+                old = signal.getsignal(signal.SIGTERM)
+                self.addCleanup(signal.signal, signal.SIGTERM, old)
+                proc = mock.Mock(pid=123456, returncode=None)
+                proc.poll.return_value = None
+                monitor = mock.Mock(stopped_for={"reason": "spend_cap_item"})
+                monitor.due.return_value = True
+                monitor.stop_message.return_value = "stopped at its spend cap"
+                monitor.finish.return_value = {"state": "ok"}
+                attempts = []
+
+                def stop(*args):
+                    attempts.append(True)
+                    if len(attempts) == 1:
+                        return False
+                    if cancel:
+                        signal.raise_signal(signal.SIGTERM)     # cancel_task, while the child is still not reaped
+                    proc.returncode = -9
+                    proc.poll.return_value = -9
+                    return True
+
+                with mock.patch.object(ct, "_note_child"), \
+                        mock.patch.object(ct, "_spend_monitor", return_value=monitor), \
+                        mock.patch.object(ct, "_killpg", return_value=False), \
+                        mock.patch.object(ct.subprocess, "Popen", return_value=proc), \
+                        mock.patch.object(ct, "_stop_group", side_effect=stop), \
+                        mock.patch.object(ct, "_run_ended_begin", return_value="pending"), \
+                        mock.patch.object(ct, "_run_ended_retry", return_value="pending"), \
+                        mock.patch.object(ct.run_ended, "linger"), \
+                        mock.patch.object(ct, "_settle_workspace", return_value=None) as settle, \
+                        mock.patch.object(ct, "_remove_settings", return_value=True):
+                    ct._run(d)
+                res = _load(os.path.join(d, "result.json"))
+                self.assertEqual(len(attempts), 2)
+                self.assertIs(settle.call_args.kwargs["unreaped"], True)
+                self.assertEqual(res["cancelled"], cancel)
+                self.assertEqual(res.get("stop_reason"), None if cancel else "spend_cap_item")
+                self.assertEqual("spend cap" in res.get("error", ""), not cancel)
+                self.assertIn("still not reaped", res.get("error", ""))
 
     def test_a_failed_unreaped_marker_write_does_not_end_supervision(self):
         tid, d = self._manual_task("ok")

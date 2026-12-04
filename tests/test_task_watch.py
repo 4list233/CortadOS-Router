@@ -421,24 +421,24 @@ class WatchTests(ChildTaskBase):
         tid = self.start_sleeping()
         d = ct.task_path(tid)
         polls = {"n": 0}
-        real_sleep = time.sleep
+        now = [0.0]                                             # the watch's own clock: a slow poll uses up no window
 
         def corrupt_then_remove(s):
+            now[0] += s
             polls["n"] += 1
             if polls["n"] == 1:
                 with open(os.path.join(d, "meta.json"), "w") as f:
                     f.write("garbage")
             elif polls["n"] == 3:
                 shutil.rmtree(d)
-            real_sleep(s)
         buf = io.StringIO()
-        rc = ct.watch([tid], interval_s=0.1, stall_s=0.6, out=buf, sleep=corrupt_then_remove)
+        rc = ct.watch([tid], interval_s=1, stall_s=6, out=buf, sleep=corrupt_then_remove, clock=lambda: now[0])
         row = json.loads(buf.getvalue())
         self.assertEqual(rc, 1, buf.getvalue())
         self.assertEqual((row["state"], row["last_state"]), ("stalled", "running"))
         self.assertIn("no such task", row["error"])
         self.assertNotIn("local read error", row["error"])
-        self.assertGreater(polls["n"], 3)
+        self.assertEqual((polls["n"], row["stalled_after_s"]), (6, 6.0))
 
     def test_a_reply_that_is_not_a_record_is_an_unreadable_poll(self):
         # P2-c: _remote lets a list through; st.get on it must not end the whole watch with a traceback

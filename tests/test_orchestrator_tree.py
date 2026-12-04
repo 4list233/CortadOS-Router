@@ -830,6 +830,45 @@ class SessionEndpointTest(tl.EndpointHarness):
         self.assertEqual([(s["role"], s["status"]) for s in task["sub_sessions"]], [("main", "done")])
 
 
+    def test_many_session_polls_share_one_read_of_the_logs_and_each_sees_only_its_own(self):
+        """#187: 3,452 /live/session replies were abandoned on 2026-12-02; every pane's poll read the child log,
+        router.db and the usage slice afresh. Those inputs are the same for every session, so they are built once per
+        live.SHARED_INPUTS_S and shared; the per-session filter and peeks still run per session, so one session's body
+        never holds another's task, and a changed log is read again at once (its size and mtime are in the key)."""
+        import time
+        mine, theirs, later = "t20261111170000-0a0b0c0d", "t20261111170000-0f0f0f0f", "t20261111170100-0a0b0c0e"
+        log = Path(self.home, "child-tasks.jsonl")
+        log.write_text("".join(json.dumps(e) + "\n" for e in (
+            {"ts": time.time() - 30, "event": "started", "task_id": mine, "origin_session": MINE},
+            {"ts": time.time() - 20, "event": "started", "task_id": theirs, "origin_session": OTHER})))
+        self.httpd._live_memo = live.Memo(ttl_s=0.0)          # bodies never served from memo: only the inputs share
+        reads, tv_calls, real_read, real_tv = [], [], server.office.read_child_events, self.httpd.tasks_view
+
+        def counted_read(path, now, window_s=None):
+            reads.append(str(path))
+            return real_read(path, now, window_s) if window_s is not None else real_read(path, now)
+        self.httpd.tasks_view = lambda reg: (tv_calls.append(1), real_tv(reg))[1]
+        with mock.patch.object(server.office, "read_child_events", counted_read):
+            bodies = {}
+            for tag in (MINE, OTHER, MINE):
+                code, raw, _ = self.request("GET", live.SESSION_PATH + "?session=" + tag, SESSION_TOKEN)
+                self.assertEqual(code, 200, raw)
+                bodies[tag] = raw
+            fleet = self.request("GET", live.LIVE_PATH, tl.TOKEN)[1]
+            self.assertEqual((len(reads), len(tv_calls)), (1, 1))             # four polls, one read of each input
+            ids = lambda raw: [t["task_id"] for g in json.loads(raw)["orchestrators"]["items"] for t in g["tasks"]]  # noqa: E731
+            self.assertEqual((ids(bodies[MINE]), ids(bodies[OTHER])), ([mine], [theirs]))
+            self.assertNotIn(theirs, bodies[MINE])
+            self.assertNotIn(mine, bodies[OTHER])
+            self.assertEqual(sorted(ids(fleet)), sorted([mine, theirs]))
+            self.assertEqual(live.SHARED_INPUTS_S, 5.0)
+            with log.open("a") as f:                                          # the log changed: read again at once
+                f.write(json.dumps({"ts": time.time() - 1, "event": "started", "task_id": later,
+                                    "origin_session": MINE}) + "\n")
+            raw = self.request("GET", live.SESSION_PATH + "?session=" + MINE, SESSION_TOKEN)[1]
+            self.assertEqual(sorted(ids(raw)), sorted([mine, later]))
+            self.assertEqual(len(reads), 2)
+
     def test_the_session_endpoint_never_opens_another_sessions_task_dir(self):
         import time
         mine, theirs = "t20261111170000-0a0b0c0d", "t20261111170000-0f0f0f0f"

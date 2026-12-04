@@ -42,7 +42,9 @@ is the long form.
   ranking; the API grant gets its plan's share (`paced_share`; daily and hourly dollars: `api_credits._plan`); sizes learned over reset-bounded spans (`unitcost._span_eq`), Cursor's included month from its routes rows;
   README "How a route is chosen"),
   `transport.py`, `router_db.py` (router.db reader opener — `mode=rw` + `query_only`, never `mode=ro` in a process that
-  also writes it, #99 — and the route-log error counter), `local_resources.py`, `local_gate.py` (token-checked reverse proxy run on a local Ollama node: the
+  also writes it, #99 — the route-log error counter, and the reader backoff of #187: a read that found the db locked
+  holds every reader off for 2 s, doubling to 30 s, jittered, refused at once as `LockedBackoff`; the writer's
+  locked retries are bounded and jittered in `core._write_routes`), `local_resources.py`, `local_gate.py` (token-checked reverse proxy run on a local Ollama node: the
   provider's local lane reaches Ollama only through it; it also serves the node's manual switch at
   `/cortados/local-switch`, read and flipped by `provider/local_switch.py` behind `GET /v1/cortados/local` and
   `POST /v1/cortados/local/switch`), `local_backend.py` (the gate's backend per node, `ollama` | `vllm-mlx`, from
@@ -74,6 +76,8 @@ is the long form.
   `isolation` Docker seam + `container_capacity` memory/CPU/IP ledger; `task_admission.guard` is the shared host
   session cap, selectively adopted from `feat-host-toggle-cap`, not another slot ledger; fake-only lifecycle and
   integration tests `tests/test_container_{lifecycle,runner,network,child_integration}.py`; docs/CONTAINER-PER-TASK.md),
+  `cost_controls.py` (#137: spend caps per Stack profile, off in `tables/spend-caps.json`, an owner decision; with
+  `provider/spend.py`, and `scripts/cost_report.py` for the daily report; docs/COST-CONTROLS.md),
   `steer.py` (standalone: a task's `steer.jsonl` note store and the child's PostToolUse/PostToolUseFailure hook that
   hands pending notes to its main loop as `additionalContext`, once; installed by `session.py --steer-dir`),
   `stack.py` (#133 stage 1, opt-in: a `start_task` with `profile`/`playbook`/`role` resolves the CortadOS Stack bundle

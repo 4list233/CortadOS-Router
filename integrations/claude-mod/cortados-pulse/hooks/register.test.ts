@@ -67,8 +67,8 @@ test('defaults commit no address and point the token at the per-machine file', (
   expect(FALLBACK.providerUrl).toBe('')
   expect(FALLBACK.providerTokenFile).toBe('~/.config/cortados/provider-token')
   expect(FALLBACK.providerToken).toBe('')
-  expect(POLL_MS).toBe(20_000)
-  expect(LIVE_POLL_MS).toBe(10_000)
+  expect(POLL_MS).toBe(60_000)
+  expect(LIVE_POLL_MS).toBe(30_000)                           // #187: was 10 s; 3,452 abandoned replies on 2026-12-02
   expect(POLL_MS % LIVE_POLL_MS).toBe(0)                      // /resources rides every other live tick
   expect(STALE_AFTER_S).toBe(3600)
   expect(readConfig(undefined)).toEqual(FALLBACK)

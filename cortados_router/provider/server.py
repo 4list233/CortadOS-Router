@@ -587,6 +587,7 @@ RUNS_PATH = "/v1/cortados/runs/"
 OFFICE_HEARTBEAT_PATH = "/v1/cortados/office/heartbeat"
 # The client-side boundary hook's question (docs/BOUNDARY-HOOK.md, effect_boundary.check_answer): owner token only.
 BOUNDARY_CHECK_PATH = "/v1/cortados/boundary/check"
+SPEND_PATH = "/v1/cortados/spend"          # recorded $-eq per run (provider/spend.py, #137): owner token only
 _TOOL_USE_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _SCOPE_DENIED = "cortados: this token's scopes do not cover this endpoint"
 
@@ -642,6 +643,8 @@ def endpoint_id(path: str | None) -> str:
         return "local_switch"
     if p == BOUNDARY_CHECK_PATH:
         return "boundary_check"
+    if p == SPEND_PATH:
+        return "spend"
     if p.startswith("/v1/models"):
         return "models"
     if p in ("/health", "/resources", "/bridge/call"):
@@ -3525,10 +3528,28 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, self.server.registry.office.heartbeat(hb))
         if path == BOUNDARY_CHECK_PATH:
             return self._boundary_check(body)
+        if path == SPEND_PATH:
+            return self._spend(body)
         if path == "/v1/messages/count_tokens":
             # Estimate only (chars / 4): the CLI behind cortados counts its own tokens and exposes no counter.
             return self._json(200, {"input_tokens": len(json.dumps(body)) // 4})
         self._error(404, "not_found_error", path)
+
+    def _spend(self, body: dict[str, Any]) -> None:
+        """POST /v1/cortados/spend (provider/spend.py): owner token only (checked by do_POST before the body is read).
+        An unreadable ledger is a 503, never a zero: a runner keeping a cap must see that it cannot."""
+        from cortados_router.provider import spend
+        req = spend.parse(body)
+        if req is None:
+            return self._error(400, "invalid_request_error", "cortados: spend needs runs (1 to "
+                               f"{spend.RUNS_MAX} run ids) and since (epoch seconds)")
+        try:
+            out = spend.collect(*req, self.server.registry.runs)
+        except Exception as exc:
+            logger.warning("spend: ledger unreadable: %s", type(exc).__name__)
+            return self._error(503, "api_error", "cortados: recorded spend unavailable (see provider log)",
+                               reason="the spend ledger could not be read")
+        return self._json(200, out)
 
     def _boundary_hook(self) -> bool:
         """Whether this request's client runs the boundary hook (effect_boundary.HOOK_HEADER: exactly "1")."""
@@ -6040,6 +6061,27 @@ class ProviderServer(ThreadingHTTPServer):
         from cortados_router import api_credits, child_tasks, exec_hosts, paths
         now = time.time()
         state = paths.state_dir()
+        # #187: the three inputs that are the same for every view and every session (the child log, tasks.collect's
+        # router.db read, the usage slice) are built once per live.SHARED_INPUTS_S and shared (live.Memo.inputs);
+        # the log's size and mtime are in its key so a new event is never served stale. Everything scoped to the
+        # session (its peeks, its own stubs, the filter) still runs per call below. Read-only by contract: collect
+        # copies what it changes. A server whose memo has no inputs (a test's Memo(inputs_ttl_s=None)) builds each.
+        inputs = self._live_memo.inputs
+        log_path = state / office.CHILD_EVENT_LOG
+
+        def shared(key: tuple, build: Callable[[], Any]) -> Any:
+            return inputs.get((str(state), id(registry)) + key, build) if inputs is not None else build()
+
+        def log_stamp() -> tuple:
+            try:
+                st = os.stat(log_path)
+                return (st.st_mtime_ns, st.st_size)
+            except OSError:
+                return (None, None)                 # no log (or unreadable): the read itself says which
+
+        def child_events():
+            return shared(("child-events",) + log_stamp(),
+                          lambda: office.read_child_events(log_path, now, window_s=live.CHILD_WINDOW_S))
 
         def office_of(events):
             return registry.office.view(events, now=now, errors=[], uncapped=True)
@@ -6051,10 +6093,9 @@ class ProviderServer(ThreadingHTTPServer):
             return {n: list(x.hostnames) for n, x in h.hosts.items()}, h.default
 
         return live.collect(
-            now=now, child_events=lambda: office.read_child_events(state / office.CHILD_EVENT_LOG, now,
-                                                                   window_s=live.CHILD_WINDOW_S),
-            office_view=office_of, tasks_view=lambda: self.tasks_view(registry),
-            usage_view=lambda: self.live_usage_view(registry, now),
+            now=now, child_events=child_events,
+            office_view=office_of, tasks_view=lambda: shared(("tasks",), lambda: self.tasks_view(registry)),
+            usage_view=lambda: shared(("usage",), lambda: self.live_usage_view(registry, now)),
             heartbeats=lambda: registry.live.snapshot(now), backend_sessions=len(registry.sessions),
             peek=child_tasks.peek_local, exec_hosts=hosts, self_host=exec_hosts.short_hostname(),
             # the session endpoint never lists the task dirs: its stubs come from the origin index (remote_stubs_for)
