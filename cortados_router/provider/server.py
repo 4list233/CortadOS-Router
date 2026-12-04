@@ -68,7 +68,8 @@ from cortados_router.compaction import prune as compaction_prune, store as compa
 from cortados_router.provider import (admission, anthropic_wire, clients, dashboard_auth, effect_boundary, live,
                                       local_lane, local_switch, office, responses_wire, route_options, routing, run_procs,
                                       search_lane, sensitive_notice, work_split)
-from cortados_router.provider.bridge import BridgeError, BridgeSession, ToolWaitExpired, claude_env, exit_text
+from cortados_router.provider.bridge import (BridgeError, BridgeSession, ToolWaitExpired, TurnError, claude_env,
+                                             exit_text, marker_allowed, pause_marker)
 from cortados_router.provider.codex_bridge import CodexSession
 from cortados_router.provider import transcripts
 from cortados_router.provider.timeouts import IDLE_S, TOOL_WAIT_S, TURN_TIMEOUT_S, effective_tool_wait
@@ -1117,6 +1118,24 @@ class Registry:
         if keep:
             self._publish(s)
         return s
+
+    def run_unmarked(self, failed: BridgeSession, turn: anthropic_wire.ClientTurn, content: list[dict[str, Any]],
+                     deadline: float):
+        """The one retry of a one-shot turn that failed with the provider's cache marker (a TurnError: never a refusal,
+        a limit, a used-up quota or a policy block, bridge.LIMIT_ERRORS): the same prompt without it, on a fresh CLI (the
+        failed one's history holds the first prompt), same route and login, inside the turn's deadline. A second failure
+        is raised. The fresh CLI is admitted and tracked as a quota move's one-shot replacement is (`moving`): it belongs
+        to the failed session's run (run_procs) and holds a transient admission record while it lives."""
+        with self.moving(failed, one_shot=True):
+            s = self._new(turn, keep=False, route=failed.route, scope=failed.scope, wire_path=failed.wire_path,
+                          client=failed.client)
+            try:
+                s.send_user(content, timeout=deadline - time.time())
+                result = s.run_turn(deadline - time.time())
+            finally:
+                s.close()
+        pause_marker(failed.config_dir)                 # only now is the marker the likely cause
+        return result
 
     def _publish(self, s) -> None:
         """Make a fully initialised session findable: convert its admission reservation into a live session in one
@@ -5250,6 +5269,9 @@ class Handler(BaseHTTPRequestHandler):
                     reg.drop(session)
                 return
         outcome: dict[str, Any] = {}
+        marked = None                                   # turn.content with one cache marker (docs/SIDE-QUERY-CACHE.md)
+        if one_shot and wire is ANTHROPIC and isinstance(session, BridgeSession) and marker_allowed(session.config_dir):
+            marked = anthropic_wire.classifier_prompt(body["messages"], turn.content)
         office_key = self._office_turn_start(session, one_shot=one_shot)
 
         def work():
@@ -5291,6 +5313,7 @@ class Handler(BaseHTTPRequestHandler):
                     logger.warning("conversation %s: first turn after a rebuild ≈%dk tokens exceeds its route's "
                                    "context %dk; terminal", session.id[:8], over[0] // 1000, over[1] // 1000)
                     return
+                unmarked = None                         # set only once a marked one-shot prompt was really sent
                 if seed is not None:
                     # A rebuilt backend's first turn (Registry.rebuild): the client's history as a transcript, then
                     # this turn, tool results as text. Cleared once sent: the backend holds the history from now on.
@@ -5301,14 +5324,28 @@ class Handler(BaseHTTPRequestHandler):
                                     timeout=deadline - time.time())
                 else:
                     note = getattr(session, "tools_note", None)
-                    session.send_user(turn.content + ([{"type": "text", "text": note}] if note else []),
-                                      timeout=deadline - time.time())
+                    extra = [{"type": "text", "text": note}] if note else []
+                    session.send_user((marked or turn.content) + extra, timeout=deadline - time.time())
+                    if marked:                          # what run_unmarked sends: this prompt without its marker
+                        unmarked = turn.content + extra
                 session.tools_note = None               # said once; a rebuilt backend starts with the current tools
                 _turn_t0 = time.time()
                 quota_moved = None
                 try:
-                    result = session.run_turn(deadline - time.time())
+                    try:
+                        result = session.run_turn(deadline - time.time())
+                    except TurnError as exc:
+                        # The one retry without the provider's cache marker (docs/SIDE-QUERY-CACHE.md). Only a TurnError
+                        # gets here: a refusal is a result, and a limit, a used-up quota or a policy block is a plain
+                        # BridgeError (bridge.LIMIT_ERRORS, one classification), left to the quota fallback below. A
+                        # used-up quota the CLI reports only in words (quota_move.exhausted) is left to it as well.
+                        from cortados_router.provider import quota_move
+                        if unmarked is None or quota_move.exhausted(exc):
+                            raise
+                        result = reg.run_unmarked(session, turn, unmarked, deadline)
                 except BridgeError as exc:
+                    # A used-up quota, on the first attempt or on the marker retry: the quota fallback moves the turn
+                    # (quota_move.exhausted decides); any other error stands.
                     quota_moved = self._quota_fallback(session, turn, body, wire, exc, pick=pick,
                                                        floor=floor, one_shot=one_shot,
                                                        timeout=deadline - time.time())
