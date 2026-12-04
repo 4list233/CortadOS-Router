@@ -126,7 +126,8 @@ class WaitLimit(unittest.TestCase):
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         args = SimpleNamespace(max_wait=14400, command=["true"], label=None, grace=1)
-        with patch.object(mod, "Slot", return_value=MagicMock()), \
+        env = {k: v for k, v in os.environ.items() if k != mod.TOKEN_ENV}     # the suite itself may run inside the slot
+        with patch.dict(os.environ, env, clear=True), patch.object(mod, "Slot", return_value=MagicMock()), \
                 patch.object(mod, "about", return_value={}), \
                 patch.object(mod, "wait_for_slot", side_effect=mod.TimedOut), \
                 patch.object(mod, "read_json", return_value=(None, "missing")), \
