@@ -22,6 +22,42 @@ Current source summary (2026-12-02; not a fleet deployment claim): no child-task
 
 Stateless vendor lanes: Messages-only wiring, fail-closed auto/pin switches and qualified Cursor/agy pins. Cursor auto is ON on the Air (owner 2026-12-02), tool-light text only; Antigravity auto remains OFF. Missing config defaults off. Post-fix live verification is pending authorized execution; see [design/setup](STATELESS-VENDOR-LANES.md#routing-and-switches).
 
+## Codex built-in edit guidance (#192, 2026-12-04)
+
+The reserved-name set in `codex_isolation.CODEX_TOOL_NAMES` is an alias map input, **not** a
+built-in-tool denylist. Disabling the shell features does not remove the catalog-selected patch
+tool. On this host `codex --version` reports **0.163.0**; `codex features list` marks
+`apply_patch_freeform` and `apply_patch_preserve_line_endings` removed, not usable disable levers.
+The local model cache declares `apply_patch_tool_type=freeform` for gpt-6.1-sol,
+gpt-6.1-terra, gpt-reserve, gpt-6-astra, gpt-6-sol, gpt-6-luna, gpt-5.6-sol,
+gpt-5.6-terra, gpt-5.6-luna and codex-auto-review. This establishes exposure metadata, not
+that every model has attempted the tool. The incident's redacted transcript
+`a9ccbc34d65848c480cc9ddff671b7b0`, turn 25, records gpt-6.1-sol ending with a
+read-only edit refusal and no client edit call. The transcript does not retain the internal patch
+call, so it does not independently prove the precise internal rejection path.
+
+No supported built-in patch removal control was found for installed 0.163.0:
+its generated experimental `ThreadStartParams` schema has dynamic tools but no built-in
+tool exclusion field; the binary's `ToolsToml` fields are web_search,
+experimental_request_user_input and update_plan. The
+[configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference)
+lists enabled_tools filters for MCP servers, not built-in patch tools.
+Other CLI versions (including the previously investigated 0.166.0) are not verified by this check.
+Do not change model_catalog_json to suppress a tool: the isolation check deliberately refuses it.
+
+Fallback: `client_tool_instructions` owns developer-level guidance on every thread/start.
+It names the actual declared client tools (including aliases), directs edits to client Edit/Write,
+and says to continue with them after a built-in patch read-only refusal. It explicitly does not
+authorize bypassing a client's own refusal. We cannot rewrite an internal Codex tool result through
+the dynamic-tool protocol. The read-only sandbox, never approvals, effective-config validation,
+and fatal built-in item/approval leak checks are unchanged. A leak still fails closed; this is
+instruction delivery, not a guarantee of model compliance. No real model turn was run for this fix.
+
+Acceptance: the new fake endpoint regression fails before the fix on missing developerInstructions,
+then passes with it while checking sandbox/approval invariants and the aliased patch name.
+Run the four focused modules specified in #192; full regression and independent review belong
+to separate tasks before integration.
+
 ## Conversation lifetime and timeouts
 
 - `CORTADOS_PROVIDER_IDLE_S` (1800 s): reclaim completed, inactive conversations and their CLI resources.

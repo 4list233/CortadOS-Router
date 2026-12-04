@@ -70,8 +70,9 @@ EXPECTED_CONFIG = {"notify": [], "web_search": "disabled", "include_environment_
 # The login the lane bills to: a ChatGPT subscription. An API-key login (or none) would bill elsewhere, or fail later
 # as unauthorized after the route was logged as a subscription lane.
 EXPECTED_ACCOUNT_TYPE = "chatgpt"
-# `--disable <feature>` for every built-in tool and every integration (brief §B, verified: the tool list Codex then
-# builds is exactly request_user_input plus the dynamic tools). code_mode_host stays ON: dynamic tools are served
+# `--disable <feature>` for the built-in tool features and integrations (brief §B). The tool list can still
+# include catalog-selected apply_patch and request_user_input; see client_tool_instructions.
+# code_mode_host stays ON: dynamic tools are served
 # through it, and with it off the model reports them unavailable.
 #
 # multi_agent covers only the v1 collaboration tools (spawn_agent, wait_agent, ...). The v2 set (spawn_agent,
@@ -151,6 +152,24 @@ CODEX_TOOL_NAMES = frozenset({
     "node_repl", "js_repl", "list_available_plugins_to_install", "request_plugin_install", "wait_for_environment",
     "test_sync_tool", "exec"})
 ALIAS_PREFIX = "client_"
+
+
+def client_tool_instructions(names: list[str]) -> str:
+    """Model-facing fallback for the catalog-selected patch tool (CLI 0.163.0 has no removal switch).
+
+    CODEX_TOOL_NAMES only aliases client names; it does not remove built-ins. The model catalog's
+    apply_patch_tool_type can still advertise a patch tool with shell tools disabled. This instruction
+    changes no permissions: the sandbox, approval refusals and leaked-item checks remain authoritative.
+    Use the declared wire names, including aliases, not names the model cannot actually call.
+    """
+    return ("Use only the client's supplied tools for all file operations. Never use Codex's built-in apply_patch "
+            "or built-in shell tools. The backend's read-only scratch sandbox is not a restriction on the client's tools. "
+            "For edits use the client's Edit or Write tools when supplied (or its aliased patch tool); call them through "
+            "the tool interface, including code mode when required. If a built-in apply_patch attempt is rejected as "
+            "read-only or denied by approval policy, continue using the supplied client tools instead; do not stop or "
+            "report the client's workspace as read-only on that basis. Do not invent tools or bypass a rejection from "
+            "a client tool itself. The supplied tool names are: " + json.dumps(names, ensure_ascii=True) + ".")
+
 # Approval requests mean a built-in tool is about to run; they are declined AND reported as a violation (brief §A.10).
 V2_APPROVALS = {"item/commandExecution/requestApproval": {"decision": "decline"},
                 "item/fileChange/requestApproval": {"decision": "decline"}}

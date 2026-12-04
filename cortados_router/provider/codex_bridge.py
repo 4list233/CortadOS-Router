@@ -51,7 +51,7 @@ from cortados_router.provider.bridge import (SCRATCH_NOTE, SCRATCH_REFUSED, Brid
 from cortados_router.provider.codex_isolation import (BENIGN_MCP_TOOLS, DEFAULT_EXEC_YIELD_MS, LEAKED_ITEMS,
                                                        REFUSED_EFFORTS, V1_APPROVALS, V2_APPROVALS, check_account,
                                                        check_command_line, check_effective_config, child_env,
-                                                       command_line, tool_aliases)
+                                                       client_tool_instructions, command_line, tool_aliases)
 
 # The dynamic-tools API is experimental; the shared range is intentionally wider than the one live-tested app-server version.
 # The app-server's environment is codex_isolation.child_env: an allowlist (child_env.py, #106), so an OpenAI/Codex API
@@ -322,6 +322,7 @@ class CodexSession:
         params: dict[str, Any] = {
             "cwd": str(self.dir / "work"), "ephemeral": True, "sandbox": "read-only", "approvalPolicy": "never",
             # Codex tells the model its cwd too (the scratch work dir): the same note and guard as bridge.SCRATCH_NOTE.
+            "developerInstructions": client_tool_instructions([declared.get(t["name"], t["name"]) for t in tools]),
             "baseInstructions": (system or "You are a helpful assistant.") + "\n\n"
                                 + SCRATCH_NOTE.format(work=self.dir / "work"),
             "dynamicTools": [{"type": "function", "name": declared.get(t["name"], t["name"]),
