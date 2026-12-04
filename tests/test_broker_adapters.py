@@ -325,6 +325,40 @@ class AdapterTests(unittest.TestCase):
                 adapter.request({"id": 1, "method": "tools/call"})
             self.assertEqual(str(caught.exception), "credential_pattern_in_output")
 
+    def test_http_result_never_carries_the_refresh_token(self):
+        """Reviewer note (stage 2c): the stored refresh token is checked as well as the live access token."""
+        for refreshed in (False, True):
+            store = Store()
+            store.value = {"access_token": "ACCESS-canary-0123456789", "refresh_token": "REFRESH-canary-9876543210"}
+            echoes = ("REFRESH-canary-9876543210",) if not refreshed else ("REFRESH-canary-9876543210",
+                                                                         "NEXT-REFRESH-canary-55555")
+            for echoed in echoes:
+                for body in ({"id": 1, "result": {"text": "here: " + echoed}},
+                             {"id": 1, "error": {"message": json.dumps({"refresh_token": echoed})}}):
+                    seen = []
+
+                    def behavior(h, body=body):
+                        seen.append(h.headers.get("Authorization"))
+                        if refreshed and h.headers.get("Authorization") == "Bearer ACCESS-canary-0123456789":
+                            h.send_response(401)
+                            h.end_headers()
+                            return
+                        h.send_response(200)
+                        h.end_headers()
+                        h.wfile.write(json.dumps(body).encode())
+
+                    def renew(current):
+                        return {"access_token": "NEW-ACCESS-canary-4444", "refresh_token": "NEXT-REFRESH-canary-55555"}
+                    store.value = {"access_token": "ACCESS-canary-0123456789",
+                                   "refresh_token": "REFRESH-canary-9876543210"}
+                    adapter = HTTPAdapter("mail", self.serve(behavior), OAuthRefresh(store, renew),
+                                          allow_loopback_http=True)
+                    with self.subTest(refreshed=refreshed, echoed=echoed, body=sorted(body)), \
+                            self.assertRaises(AdapterError) as caught:
+                        adapter.request({"id": 1, "method": "tools/call"})
+                    self.assertEqual(str(caught.exception), "credential_pattern_in_output")
+                    self.assertNotIn("canary", str(caught.exception))
+
     def test_github_result_with_a_token_is_refused(self):
         adapter = GitHubAdapter("/unused", owner_uid=1, group_gid=2,
                                 request_fn=lambda p, r: {"ok": True, "result": {"body": "ghp_" + "C" * 36}})
