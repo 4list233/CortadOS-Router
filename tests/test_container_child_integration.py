@@ -177,3 +177,15 @@ class ContainerChildIntegrationTests(ChildTaskBase):
                     data = f.read()
                 self.assertNotIn(self.minted.encode(), data, n)
                 self.assertNotIn(self.owner.encode(), data, n)
+
+    def test_the_launch_choices_reach_the_credential(self):
+        r, started = self.call("start_task", task="offline fake", isolation="container", local="sensitive",
+                               exclude_models=["gpt-6.1-sol"])
+        self.assertFalse(r.get("isError"), r)
+        self.finish(started["task_id"])
+        body = self.provider_calls[0][2]
+        self.assertNotIn("model", body)                           # routed by S1: no pin to authorise
+        self.assertEqual({k: body["headers"].get(k) for k in ("x-cortados-local", "x-cortados-avoid-model",
+                                                              "x-cortados-boundary-hook")},
+                         {"x-cortados-local": "sensitive", "x-cortados-avoid-model": "gpt-6.1-sol",
+                          "x-cortados-boundary-hook": "1"})

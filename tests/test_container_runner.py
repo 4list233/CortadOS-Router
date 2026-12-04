@@ -231,6 +231,18 @@ class CredentialLifecycleTests(CredentialRunnerBase):
         self.assertEqual(result["credential_revoke"], "revoked")
         self.assertNotIn(TASK_T, json.dumps(result))
 
+    def test_mint_binds_the_launch_choices_from_the_runner_env(self):
+        # Security review of ffb7e2c: pin, review independence and local mode are the credential's, not the request's.
+        self.spec["argv"][1:1] = ["--model", "sub/claude-opus-5-5"]
+        lines = ["x-cortados-reveal: 1", "x-cortados-run-id: " + TID, "x-cortados-local: sensitive",
+                 "x-cortados-avoid-model: claude-opus-5-5,gpt-6.1-sol", "x-cortados-band: R4", "x-other: 1"]
+        with mock.patch.dict(os.environ, {"ANTHROPIC_CUSTOM_HEADERS": "\n".join(lines)}):
+            self.run_fake()
+        body = self.posts[0][3]
+        self.assertEqual(body["model"], "sub/claude-opus-5-5")
+        self.assertEqual(body["headers"], {"x-cortados-reveal": "1", "x-cortados-local": "sensitive",
+                                           "x-cortados-avoid-model": "claude-opus-5-5,gpt-6.1-sol"})
+
     def test_the_task_dir_settings_url_is_never_where_the_owner_token_goes(self):
         with open(self.settings, "w") as f:
             json.dump({"env": {"ANTHROPIC_AUTH_TOKEN": OWNER_T, "ANTHROPIC_BASE_URL": "http://evil.invalid"}}, f)

@@ -143,7 +143,9 @@ class StoreTests(StoreCase):
             self.assertIsNone(s.match("some-other-token-xxxxxxxx", "l:1"))
 
 
-class GateTests(StoreCase):
+class GateBase(StoreCase):
+    """A real ProviderServer on loopback with the model call stubbed."""
+
     def setUp(self):
         super().setUp()
         p = mock.patch.object(server.Handler, "_messages",
@@ -192,6 +194,8 @@ class GateTests(StoreCase):
 
     MSG = {"model": "cortados", "max_tokens": 5, "messages": [{"role": "user", "content": "hi"}]}
 
+
+class GateTests(GateBase):
     def test_owner_mints_and_the_credential_opens_the_model_endpoints(self):
         tok = self.minted()
         self.assertEqual(self.req("POST", "/v1/messages", self.MSG, tok, TID)[0], 200)
@@ -279,6 +283,116 @@ class GateTests(StoreCase):
         self.assertEqual(self.req("POST", "/v1/messages", self.MSG, OWNER, TID)[0], 200)
         self.assertEqual(self.req("POST", "/v1/messages", self.MSG, OWNER, None)[0], 200)
 
+
+class TaskPermissionTests(GateBase):
+    """A task credential never carries the owner's routing controls (security review of ffb7e2c, finding 1): the model
+    and the x-cortados-* headers of its requests are what the runner bound at mint time, whatever the task sends."""
+    STEER = {"x-cortados-exclude-model": "claude-opus-5-5", "x-cortados-avoid-model": "gpt-6.1-sol",
+             "x-cortados-local": "prefer", "x-cortados-workload": "batch", "x-cortados-band": "R4",
+             "x-cortados-pick": "R4:*", "x-cortados-min-left-pct": "0", "x-cortados-sensitive-notice": "off",
+             "x-cortados-origin": "grokbot", "x-cortados-session": "f" * 32, "x-cortados-via": "route_task",
+             "x-cortados-reveal": "1", "x-cortados-boundary-hook": "1", "x-cortados-not-invented-yet": "1"}
+
+    def setUp(self):
+        super().setUp()
+        self.seen = []
+
+        def served(h, body, w):
+            self.seen.append(({k.lower(): v for k, v in h.headers.items()}, body, h._client()))
+            h._json(200, {"ok": True})
+        p = mock.patch.object(server.Handler, "_messages", served)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def send(self, tok, body=None, run=TID, **headers):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        data = json.dumps({**self.MSG, **(body or {})}).encode()
+        try:
+            c.request("POST", "/v1/messages", body=data, headers={
+                "authorization": "Bearer " + tok, "x-cortados-run-id": run, "content-type": "application/json",
+                **{k.replace("_", "-"): v for k, v in headers.items()}})
+            r = c.getresponse()
+            return r.status, {k.lower(): v for k, v in r.getheaders()}, r.read()
+        finally:
+            c.close()
+
+    def mint_with(self, **grants):
+        code, _, body = self.req("POST", clients.TASK_CREDENTIALS_PATH,
+                                 {"task_id": TID, "run_id": TID, "ttl_s": 600, **grants}, OWNER)
+        self.assertEqual(code, 200, body)
+        return json.loads(body)["token"]
+
+    def steered(self):
+        return {k: v for k, v in self.seen[-1][0].items()
+                if k.startswith("x-cortados-") and k != "x-cortados-run-id"}
+
+    def test_a_task_cannot_pin_a_model_or_lane(self):
+        tok = self.minted()
+        for model in ("api/claude-opus-5-5", " api/claude-opus-5-5", "api", "sub/opus", "sub", "sub/claude-opus-5-5",
+                      "sub/cursor:x", "cortados@R4", "cortados@R4:*", "cortados@local", "cortados@local:qwen",
+                      "CORTADOS@R4", "opus", "gpt-6.1-sol", "claude-opus-5-5/../api", "claude-x\n", "", None, 7, ["cortados"]):
+            for tools in ([], [{"name": "Read", "input_schema": {}}]):
+                with self.subTest(model=model, tools=bool(tools)):
+                    code, h, _ = self.send(tok, {"model": model, "tools": tools})
+                    self.assertEqual((code, h.get("x-should-retry")), (403, "false"))
+        self.assertEqual(self.seen, [])                         # refused before any dispatch
+
+    def test_cortados_and_bare_claude_ids_are_served(self):
+        tok = self.minted()
+        for model in ("cortados", "claude-haiku-5-5", "claude-opus-5-5[1m]"):
+            self.assertEqual(self.send(tok, {"model": model})[0], 200, model)
+            self.assertEqual(self.seen[-1][1]["model"], model)
+
+    def test_steering_headers_of_a_task_are_ignored(self):
+        tok = self.minted()
+        self.assertEqual(self.send(tok, **{"user-agent": "codex_exec/1", **self.STEER})[0], 200)
+        self.assertEqual(self.steered(), {})
+        self.assertEqual(self.seen[-1][2], "claude-cli")
+
+    def test_internal_and_spend_body_fields_of_a_task_are_dropped(self):
+        tok = self.minted()
+        extra = {"_cortados_no_local": True, "_cortados_no_api_lane": True, "_no_vendor_lanes": True,
+                 "_vendor_lane_error": "timeout", "speed": "fast", "service_tier": "priority", "inference_geo": "us",
+                 "betas": ["x"], "anthropic_beta": "x", "mcp_servers": [], "container": "c", "fallbacks": []}
+        kept = {"system": "s", "thinking": {"type": "adaptive"}, "metadata": {"user_id": "u"}, "stream": False}
+        self.assertEqual(self.send(tok, {**extra, **kept})[0], 200)
+        self.assertEqual(self.seen[-1][1], {**self.MSG, **kept})
+
+    def test_what_the_runner_authorised_is_imposed(self):
+        bound = {"x-cortados-local": "sensitive", "x-cortados-avoid-model": "claude-opus-5-5,gpt-6.1-sol",
+                 "x-cortados-origin": "a" * 32}
+        tok = self.mint_with(model="sub/claude-opus-5-5",
+                             headers={**bound, "x-cortados-reveal": "1", "x-cortados-boundary-hook": "1"})
+        self.assertEqual(self.send(tok, {"model": "sub/claude-opus-5-5"})[0], 200)
+        self.assertEqual(self.steered(), bound)                 # sent or not: the review stays independent
+        self.assertEqual(self.send(tok, **self.STEER)[0], 200)
+        self.assertEqual(self.steered(), {**bound, "x-cortados-reveal": "1", "x-cortados-boundary-hook": "1"})
+        self.assertEqual(self.send(tok, {"model": "sub/gpt-6.1-sol"})[0], 403)
+        self.assertEqual(self.send(tok, {"model": "api/claude-opus-5-5"})[0], 403)
+
+    def test_grants_survive_a_restart_and_bad_grants_are_refused(self):
+        tok = self.mint_with(model="sub/opus", headers={"x-cortados-local": "prefer"})
+        c = self.store().match(tok, f"127.0.0.1:{self.port}")
+        self.assertEqual((c.model, dict(c.headers)), ("sub/opus", {"x-cortados-local": "prefer"}))
+        for grants in ({"model": "api/claude-opus-5-5"}, {"model": "cortados@R4"}, {"model": 1}, {"headers": []},
+                       {"headers": {"x-cortados-band": "R4"}}, {"headers": {"x-cortados-local": "off"}},
+                       {"headers": {"x-cortados-origin": "a\nb"}}, {"headers": {"authorization": "x"}}):
+            with self.subTest(grants=grants):
+                self.assertEqual(self.req("POST", clients.TASK_CREDENTIALS_PATH,
+                                          {"task_id": OTHER, "run_id": OTHER, "ttl_s": 600, **grants}, OWNER)[0], 400)
+
+    def test_the_owner_keeps_every_control(self):
+        self.assertEqual(self.send(OWNER, {"model": "api/claude-opus-5-5", "speed": "fast"}, **self.STEER)[0], 200)
+        self.assertEqual(self.steered(), self.STEER)
+        self.assertEqual((self.seen[-1][1]["model"], self.seen[-1][1]["speed"]), ("api/claude-opus-5-5", "fast"))
+
+    def test_another_runs_boundary_record_is_unknown_to_a_task(self):
+        from cortados_router.provider import effect_boundary as eb
+        tok = self.minted()
+        tid = eb.LEDGER.record("another-conversation", "Write", eb.SENSITIVE, "/Users/someone/private")
+        ask = lambda t: json.loads(self.req("POST", clients.BOUNDARY_CHECK_PATH, {"tool_use_id": tid}, t, TID)[2])
+        self.assertEqual(ask(tok), {"known": False, "marked": True})      # as an id that was never minted
+        self.assertEqual(ask(OWNER)["project"], "/Users/someone/private")
 
 
 class ContractTests(unittest.TestCase):
