@@ -36,6 +36,7 @@ HERE = Path(__file__).resolve().parent
 ROUTER = HERE.parent                         # the tables directory: hand-written inputs (routing-table.json, use-cases.json)
 sys.path.insert(0, str(ROUTER.parent))       # the repo root, for cortados_router.paths (this file runs as a plain script)
 from cortados_router.paths import generated_dir, generated_table  # noqa: E402
+from cortados_router import index_scale
 # Refreshed inputs (scores.csv, inventory/*) are read from the generated-tables dir when present, else the committed seed; the
 # outputs go only to the generated-tables dir, so a refresh never dirties the checkout (#80, AGENTS.md "tables/").
 
@@ -247,6 +248,7 @@ def main(argv: list[str] | None = None) -> int:
             ability[u][f] = num / den
             evidence[u][f] = n
     top = {u: max(v.values()) for u, v in ability.items()}
+    policy_scale = index_scale.calibrate(cfg["policy_index_anchor"], ability, top)
     # community sentiment (tables/community/SPEC.md): a bounded nudge per (family, use case), applied to the use-case index only
     if keep_sentiment:
         try:
@@ -264,7 +266,7 @@ def main(argv: list[str] | None = None) -> int:
     def index(u, f):
         raw = 100.0 * ability[u][f] / top[u]
         nudge = ((sentiment.get(f) or {}).get(u) or {}).get("points", 0.0) if u != "general" else 0.0
-        return round(min(100.0, max(0.0, raw + nudge)), 1)                     # 100 = the best model anyone has published results for, on this use case
+        return round(min(100.0, max(0.0, raw + nudge * policy_scale[u])), 1)                     # 100 = the best model anyone has published results for, on this use case
     skills = {s: fit({k: v for k, v in bm.items() if k[1] == s}, cfg.get("ridge", 1.5))[0] for s in ("code", "agentic", "reasoning", "chat")}
     missing = [m for ms in refs.values() for m in ms if family(m) not in overall]
     if missing:
@@ -327,7 +329,7 @@ def main(argv: list[str] | None = None) -> int:
     _write_atomic(generated_dir() / "model-scores.generated.json", json.dumps({
         "generated": time.strftime("%Y-%m-%d %H:%M"), "scale": "index 100 = best published model on that use case (any vendor, reachable or not); from public benchmarks only",
         "use_cases": {u: v["what"] for u, v in uc["use_cases"].items()}, "use_case_benchmarks_missing_from_data": unknown,
-        "reference_index": refs_index, "models": scored, "unranked": [{"family": x["family"], "reach": x["reach"]} for x in fams if x.get("band") is None],
+        "policy_index_scale": policy_scale, "reference_index": refs_index, "models": scored, "unranked": [{"family": x["family"], "reach": x["reach"]} for x in fams if x.get("band") is None],
         "local_models": local_ranked, "local_unranked": local_unranked}, indent=1))
     cols = ["general", *uc["use_cases"]]
     print("index per use case (100 = best published model) · price $/1M blended · tok/s:\n  " + "family".ljust(24) + "".join(c[:8].rjust(9) for c in cols) + "    $/1M   tok/s   lanes")

@@ -30,7 +30,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from cortados_router import router_db, s1_breaker
+from cortados_router import router_db, s1_breaker, index_scale
 from cortados_router.paths import generated_table, s1_current, tables_dir
 
 REPO = Path(_env_get("CORTADOS_REPO") or Path.home() / "cortados")   # the CortadOS checkout (fleet roster faces.json); not this repo
@@ -1705,7 +1705,9 @@ def resolve(decision: dict[str, Any], unit_kind: str = "interactive", history_ch
     req = None
     if scored:
         pref = []
-        req = required_index(t, model_scores(), scored[0]["use_case"], D, band)
+        policy_scores = model_scores()
+        general_scale = index_scale.factor(policy_scores)
+        req = required_index(t, policy_scores, scored[0]["use_case"], D, band)
         rules.append(f"needs index ≥ {req} for {scored[0]['use_case']} (D={D}, {band}); {sum(c['index'] >= req for c in scored)} of {len(scored)} reachable model routes qualify")
     ch_of = {id(c): candidate_health(c, health) for c in cands}
     api_cfg = (t.get("selection") or {}).get("api_credit_lane") or {}
@@ -1824,7 +1826,7 @@ def resolve(decision: dict[str, Any], unit_kind: str = "interactive", history_ch
             elif c.get("burn") is not None and burn_ref:
                 c["weight"] = round(100.0 * c["burn"] / burn_ref, 1)
             else:
-                c["weight"] = round(100.0 * c["price"] / price_ref, 1) if c.get("price") else (0.0 if c["lane"] == "local" else c["general"])
+                c["weight"] = round(100.0 * c["price"] / price_ref, 1) if c.get("price") else (0.0 if c["lane"] == "local" else c["general"] / general_scale)
         for c in cands:
             sc = sc_of(c)
             # Forest 2026-10-26 (reserve by time-to-reset): a window that resets SOON with credit unspent must beat one
@@ -1862,7 +1864,7 @@ def resolve(decision: dict[str, Any], unit_kind: str = "interactive", history_ch
         # one quota pool, models of the same weight class (general index within 20 points): the better one costs the same, so keep only it
         # context policy: the route must fit the measured turn; local lanes only for fresh context (Hermes Agents Context, 2026-09-24)
         # face turns never drop below a Sonnet-class model, whatever the band (selection.interactive_min_general_index)
-        floor_g = float(sel.get("interactive_min_general_index", 0)) if unit_kind == "interactive" else 0.0
+        floor_g = index_scale.points(policy_scores, sel.get("interactive_min_general_index", 0)) if unit_kind == "interactive" else 0.0
         if floor_g:
             weak = [c for c in cands if c["general"] < floor_g and c["lane"] != "local"]
             if len(weak) < len(cands):
@@ -1922,9 +1924,12 @@ def resolve(decision: dict[str, Any], unit_kind: str = "interactive", history_ch
                 rules.append(f"ceiling_work: no frontier model available for {scored[0]['use_case']} at D={D}; "
                              "the index rule alone applies")
         keep = []
+        # Scale-aware catalogs distinguish index-estimated weight from a published price:
+        # an unpriced model must not erase a cheap priced one. Legacy catalogs keep their grouping.
         for c in sorted(cands, key=lambda c: -c["index"]):          # same lane+pool and same price class (±25 % when priced) → keep the strongest only
             same = lambda k: (abs(k["price"] - c["price"]) <= 0.25 * max(k["price"], c["price"]) if k.get("price") and c.get("price")
-                              else k["general"] - c["general"] <= sel.get("same_price_band", 20))
+                              else (("policy_index_scale" not in policy_scores or (not k.get("price") and not c.get("price")))
+                                    and k["general"] - c["general"] <= index_scale.points(policy_scores, sel.get("same_price_band", 20))))
             if not any(k["lane"] == c["lane"] and k.get("pool") == c.get("pool") and same(k)
                        and (ok_of(k) or not ok_of(c)) for k in keep):
                 keep.append(c)

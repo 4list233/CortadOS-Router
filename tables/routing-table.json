@@ -620,6 +620,11 @@
    "deepseek-v41-flash-1017": "deepseek-v4-1-flash",
    "deepseek-v4-1-flash-1017": "deepseek-v4-1-flash"
   },
+  "policy_index_anchor": {
+   "_doc": "Fixed index-point policies use Sonnet 5 units calibrated to the 2026-11-24 seed. Builds emit policy_index_scale per use case; old catalogs without it retain exact legacy decisions. Scale floors, gaps and sentiment; convert unpriced weight back to policy units. Price/burn credits are not index units. See docs/MODEL-BANDS-REFRESH-20261204.md.",
+   "family": "claude-sonnet-5",
+   "index": {"general": 52.8, "code": 47.9, "ops": 46.6, "research": 46.6, "planning": 50.8, "writing": 42.3, "conversation": 50.6, "capture/log": 49.8}
+  },
   "ridge": 1.5,
   "min_benchmarks": 3,
   "max_candidates_per_band": 6,

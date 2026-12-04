@@ -866,6 +866,16 @@ def main():
     record("table loads and validates", "PASS" if p.returncode == 0 and p.stdout.strip().endswith("ok") else "FAIL",
            p.stdout.strip() or p.stderr.strip())
 
+    code, j, tail = decide("hello")
+    if not up or (j and j["decision"].get("degraded")):
+        record("trivial face stays on the cheap ladder after index refresh", "BLOCKED", unreachable)
+    else:
+        chosen = (j or {}).get("route", {}).get("chosen") or {}
+        price = chosen.get("price")
+        record("trivial face stays on the cheap ladder after index refresh",
+               "PASS" if isinstance(price, (int, float)) and price <= 1 else "FAIL",
+               f"model={chosen.get('model')} price_1m={price}; synthetic hello must not need a frontier price")
+
     code, j, tail = decide("rename the variable in utils.py")
     if j is None:
         record("decision returns", "FAIL", tail)
