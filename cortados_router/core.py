@@ -799,7 +799,8 @@ def standard_usage_pools(now: float | None = None) -> tuple[list[dict[str, Any]]
                                   flex_absorbing_eq_h=d["flex_absorbing_eq_h"],
                                   state=lambda lane, v: reading_state(lane, v, held_max_age_s(lane), now),
                                   other_login=_other_login_lanes(reading),
-                                  local=lambda: local_gate_reports(prices))
+                                  local=lambda: local_gate_reports(prices),
+                                  ledger_eq=got.get("ledger_eq"))
     return pools, got
 
 
@@ -896,18 +897,24 @@ def standard_usage_split(cands: list[dict[str, Any]], key: str | None, qualifies
                          ) -> tuple[dict[str, Any] | None, str]:
     """selection.standard_usage_split (owner 2026-12-03): (the route for this conversation, what the decision says).
     Every pool with a qualifying route takes part in proportion to its room: how many requests of this kind it can
-    still afford per hour before its reset, on the model it would run (standard_usage.room_per_h). The route is None
-    when no pool has known room; the old ranking then stands. Never raises."""
+    still afford per hour before its reset, on the model it would run (standard_usage.room_per_h), up to the router's
+    OWN stop line (standard_usage.stop_line: 99 %, 100 % with a held manual reset credit, the grant's 100 %), never a
+    line of this split's own, so the pools it leaves without room are the ones the availability rules refuse anyway.
+    No pool with known room (review round 1 of the split, finding 1): a pool known to be at its stop line or behind
+    its 5-hour gate (room 0 on a trusted reading) never comes back ahead of a qualifying route whose pool could not be
+    weighed (no reading, carried forward, unsized, unpriced) — the old ranking's first such route takes it; only when
+    every qualifying pool is known exhausted is the route None and the old ranking stands, which serves to the same
+    stop lines as the parent did (the router never refuses where it served). Never raises."""
     from cortados_router import scarcity_v2 as sv2
     from cortados_router import standard_usage as su
     try:
         pools, got = standard_usage_pools()
         by_id = {p["pool"]: p for p in pools}
         sized = {i for i, p in by_id.items() if sv2.eligible(p) and not sv2.is_capacity(p)}
-        costs, stops, sc = got.get("cost_factor") or {}, scarcity_v2_cfg(), _scarcity_module()
+        costs, sc = got.get("cost_factor") or {}, _scarcity_module()
         room: dict[str, float] = {}
         left: list[str] = []
-        base = _pool_base_routes(cands, qualifies, sized)[1]
+        route_pools, base = _pool_base_routes(cands, qualifies, sized)
         for pid, c in sorted(base.items()):
             p = by_id.get(pid) or {}
             if pid not in sized or not c.get("price"):
@@ -917,10 +924,20 @@ def standard_usage_split(cands: list[dict[str, Any]], key: str | None, qualifies
             # A Fable route draws on its own week too: the tighter of the two is its room.
             own = by_id.get(su.pool_key(c["lane"], _v2_sub_pool(sc, c) or "all"))
             draws = [p] + ([own] if own is not None and own is not p and own.get("K") and not own.get("excluded") else [])
-            room[pid] = min(su.room_per_h(q, c["price"], costs.get(c["lane"], 1.0), sv2.cap_of(q, stops)) for q in draws)
+            room[pid] = min(su.room_per_h(q, c["price"], costs.get(c["lane"], 1.0), su.stop_line(q)) for q in draws)
         out = "; left out: " + ", ".join(left) if left else ""
+        spent = [i for i, w in sorted(room.items()) if w <= 0]
+        if spent:
+            out = "; no room: " + ", ".join(
+                f"{i} ({'5-hour gate' if (by_id[i].get('gate') or {}).get('gated') else 'at its stop line'})"
+                for i in spent) + out
         live = [(i, w) for i, w in sorted(room.items()) if w > 0]
         if not live:
+            unknown = next((c for c in cands if qualifies(c) and route_pools[id(c)] not in room), None)
+            if unknown is not None and spent:
+                return unknown, (f"standard usage split: no qualifying pool has known room{out}; "
+                                 f"{unknown['lane']}/{unknown['model']} takes it: its pool's room is unknown, never a "
+                                 "pool known to be exhausted")
             return None, f"standard usage split: no qualifying pool has known room{out}; the old ranking stands"
         pid = split_pick(key, live) if key else max(live, key=lambda x: x[1])[0]
         total = sum(w for _, w in live)

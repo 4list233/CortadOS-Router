@@ -25,7 +25,11 @@ is the long form.
   standardized usage in $-eq; the equal-usage controller, in shadow on every scored decision (router.db `v2_pick` /
   `v2_shadow`, `scripts/scarcity_v2_shadow_report.py`), routing only behind `selection.scarcity_v2.enabled`, off;
   the LIVE split between subscriptions is `core.standard_usage_split` (`selection.standard_usage_split.enabled`, on): by
-  requests each pool can still afford per hour, README "How a route is chosen"),
+  requests each pool can still afford per hour to the router's own stop line (`standard_usage.stop_line`), each
+  reading charged the ledger's work since its sample over its own horizon (`sent_pct`, `room_per_h`); no pool with
+  known room: a known-exhausted pool never comes back ahead of an unknown-room route, every pool exhausted → the old
+  ranking; sizes learned over reset-bounded spans (`unitcost._span_eq`), Cursor's included month from its routes rows;
+  README "How a route is chosen"),
   `transport.py`, `router_db.py` (router.db reader opener — `mode=rw` + `query_only`, never `mode=ro` in a process that
   also writes it, #99 — and the route-log error counter), `local_resources.py`, `local_gate.py` (token-checked reverse proxy run on a local Ollama node: the
   provider's local lane reaches Ollama only through it; it also serves the node's manual switch at
