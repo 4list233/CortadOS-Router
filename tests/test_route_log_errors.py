@@ -268,6 +268,30 @@ class ReaderBackoffTests(Base):
         b.ok("k")
         self.assertIsNone(b.held("k"))
 
+    def test_successive_readers_of_a_locked_db_lengthen_the_hold(self):
+        # reader() runs a PRAGMA that succeeds on a locked db: it must not count as a read and clear the hold
+        now = [0.0]
+        self.lock()
+        with mock.patch.object(router_db.READ_BACKOFF, "clock", lambda: now[0]), \
+             mock.patch.object(router_db, "READ_BACKOFF_JITTER", 0):
+            for n, hold in enumerate((2, 4, 8, 16, 30, 30), 1):
+                c = router_db.reader(self.db, 0.01)
+                try:
+                    with self.assertRaises(sqlite3.OperationalError):
+                        c.execute("SELECT COUNT(*) FROM routes")
+                finally:
+                    c.close()
+                rb = router_db.stats()["read_backoff"]
+                self.assertEqual((rb["locked"], rb["retry_in_s"]), (n, hold))
+                now[0] += hold
+            self.blocker.execute("ROLLBACK")
+            c = router_db.reader(self.db, 0.01)
+            try:
+                c.execute("SELECT COUNT(*) FROM routes")                     # a real read clears it
+            finally:
+                c.close()
+            self.assertEqual(router_db.READ_BACKOFF.failed(str(self.db.resolve())), 2)
+
     def test_reset_clears_the_backoff(self):
         self.lock()
         with self.assertRaises(sqlite3.OperationalError):

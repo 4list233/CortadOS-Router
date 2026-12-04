@@ -291,6 +291,74 @@ class TotalsTests(Tmp):
         self.assertEqual(cc.local_midnight(DAY0 - 1), time.mktime((2026, 12, 1, 0, 0, 0, 0, 0, -1)))
 
 
+class SwitchedOffMonitorTests(Tmp):
+    """The owner switches caps off while a capped task runs: no spend is read and nothing waits for a reading."""
+
+    def monitor(self, fetch):
+        d = os.path.join(self.tmp, "tasks", T1)
+        os.makedirs(d)
+        self.table = os.path.join(self.tmp, "switch.json")
+        self.turn(True)
+        self.written = []
+        return cc.Monitor(d, {"profile": "x", "per_item_usd": 3.0, "per_day_usd": None, "table_version": 1}, fetch,
+                          check_s=60, unreadable_max_s=900, safe_point_max_s=60, table=self.table,
+                          write=lambda path, rec: self.written.append(rec))
+
+    def turn(self, on):
+        Path(self.table).write_text(json.dumps({"version": 1, "enabled": on, "aliases": {}, "profiles": {}}))
+
+    def test_no_reading_and_no_verdict_once_off(self):
+        asked = []
+
+        def fetch(ids, since):
+            asked.append(ids)
+            return {i: {"usd": 9.0, "unpriced": 0} for i in ids}
+        m = self.monitor(fetch)
+        m.check()
+        self.assertEqual((m.verdict["reason"], len(asked)), ("spend_cap_item", 1))
+        self.turn(False)
+        m.check()
+        self.assertEqual((m.verdict, len(asked)), (None, 1))
+        self.assertNotIn("stopping", self.written[-1])
+        self.assertFalse(m.due())
+        rec = m.finish(False, None)
+        self.assertEqual(len(asked), 1)
+        self.assertNotIn("over_cap", rec)
+        self.assertEqual((rec["state"], rec["source"], rec["item_usd"]), ("off", "ledger (last reading)", 9.0))
+
+    def test_the_end_of_the_task_does_not_wait_for_a_reading_in_flight(self):
+        reading, answer = threading.Event(), threading.Event()
+
+        def fetch(ids, since):
+            reading.set()
+            answer.wait(30)
+            return {i: {"usd": 9.0, "unpriced": 0} for i in ids}
+        m = self.monitor(fetch)
+        m.start()
+        self.assertTrue(reading.wait(10))
+        self.turn(False)
+        with mock.patch.object(m, "join") as join:
+            rec = m.finish(False, None)
+        join.assert_not_called()
+        self.assertNotIn("over_cap", rec)
+        answer.set()
+        m.join(10)
+        self.assertFalse(m.is_alive())
+        self.assertIsNone(m.verdict)                                     # the late answer brings no verdict back
+
+    def test_time_spent_off_is_not_unreadable_time(self):
+        def fetch(ids, since):
+            raise cc.SpendUnreadable("down")
+        m = self.monitor(fetch)
+        m.good_at -= 1000                                                # last read long ago, then switched off
+        self.turn(False)
+        m.check()
+        self.turn(True)
+        m.check()
+        self.assertIsNone(m.verdict)
+        self.assertEqual(m.rec["state"], "unreadable")
+
+
 class SafePointTests(Tmp):
     def test_open_tool_calls(self):
         p = os.path.join(self.tmp, "stdout.log")
