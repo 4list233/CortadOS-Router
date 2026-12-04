@@ -65,6 +65,7 @@ LANE = "anthropic-api"
 
 STOP_FRACTION = 0.95                           # owner 2026-11-14: hard stop at 95% of the budget; a config may lower it
 ALERT_LEVELS = (50, 80, 95)                    # owner 2026-11-14: dashboard alerts
+HOUR_FRACTION = 0.5                            # owner 2026-12-03: a burst never spends the day's money in an hour
 EXPIRY_MARGIN_S = 3600.0                       # a grant stops counting an hour before it expires
 # #114 review round 1: the hard WALL-CLOCK cap of one upstream turn (anthropic_proxy aborts the turn there, whatever the
 # socket does), strictly below the margin, so a turn admitted while its grant counts has ended before the grant expires.
@@ -604,6 +605,10 @@ def _day(ts: float) -> str:
     return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d")
 
 
+def _hour(ts: float) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%H")
+
+
 def _valid_day(s: Any) -> bool:
     if not isinstance(s, str) or len(s) != 10:
         return False
@@ -665,6 +670,9 @@ def _validate(data: Any) -> dict[str, Any]:
         if not isinstance(times, dict) or any(rid not in led["reserved"] or not _timestamp_on_day(t, day)
                                              for rid, t in times.items()):
             raise LedgerError("api-credit ledger has invalid reservation times")
+        hours = led.get("hours", {})
+        if not isinstance(hours, dict) or not all(_finite_nonneg(v) for v in hours.values()):
+            raise LedgerError("api-credit ledger has invalid hourly spend")
         for rid, amt in led["reserved"].items():
             if not isinstance(rid, str) or not rid.startswith(day + ":") or not _finite_nonneg(amt):
                 raise LedgerError("api-credit ledger has an invalid reservation")
@@ -747,6 +755,41 @@ def counting(cfg: dict[str, Any], now: float) -> list[dict[str, Any]]:
     return [g for g in cfg["grants"] if g["granted"] <= now < g["expires"] - EXPIRY_MARGIN_S]
 
 
+def _hour_spent(data: dict[str, Any], now: float) -> float:
+    """Settled spend of turns reserved in this UTC clock hour and the one before: never less than any last 60 minutes."""
+    total = 0.0
+    for t in (now, now - 3600.0):
+        hours = (data["days"].get(_day(t)) or {}).get("hours") or {}
+        total += float(hours.get(_hour(t)) or 0.0)
+    return total
+
+
+def _plan(data: dict[str, Any], now: float, headroom: float, spend_by: float) -> dict[str, Any] | None:
+    """The spend-by plan's limits (owner 2026-12-03), None once the date has passed (the rest is then urgent):
+      day_limit_usd    what was left under the stop line when this UTC day began ÷ the days from then to `spend_by`
+                       (at least one), so the day's own spending never moves it and an unspent day raises the next;
+      routed_room_usd  what a ROUTED turn may still reserve: within the day, and within HOUR_FRACTION of the day's money
+                       for any hour (settled spend of the last hour plus every open reservation).
+    An explicit api/ pin is held to the day's limit only: its upper-bound cost can exceed the hour's part by itself."""
+    if now >= spend_by:
+        return None
+    today = data["days"].get(_day(now))
+    used = _committed(today) if today else 0.0
+    day_start = now - now % 86400.0
+    limit = max(0.0, headroom + used) / max(1.0, (spend_by - day_start) / 86400.0)
+    hour = _hour_spent(data, now) + sum(sum(led["reserved"].values()) for led in data["days"].values())
+    room = min(headroom, limit - used)
+    return {"day_limit_usd": round(limit, 6), "day_used_usd": round(used, 6), "hour_used_usd": round(hour, 6),
+            "room_usd": round(room, 6), "routed_room_usd": round(min(room, limit * HOUR_FRACTION - hour), 6)}
+
+
+def turn_room_usd(st: dict[str, Any]) -> float:
+    """What a routed turn may still reserve now, from state(): under the stop line and within the spend-by plan."""
+    room = float(st.get("headroom_usd") or 0.0)
+    plan = st.get("plan")
+    return min(room, float(plan["routed_room_usd"])) if plan else room
+
+
 def _numbers(cfg: dict[str, Any], data: dict[str, Any], now: float) -> dict[str, Any]:
     """The budget arithmetic of the module doc, on a validated config and ledger. Raises LedgerError when the ledger
     no longer holds a window it must sum (pruned)."""
@@ -763,7 +806,7 @@ def _numbers(cfg: dict[str, Any], data: dict[str, Any], now: float) -> dict[str,
                   "stop_line_usd": round(stop * month_limit, 6), "resets_at": _month_end(now)},
         "grants": [{"name": g["name"], "amount_usd": g["amount_usd"], "expires_at": g["expires"],
                     "spend_by": g["spend_by"], "counting": g in grants} for g in cfg["grants"]],
-        "stop_fraction": stop,
+        "stop_fraction": stop, "plan": None,
     }
     if not grants:
         out.update(grant=None, headroom_usd=0.0, pct_used=None)
@@ -790,6 +833,9 @@ def _numbers(cfg: dict[str, Any], data: dict[str, Any], now: float) -> dict[str,
                       "spend_by": min(g["spend_by"] for g in grants),
                       "granted_at": min(g["granted"] for g in grants)},
                headroom_usd=round(headroom, 6), pct_used=round(pct, 2))
+    by = [g["spend_by"] for g in grants if g["spend_by"] < g["expires"]]
+    if by:
+        out["plan"] = _plan(data, now, headroom, min(by))
     return out
 
 
@@ -865,9 +911,10 @@ def turn_fits_before_expiry(cfg: dict[str, Any], now: float, duration_s: float) 
 
 
 def reserve(max_cost: float, now: float, path: Path | None = None, *, config: Path | None = None,
-            duration_s: float = MAX_TURN_S) -> str | None:
+            duration_s: float = MAX_TURN_S, routed: bool = False) -> str | None:
     """Reserve `max_cost` against the credit, atomically with every other reservation: returns a reservation id to
-    settle later, or None when the lane is off, the cost does not fit under the stop line (state() says why), or the
+    settle later, or None when the lane is off, the cost does not fit under the stop line (state() says why) or the
+    spend-by plan's limits (_plan; `routed`: a turn routing put here, held to the hour's limit too), or the
     turn's hard time cap `duration_s` would end after the grants' cutoff (turn_fits_before_expiry).
     Raises LedgerError (or ConfigError) when accounting is unavailable: the caller refuses (fail closed)."""
     cost = float(max_cost)
@@ -890,6 +937,9 @@ def reserve(max_cost: float, now: float, path: Path | None = None, *, config: Pa
             raise LedgerError("the clock is inside the ledger's pruned days; refusing")
         nums = _numbers(cfg, data, now)          # everything spent and reserved, read under this lock
         if nums.get("grant") is None or cost > nums["headroom_usd"] or not turn_fits_before_expiry(cfg, now, dur):
+            return None
+        plan = nums["plan"]
+        if plan is not None and cost > plan["routed_room_usd" if routed else "room_usd"]:
             return None
         _prune(data, now)
         led = data["days"].setdefault(today, {"spent_usd": 0.0, "reserved": {}})
@@ -926,8 +976,11 @@ def settle(res_id: str, actual_cost: float, now: float | None = None, path: Path
         if not isinstance(led, dict) or res_id not in led["reserved"]:
             return                               # already settled (or never reserved): a no-op, never a second charge
         led["reserved"].pop(res_id)
-        led.get("reservation_times", {}).pop(res_id, None)
+        at = led.get("reservation_times", {}).pop(res_id, None)
         led["spent_usd"] = _up(float(led["spent_usd"]) + actual)
+        if at is not None:                       # what the plan's hourly limit counts (_hour_spent)
+            hours = led.setdefault("hours", {})
+            hours[_hour(at)] = _up(float(hours.get(_hour(at)) or 0.0) + actual)
 
     _locked(p, fn)
 

@@ -908,9 +908,11 @@ def standard_usage_split(cands: list[dict[str, Any]], key: str | None, qualifies
     stop lines as the parent did (the router never refuses where it served). Never raises.
     `api_pacing` (selection.api_pacing on) with `api_pace` (api_pace()'s reading; None when there is none): the API
     credit grant's share is the one its pacing plan needs, never its room (owner 2026-12-03: the credit is spent on its
-    planned pace). Behind its pace (forecast below its stop line) it gets api_pace's share, the subscriptions sharing
-    the rest by room; on or ahead of its pace, or without pacing data, it takes no share, and the decision says why.
-    Pacing off: a pool like any other."""
+    planned pace): the dollars per hour the plan needs ÷ the dollars per hour of work there was to share over the last
+    24 h. api_pace's own share compares two paces, not the plan with the work (86 % for a plan that needs 1 % of it), so
+    it is only the ceiling. The subscriptions share the rest by room. On or ahead of its pace, or without pacing or
+    demand data, it takes no share, and the decision says why. What it may SPEND is capped apart from this, per day and
+    per hour, where the money is reserved (api_credits._plan). Pacing off: a pool like any other."""
     from cortados_router import scarcity_v2 as sv2
     from cortados_router import standard_usage as su
     try:
@@ -936,19 +938,29 @@ def standard_usage_split(cands: list[dict[str, Any]], key: str | None, qualifies
             room[pid] = min(su.room_per_h(q, c["price"], costs.get(c["lane"], 1.0), su.stop_line(q)) for q in draws)
         paced: list[str] = []
         if grant:
-            # The grant is paced, not roomed (its room, a $190 grant over weeks, is under 1 % of a subscription week's
-            # and starves its plan). The rules of underuse_split's api_share: exactly its share while it lags its stop
-            # line, the split when it has absorbed nothing yet or no subscription pool can be weighed; nothing on or
-            # ahead of its pace (its forecast reaches the stop line unaided) or without pacing data (fail closed).
             share = min(1.0, max(0.0, float(api_pace["share"]))) if api_pace is not None else 0.0
+            demand = float((got.get("demand") or {}).get("flex_eq_h") or 0.0)
+            K = max([float((by_id.get(pid) or {}).get("K") or 0.0) for pid in grant])
+            if share > 0.0 and demand > 0.0:
+                share = min(share, api_pace["needed_pct_h"] * K / demand)
+            others = sum(room.values())
+            why = None
             if api_pace is None:
                 why = "no pacing data"
+            elif not K:
+                why = "size unknown"
             elif api_pace["forecast_pct"] >= 100.0 or share <= 0.0:
                 why = "on pace for its stop line"
+            elif any(str(e).startswith("routes") for e in got.get("errors") or []):
+                why = "demand unknown"
+            elif others <= 0 and any(pid not in room and pid not in grant for pid in base):
+                why = "no subscription pool can be weighed"      # the fallback below: never the whole split to the grant
             else:
-                why, paced, others = None, grant, sum(room.values())
+                paced = grant
                 if share >= 1.0 or others <= 0:
-                    room = {pid: 1.0 for pid in grant}
+                    room.update({pid: 1.0 for pid in grant})
+                    if others > 0:                               # nothing was routed for a day: the grant takes it first
+                        room = {pid: 1.0 for pid in grant}
                 else:
                     room.update({pid: others * share / (1.0 - share) / len(grant) for pid in grant})
             left.extend(f"{pid} ({why}: no paced share)" for pid in grant if why)
@@ -960,7 +972,8 @@ def standard_usage_split(cands: list[dict[str, Any]], key: str | None, qualifies
                 for i in spent) + out
         live = [(i, w) for i, w in sorted(room.items()) if w > 0]
         if not live:
-            unknown = next((c for c in cands if qualifies(c) and route_pools[id(c)] not in room), None)
+            unknown = next((c for c in cands if qualifies(c) and route_pools[id(c)] not in room
+                            and route_pools[id(c)] not in grant), None)
             if unknown is not None and spent:
                 return unknown, (f"standard usage split: no qualifying pool has known room{out}; "
                                  f"{unknown['lane']}/{unknown['model']} takes it: its pool's room is unknown, never a "
@@ -971,8 +984,9 @@ def standard_usage_split(cands: list[dict[str, Any]], key: str | None, qualifies
         c = base[pid]
         return c, (f"standard usage split: {c['lane']}/{c['model']} for this conversation; pools share it by the requests "
                    "each can still afford per hour (" + ", ".join(
-                       f"{i} {100.0 * w / total:.0f}%, " + ("paced" if i in paced else f"size {by_id[i]['K_source']}"
-                       + ("" if base[i]["lane"] in costs else ", list-price cost")) for i, w in live) + ")" + out)
+                       f"{i} {100.0 * w / total:.1f}%, paced" if i in paced else
+                       f"{i} {100.0 * w / total:.0f}%, size {by_id[i]['K_source']}"
+                       + ("" if base[i]["lane"] in costs else ", list-price cost") for i, w in live) + ")" + out)
     except Exception as exc:                       # never breaks routing, never silent
         return None, f"standard usage split: failed ({type(exc).__name__}); the old ranking stands"
 
@@ -1684,7 +1698,9 @@ def resolve(decision: dict[str, Any], unit_kind: str = "interactive", history_ch
             else:
                 rules.append(f"api pacing: grant {pace['used_pct']:g}% of its stop line used, {pace['hours_left']:g} h "
                              f"to expiry; needs {pace['needed_pct_h']:g}%/h, absorbing {pace['actual_pct_h']:g}%/h "
-                             f"(forecast {pace['forecast_pct']:g}% at expiry) -> {100 * pace['share']:.0f}% of a split")
+                             f"(forecast {pace['forecast_pct']:g}% at expiry)" + (
+                                 "" if (sel.get("standard_usage_split") or {}).get("enabled") is True
+                                 else f" -> {100 * pace['share']:.0f}% of a split"))
         best_avail = max((c["index"] for c in cands if ok_of(c)), default=0)
         target = req if any(ok_of(c) and c["index"] >= req for c in cands) else best_avail       # nothing qualifies → strongest available
         for c in cands:

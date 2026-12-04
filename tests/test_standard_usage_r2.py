@@ -106,7 +106,7 @@ class StopLines(Base):
 # ------------------------------------------------------------------------------------ 2. work sent since the reading
 class WorkSinceTheReading(Base):
     def test_work_the_ledger_shows_since_the_reading_counts_as_used(self):
-        self.state({"claude": 30, "claude#b": 30}, fetched={"claude": 1.0, "claude#b": 1.0})
+        self.state({"claude": 30, "claude#b": 30}, fetched={"claude": 0.25, "claude#b": 0.25})
         self.assertAlmostEqual(self.shares(allowed=CLAUDE_ONLY)["claude"], 0.5, delta=0.08)
         # $250 of Opus on B since its reading: at K 12.5 that is 20 points more used than the reading shows
         self.inputs["ledger_eq"] = su.ledger_index([(self.now - 600, "claude#b", 250.0, "claude-opus-5-5")])

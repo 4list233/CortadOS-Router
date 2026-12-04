@@ -2134,7 +2134,7 @@ def api_lane_pairs(core, body: dict[str, Any], served, *, local: str | None,
         st = api_credits.state(time.time() if now is None else now)
         if not st.get("on"):
             return []
-        headroom = float(st.get("headroom_usd") or 0.0)
+        headroom = api_credits.turn_room_usd(st)       # the stop line, and the spend-by plan's day and hour
         out: list[tuple[str, str]] = []
         for model in sorted({m for p, m in served if _base_provider(p) in CLAUDE_PROVIDERS}):
             try:
@@ -2274,6 +2274,15 @@ def api_continuation_admission(body: dict[str, Any], route: dict[str, Any] | Non
         return False, "no counting grant expires within the preference window any more"
     if recheck is None:
         return False, "this endpoint has no continuation re-check"
+    if st.get("plan"):
+        # The plan's limits last hours, not a retry: the conversation moves on instead of being refused at the reservation.
+        room = api_credits.turn_room_usd(st)
+        try:
+            fits = room > 0 and api_credits.estimate_max_cost(body, str(route.get("model") or "")) <= room
+        except api_credits.Unbounded:
+            fits = True                                # the relay's own terminal refusal answers it, as before
+        if not fits:
+            return False, f"the turn does not fit the credit's spend-by plan now (${max(0.0, room):.2f} left this hour)"
     ok, why = recheck(body, route)
     if ok is not True:
         return False, f"S1 did not admit the turn for local-eligible work: {why}"

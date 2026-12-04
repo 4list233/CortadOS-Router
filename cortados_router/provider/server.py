@@ -3827,7 +3827,7 @@ class Handler(BaseHTTPRequestHandler):
     def _api_turn(self, body: dict[str, Any], model: str, wire: Wire, *, reveal: str | None = None,
                   echo_model: str | None = None, reply: list | None = None,
                   commit: Callable[[list], None] | None = None,
-                  admitted: Callable[[], None] | None = None) -> tuple[str, dict[str, Any]]:
+                  admitted: Callable[[], None] | None = None, routed: bool = False) -> tuple[str, dict[str, Any]]:
         """One turn on the anthropic-api credit lane (#114), under the lane's money rules (api_credits): refuse unless
         the lane is on, reserve the request's UPPER-bound cost under the ledger lock before dispatch (never past the
         95% stop line, whatever runs concurrently), proxy to api.anthropic.com, then settle the real cost from the
@@ -3855,7 +3855,7 @@ class Handler(BaseHTTPRequestHandler):
         # send): the reservation admits only a turn that ends by then well before its grant expires.
         deadline = time.monotonic() + cap
         try:
-            res_id = api_credits.reserve(max_cost, now, duration_s=cap)
+            res_id = api_credits.reserve(max_cost, now, duration_s=cap, **({"routed": True} if routed else {}))
         except api_credits.LedgerError as exc:
             logger.error("anthropic-api accounting unavailable, lane off, refusing to spend blind: %s", exc)
             self._error(503, "overloaded_error",
@@ -3868,6 +3868,9 @@ class Handler(BaseHTTPRequestHandler):
             elif max_cost > float(st.get("headroom_usd") or 0):
                 why = (f"this request's upper-bound cost (${max_cost:.2f}) does not fit under the stop line "
                        f"(${float(st.get('headroom_usd') or 0):.2f} left)")
+            elif st.get("plan") and max_cost > float(st["plan"]["routed_room_usd" if routed else "room_usd"]):
+                why = (f"this request's upper-bound cost (${max_cost:.2f}) does not fit the spend-by plan now "
+                       f"(${st['plan']['day_used_usd']:.2f} of today's ${st['plan']['day_limit_usd']:.2f} used)")
             else:
                 why = (f"a turn started now could still run (its {cap / 60:.0f}-minute time cap) when the credit grant "
                        "stops counting")
@@ -3974,7 +3977,7 @@ class Handler(BaseHTTPRequestHandler):
                                      label=session.model, tools=not one_shot)
             try:
                 outcome, usage = self._api_turn(body, session.model, wire, echo_model=echo, reply=reply,
-                                                commit=commit, admitted=admitted)
+                                                commit=commit, admitted=admitted, routed=True)
             except Exception as exc:
                 logger.exception("anthropic-api relay failed")
                 outcome = "incomplete"

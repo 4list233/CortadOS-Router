@@ -749,6 +749,7 @@ def _read_inputs(files: tuple[Path, Path, Path], reading: dict[str, Any], prices
                  unit_costs: dict[str, Any], cfg: dict[str, Any], now: float) -> dict[str, Any]:
     errors: list[str] = []
     costs: dict[str, float] = {}
+    rows: list[dict[str, Any]] = []
     try:
         rows = _routes_rows(files[0], now - COST_HOURS * 3600)
         demand = demand_from_routes(rows, prices, now)
@@ -761,7 +762,12 @@ def _read_inputs(files: tuple[Path, Path, Path], reading: dict[str, Any], prices
     try:
         since = now - OWNER_MAX_SPAN_H * 3600
         ledger = _ledger_rows(files[1], since, prices)
-        ledger_eq = ledger_index(ledger)           # what each pool was sent after its reading (pools_from_reading)
+        # What each pool was sent after its reading (pools_from_reading). Cursor writes no ledger row (a stateless vendor
+        # lane): its routes rows are the record, as in unitcost.
+        from cortados_router.unitcost import ROUTES_TOKEN_LANES
+        sent = [(r["ts"], r["lane"], eq_usd(prices.get(str(r["model"] or "")), _row_weight(r)), r["model"])
+                for r in rows if base_lane(r["lane"] or "") in ROUTES_TOKEN_LANES]
+        ledger_eq = ledger_index(ledger + [x for x in sent if x[2]])
         sizes = {}
         for lane, v in ((reading or {}).get("lanes") or {}).items():
             if isinstance(v, dict) and base_lane(lane) not in SPEND_DOWN_LANES:
