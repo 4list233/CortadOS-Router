@@ -795,7 +795,7 @@ class RunRecords:
         return out
 # Route provider -> scarcity lane, for a route that does not carry its resolved candidate's lane. (The anthropic-api
 # lane is not here: an api/-pinned request never has a route and reveals its % in _serve_api_lane instead.)
-_PROVIDER_LANES = {"claude-cli": "claude", "codex-cli": "codex"}
+# The mapping is routing.provider_lane's (one copy, shared with the cool-down match).
 # Lanes whose cached reading carries no login identity, so it cannot be confirmed to be the executing login's: the
 # Codex /status sample runs on the sampler's CODEX_HOME, the backend on --codex-home / CODEX_HOME / ~/.codex. Their
 # reveal names the model only, never another login's %.
@@ -808,9 +808,7 @@ def _route_lane(route: dict) -> str | None:
     chosen = (route.get("route") or {}).get("chosen") or {}
     if chosen.get("lane"):
         return chosen["lane"]
-    base, _, acct = (route.get("provider") or "").partition("#")
-    lane = _PROVIDER_LANES.get(base)
-    return f"{lane}#{acct}" if lane and acct else lane
+    return routing.provider_lane(route.get("provider") or "")
 
 
 def _ledger_turn(session: Any, usage: dict | None) -> None:
@@ -4502,7 +4500,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _quota_fallback(self, session, turn, body, wire, error, *, pick, floor, one_shot, timeout):
         """Retry a full manual-reset pool once through normal policy, with history; or a tool-less one-shot a vendor
-        rate-limited or stalled (quota_move.throttled), once on another route: `exclude_also` keeps the refused model
+        rate-limited or stalled (quota_move.throttled), once on another route: `exclude_route` keeps the refused account/model route
         out on top of the client's exclusions, `band` is the old route's S1 band, kept when the request gave no window
         of its own (a route pick's window already bounds it).
         A movable one-shot (tool-less, not pinned) is bounded by its client's own wait from the request's arrival
@@ -4514,15 +4512,15 @@ class Handler(BaseHTTPRequestHandler):
         if one_shot and not (getattr(session, "route", None) or {}).get("pinned"):
             until = self._arrived + (client_wait_s(routing.request_fit(wire.routing_body(body))["input_tokens"])
                                      if turn.safety_check else ONE_SHOT_WAIT_S)
-        def choose(exclude_also: str | None = None, band: str | None = None):
+        def choose(exclude_route: tuple[str, str] | None = None, band: str | None = None):
             if reg.router is None:
                 return {"error": "no router"}
             exclude, _ = _exclude_model_header(self.headers)
             avoid, _ = _exclude_model_header(self.headers, AVOID_MODEL_HEADER)
             local, _ = _local_header(self.headers)
             opts = {}
-            if exclude_also and exclude_also not in (exclude or "").split(","):
-                exclude = ",".join(x for x in (exclude, exclude_also) if x)
+            if exclude_route:
+                opts["exclude_route"] = exclude_route
             if exclude:
                 opts["exclude_model"] = exclude
             if band and not (pick is not None and pick.window):

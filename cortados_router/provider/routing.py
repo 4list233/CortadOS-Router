@@ -109,6 +109,19 @@ def _base_provider(p: str) -> str:
     return (p or "").split("#", 1)[0]
 
 
+# Served provider -> its scarcity / cool-down lane. Only the CLIs that carry per-account lanes are named; the account
+# suffix carries over (core._vendor_accounts and codex_accounts.load build `<lane>#<id>` from `<provider>#<id>`).
+PROVIDER_LANES = {"claude-cli": "claude", "codex-cli": "codex"}
+
+
+def provider_lane(provider: str) -> str | None:
+    """The lane a served provider draws on, from its name alone: `codex-cli#b` -> `codex#b`, `claude-cli` -> `claude`;
+    None for a provider without one here. Pure, so no vendor's accounts config can make it raise."""
+    base, _, acct = (provider or "").partition("#")
+    lane = PROVIDER_LANES.get(base)
+    return f"{lane}#{acct}" if lane and acct else lane
+
+
 def workload_hint(raw: Any) -> str | None:
     """The x-cortados-workload header as a mode of WORKLOAD_MODES (case-insensitive), or None: absent, empty or an
     unknown value, which is ignored (logged, never refused: a hint must not fail a request)."""
@@ -1646,7 +1659,7 @@ def _choose_route(core, body: dict[str, Any], *, probe: object, client: str, con
            min_left_pct: float | None = None, codex_home: str | None = None,
            local: str | None = None, workload: str | None = None,
            band_window: tuple[str, str] | None = None, route_pick: "Pick | None" = None,
-           avoid_model: str | None = None) -> dict[str, Any]:
+           avoid_model: str | None = None, exclude_route: tuple[str, str] | None = None) -> dict[str, Any]:
     """Route a new conversation. `band_window` (lo, hi; see BAND_HEADER, already validated by the caller) clamps S1's
     band; a pin ignores it. `route_pick` (a Pick from route_pick(), validated): its window is the band window, and a
     model set restricts the candidates to the selected models on every account and lane that serves them (_pick_route:
@@ -1752,9 +1765,8 @@ def _choose_route(core, body: dict[str, Any], *, probe: object, client: str, con
     # takes one probe at a time (`probe`, released by _choose). After the pin branches
     # above on purpose: a pinned request is the person's choice and is neither moved nor refused for a cool-down.
     from cortados_router.provider import cooldown
-    cooling_models = [m for m in cooldown.avoid(probe) if not hit(m) and not hit_avoided(m)]
-    if cooling_models:
-        avoided_keys |= {canonical_model(m) for m in cooling_models} | {model_key(m) for m in cooling_models}
+    cooling_routes = [(lane, m) for lane, m in cooldown.avoid(probe) if not hit(m) and not hit_avoided(m)]
+    cooling_models = sorted({m for lane, m in cooling_routes})
     named = side_query_model(body)
     if named and not (route_pick is not None and route_pick.restricts):
         sensitive = request_sensitivity(body, {}, local)
@@ -1794,10 +1806,18 @@ def _choose_route(core, body: dict[str, Any], *, probe: object, client: str, con
                                  "the review could not be kept off it"}
             constraints["excluded_routes"] += [r for r in routes if r not in constraints["excluded_routes"]]
         constraints["notes"] = list(constraints.get("notes") or []) + [f"excluded by client: {names}"]   # select logs it with the route
+    # Burst fallback is strict for one provider/account + model, unlike client model-wide exclusions.
+    if exclude_route is not None:
+        constraints.setdefault("excluded_routes", []).append(list(exclude_route))
     strict_routes = list(constraints.get("excluded_routes") or [])
     all_avoided = avoided_models + cooling_models
+    # The lane comes from the provider's name, never from accounts.json: reading the accounts here let a broken Claude
+    # section fail a Codex request during a Codex cool-down (review of 589bc8d, docs/CODEX-BURST-FIX-HANDBACK.md).
+    def cooling_pair(provider, model):
+        return (provider_lane(provider), model) in cooling_routes
     avoid_routes = [[p, r] for p, r in constraints["allowed_routes"]
-                    if any(model_key(r) == model_key(m) for m in all_avoided) and [p, r] not in strict_routes]
+                    if (any(model_key(r) == model_key(m) for m in avoided_models) or cooling_pair(p, r))
+                    and [p, r] not in strict_routes]
     relaxed: dict[str, Any] | None = None       # set when the avoidance was given up (recorded on the routes row)
     if avoid_routes:
         constraints["excluded_routes"] = strict_routes + avoid_routes
@@ -1899,7 +1919,8 @@ def _choose_route(core, body: dict[str, Any], *, probe: object, client: str, con
         constraints["excluded_routes"] = list(strict_routes)
         probe = select(log=False)
         constraints["excluded_routes"] = avoiding
-        if not probe.get("error") and hit_avoided(probe.get("model")) and (r.get("error") or _clears_band(probe)):
+        if (not probe.get("error") and [probe.get("provider"), probe.get("model")] in avoid_routes
+                and (r.get("error") or _clears_band(probe))):
             relax("no other route available" if r.get("error") else "no other route clears the band")
             r = select(**({"route_id": r["route_id"]} if r.get("route_id") else {}))   # replaces the avoiding row
         return r
@@ -2022,7 +2043,8 @@ def _choose_route(core, body: dict[str, Any], *, probe: object, client: str, con
             r = _stamp_cloud(r, sensitive, skipped)
     # A local route is the local rules' (their `excluded` callables above: auto_local and the API lane avoid these
     # models, the sensitive rule deliberately does not), so only a cloud route is checked here.
-    if not r.get("error") and not r.get("local") and hit_avoided(r.get("model")):
+    if (not r.get("error") and not r.get("local")
+            and (hit_avoided(r.get("model")) or cooling_pair(str(r.get("provider") or ""), r.get("model")))):
         if relaxed is None:
             # Defence in depth, as for the strict exclusion: an avoided model is served only by a recorded relaxation.
             return {"router": execution_routing.ROUTER,

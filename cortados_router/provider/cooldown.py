@@ -1,8 +1,9 @@
 """A short routing cool-down of one vendor model after a request-rate refusal (an HTTP 429 or a capacity error)
 or a one-shot that went silent (a stall).
 
-What was measured (2026-12-03, router.db and provider.out): Codex's short-term limit is per model, not per account or
-per request count. gpt-6-astra answered one request a minute with every one held 100-1700 s while gpt-5.6-luna took
+What was measured (2026-12-03, router.db and provider.out): Codex's short-term limit differs between models on the same account,
+not by our request count. Cross-account coupling was not measured. gpt-6-astra answered one request a minute with
+every one held 100-1700 s while gpt-5.6-luna took
 203 requests in the same hours at 4.7 s each; gpt-6.1-sol took 101 requests in one 10-minute window without a stall
 and stalled in another with 39. The Codex CLI retries a 429 on its own after 65 s and then every 600 s, so the limit's
 window is at most 10 minutes. docs/CODEX-BURST-LIMIT.md has the figures.
@@ -95,8 +96,8 @@ def refused_since(lane: str, model: str, since: float) -> bool:
         return bool(rec) and rec["last"] > since
 
 
-def avoid(token: object, *, now: float | None = None) -> list[str]:
-    """The models a routing decision must keep off: those cooling, and those whose window is over but whose probe is
+def avoid(token: object, *, now: float | None = None) -> list[tuple[str, str]]:
+    """The (lane, model) routes a routing decision must keep off: those cooling, and those whose window is over but whose probe is
     another decision's. A free probe is taken for `token` in the same step, so of any number of concurrent decisions
     one may return to the model. The caller must `release` the token once it knows its choice."""
     t = _now(now)
@@ -106,7 +107,7 @@ def avoid(token: object, *, now: float | None = None) -> list[str]:
             if t - rec["last"] > MEMORY_S:
                 del _state[key]                             # a past episode nobody probed
             elif t < rec["until"] or (rec["probe"] and t < rec["probe"][1] and rec["probe"][0] is not token):
-                out.add(key[1])
+                out.add(key)
             else:
                 rec["probe"] = (token, t + PROBE_LEASE_S)
     return sorted(out)

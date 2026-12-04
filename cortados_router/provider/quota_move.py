@@ -158,7 +158,7 @@ def move(reg, old, turn, body, wire, error, *, choose, timeout, one_shot, until=
     Success returns new.lock HELD: caller completes history before releasing it.
 
     A burst refusal (`throttled`) moves a ONE-SHOT only (a tool-using conversation is left to its CLI's retries, and
-    its bridge never raises one): no usage mark, the refused model excluded from this one choice (`choose(exclude_also=,
+    its bridge never raises one): no usage mark, the refused model excluded from this one choice (`choose(exclude_route=,
     band=)`, the server's _quota_fallback reads both), the old route's S1 band kept, the move recorded on both routes rows.
 
     `until` (monotonic; a movable one-shot's only): when its client stops waiting, the end of everything here: the slot
@@ -209,10 +209,11 @@ def move(reg, old, turn, body, wire, error, *, choose, timeout, one_shot, until=
                 with manual_resets.without_lanes(*[l for l in (before.get("lane"),) if l]):
                     route = choose()
             else:
-                # The refused model only, not its lane (the limit is per model, docs/CODEX-BURST-LIMIT.md), and the
-                # band S1 gave the request: the replacement must qualify for it, and not merely be the cheapest route.
+                # Only the refused account/model route, not every account serving the same model. Keep the
+                # band S1 gave the request: the replacement must qualify for it, not merely be the cheapest route.
                 band = str((old.route or {}).get("band") or "")
-                route = choose(exclude_also=old_model or None, band=band if _BAND.match(band) else None)
+                route = choose(exclude_route=(str((old.route or {}).get("provider") or before.get("provider") or "codex-cli"),
+                                              old_model), band=band if _BAND.match(band) else None)
             after = ((route.get("route") or {}).get("chosen") or {})
             same = (after.get("lane") == before.get("lane") if kind is None else
                     after.get("lane") == before.get("lane") and str(route.get("model") or "") == old_model)

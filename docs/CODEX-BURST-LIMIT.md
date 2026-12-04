@@ -20,7 +20,7 @@ lines of one conversation are 63-71 s (47 of them) and 599-602 s (67). 116 of th
 a 10-minute mark (`:x0:36`-`:x0:45`): every stalled conversation retries at the same instant and most are refused
 again. A one-shot can therefore wait 65 + 600 × k seconds; the longest seen was 1 727 s.
 
-**Per model, not per account, and not a request count on our side.**
+**Per model on the measured account, not a request count on our side.** Cross-account coupling was not measured.
 
 | period (local) | gpt-6-astra | gpt-6.1-sol | gpt-5.6-luna |
 |---|---|---|---|
@@ -66,7 +66,7 @@ So the shortest wait is **60 s**, and that is what must be met.
    `anthropic_wire.classifier_mark` recognises (docs/SIDE-QUERY-CACHE.md; `ClientTurn.safety_check`). Movable = a tool-less one-shot the client did not pin. The
    app-server process is closed (stdin EOF, SIGKILL after 5 s) and the server's existing quota fallback
    (`quota_move.move`, the batch B mechanism) serves the request **once** on the next route that qualifies: the
-   refused model is excluded from that one choice, the client's own `x-cortados-exclude-model` /
+   refused account/model route is excluded from that one choice (other accounts serving the same model remain eligible), the client's own `x-cortados-exclude-model` /
    `x-cortados-avoid-model` are kept, and the old route's S1 band is passed as the band window so the replacement
    qualifies for the same band (a route pick's own window takes precedence). If nothing qualifies the client gets the
    same retryable 529 a full quota does. The replacement's answer is the reply; a failed replacement is a 502/529.
@@ -77,7 +77,7 @@ So the shortest wait is **60 s**, and that is what must be met.
    its admission slot released and the retryable error returned; with no time left nothing is started, a child side
    query's subscription fallback included. Conversations with tools and pinned requests keep the provider's turn limit.
 2. **Cool-down** (`provider/cooldown.py`): after a 429, a capacity error **or a stall** on (lane, model), new
-   conversations and one-shots avoid that model through `routing._choose`'s soft avoidance, the #95 `avoid_model`
+   conversations and one-shots avoid that account/model route through `routing._choose`'s soft avoidance, the #95 `avoid_model`
    mechanism: left out while another route clears the band, taken when every qualifying route is cooling, recorded as
    `exclude_relaxed`. A pin is neither moved nor refused for it. It is a routing exclusion only: nothing touches
    `scarcity.py`'s usage cache. 429 / capacity: 120 s; stall: 60 s; doubled on a refusal after the window but within 20
@@ -129,13 +129,18 @@ So the shortest wait is **60 s**, and that is what must be met.
 ## Known limits
 
 - The cool-down lives in the provider process; two providers on one account do not share it.
-- The lane in the key is the route's lane (`codex`); a second Codex account would cool separately, which matches the
-  evidence for a per-model limit but is unproven for a second account.
+- The lane in the key includes the account (`codex`, `codex#b`). Avoidance, the recovery probe lease, sibling-stall
+  detection and clean-turn clearing all retain this key. The burst fallback strictly excludes only its
+  `(provider, model)` route (`codex-cli#b`, model), preserving client model-wide exclusions separately. Another
+  account's identical model stays eligible; no raw usage percentages choose between subscriptions. Cross-account
+  coupling of vendor burst limits is unproven.
 - The client's wait is read from version 2.1.336; a later version may differ. The retry count can be set by the vendor.
 - A safety check sent without the client's cache marker (prompt caching switched off) is not recognised: it gets the 90 s.
 - The client's wait uses the larger of its own estimate and the main loop's context; the provider sees the request only,
   so it can stop a replacement up to 60 s before the client would.
-- A re-route given up at the deadline ends its S1 call then (`core.S1_UNTIL`); its route row may stay, nothing is started.
+- A re-route given up at the deadline bounds every S1 attempt and retry backoff (`core.S1_UNTIL`): remaining time is
+  recomputed before each attempt, including its server timeout header; no retry starts after expiry. Its route row may
+  stay, nothing is started.
 - A turn that sends an event and then goes quiet is timed from that event, so it can pass the client's wait.
 - A clean turn ends the cool-down for everyone. In an intermittent throttle the model can be cooled and cleared
   repeatedly; each time costs the checks then waiting up to 25 s.
