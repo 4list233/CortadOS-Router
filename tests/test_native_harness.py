@@ -365,17 +365,21 @@ class TestSwitch(Base):
 # ---------------------------------------------------------------- pins and images
 
 class TestPins(Base):
-    def test_shipped_pins_are_pending_and_valid(self):
+    def test_shipped_pins_are_recorded_and_valid(self):
         pins = nh.load_pins()
         self.assertEqual(pins["cursor-agent"]["version"], "2026.12.02-8b70b6c")
-        self.assertEqual(set(pins["cursor-agent"]["sha256"].values()), {nh.PENDING})
+        self.assertEqual(pins["cursor-agent"]["sha256"], {
+            "arm64": "716f0f243dc10201a239497494eafbefeabed5b7ec6d78e72235c2bb20a4d933",
+            "x64": nh.PENDING,
+        })
         self.assertEqual(pins["egress"], ["api2.cursor.sh:443", "agentn.global.api5.cursor.sh:443"])
         self.assertEqual(nh.package_url(pins, "arm64"), "https://downloads.cursor.com/lab/2026.12.02-8b70b6c/"
                                                         "linux/arm64/agent-cli-package.tar.gz")
 
     def test_pending_pin_refuses(self):
+        write_pins(self.pins_path, sha=nh.PENDING)
         with self.assertRaises(nh.Refusal) as cm:
-            nh.preflight(self.docker(), pins_path=nh.PINS_PATH)
+            nh.preflight(self.docker(), pins_path=self.pins_path)
         self.assertEqual(cm.exception.reason, nh.PINS_PENDING)
 
     def test_pending_for_this_arch_refuses(self):
@@ -432,6 +436,8 @@ class TestPins(Base):
         self.assertIn('if [ "$CURSOR_SHA256" = "pending-first-build" ]', text)
         self.assertIn("sha256sum -c -", text)
         self.assertIn("/opt/cortados/cursor-agent.sha256", text)
+        # The built-in frontend suffices; do not fetch an external frontend (or require registry credentials).
+        self.assertNotIn("# syntax=", text)
         self.assertIn("chown 1000:1000 /work /home/agent /login", text)
 
 
@@ -1017,9 +1023,10 @@ class TestCLI(Base):
         self.assertEqual(code, nh.EXIT_REFUSED)
         self.assertEqual(json.loads(out.getvalue())["verdict"], nh.HARNESS_DISABLED)
 
-    def test_shipped_pins_refuse(self):
+    def test_pending_pins_refuse(self):
+        write_pins(self.pins_path, sha=nh.PENDING)
         out = io.StringIO()
-        with mock.patch("sys.stdout", out):
+        with mock.patch.object(nh, "PINS_PATH", self.pins_path), mock.patch("sys.stdout", out):
             code = nh.main(["check"], docker=self.docker())
         self.assertEqual((code, json.loads(out.getvalue())["verdict"]), (nh.EXIT_REFUSED, nh.PINS_PENDING))
 

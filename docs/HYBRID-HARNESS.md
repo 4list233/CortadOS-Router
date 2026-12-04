@@ -1,8 +1,11 @@
 # Hybrid harness, slice 1: one whole task in Cursor's own agent, in Docker
 
-Status 2026-12-04: **built and tested with fakes only. Off by default. No live run.** Nothing in this slice has
-downloaded the Cursor package, built the Cursor image, signed in to Cursor, run `cursor-agent` or a model turn, created a
-login volume or changed live config. Those steps are the owner's, in the runbook below (§6).
+Status 2026-12-04: **arm64 image built; checksum recorded. No sign-in or live run.** The official Linux package
+is 176,297,701 bytes (HTTP Content-Length), SHA-256
+`716f0f243dc10201a239497494eafbefeabed5b7ec6d78e72235c2bb20a4d933`.
+The image's `cursor-agent --version` reports `2026.12.02-8b70b6c`; only `--version` and `--help` were run,
+in hardened containers with `--network none`. The local harness switch is `pins: true, auto: false` (0600).
+No login volume was created and no model turn was run. x64 remains pending.
 
 Design source: the plan in task `t20261204085546-4b495073` (sections 1–4), checked against the installed
 `cursor-agent` 2026.12.02-8b70b6c (macOS bundle, read as code, never run), `docs/PRD-HYBRID-HARNESS-CONTAINERS.md` and
@@ -126,7 +129,7 @@ Cursor hosts, which issued it.
 `start_task(harness=...)`, status/cancel/recovery/capacity/export through the task runner (slice 2), steering (slice 3),
 automatic harness choice (slice 4), Codex and Antigravity (slices 5, 6), pushes of any kind.
 
-## 6. Runbook (owner; none of this has been run)
+## 6. Runbook (owner; arm64 build completed, sign-in still pending)
 
 Decisions first: the plan's §5 decisions 1 (a Cursor task container may hold a short-term access token) and 2 (Cursor
 containers may run while the general container switch stays off). Until then, do not do steps 3 onward.
@@ -190,5 +193,12 @@ containers may run while the general container switch stays off). Until then, do
   proxy fails closed.
 - The init and the proxy are not copied into the image: their source is passed with `python3 -I -c`, so the code that
   runs is always the reviewed repo copy and a code change needs no image rebuild. The image pins only the vendor CLI.
-- The tarball layout of the Linux package is unverified; the Dockerfile requires exactly one `cursor-agent` entry
-  point in it and fails otherwise.
+- The arm64 Linux package satisfies the Dockerfile's requirement of exactly one `cursor-agent` entry point;
+  no layout repair was needed. The Dockerfile uses Docker's built-in frontend rather than an external
+  `docker/dockerfile:1` image: the latter attempted a registry credential lookup and failed in the headless
+  session's locked Keychain. No Docker settings or credentials were changed. A regression assertion forbids
+  reintroducing the external frontend directive.
+- The pin-recording tests use explicit pending fixtures rather than assuming the shipped arm64 pin remains pending.
+  Focused tests: 81 run, OK (one default-skipped Docker smoke); opt-in Docker smoke alone: one run, OK.
+  Full suite intentionally not run for this owner-scoped image build. Independent verification/review remains
+  the parent orchestrator's next gate; this worker does not approve its own candidate.

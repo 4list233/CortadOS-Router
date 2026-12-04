@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1
+# Uses Docker's built-in frontend: no external frontend image or registry login needed.
 # cortados-harness-cursor: cortados-task + the pinned cursor-agent package (docs/HYBRID-HARNESS.md).
 # Built only by `python3 -B -m cortados_router.native_harness image build`, which passes every ARG from
 # integrations/container/cursor-pins.json and labels the image with that file's hash. Owner-run: it downloads.

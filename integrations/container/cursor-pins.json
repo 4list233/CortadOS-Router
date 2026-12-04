@@ -4,7 +4,7 @@
     "version": "2026.12.02-8b70b6c",
     "url": "https://downloads.cursor.com/lab/{version}/linux/{arch}/agent-cli-package.tar.gz",
     "sha256": {
-      "arm64": "pending-first-build",
+      "arm64": "716f0f243dc10201a239497494eafbefeabed5b7ec6d78e72235c2bb20a4d933",
       "x64": "pending-first-build"
     }
   },
