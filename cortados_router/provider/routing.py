@@ -1583,8 +1583,21 @@ def child_model_band(core, model: str, *, side_query: bool) -> str:
 
 
 def choose(core, body: dict[str, Any], *, run_id: str | None = None,
-           side_query_fallback: bool = False, **kwargs) -> dict[str, Any]:
+           side_query_fallback: bool = False, safety_claude: bool = False, **kwargs) -> dict[str, Any]:
     """#170: only a child run's bare Claude ids are hints; explicit owner pins stay pins."""
+    from cortados_router.provider import safety_filter, anthropic_wire
+    preferred = safety_claude or safety_filter.prefers_claude(run_id)
+    if preferred and not body.get("tools") and anthropic_wire.classifier_mark(body.get("messages") or [])[1] is not None:
+        if sub_pin(body) or request_sensitivity(body, {}, kwargs.get("local")) is not None:
+            return {"error": "safety check Claude fallback conflicts with explicit route policy"}
+        minimum = child_model_band(core, SIDE_QUERY_FALLBACKS[0], side_query=True)
+        window = kwargs.get("band_window") or (minimum, "R4")
+        kw = dict(kwargs, band_window=(max(minimum, window[0]), max(minimum, window[1])))
+        r = _choose(core, dict(body, model="cortados", **{NO_LOCAL_KEY: True, NO_API_LANE_KEY: True,
+                    "_no_vendor_lanes": True}), safety_claude=True, **kw)
+        if not r.get("error") and _base_provider(r.get("provider", "")) not in CLAUDE_PROVIDERS:
+            return {"error": "no permitted Claude subscription safety check route"}
+        return r
     named = side_query_model(dict(body, tools=[])) if run_id else None
     if not named:
         return _choose(core, body, **kwargs)
@@ -1659,7 +1672,8 @@ def _choose_route(core, body: dict[str, Any], *, probe: object, client: str, con
            min_left_pct: float | None = None, codex_home: str | None = None,
            local: str | None = None, workload: str | None = None,
            band_window: tuple[str, str] | None = None, route_pick: "Pick | None" = None,
-           avoid_model: str | None = None, exclude_route: tuple[str, str] | None = None) -> dict[str, Any]:
+           avoid_model: str | None = None, exclude_route: tuple[str, str] | None = None,
+           safety_claude: bool = False) -> dict[str, Any]:
     """Route a new conversation. `band_window` (lo, hi; see BAND_HEADER, already validated by the caller) clamps S1's
     band; a pin ignores it. `route_pick` (a Pick from route_pick(), validated): its window is the band window, and a
     model set restricts the candidates to the selected models on every account and lane that serves them (_pick_route:
@@ -1809,6 +1823,11 @@ def _choose_route(core, body: dict[str, Any], *, probe: object, client: str, con
     # Burst fallback is strict for one provider/account + model, unlike client model-wide exclusions.
     if exclude_route is not None:
         constraints.setdefault("excluded_routes", []).append(list(exclude_route))
+    if safety_claude:
+        constraints["allowed_routes"] = [p for p in constraints["allowed_routes"]
+            if _base_provider(p[0]) in CLAUDE_PROVIDERS and not side_query_below_tier(p[1])]
+        constraints["notes"] = list(constraints.get("notes") or []) + [
+            "safety_content_filter: safety checks require Claude subscription"]
     strict_routes = list(constraints.get("excluded_routes") or [])
     all_avoided = avoided_models + cooling_models
     # The lane comes from the provider's name, never from accounts.json: reading the accounts here let a broken Claude

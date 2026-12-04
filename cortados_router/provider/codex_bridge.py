@@ -924,6 +924,8 @@ class CodexSession:
                     return "completed"
                 self._ended.add(self._turn_id)
                 err = turn.get("error") or {}
+                from cortados_router.provider import safety_filter
+                safety_filter.check(err, safety_check=self.safety_check)
                 self._throttled(err, "ended the turn of")  # a turn Codex gave up on after its own 429 / capacity retries
                 info = err.get("codexErrorInfo")
                 raise BridgeError(f"the Codex turn {log_text(turn.get('status'), 60)}: {log_text(err.get('message') or 'no message')} "
@@ -952,6 +954,8 @@ class CodexSession:
         elif method == "thread/tokenUsage/updated":
             self._usage_total = (params.get("tokenUsage") or {}).get("total") or self._usage_total
         elif method == "error":
+            from cortados_router.provider import safety_filter
+            safety_filter.check(params.get("error"), safety_check=self.safety_check)
             logger.warning("codex conversation %s: mid-turn error %s (willRetry=%s)", self.id[:8],
                            json.dumps(params.get("error"))[:300], log_safe(params.get("willRetry")))
             # A 429 or capacity error the app-server will retry itself (65 s, then 600 s per attempt, seen live): the

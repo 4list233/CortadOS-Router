@@ -165,7 +165,11 @@ def move(reg, old, turn, body, wire, error, *, choose, timeout, one_shot, until=
     wait, the re-route, the replacement's start-up and its turn. Past it nothing is started, what runs is stopped, and
     the answer is the retryable QuotaUnavailable.
     """
-    kind = throttled(error)
+    from cortados_router.provider.safety_filter import SafetyContentFilter
+    filtered = isinstance(error, SafetyContentFilter) and turn.safety_check
+    if filtered and (old.route or {}).get("pinned"):
+        return None
+    kind = "content_filter" if filtered else throttled(error)
     if kind is not None and not one_shot:
         return None
     if kind is None and not exhausted(error):
@@ -218,6 +222,7 @@ def move(reg, old, turn, body, wire, error, *, choose, timeout, one_shot, until=
             same = (after.get("lane") == before.get("lane") if kind is None else
                     after.get("lane") == before.get("lane") and str(route.get("model") or "") == old_model)
             if (route.get("error") or same
+                    or (filtered and str(route.get("provider", "")).split("#")[0] != "claude-cli")
                     or str(route.get("provider", "")).split("#")[0] not in ("claude-cli", "codex-cli")):
                 raise QuotaUnavailable(prompt + "no permitted subscription fallback")
             seed = anthropic_wire.rebuild_transcript(wire.history_messages(body))
@@ -230,8 +235,12 @@ def move(reg, old, turn, body, wire, error, *, choose, timeout, one_shot, until=
                 for name in ("run_id", "run_since", "office_worker", "min_left_pct"):
                     if hasattr(old, name):
                         setattr(new, name, getattr(old, name))
-                new.send_user(anthropic_wire.rebuild_content(seed, turn), timeout=left())
+                # A safety check is already the complete one-shot input; no transcript rewrite or added instructions.
+                content = turn.content if filtered else anthropic_wire.rebuild_content(seed, turn)
+                new.send_user(content, timeout=left())
                 result = new.run_turn(left())
+                if filtered and result[1] != "end_turn":
+                    raise QuotaUnavailable("Claude could not answer the safety check; retry")
                 if answered is not None:
                     answered()
                 if not one_shot and not reg.publish_move(old, new):
@@ -245,9 +254,9 @@ def move(reg, old, turn, body, wire, error, *, choose, timeout, one_shot, until=
                     old.close()
                 except Exception as exc:
                     logger.warning("quota fallback old backend teardown failed: %s", type(exc).__name__)
-                if kind is not None:
+                if kind is not None and not filtered:
                     _record_burst(reg, kind, old_model, before.get("lane"), (old.route or {}).get("route_id"), route)
-                elif route.get("route_id") and getattr(reg, "route_note", None):
+                elif kind is None and route.get("route_id") and getattr(reg, "route_note", None):
                     try:
                         reg.route_note(route["route_id"], "vendor usage limit reached; " + prompt +
                                        "conversation moved with history to another subscription lane")
