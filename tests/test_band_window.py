@@ -604,9 +604,9 @@ class LauncherTests(test_session.SessionTests):
         refs = core.table()["tiering"]["band_references"]
         band = session.DEFAULT_ORCHESTRATOR_BAND
         self.assertIn("gpt-6.1-sol", refs[band])
-        self.assertIn("claude-opus-5", refs[band])
-        self.assertNotIn("claude-fable-5-1", refs[band])
-        self.assertNotIn("gpt-6-astra", refs[band])
+        self.assertIn("claude-opus-5-5", refs[band])
+        self.assertNotIn("claude-fable-5-2", refs[band])
+        self.assertNotIn("gpt-6.2-astra", refs[band])
 
     def test_explicit_window_and_any(self):
         self.assertEqual(self.run_prepare("--orchestrator", "cortados", "--orchestrator-band", "r1-r3")[1][2],
