@@ -101,9 +101,9 @@ class Stage2cBase(BrokerAuditBase):
 
     def audit_text(self):
         out = b""
-        for name in sorted(os.listdir(self.audit_dir())):
+        for name in sorted(os.listdir(self.audit_dir)):
             if name.endswith(".jsonl"):
-                with open(os.path.join(self.audit_dir(), name), "rb") as f:
+                with open(os.path.join(self.audit_dir, name), "rb") as f:
                     out += f.read()
         return out.decode("utf-8")
 
