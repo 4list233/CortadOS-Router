@@ -1,6 +1,7 @@
 """Fake upstream adapter exam; no external network or credentials."""
 import concurrent.futures
 import hashlib
+import http.client
 import http.server
 import json
 import os
@@ -263,6 +264,147 @@ class AdapterTests(unittest.TestCase):
         second.join(5)
         self.assertEqual(sent, [1])
         self.assertIn("task_revoked", results)
+
+    def paused(self, owner, name):
+        """Patch owner.name to stop on entry until released; the call itself then goes on as usual."""
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        real = getattr(owner, name)
+
+        def stop(*args, **kw):
+            entered.set()
+            release.wait(10)
+            return real(*args, **kw)
+        patch = mock.patch.object(owner, name, stop)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return entered, release
+
+    def in_thread(self, call):
+        """Run one adapter call on its own thread; its result or fixed reason lands in the returned list."""
+        out = []
+
+        def run():
+            try:
+                out.append(call())
+            except AdapterError as exc:
+                out.append(str(exc))
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        return thread, out
+
+    def test_no_process_starts_after_a_confirmed_revoke(self):
+        """Re-review 1: a start already under way is waited for, within a bound; until it is over, revoke says so."""
+        with tempfile.TemporaryDirectory() as root:
+            root = os.path.realpath(root)
+            config = {"command": self.echo_server(root, "{'id':r['id'],'result':{}}"),
+                      "env": {"API_KEY": "@secret:fake/key"}}
+
+            class Secrets:
+                def get(self, name):
+                    return "VALUE-canary"
+            secrets, made = Secrets(), []
+            entered, release = self.paused(secrets, "get")      # admitted, but its process does not exist yet
+
+            def factory():
+                made.append(StdioAdapter(config, secrets, broker_home=root, tmp_root=root, broker_uid=os.getuid()))
+                return made[0]
+            pool = UpstreamPool()
+            creating, got = self.in_thread(lambda: pool.get("notes", "task", factory))
+            self.assertTrue(entered.wait(5))
+            with self.assertRaisesRegex(AdapterError, "upstream_cleanup_failed"):
+                pool.revoke("task")
+            release.set()
+            creating.join(10)
+            self.assertEqual(got, ["task_revoked"])
+            pool.revoke("task")                                 # confirmed now: what was started is gone
+            self.assertIsNotNone(made[0].process.poll())
+
+    def test_no_http_request_leaves_after_revoke(self):
+        """Re-review 1: admission is decided at the send itself, not by a check before it."""
+        seen = []
+
+        def behavior(h):
+            seen.append(1)
+            h.send_response(200)
+            h.end_headers()
+            h.wfile.write(b'{"id":1,"result":{}}')
+        adapter = HTTPAdapter("mail", self.serve(behavior), OAuthRefresh(Store(), lambda t: t),
+                              allow_loopback_http=True)
+        entered, release = self.paused(http.client.HTTPConnection, "request")
+        calling, got = self.in_thread(lambda: adapter.request({"id": 1, "method": "tools/call"}))
+        self.assertTrue(entered.wait(5))
+        adapter.revoke()
+        release.set()
+        calling.join(10)
+        self.assertEqual((got, seen), (["task_revoked"], []))
+
+    def test_no_oauth_refresh_starts_after_revoke(self):
+        """Re-review 1: a refresh is a request too. One under way is waited for, never cut off (it may rotate a token)."""
+        def denied(h):
+            h.send_response(401)
+            h.end_headers()
+        entered, release, refreshed = threading.Event(), threading.Event(), []
+        self.addCleanup(release.set)
+
+        def refresh(tokens):
+            entered.set()
+            release.wait(10)
+            refreshed.append(1)
+            return dict(tokens, access_token="NEW")
+        coordinator = OAuthRefresh(Store(), refresh)
+        pool, url = UpstreamPool(), self.serve(denied)
+
+        def adapter(task):
+            return pool.get("mail", task, lambda: HTTPAdapter("mail", url, coordinator, allow_loopback_http=True))
+        first, queued = adapter("first"), adapter("queued")
+        calling, got = self.in_thread(lambda: first.request({"id": 1}))
+        self.assertTrue(entered.wait(5))
+        waiting, refused = self.in_thread(lambda: queued.request({"id": 2}))
+        pool.revoke("queued")                                   # another task's refresh holds up nobody's revocation
+        with self.assertRaisesRegex(AdapterError, "upstream_cleanup_failed"):
+            pool.revoke("first")
+        release.set()
+        calling.join(10)
+        waiting.join(10)
+        self.assertEqual((got, refused, refreshed), (["task_revoked"], ["task_revoked"], [1]))
+        pool.revoke("first")
+
+    def test_no_github_read_leaves_after_revoke(self):
+        """Re-review 1: the same race in the GitHub adapter's socket client."""
+        from cortados_router.broker.adapters import github
+        with tempfile.TemporaryDirectory(dir="/tmp") as root:
+            path = os.path.join(os.path.realpath(root), "s")
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.addCleanup(listener.close)
+            listener.bind(path)
+            os.chmod(path, 0o660)
+            listener.listen(1)
+            listener.settimeout(5)
+            seen = []
+
+            def serve():
+                try:
+                    conn, _ = listener.accept()
+                except OSError:
+                    return
+                with conn:
+                    data = conn.recv(65536)
+                    if data:
+                        seen.append(data)
+                        conn.sendall(b'{"ok":true,"result":{}}\n')
+            server = threading.Thread(target=serve, daemon=True)
+            server.start()
+            with mock.patch.object(github, "check_directory"):
+                entered, release = self.paused(github, "check_directory")
+                adapter = GitHubAdapter(path, owner_uid=os.getuid(), group_gid=os.lstat(path).st_gid)
+                calling, got = self.in_thread(lambda: adapter.call("get_issue", {"repo": "test/repo", "number": 1}))
+                self.assertTrue(entered.wait(5))
+                adapter.revoke()
+                release.set()
+                calling.join(10)
+            listener.close()
+            self.assertEqual((got, seen), (["task_revoked"], []))
 
     def test_stdio_revoke_interrupts_hung_process(self):
         with tempfile.TemporaryDirectory() as root:

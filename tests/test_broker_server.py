@@ -372,6 +372,51 @@ class RefusalAudit(ServerBase):
         self.flood(2000)
         self.assertLess(len(self.records()) - before, 70)
 
+    def test_records_follow_the_state_changes(self):
+        """Re-review 2: a budget that closes and reopens is recorded in that order, however slow the first append is."""
+        entered, release, reopened = threading.Event(), threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        real = self.log.append
+
+        def append(event, /, **fields):
+            if fields.get("decision") == "closed":
+                entered.set()
+                release.wait(10)
+            out = real(event, **fields)
+            if fields.get("decision") == "reopened":
+                reopened.set()
+            return out
+        self.log.append = append
+        closing = threading.Thread(target=self.flood, args=(61,), daemon=True)
+        closing.start()
+        self.assertTrue(entered.wait(5))
+        self.clock.advance(120)
+        sweeping = threading.Thread(target=self.broker.refusals.sweep, daemon=True)
+        sweeping.start()
+        reopened.wait(1)            # only a wrong order ever sets it here
+        release.set()
+        closing.join(5)
+        sweeping.join(5)
+        self.assertEqual([r["decision"] for r in self.suppressed()], ["closed", "reopened"])
+
+    def test_a_failing_log_never_waits_for_a_refusal(self):
+        """Re-review 2: the fatal hook runs inside the failing append; a refusal it waits for must still end."""
+        ended = []
+
+        def fatal(_reason):
+            def refuse():
+                try:
+                    self.broker.refusals.record("relay", "127.0.0.1", "token_unknown")
+                except audit.AuditError as exc:
+                    ended.append(exc.reason)
+            other = threading.Thread(target=refuse, daemon=True)
+            other.start()
+            other.join(5)
+        self.log._on_fatal = fatal
+        self.fs.fail_point("append.fsync", eio())
+        status, _, _ = self.http("POST", "/mcp/gmail", self.MSG)
+        self.assertEqual((status, ended), (503, ["audit_write_failed:append"]))
+
     def test_every_refusal_kind_is_audited(self):
         token = self.mint()
         cases = ((dict(headers=(("Authorization", "Bearer x"),)), "POST", b"{}", 400, "request_invalid"),
@@ -470,6 +515,76 @@ class Isolation(ServerBase):
         self.assertLessEqual(len(self.broker._counts), server.MAX_SUMMARIES)
         summary = self.sock("mint", RUNNER_UID, {"op": "summary", "task_id": task})     # read at revoke (6)
         self.assertEqual(summary["calls"], {"allowed": 1})
+
+    def test_revoke_is_confirmed_only_when_nothing_can_start(self):
+        """Re-review 1: the runner's revoke answers ok only once no upstream start of the task is under way."""
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        real = self.adapters
+
+        def factory(entry, task_id):
+            entered.set()
+            release.wait(10)
+            return real(entry, task_id)
+        self.broker._adapter_factory = factory
+        token = self.mint()
+        calling = threading.Thread(target=self.tool, args=(token, "gmail", "read_inbox", {}), daemon=True)
+        calling.start()
+        self.assertTrue(entered.wait(5))
+        request = {"op": "revoke", "task_id": TASK}
+        for _ in range(2):          # a retry is not told otherwise
+            self.assertEqual(self.sock("mint", RUNNER_UID, request),
+                             {"ok": False, "reason": "upstream_cleanup_failed"})
+        self.assertEqual(len(self.events_of("token_revoked")), 1)
+        release.set()
+        calling.join(5)
+        self.assertTrue(self.sock("mint", RUNNER_UID, request)["ok"])
+        self.assertEqual(real.sent, [])
+        self.assertTrue(all(u.revoked for u in real.made))
+
+    def test_ended_tasks_are_forgotten_and_stay_ended(self):
+        """Re-review 3: one record of ended tasks, dropped with age; a dropped id is refused by its own date."""
+        task = "t20261201110000-%08x"
+        bearer = self.mint(task=task % 0)
+        old = self.broker.tokens.verify(bearer, "relay", "127.0.0.1")
+        for i in range(1, 6):
+            self.mint(task=task % i)
+        for i in range(6):
+            self.sock("mint", RUNNER_UID, {"op": "revoke", "task_id": task % i})
+        self.assertEqual(len(self.broker.ended), 6)
+        self.clock.advance(3 * 86400)
+        self.broker.sweep()
+        self.assertEqual(len(self.broker.ended), 0)
+        self.clock.wall_t -= 86400          # a clock set back brings none of them back
+        for i in (0, 99):                   # ended, and never seen but as old
+            got = self.sock("mint", RUNNER_UID, self.mint_request(task=task % i))
+            self.assertFalse(got["ok"])
+        self.clock.wall_t += 86400
+        for i in (0, 99):
+            self.assertEqual(self.sock("mint", RUNNER_UID, self.mint_request(task=task % i)),
+                             {"ok": False, "reason": "task_revoked"})
+        late = self.broker.policy.decide_call(old, "gmail", "read_inbox", {}, "0" * 32)
+        self.assertEqual((late.decision, late.reason), ("denied", "token_revoked"))
+        self.assertTrue(self.broker.tokens.ended(task % 0))
+        with self.assertRaisesRegex(Exception, "task_revoked"):
+            self.broker.pool.get("gmail", task % 0, lambda: self.fail("an upstream was made"))
+        self.mint(task="t20261204110000-00000000")
+
+    def test_taint_goes_with_the_task(self):
+        """Re-review 3: the taint set is per task too; a result arriving after the end does not bring it back."""
+        self.tool(self.mint(), "gmail", "read_inbox", {})
+        self.sock("mint", RUNNER_UID, {"op": "revoke", "task_id": TASK})
+        self.broker.policy.note_result(TASK, "gmail")
+        self.assertEqual(len(self.broker.policy._tainted), 0)
+
+    def test_a_long_approval_wait_still_gets_its_life(self):
+        """Re-review 3: a task minted at the oldest age allowed keeps its whole life."""
+        self.clock.advance(47 * 3600)
+        token = self.mint(task="t20261201120000-00000001", life=6 * 3600)
+        self.clock.advance(6 * 3600 - 60)
+        self.broker.sweep()
+        _, _, body = self.tool(token, "gmail", "read_inbox", {}, stamp="t20261201120000-00000001")
+        self.assertEqual(body["result"]["content"][0]["text"], "done")
 
     def test_tailnet_health_says_nothing_else(self):
         """F10: exactly {"ok": bool}, whatever the request or the broker's state."""
