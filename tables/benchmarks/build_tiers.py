@@ -125,7 +125,7 @@ def price_and_speed() -> dict[str, dict[str, float]]:
     for f, row in published["models"].items():
         inp, output = index_scale._positive(row["input"]), index_scale._positive(row["output"])
         out.setdefault(f, {}).update(price_1m_blended_3_to_1_usd=(3 * inp + output) / 4,
-                                     price_source=published["source"], price_checked=published["checked"])
+                                     price_source=row.get("source", published["source"]), price_checked=row.get("checked", published["checked"]))
     return out
 
 
@@ -150,8 +150,11 @@ def reach() -> dict[str, list[dict]]:
     """family → the ways we can actually run it, native subscription first."""
     out = defaultdict(list)
     inv_file = lambda name: generated_table(f"inventory/{name}", seed=ROUTER)
-    for m in ("claude-fable-5-1", "claude-opus-5-5", "claude-opus-5", "claude-sonnet-5", "claude-haiku-4-5-20251001"):   # Claude Code ≥ 2.1.280 for opus-5-5
-        out[family(m)].append({"lane": "claude", "provider": "claude-cli", "model": m})
+    native = json.loads((ROUTER / "routing-table.json").read_text())["tiering"]["native_claude_models"]
+    for row in native:
+        if row.get("enabled") is True:
+            m = row["model"]
+            out[family(m)].append({"lane": "claude", "provider": "claude-cli", "model": m})
     for m in inv_file("codex.txt").read_text().split():
         if m not in ("codex-auto-review", "gpt-reserve"):
             out[family(m)].append({"lane": "codex", "provider": "openai-codex", "model": m})
@@ -279,7 +282,8 @@ def main(argv: list[str] | None = None) -> int:
         nudge = ((sentiment.get(f) or {}).get(u) or {}).get("points", 0.0) if u != "general" else 0.0
         return round(min(100.0, max(0.0, raw + nudge * policy_scale[u])), 1)                     # 100 = the best model anyone has published results for, on this use case
     skills = {s: fit({k: v for k, v in bm.items() if k[1] == s}, cfg.get("ridge", 1.5))[0] for s in ("code", "agentic", "reasoning", "chat")}
-    missing = [m for ms in refs.values() for m in ms if family(m) not in overall]
+    missing = [m for ms in list(refs.values()) + list((cfg.get("quality_references") or {}).values())
+               for m in ms if family(m) not in overall]
     if missing:
         print("reference models without benchmark data:", missing, file=sys.stderr)
         return 1
@@ -323,7 +327,7 @@ def main(argv: list[str] | None = None) -> int:
                 seen.add((e["lane"], e.get("pool"))); tail.append({**e, "fail_up": True})
         return chosen + tail[:3]
     bands = {b: {k or "default": pick(b, k) for k in [None, *WORK_KIND_SKILLS]} for b in order}
-    ceiling_floor = min(overall[family(m)] for m in refs["R4"])
+    ceiling_floor = min(overall[family(m)] for m in (cfg.get("quality_references") or refs)["R4"])
     ps = price_and_speed()
     scored = []
     for x in fams:
@@ -337,13 +341,16 @@ def main(argv: list[str] | None = None) -> int:
                        "index": {u: index(u, f) for u in ability}, "use_case_benchmarks": {u: evidence[u][f] for u in evidence}, "reach": x["reach"]})
     scored.sort(key=lambda m: -m["index"]["general"])
     refs_index = {b: {u: min(index(u, family(m)) for m in ms) for u in ability} for b, ms in refs.items()}
+    quality_refs = cfg.get("quality_references") or refs
+    quality_index = {b: {u: min(index(u, family(m)) for m in ms) for u in ability}
+                     for b, ms in quality_refs.items()}
     local_ranked, local_unranked = local_proxies(overall, n_obs, index, list(ability), cfg.get("min_benchmarks", 3))
     _write_atomic(generated_dir() / "model-scores.generated.json", json.dumps({
         "generated": time.strftime("%Y-%m-%d %H:%M"), "scale": "index 100 = best published model on that use case (any vendor, reachable or not); from public benchmarks only",
         "use_cases": {u: v["what"] for u, v in uc["use_cases"].items()}, "use_case_benchmarks_missing_from_data": unknown,
         "policy_face_cohort": [{"family": f, "baseline": v, "current": index("general", f)}
                                for f, v in cfg.get("policy_face_cohort", {}).items() if f in ability["general"]],
-        "policy_index_scale": policy_scale, "reference_index": refs_index, "models": scored, "unranked": [{"family": x["family"], "reach": x["reach"]} for x in fams if x.get("band") is None],
+        "policy_index_scale": policy_scale, "reference_index": refs_index, "quality_reference_index": quality_index, "models": scored, "unranked": [{"family": x["family"], "reach": x["reach"]} for x in fams if x.get("band") is None],
         "local_models": local_ranked, "local_unranked": local_unranked}, indent=1))
     cols = ["general", *uc["use_cases"]]
     print("index per use case (100 = best published model) · price $/1M blended · tok/s:\n  " + "family".ljust(24) + "".join(c[:8].rjust(9) for c in cols) + "    $/1M   tok/s   lanes")

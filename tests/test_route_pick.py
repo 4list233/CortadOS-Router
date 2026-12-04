@@ -119,14 +119,14 @@ class ParserTests(Catalogue):
 
     def test_case_order_duplicates_and_friendly_names_give_one_label(self):
         want = f"R3:{OPUS}+{SOL}"
-        for text in (f"R3:{OPUS}+{SOL}", f"r3:{SOL}+{OPUS}", f"R3:CLAUDE-OPUS-5-5+GPT-6.1-SOL", f"R3:opus+gpt-6.1",
+        for text in (f"R3:{OPUS}+{SOL}", f"r3:{SOL}+{OPUS}", f"R3:CLAUDE-OPUS-5-5+GPT-6.1-SOL", f"R3:opus+gpt-6.1-sol",
                      f"R3:{SOL}+opus+{OPUS}", f"R3-r3:Opus+{SOL}+{SOL}"):
             with self.subTest(text=text):
                 self.assertEqual(self.pick(text).label, want)
         self.assertEqual(self.pick(f"R3:{SOL}+opus").models, (SOL, OPUS))         # the order as given is kept
         # release date optional; the label carries the served id
         self.assertEqual(self.pick("R2:claude-haiku-4-5").label, "R2:claude-haiku-4-5-20251001")
-        self.assertEqual(self.pick("R2:haiku").label, "R2:claude-haiku-4-5-20251001")
+        self.assertEqual(self.pick("R2:haiku").label, "R2:claude-haiku-5-5")
 
     def test_refusals(self):
         self.local_nodes = [LOCAL_NODE]
@@ -272,7 +272,7 @@ class SelectionTests(Catalogue):
         self.assertNotIn("provider", r)
 
     def test_every_route_too_large_is_a_fit_refusal(self):
-        big = {"model": f"cortados@R3:{OPUS}", "messages": [{"role": "user", "content": "x" * 1_200_000}]}
+        big = {"model": f"cortados@R3:{OPUS}", "messages": [{"role": "user", "content": "x" * 4_200_000}]}
         core.decide = lambda *a, **k: dec()
         r = routing.choose(core, big, client="claude-cli", conversation_id="c-fit", claude_bin=BIN, codex_bin=BIN,
                            band_window=("R3", "R3"), route_pick=self.pick(f"R3:{OPUS}"))

@@ -1,8 +1,8 @@
 {
  "_doc": "MUTABLE routing table for Cortados. Edit freely: the router reloads this file when its mtime changes, no restart. Models, lanes and order WILL change; the six features and the band conditions come from the 2.0 scale (scale-2.0-reference.json). Validation on load: unknown lane/provider, a Fable/ceiling entry outside R4, or a non-Grok model on the cursor lane = file rejected, last good table kept.",
- "version": 27,
+ "version": 28,
  "updated": "2026-12-04",
- "updated_by": "claude (v27 = v26 + tiering.family_aliases: exact renames of one model across Cursor ids and benchmark names, read by tables/benchmarks/build_tiers.py only; no routing knob changed (docs/MODEL-BANDS-REFRESH-20261204.md). v26 = v25 + #132: selection.expiring_soon_points 250, moved from core.py, value unchanged. v25 = v24 + #170 equal pace, stage 3 (docs/SCARCITY-V2.md \"Equal pace\", docs/SCARCITY-V2-EQUAL-PACE-PLAN.md): selection.scarcity_v2 cap_pct 95 replaces the owner reserve (reserve_base_pct / reserve_owner_factor), k_plan_included_usd sizes Cursor's included month, local_capacity makes a local node the overflow sink; enabled stays false. v24 = v23 +scarcity v2 steps 2-3 (#147): selection.scarcity_v2, the equal-usage controller in shadow on every scored decision, its pick logged next to today's; routing by it behind selection.scarcity_v2.enabled, off. v23 = v22 + #144 PR A. v22: owner decisions 2026-11-24, scarcity v2 §9 step 4: the API credit grant is paced to its stop line by its percent used against its pace to expiry, selection.api_pacing; the 3-day expiry preference retired while it is on. v21 (#143) kept: owner decisions 2026-11-23, API credit lane competes as a scored candidate, R4/best knots at D 9/10, ceiling_underuse from D 8, ceiling_work requires a frontier model for hard planning/research/code, Fable pool size from the all-models week, Sol 6.1 an R3 reference, underused pools split in proportion to the quota each would lose. #144 PR A: R1's dead antigravity candidate Gemini 3.7 Flash (Medium) removed (no longer listed by agy 1.5.16) and inventory.antigravity refreshed from agy models on the Air 2026-11-24; no agy model placed in a band, ceiling_tokens.antigravity stays 0)",
+ "updated_by": "v28: current model bands with separate pinned task-quality references, conditional legacy preference, proven native Claude reach, aliases and static fallbacks. Candidate only; see docs/CURRENT-MODELS-20261204.md for replay acceptance and release gates.",
  "features": [
   "steps",
   "ambiguity",
@@ -18,7 +18,7 @@
    "blast_radius",
    "novelty"
   ],
-  "min": 0,
+    "min": 0,
   "max": 12
  },
  "bands": [
@@ -228,76 +228,76 @@
    },
    {
     "lane": "claude",
-    "provider": "claude-cli",
-    "model": "claude-haiku-4-5-20251001",
+   "provider": "claude-cli",
+    "model": "claude-haiku-5-5",
     "tier": "W-fast"
    }
   ],
   "R2": [
    {
     "lane": "claude",
-    "provider": "claude-cli",
-    "model": "claude-sonnet-5",
+   "provider": "claude-cli",
+    "model": "claude-sonnet-5-5",
     "tier": "W-std"
    },
    {
     "lane": "codex",
     "provider": "openai-codex",
-    "model": "gpt-5.6-terra",
+    "model": "gpt-6.1-terra",
     "tier": "W-std"
    },
    {
     "lane": "cursor",
     "provider": "cursor-cli",
-    "model": "claude-sonnet-5-thinking-high",
+    "model": "claude-sonnet-5-5-high",
     "tier": "W-std",
     "pool": "other-models",
-    "same_as": "claude-sonnet-5"
+    "same_as": "claude-sonnet-5-5"
    },
    {
     "lane": "cursor",
     "provider": "cursor-cli",
-    "model": "gpt-5.6-terra-medium",
+    "model": "gpt-6.1-terra-medium",
     "tier": "W-std",
     "pool": "other-models",
-    "same_as": "gpt-5.6-terra"
+    "same_as": "gpt-6.1-terra"
    }
   ],
   "R3": [
    {
     "lane": "claude",
-    "provider": "claude-cli",
-    "model": "claude-opus-5",
+   "provider": "claude-cli",
+    "model": "claude-opus-5-5",
     "tier": "W-heavy"
    },
    {
     "lane": "codex",
     "provider": "openai-codex",
-    "model": "gpt-5.6-sol",
+    "model": "gpt-6.1-sol",
     "tier": "W-heavy"
    },
    {
     "lane": "cursor",
     "provider": "cursor-cli",
-    "model": "claude-opus-5-thinking-high",
+    "model": "claude-opus-5-5-high",
     "tier": "W-heavy",
     "pool": "other-models",
-    "same_as": "claude-opus-5"
+    "same_as": "claude-opus-5-5"
    },
    {
     "lane": "cursor",
     "provider": "cursor-cli",
-    "model": "gpt-5.6-sol-high",
+    "model": "gpt-6.2-sol-high",
     "tier": "W-heavy",
     "pool": "other-models",
-    "same_as": "gpt-5.6-sol"
+    "same_as": "gpt-6.2-sol"
    }
   ],
   "R4": [
    {
     "lane": "claude",
-    "provider": "claude-cli",
-    "model": "claude-fable-5-1",
+   "provider": "claude-cli",
+    "model": "claude-fable-5-2",
     "tier": "W-ceiling",
     "pool": "fable"
    },
@@ -312,15 +312,15 @@
  "orchestrators": {
   "O-sonnet": {
    "provider": "claude-cli",
-   "model": "claude-sonnet-5"
+   "model": "claude-sonnet-5-5"
   },
   "O-opus": {
    "provider": "claude-cli",
-   "model": "claude-opus-5"
+   "model": "claude-opus-5-5"
   },
   "O-ceiling": {
    "provider": "claude-cli",
-   "model": "claude-fable-5-1"
+   "model": "claude-fable-5-2"
   }
  },
  "work_kind_preference": {
@@ -367,10 +367,10 @@
     "fable": "week (Fable): its own weekly limit on top of the all-models week"
    },
    "models": [
-    "claude-fable-5-1",
-    "claude-opus-5",
-    "claude-sonnet-5",
-    "claude-haiku-4-5-20251001"
+    "claude-fable-5-2",
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "claude-haiku-5-5"
    ]
   },
   "codex": {
@@ -592,23 +592,23 @@
   "mode": "scores",
   "band_references": {
    "R1": [
-    "claude-haiku-4-5"
+    "claude-haiku-5-5",
+    "gpt-6-luna"
    ],
    "R2": [
-    "claude-sonnet-5",
-    "gpt-5.6-terra"
+    "claude-sonnet-5-5",
+    "gpt-6.1-terra"
    ],
    "R3": [
-    "claude-opus-5",
-    "gpt-5.6-sol",
+    "claude-opus-5-5",
     "gpt-6.1-sol"
    ],
    "R4": [
-    "claude-fable-5-1",
-    "gpt-6-astra"
+    "claude-fable-5-2",
+    "gpt-6.2-astra"
    ]
   },
-  "_band_references": "A band's reference index per use case is the LOWER of its reference models' indexes (build_tiers.py refs_index); its tier floor is the lowest reference ability. R3 + gpt-6.1-sol (owner 2026-11-23, #143): the R3 code reference was 67.0, exactly gpt-5.6-sol's code index, so gpt-6.1-sol (66.2 code, $4/1M against $8, 90.1 general against 79.6) missed R3 code by 0.8 and R3 code paid for the older, twice-as-expensive model. 0.8 points is inside the fit's noise (a ridge-shrunk logit fit, rounded to 0.1, with community nudges of several points). Adding gpt-6.1-sol changes only the R3 code reference (67.0 -> 66.2): it is above the other references on every other use case, and its overall ability is above gpt-5.6-sol's, so the R3 tier floor (the lowest reference ability) is unchanged.",
+  "_band_references": "Owner 2026-12-04: current line-up, midpoint floors from fitted benchmark ability, no manual placements. GPT 6.2 is Cursor-only; Codex inventory still offers 6.1 Sol and 6 Astra. Label references do not assert native reachability.",
   "family_aliases": {
    "_doc": "build_tiers.py family(): a normalised family on the left is the SAME model as the one on the right (2026-12-04 band refresh, docs/MODEL-BANDS-REFRESH-20261204.md). Cursor names some models vendor-version-tier (claude-4.6-sonnet) where the benchmarks say vendor-tier-version (claude-sonnet-4-6), Cursor's gpt-5.5-extra-high is GPT-5.5 at xhigh, and deepseek-v41-flash-1017 is the 2026-10-17 snapshot of DeepSeek V4.1 Flash (dated snapshots are one family, as date stamps are everywhere else). Without the alias the Cursor id had no scores, or a family's scores were split in two. Only exact renames of one model: never a different model as a stand-in (that is a proxy, flagged as such).",
    "claude-4-sonnet": "claude-sonnet-4",
@@ -754,9 +754,175 @@
   "max_candidates_per_band": 6,
   "refresh": "weekly (Sunday night, before training) via bin/refresh-tiers.sh",
   "live": true,
-  "_live": "Forest 2026-09-22: faces follow the router per turn. pre_gateway_dispatch scores with the CortadOS Router S1 service (never the 14B) and applies a one-turn model override; a degraded/slow decision leaves the configured brain in place. Set false (hot-reload) or CORTADOS_ROUTER_LIVE=0 to fall back to shadow."
+  "_live": "Forest 2026-09-22: faces follow the router per turn. pre_gateway_dispatch scores with the CortadOS Router S1 service (never the 14B) and applies a one-turn model override; a degraded/slow decision leaves the configured brain in place. Set false (hot-reload) or CORTADOS_ROUTER_LIVE=0 to fall back to shadow.",
+  "quality_references": {
+   "R1": [
+    "claude-haiku-4-5"
+   ],
+   "R2": [
+    "claude-sonnet-5",
+    "gpt-5.6-terra"
+   ],
+   "R3": [
+    "claude-opus-5",
+    "gpt-5.6-sol",
+    "gpt-6.1-sol"
+   ],
+   "R4": [
+    "claude-fable-5-1",
+    "gpt-6-astra"
+   ]
+  },
+  "_quality_references": "Pinned 2026-12-04 pre-refresh task-quality anchors; band_references are labels only. Keep this cohort and policy_index_anchor unchanged when relabelling bands. Ceiling eligibility also uses quality references.",
+  "native_claude_models": [
+   {
+   "model": "claude-fable-5-1",
+   "enabled": true,
+    "reason": "Existing native reachability, retained unchanged"
+   },
+   {
+    "model": "claude-opus-5-5",
+   "enabled": true,
+    "reason": "Existing native reachability, retained unchanged",
+    "published_context_tokens": 1000000,
+    "published_max_output_tokens": 128000,
+    "default_effort": "high"
+   },
+   {
+   "model": "claude-opus-5",
+   "enabled": true,
+    "reason": "Existing native reachability, retained unchanged"
+   },
+   {
+   "model": "claude-sonnet-5",
+   "enabled": true,
+    "reason": "Existing native reachability, retained unchanged"
+   },
+   {
+    "model": "claude-haiku-4-5-20251001",
+   "enabled": true,
+    "reason": "Existing native reachability, retained unchanged"
+   },
+   {
+    "model": "claude-fable-5-2",
+   "enabled": true,
+    "reason": "Authenticated exact-model turn confirmed by owner on 2026-12-04, Claude Code 2.1.336.",
+    "published_context_tokens": 1000000,
+    "published_max_output_tokens": 128000,
+    "default_effort": "high",
+    "source": "https://platform.claude.com/docs/en/models/overview"
+   },
+   {
+    "model": "claude-sonnet-5-5",
+   "enabled": true,
+    "reason": "Authenticated exact-model turn confirmed by owner on 2026-12-04, Claude Code 2.1.336.",
+    "published_context_tokens": 1000000,
+    "published_max_output_tokens": 128000,
+    "default_effort": "high",
+    "source": "https://platform.claude.com/docs/en/models/overview"
+   },
+   {
+    "model": "claude-haiku-5-5",
+   "enabled": true,
+    "reason": "Authenticated exact-model turn confirmed by owner on 2026-12-04, Claude Code 2.1.336.",
+    "published_context_tokens": 1000000,
+    "published_max_output_tokens": 128000,
+    "default_effort": "medium",
+    "source": "https://platform.claude.com/docs/en/models/overview"
+   }
+  ]
  },
  "selection": {
+  "current_models": {
+   "enabled": true,
+   "_doc": "Owner 2026-12-04. Prefer current only when a qualifying admissible route has measurable standardized remaining request capacity. Unknown/exhausted pools do not suppress fallback; exclusions run first; explicit pins and independent reviews bypass this scored preference. Codex latest served tier remains current even if Cursor offers 6.2. Roll back by enabled=false. Default ON for refreshed catalogs with quality_reference_index; old catalogs keep old behavior. Native Claude additions are enabled after owner-confirmed authenticated serving proof. Replay acceptance is recorded in docs/CURRENT-MODELS-20261204.md.",
+   "successions": {
+    "claude-sonnet-4": {
+     "successor": "claude-sonnet-5-5",
+     "reason": "Owner 2026-12-04: superseded generation of the same product tier; exact reviewed family, not runtime name inference."
+    },
+    "claude-sonnet-4-5": {
+     "successor": "claude-sonnet-5-5",
+     "reason": "Owner 2026-12-04: superseded generation of the same product tier; exact reviewed family, not runtime name inference."
+    },
+    "claude-sonnet-4-6": {
+     "successor": "claude-sonnet-5-5",
+     "reason": "Owner 2026-12-04: superseded generation of the same product tier; exact reviewed family, not runtime name inference."
+    },
+    "claude-sonnet-5": {
+     "successor": "claude-sonnet-5-5",
+     "reason": "Owner 2026-12-04: superseded generation of the same product tier; exact reviewed family, not runtime name inference."
+    },
+    "claude-opus-4-5": {
+     "successor": "claude-opus-5-5",
+     "reason": "Owner 2026-12-04: superseded generation of the same product tier; exact reviewed family, not runtime name inference."
+    },
+    "claude-opus-4-6": {
+     "successor": "claude-opus-5-5",
+     "reason": "Owner 2026-12-04: superseded generation of the same product tier; exact reviewed family, not runtime name inference."
+    },
+    "claude-opus-4-7": {
+     "successor": "claude-opus-5-5",
+     "reason": "Owner 2026-12-04: superseded generation of the same product tier; exact reviewed family, not runtime name inference."
+    },
+    "claude-opus-4-8": {
+     "successor": "claude-opus-5-5",
+     "reason": "Owner 2026-12-04: superseded generation of the same product tier; exact reviewed family, not runtime name inference."
+    },
+    "claude-opus-5": {
+     "successor": "claude-opus-5-5",
+     "reason": "Owner 2026-12-04: superseded generation of the same product tier; exact reviewed family, not runtime name inference."
+    },
+    "claude-haiku-4-5": {
+     "successor": "claude-haiku-5-5",
+     "reason": "Owner 2026-12-04: superseded generation of the same product tier; exact reviewed family, not runtime name inference."
+    },
+    "claude-fable-5": {
+     "successor": "claude-fable-5-2",
+     "reason": "Owner 2026-12-04: superseded generation of the same product tier; exact reviewed family, not runtime name inference."
+    },
+    "claude-fable-5-1": {
+     "successor": "claude-fable-5-2",
+     "reason": "Owner 2026-12-04: superseded generation of the same product tier; exact reviewed family, not runtime name inference."
+    },
+    "gpt-5-3-codex": {
+     "successor": "gpt-6-2-sol",
+     "reason": "Owner 2026-12-04: superseded generation of the same product tier; exact reviewed family, not runtime name inference."
+    },
+    "gpt-5-6-sol": {
+     "successor": "gpt-6-2-sol",
+     "reason": "Owner 2026-12-04: superseded generation of the same product tier; exact reviewed family, not runtime name inference."
+    },
+    "gpt-6-sol": {
+     "successor": "gpt-6-2-sol",
+     "reason": "Owner 2026-12-04: superseded generation of the same product tier; exact reviewed family, not runtime name inference."
+    },
+    "gpt-5-1": {
+     "successor": "gpt-6-1-terra",
+     "reason": "Owner 2026-12-04: superseded generation of the same product tier; exact reviewed family, not runtime name inference."
+    },
+    "gpt-5-2": {
+     "successor": "gpt-6-1-terra",
+     "reason": "Owner 2026-12-04: superseded generation of the same product tier; exact reviewed family, not runtime name inference."
+    },
+    "gpt-5-4": {
+     "successor": "gpt-6-1-terra",
+     "reason": "Owner 2026-12-04: superseded generation of the same product tier; exact reviewed family, not runtime name inference."
+    },
+    "gpt-5-5": {
+     "successor": "gpt-6-1-terra",
+     "reason": "Owner 2026-12-04: superseded generation of the same product tier; exact reviewed family, not runtime name inference."
+    },
+    "gpt-5-6-terra": {
+     "successor": "gpt-6-1-terra",
+     "reason": "Owner 2026-12-04: superseded generation of the same product tier; exact reviewed family, not runtime name inference."
+    },
+    "gpt-5-6-luna": {
+     "successor": "gpt-6-luna",
+     "reason": "Owner 2026-12-04: superseded generation of the same product tier; exact reviewed family, not runtime name inference."
+    }
+   }
+  },
   "_doc": "required index for use case u = interpolation over the task's difficulty D through the knots, never below the reference of the band the hard rules put the task in (blast radius 3 / outward → Opus-class). A knot's value is the use-case index of that band's reference models (the lower of the two). All reachable models at or above the requirement qualify; the winner has the lowest cost = its GENERAL index (a heavier model is slower and burns a scarcer subscription; qualifying is by use-case index, paying is by overall weight) + scarcity_points × scarcity of the pool it draws on − expiring_bonus when that pool's headroom is about to be wiped. Spent pools are skipped. Ceiling models (general ability ≥ the R4 references) only by escalation (G112). Nothing qualifies → the strongest available model.",
   "knots": [
    {
@@ -845,7 +1011,7 @@
     "cursor": 20
    },
    "local_capacity": {
-    "enabled": true,
+   "enabled": true,
     "overflow_only": true
    },
    "_doc": "Scarcity v2 (docs/SCARCITY-V2.md, #147; owner decisions 2026-11-24) under equal pace (#170, owner 2026-12-01, docs/SCARCITY-V2.md \"Equal pace\"). shadow: on every scored routing decision the equal-usage controller (cortados_router/scarcity_v2.py) computes its pick among the routes that cleared every rule, from each pool's standardized usage (cortados_router/standard_usage.py), and the routes row records it next to today's pick (router.db v2_pick, v2_shadow, reading_age_s; scripts/scarcity_v2_shadow_report.py). It changes no decision. k_prior_eq_per_pct: each pool's size in $-eq (API list-price dollars) per 1 % of its window, owner 2026-11-24 (12.5 per Claude account, 11 for Codex); the API grant is its stop line / 100; an account's Fable week is 0.5 x its all-models K; no Antigravity prior until the owner sets one ([ESCALATE E3]: its two pools stay unsized and unplanned). cap_pct: the one cap every subscription pool plans to ([ESCALATE E1], built as recommended: the provider floor's 95 % stop line); a spend-down pool plans to its stop line (100); no owner reserve: the owner's own use is in each pool's baseline. k_plan_included_usd: a plan's included API-priced dollars a month, its pool's K = dollars / 100 ([ESCALATE E2]: Cursor Pro $20, to be confirmed by the owner). local_capacity: a local node is a capacity pool that takes only the demand the subscription pools cannot absorb at their caps, and in the all-zero fallback goes first only when there is overflow or every open subscription pool is over its cap ([ESCALATE E5], built as recommended)."

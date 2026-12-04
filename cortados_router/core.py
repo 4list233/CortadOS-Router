@@ -379,7 +379,7 @@ def model_scores() -> dict[str, Any] | None:
 
 def required_index(t: dict[str, Any], ms: dict[str, Any], use_case: str, D: int | None, band: str, *, best_available: float | None = None) -> float:
     """Continuous requirement: interpolate over D through the knots; never below the reference of the band the hard rules chose."""
-    refs = ms["reference_index"]
+    refs = ms.get("quality_reference_index", ms["reference_index"])
     by_score = bool((t.get("selection") or {}).get("ceiling_by_score"))
     best = max((m["index"].get(use_case, m["index"]["general"]) for m in ms["models"] if by_score or not m["ceiling"]), default=100.0)
     if best_available is not None:
@@ -1385,8 +1385,14 @@ def lane_ceiling(lane: str, model: str = "", transport: str | None = None) -> in
     if transport is not None and transport in by_transport:
         return int(by_transport[transport])
     cx = _context_cfg().get("ceiling_tokens") or {}
-    if b == "claude" and "[1m]" in (model or ""):
-        return int(cx.get("claude[1m]", 1000000))
+    if b == "claude":
+        if "[1m]" in (model or ""):
+            return int(cx.get("claude[1m]", 1000000))
+        # Only the reviewed native entries advertise a larger default window.
+        # Other vendors retain their transport caps even for the same family.
+        for row in table().get("tiering", {}).get("native_claude_models", []):
+            if row.get("enabled") and row.get("model") == model and row.get("published_context_tokens"):
+                return int(row["published_context_tokens"])
     return int(cx.get(b, 200000))
 
 
@@ -1968,6 +1974,21 @@ def resolve(decision: dict[str, Any], unit_kind: str = "interactive", history_ch
             else:
                 rules.append(f"ceiling_work: no frontier model available for {scored[0]['use_case']} at D={D}; "
                              "the index rule alone applies")
+        from cortados_router import current_models
+        current_cfg = sel.get("current_models") or {}
+        if current_cfg.get("enabled") is True and "quality_reference_index" in policy_scores:
+            try:
+                room = split_weighable_routes([c for c in cands if ok_of(c) and c["index"] >= target and admits(c)])
+            except Exception as exc:
+                room = []
+                rules.append(f"current models: capacity unavailable ({type(exc).__name__}); legacy fallback retained")
+            legacy = current_models.legacy_routes(cands, current_cfg, room)
+            for c in legacy:
+                if ok_of(c):
+                    ch_of[id(c)] = {**ch_of[id(c)], "ok": False,
+                                    "why": "superseded model; qualifying current model has standardized room"}
+            rules.append("current models: legacy skipped; qualifying current alternative has standardized room"
+                         if legacy else "current models: no legacy suppression (no qualifying current route with known room)")
         keep = []
         # Scale-aware catalogs distinguish index-estimated weight from a published price:
         # an unpriced model must not erase a cheap priced one. Legacy catalogs keep their grouping.

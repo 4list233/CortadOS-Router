@@ -802,8 +802,8 @@ PIN_VENDORS = {"claude-cli": {"lane": "claude", "family": "Claude"},
 SUB_PREFIX = "sub/"
 SUB_DEFAULT = "claude-opus-5-5"
 # Short names a person types (`claude --model sub/opus`); each must name a model the tables serve on claude-cli.
-SUB_ALIASES = {"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5", "haiku": "claude-haiku-4-5-20251001",
-               "fable": "claude-fable-5-1"}
+SUB_ALIASES = {"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5", "haiku": "claude-haiku-5-5",
+               "fable": "claude-fable-5-2"}
 
 
 # A pinned model name the provider may echo in its own text: printable (str.isprintable rejects newline, CR, ESC, NUL
@@ -1246,7 +1246,7 @@ def choose_pinned(core, body: dict[str, Any], model: str, *, client: str, conver
 # classifier's default tier (SIDE_QUERY_BELOW_TIER: Haiku) is never tried, the request starts at the first fallback.
 # Reason: the verdict decides whether a command runs unattended, and the model name is all the wire shows, so a
 # request naming Haiku cannot be told apart from a classifier configured onto Haiku.
-SIDE_QUERY_FALLBACKS = ("claude-sonnet-5", "claude-opus-5-5")
+SIDE_QUERY_FALLBACKS = ("claude-sonnet-5-5", "claude-opus-5-5")
 SIDE_QUERY_BELOW_TIER = ("haiku",)
 
 
