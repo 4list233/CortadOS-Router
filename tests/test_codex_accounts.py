@@ -204,6 +204,30 @@ class SelectionTests(Base):
         self.assertEqual(r["account"], "b")
         self.assertNotIn("exclude_relaxed", r)
 
+    def test_burst_cooling_survives_a_broken_claude_accounts_section(self):
+        # Review of 589bc8d: an active Codex cool-down read accounts.json's Claude section to name lanes, so a broken
+        # `claude` entry raised AccountsConfigError (HTTP 503) for a request only Codex could serve.
+        from cortados_router.provider import cooldown
+        cases = (("not a list", {"oops": True}),
+                 ("account without config_dir", [{"id": "x"}]))
+        for name, claude in cases:
+            with self.subTest(name):
+                self.write({"codex": [{"id": "a", "codex_home": self.a}, {"id": "b", "codex_home": self.b}],
+                            "claude": claude})
+                with self.assertRaises(core.AccountsConfigError):     # the fixture really is broken for Claude
+                    core._vendor_accounts("claude", "claude", "claude-cli")
+                self.health(codex=self.row(self.a), codex_b=self.row(self.b))
+                cooldown.reset()
+                self.addCleanup(cooldown.reset)
+                cooldown.note("codex", MODEL, "stall")
+                with mock.patch.object(core, "decide", return_value=DECISION):
+                    r = routing.choose(core, {"model": "cortados", "messages": [{"role": "user", "content": "refactor"}]},
+                                       client="t", conversation_id="burst-broken-claude", claude_bin="python3",
+                                       codex_bin="python3")
+                self.assertNotIn("error", r)
+                self.assertEqual(r["account"], "b")
+                self.assertNotIn("exclude_relaxed", r)
+
     def test_burst_strict_route_exclusion_keeps_same_model_on_other_account(self):
         self.two()
         self.health(codex=self.row(self.a), codex_b=self.row(self.b))
