@@ -605,6 +605,19 @@ class CodexEndpointTests(unittest.TestCase):
         init = [m for m in self.inbound() if m.get("method") == "initialize"][0]["params"]
         self.assertTrue(init["capabilities"]["experimentalApi"])
 
+    def test_edit_guidance_names_client_tools_and_preserves_isolation(self):
+        tools = [{"name": name, "input_schema": {"type": "object"}}
+                 for name in ("Edit", "Write", "apply_patch")]
+        self.post({"tools": tools, "messages": [{"role": "user", "content": "use tool"}]})
+        start = [m for m in self.inbound() if m.get("method") == "thread/start"][0]["params"]
+        guidance = start.get("developerInstructions", "")
+        for text in ("built-in apply_patch", "read-only", "continue", "Edit", "Write", "client_apply_patch"):
+            self.assertIn(text, guidance)
+        self.assertIn("not a restriction on the client's tools", guidance)
+        self.assertEqual(start["sandbox"], "read-only")
+        self.assertEqual(start["approvalPolicy"], "never")
+        self.assertEqual([t["name"] for t in start["dynamicTools"]], ["Edit", "Write", "client_apply_patch"])
+
     def test_client_tools_named_like_codex_tools_are_aliased_on_the_wire_and_mapped_back(self):
         # Codex as a client sends exec_command, write_stdin, request_user_input, view_image, ...: Codex as the backend
         # would never offer a dynamic tool of those names to the model (verified live), so they go in under client_
