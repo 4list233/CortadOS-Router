@@ -5316,9 +5316,6 @@ class SearchLaneTests(SearchFakeMixin, EndpointHarness):
         self.assertTrue(p.stdout.closed and p.stderr.closed, "both pipes are closed")
         self.assertEqual(search_lane._slots._value, slots)
 
-    def _fds(self):
-        return len(os.listdir("/dev/fd"))
-
     def test_a_detached_writer_holding_the_pipes_fails_incomplete_within_the_timeout(self):
         os.environ["FAKE_SEARCH_MODE"] = "detach"
         pidfile = os.path.join(self.scratch, "detached.pid")
@@ -5335,17 +5332,32 @@ class SearchLaneTests(SearchFakeMixin, EndpointHarness):
         self.addCleanup(reap_writer)
         # The threads by identity, not their count: a daemon thread another test started may end during this one (the
         # earlier tests' registries' cortados-run-procs watchers, Registry._watch_processes, exit once the search backend
-        # they tracked is gone), and only a thread this run started and left behind is the failure meant here.
-        fds, threads, slots = self._fds(), set(threading.enumerate()), search_lane._slots._value
+        # they tracked is gone), and only a thread this run started and left behind is the failure meant here. The same
+        # for descriptors: those watchers run ps, whose two pipes come and go in any count of the process's descriptors,
+        # so what is checked is everything this run opened: its two pipes and its selector.
+        threads, slots = set(threading.enumerate()), search_lane._slots._value
+        procs, sels, track, selector = [], [], search_lane.run_procs.track, search_lane.selectors.DefaultSelector
+
+        def tracked(p, kind=None):
+            procs.append(p)
+            return track(p, kind)
+
+        def opened():
+            sels.append(selector())
+            return sels[-1]
         t0 = time.monotonic()
-        with self.assertRaises(search_lane.SearchFailed) as cm:
+        with mock.patch.object(search_lane.run_procs, "track", tracked), \
+                mock.patch.object(search_lane.selectors, "DefaultSelector", opened), \
+                self.assertRaises(search_lane.SearchFailed) as cm:
             search_lane.run(self.reg.search_bin, "q", None, timeout=2)
         took = time.monotonic() - t0
         self.assertEqual(cm.exception.kind, "incomplete_output",
                          "a full-looking answer without EOF on stdout is not taken as a success")
         self.assertLess(took, 6, "the run ends at its deadline, not when the detached writer lets go (30 s)")
         self.assertEqual(search_lane._slots._value, slots, "the slot is released")
-        self.assertEqual(self._fds(), fds, "both pipes are closed")
+        [p], [sel] = procs, sels
+        self.assertTrue(p.stdout.closed and p.stderr.closed, "both pipes are closed")
+        self.assertIsNone(sel.get_map(), "the selector is closed")
         self.assertEqual([t.name for t in threading.enumerate() if t not in threads], [],
                          "no reader thread is left behind")
         reap_writer()
