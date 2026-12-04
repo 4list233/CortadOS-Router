@@ -5333,7 +5333,14 @@ class SearchLaneTests(SearchFakeMixin, EndpointHarness):
             if os.path.exists(pidfile):
                 os.remove(pidfile)
         self.addCleanup(reap_writer)
-        fds, threads, slots = self._fds(), threading.active_count(), search_lane._slots._value
+
+        def threads():
+            # Every thread but a Registry's run-procs watcher (Registry._watch_processes): one starts when a backend is
+            # tracked and ends on its own once its processes are gone, so the previous test's can end during this
+            # run and a new one can start in it. Neither is a reader of this run; counting them made this check
+            # fail by one whenever the class ran in that order.
+            return sorted(t.name for t in threading.enumerate() if t.name != "cortados-run-procs")
+        fds, before, slots = self._fds(), threads(), search_lane._slots._value
         t0 = time.monotonic()
         with self.assertRaises(search_lane.SearchFailed) as cm:
             search_lane.run(self.reg.search_bin, "q", None, timeout=2)
@@ -5343,7 +5350,7 @@ class SearchLaneTests(SearchFakeMixin, EndpointHarness):
         self.assertLess(took, 6, "the run ends at its deadline, not when the detached writer lets go (30 s)")
         self.assertEqual(search_lane._slots._value, slots, "the slot is released")
         self.assertEqual(self._fds(), fds, "both pipes are closed")
-        self.assertEqual(threading.active_count(), threads, "no reader thread is left behind")
+        self.assertEqual(threads(), before, "no reader thread is left behind")
         reap_writer()
         # through the endpoint: unavailable, and no usage-ledger row
         with mock.patch.object(search_lane, "SEARCH_TIMEOUT_S", 2):
