@@ -155,6 +155,15 @@ is the long form.
   model excluded, nothing marked); `cooldown.py` then keeps new routing off that model for 60-600 s (a stall cools it
   too, first window 60 s; a 429 or capacity error 120 s) through `routing._choose`'s soft avoidance (never a pin,
   never the usage cache), then lets one probe at a time back until a clean turn; docs/CODEX-BURST-LIMIT.md.
+  A backend that fails to START by an outage (`bridge.BackendUnavailable`: timeout, crash, internal error; never a login,
+  isolation or launch refusal) is replaced once by another lane in `server._open_conversation`, and its whole lane cools
+  (`cooldown.LANE`); a pin or a rebuild is not moved (a rebuilt conversation keeps the route its history ran on and
+  answers 502) (#198, `tests/test_start_failover.py`). One `server.AttemptBudget` per client request spans the start
+  failover, the quota/burst/safety-filter move and a child side query's fallback: after a start outage the lane moved
+  to is the last (its 429, content filter, login or isolation refusal is the answer). A start-up is bounded as a whole
+  (`timeouts.START_TOTAL_S`; a movable one-shot's first start `timeouts.first_start_s` of its client's wait,
+  `codex_bridge.start_limit`); the retry keeps off the failed service's other accounts while another service
+  qualifies (`routing.AVOID_LANE_KEY`); a lane's probe is held by its start-up (`cooldown.starting`, `drop_claims`).
   `provider/safety_filter.py` — #193: structured Codex content-filter errors on permission safety checks trigger one
   unchanged Claude-subscription retry through `quota_move`; a bounded six-hour run preference keeps later checks
   on Claude through normal scarcity selection. No verdict cache or permission bypass; metadata-only refusal notes.
