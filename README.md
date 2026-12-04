@@ -1899,7 +1899,7 @@ conversations, S1 health, the lowest subscription, host heartbeats), the Tasks p
 second, then the last 24 h), Conversations, Routed calls, Subscriptions (% left bars per window, stale readings hatched)
 and Hosts (heartbeat jobs, CPU/GPU busy, memory, disk; on the S1 host its served model, hold flags and pending
 candidate, also summarised on the S1 line). Light and dark themes (the system's, or pinned with the Theme button),
-and it fits a phone. The `cortados-pulse` pane (0.6.3) beside the chat shows five things by default: this session's child
+and it fits a phone. The `cortados-pulse` pane (0.6.4) beside the chat shows five things by default: this session's child
 tasks one line each (title, host, model, state, elapsed; running first, then the last three finished, and this machine's
 untagged tasks under their own heading), the local Pro model (on/off and why), the subscriptions (the lowest left and
 any that are out), S1 (up/down and median latency) and the link to this page; `d` opens the rest (work split,

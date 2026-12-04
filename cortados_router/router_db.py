@@ -142,12 +142,12 @@ def reader(path: Path | str, timeout: float) -> sqlite3.Connection:
         raise LockedBackoff(f"router.db read skipped: an earlier read found the database locked; next read in {left:.1f} s")
     # Path.as_uri() percent-encodes '#', '?' and '%' (a string-built 'file:' URI would read them as a fragment / query)
     c = sqlite3.connect(resolved.as_uri() + "?mode=rw", uri=True, timeout=timeout, factory=_Reader)
-    c._backoff_key = key
     try:
         c.execute("PRAGMA query_only=ON")
     except BaseException:
         c.close()
         raise
+    c._backoff_key = key        # only now: the PRAGMA reads nothing, so it succeeds on a locked db and proves no read
     return c
 
 

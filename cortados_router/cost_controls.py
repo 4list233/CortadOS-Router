@@ -328,7 +328,26 @@ class Monitor(threading.Thread):
             self.check()
             self.halt.wait(self.check_s)
 
+    def _switched_off(self) -> bool:
+        """Whether the owner has switched caps off since the start. Then the verdict is withdrawn, the record keeps the
+        last reading marked as such, and the time until caps are on again is not unreadable time."""
+        if switch(self.table) is not False:
+            return False
+        self.verdict, self.good_at = None, time.monotonic()
+        rec = {k: v for k, v in self.rec.items() if k not in ("stopping", "unreadable")}
+        rec.update(state="off", source="ledger (last reading)" if rec.get("own_usd") is not None else "unknown")
+        self.rec = rec
+        return True
+
     def check(self):
+        if not self._switched_off():
+            self._read()
+        try:
+            self.write(os.path.join(self.d, SPEND_FILE), self.rec)
+        except OSError:
+            pass                            # a cache for status and the day boundary; the verdict does not need it
+
+    def _read(self):
         now = time.time()
         with self._lock:
             self.tail.read()
@@ -355,18 +374,14 @@ class Monitor(threading.Thread):
                 found = {"reason": "spend_unreadable", "message": f"its spend could not be read for {blind:.0f} s "
                          f"(limit {self.unreadable_max_s} s): {why}; the cap for Stack profile "
                          f"{self.cap['profile']} cannot be kept without it"}
-        if switch(self.table) is False:
-            found = self.verdict = None     # switched off while it ran: nothing is stopped
+        if self._switched_off():
+            return                          # switched off during the reading: nothing is stopped
         if self.verdict is None and found is not None:
             self.verdict_at, self.verdict = time.monotonic(), found
         rec.pop("stopping", None)
         if self.verdict is not None:
             rec["stopping"] = self.verdict["reason"]
         self.rec = rec
-        try:
-            self.write(os.path.join(self.d, SPEND_FILE), rec)
-        except OSError:
-            pass                            # a cache for status and the day boundary; the verdict does not need it
 
     def due(self) -> bool:
         """Whether the runner should stop the child now: a verdict, at a safe point or after safe_point_max_s."""
@@ -389,11 +404,13 @@ class Monitor(threading.Thread):
                 "partial result and its workspace are kept")
 
     def finish(self, stopped: bool, output) -> dict:
-        """The `spend` block of the result: one last reading, then what is known and from where."""
+        """The `spend` block of the result: one last reading, then what is known and from where. With caps switched off
+        there is no last reading, and one in flight is not waited for."""
         self.halt.set()
-        self.join(FETCH_TIMEOUT_S + 2)
-        if not self.is_alive():
-            self.check()
+        if not self._switched_off():
+            self.join(FETCH_TIMEOUT_S + 2)
+            if not self.is_alive():
+                self.check()
         rec = {k: v for k, v in self.rec.items() if k != "stopping"}
         if stopped:
             rec["safe_point"] = self.safe_point

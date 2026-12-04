@@ -38,7 +38,23 @@ For the reviewer, from #187 alone: `standard_usage.inputs` caches what it reads 
 backoff, the controller plans on the quota readings alone until the next 5-minute tick. A locked read already did this;
 the backoff makes it more likely. Not changed here.
 
+## Review fixes
+
+Worker task `t20261204080101-f0bca117`, 2026-12-04, on top of `b0c25c2`. The four findings of the independent review:
+
+| Finding | Fix | Test |
+| --- | --- | --- |
+| Every reader's setup PRAGMA cleared the router.db backoff, so the hold never grew past about 2 s | `router_db.reader` counts statements only after the PRAGMA | `test_route_log_errors`: `test_successive_readers_of_a_locked_db_lengthen_the_hold` |
+| Spend caps switched off while a capped task runs: spend was still read, and the end of the task waited for it | The monitor checks the switch before each reading and at the end. The task's `spend` record then reads `state: off`. Caps still ship off | `test_cost_controls`: `SwitchedOffMonitorTests` (3) |
+| Pulse mod changed but still 0.6.3 | Version 0.6.4 | `test_mod_manifest` and `test_pulse_fixture` pass; neither checks the version number |
+| `test_a_local_read_error_mixed_with_a_host_answer_is_still_a_stall` depended on wall-clock time | It drives the watch's injected clock from its sleep callback. Production code unchanged | The test itself |
+
+`test_route_log_errors`, `test_task_watch`, `test_child_tasks`, `test_cost_controls`, `test_cost_controls_tasks`,
+`test_pulse_fixture` and `test_mod_manifest` together, same environment as below: 347 run, OK. The full suite is a separate task.
+
 ## Tests
+
+Before the review fixes.
 
 With a throwaway `CORTADOS_HOME`, `CORTADOS_VENDOR_LANES_CONFIG=/nonexistent` and `CORTADOS_SCARCITY_REFRESH=off`:
 
@@ -53,9 +69,9 @@ With a throwaway `CORTADOS_HOME`, `CORTADOS_VENDOR_LANES_CONFIG=/nonexistent` an
 The two failures:
 
 1. `test_pulse_fixture…test_live_mod_fixture_matches_live_collect`: the stale fixture above. Fixed.
-2. `test_task_watch…test_a_local_read_error_mixed_with_a_host_answer_is_still_a_stall`: not fixed. It failed once in the long
+2. `test_task_watch…test_a_local_read_error_mixed_with_a_host_answer_is_still_a_stall`: fixed since (Review fixes). It failed once in the long
    run, then passed 12 of 12 alone. It depends on a 0.6 s wall-clock window, and neither the test nor the watch loop
-   differs from `5444413`. Probably timing; it may fail again in the full suite.
+   differs from `5444413`.
 
 Modules: `test_s1_retry`, `test_s1_breaker`, `test_codex_accounts`, `test_codex_burst_limit`, `test_quota_move_admission`,
 `test_provider_routing`, `test_review_avoid`, `test_side_query_cache`, `test_route_log_errors`, `test_local_switch`,
@@ -77,9 +93,8 @@ Not run: the full suite, `verify-router` (it follows the full suite), and the mo
 - **Execution hosts:** update the checkout. Partial results start with the next task; running tasks keep the old code.
 - **Routed-subagents mod 0.4.3:** update the plugin and restart Claude Code on each machine to get `/route`. It has not been
   tried in a live desktop session.
-- **Pulse mod, needs a decision before its update:** its polls are slower (30 s and 60 s), but its version is still 0.6.3,
-  which `5444413` already has. Installed copies may therefore not update. Raise the version first if the slower polls should
-  reach them. The provider-side fixes work without it.
+- **Pulse mod 0.6.4:** update the plugin on each machine to get the slower polls (30 s and 60 s). The provider-side fixes
+  work without it.
 
 ## Rollback
 

@@ -33,7 +33,8 @@ be refused.
   stops the child. The task ends `failed` with `stop_reason` (`spend_cap_item`, `spend_cap_day` or `spend_unreadable`)
   and an `error` giving the spend, the cap and how it was stopped. Logs, partial result and workspace are kept.
 - Unreadable spend while running: tolerated for 15 minutes, then stopped as `spend_unreadable`.
-- Setting `enabled` back to false releases running tasks too.
+- Setting `enabled` back to false releases running tasks too: their spend is no longer read, not even at their end, and
+  their `spend` record reads `state: off` with the last reading.
 
 Limits: a cap can be passed by one reading interval plus the turn in flight. A background process the child started is
 not an open tool call and is stopped with it. Stopping a sub-orchestrator cancels its workers, as any failure does.
