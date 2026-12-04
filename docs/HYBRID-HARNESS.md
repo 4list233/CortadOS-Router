@@ -104,7 +104,7 @@ python3 -B -m cortados_router.native_harness run --harness cursor \
 
 Output: one JSON summary line (also `$CORTADOS_HOME/native-harness/runs/<run>/summary.json`) with `verdict`,
 `commit`, `branch` (both set only on `PASS`), `result_commit`, `result_bundle` (kept on a failure), `remove_kept` (the commands that remove what was kept), `model`, `band`, `usage` (from the stream's final `result`), `token_exp`, `leftovers`,
-`kept_volume`. Exit: 0 `PASS`; 1 a `FAIL:*`; 2 refused before any model turn (input, switch, pins, score, busy,
+`kept_volume`, `truncated_outputs` (outputs cut at their cap, §4 "Output limits"). Exit: 0 `PASS`; 1 a `FAIL:*`; 2 refused before any model turn (input, switch, pins, score, busy,
 token lifetime); 3 an error, `harness_auth` or `delivery_failed`.
 
 ## 2. Files
@@ -133,7 +133,8 @@ against temporary directories with a fake `cursor-agent`; owned paths, protected
 acceptance command, a failed delivery (work volume kept), the quarantine (no branch before audit and gate pass; a
 malformed object, extra or wrong refs, a non-bundle and an oversize bundle refused before the clone gets anything;
 the fetch's flags and timeouts), the size limits (export, the agent's and the gate's volume watch, tiny bundles that
-expand, attributes and filters), and cleanup of every labelled resource on success and on
+expand, attributes and filters), the output limits (an endless line, both pipes full, stderr, the agent's and the
+gate's log past the cap, a cut proxy log, bounded read-back with small limits), and cleanup of every labelled resource on success and on
 every failure path; the owner's `login` command's argv. An optional smoke test (`CORTADOS_NATIVE_SMOKE=1` and
 `CORTADOS_NATIVE_SMOKE_DOCKER=<docker binary>`, skipped by default) runs the init's stage, agent (a fake agent committed
 in the test repo) and export modes in the local `cortados-task:latest` image, hardened and with `--network none`, checks
@@ -165,6 +166,22 @@ and again by the host. What remains:
 - The bundles copied onto a volume from the host (each at most 4 GiB) are written before the watch starts.
 - The host's checks can hold up to 640 MiB per allocation (`GIT_ALLOC_LIMIT`); a delta that names a larger object fails.
 - `/tmp` is a tmpfs of 1 GiB in each container and counts against its memory, not the volumes.
+
+**Output limits.** Everything a container prints reaches the host through one reader (`run_capped`, used by every
+non-interactive docker call). It drains stdout and stderr together, so a full pipe never blocks the container, and
+counts bytes, not lines, so one endless line without a newline meets the same cap. Caps: each log file on the host
+(`stream.log`, `gate.log`, `proxy.log`) `LOG_MAX_BYTES` (64 MiB); the exported bundle `RESULT_MAX_BYTES`; stdout kept in
+memory (init status lines, `docker logs` while waiting for the proxy, name lists) `CAPTURE_MAX_BYTES` (1 MiB); stderr of
+every call `STDERR_MAX_BYTES` (1 MiB; `proxy.log` merges it into the file instead). **Past a cap the docker CLI's whole
+process group is killed at once, the container is `docker kill`ed, and the run ends with a named failure**: the agent
+step `FAIL:log_limit` (`detail` names `stream.log`), the gate step `FAIL:log_limit` (`gate.log`), the export
+`FAIL:result_too_large`, stage or token `setup_failed` / `harness_error`; a cut `proxy.log` is diagnostics only (the
+verdict stands). Every cut is listed in the summary's `truncated_outputs`, and the file holds exactly the first cap
+bytes. Why stop rather than drain on: a task past 64 MiB of output is broken or hostile, the init's final status line
+and the stream's final `result` would be lost either way, so the run cannot succeed; draining would only let it spend
+model turns and host CPU until `max_s`. A cut log is never parsed into a success: the cap check comes before the init's
+`ok`. The logs are read back line by line (`log_lines`): a line over `LINE_MAX_BYTES` (4 MiB) is skipped in 64 KiB
+reads, never held whole, and a log under the cap still yields its final `result` event and usage.
 
 **Expansion.** A pack stays compressed on disk (`index-pack`, `fetch`, also on the host), but a checkout inflates it, and
 a few KB can become many GB. So before every checkout in a container, and on the host before the clone gets the result,

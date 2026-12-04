@@ -57,7 +57,13 @@ print(json.dumps({{"type": "system", "subtype": "init", "model": sys.argv[sys.ar
 print(json.dumps({{"type": "tool_call", "subtype": "started", "call_id": "1"}}))
 def git(*a):
     subprocess.run(["git"] + list(a), check=True, capture_output=True)
-if MODE in ("pass", "uncommitted", "fail_accept"):
+if MODE in ("flood", "flood_lines"):   # 1 MiB of output, as one line without a newline or as many lines, then a pass
+    chunk = "x" * 4096 + ("\n" if MODE == "flood_lines" else "")
+    for _ in range(256):
+        sys.stdout.write(chunk)
+        sys.stdout.flush()
+    sys.stdout.write("\n")
+if MODE in ("pass", "uncommitted", "fail_accept", "flood", "flood_lines"):
     with open("src/fix.py", "w") as f:
         f.write("VALUE = 2\n" if MODE != "fail_accept" else "VALUE = 3\n")
     if MODE != "uncommitted":
@@ -141,6 +147,7 @@ class FakeDocker:
                  login=True, auth_file=True):
         self.root = Path(root)
         self.calls = []
+        self.kw = []
         self.volumes = {}
         self.networks = {}
         self.containers = {}
@@ -169,8 +176,10 @@ class FakeDocker:
     def _labels(opts):
         return dict(v.split("=", 1) for k, v in opts if k == "--label")
 
-    def call(self, args, stdin_path=None, stdout_path=None, timeout=60, interactive=False):
+    def call(self, args, stdin_path=None, stdout_path=None, timeout=60, interactive=False, max_out=None,
+             merge_stderr=False):
         args = [str(a) for a in args]
+        self.kw.append({"max_out": max_out, "merge_stderr": merge_stderr, "stdout_path": stdout_path})
         self.calls.append(args)
         key = " ".join(args[:2])
         for k in (key, args[0]):
@@ -220,7 +229,11 @@ class FakeDocker:
                 k, _, val = flt.partition("=")
                 return 0, "\n".join(n for n, v in self.networks.items() if v["labels"].get(k) == val).encode(), b""
         if sub == "logs":
-            return 0, b"egress-proxy ready\n", b'{"event": "refused", "host": "example.com", "port": 443}\n'
+            out, err = b"egress-proxy ready\n", b'{"event": "refused", "host": "example.com", "port": 443}\n'
+            if stdout_path:
+                Path(stdout_path).write_bytes(out + err if merge_stderr else out)
+                return 0, b"", (b"" if merge_stderr else err)
+            return 0, out, err
         if sub in ("rm", "kill"):
             return (0, b"", b"") if self.containers.pop(args[-1], None) else (1, b"", b"No such container")
         if sub == "ps":
@@ -228,12 +241,12 @@ class FakeDocker:
             k, _, val = flt.partition("=")
             return 0, "\n".join(n for n, c in self.containers.items() if c["labels"].get(k) == val).encode(), b""
         if sub == "run":
-            return self._run(args, stdin_path, stdout_path, timeout)
+            return self._run(args, stdin_path, stdout_path, timeout, max_out)
         if sub == "build":
             return 0, b"", b""
         raise AssertionError(f"unexpected docker call {args}")
 
-    def _run(self, args, stdin_path, stdout_path, timeout):
+    def _run(self, args, stdin_path, stdout_path, timeout, max_out=None):
         opts, image, cmd = parse_run(args)
         name = dict(opts).get("--name", "anon")
         part = name.rsplit("-", 1)[-1]
@@ -265,20 +278,14 @@ class FakeDocker:
         env = {"PATH": "/usr/bin:/bin"}
         env.update(dict(v.split("=", 1) for k, v in opts if k == "-e"))
         argv = [sys.executable, "-I", "-c", cmd[3]] + [tr(a) for a in cmd[4:]]
-        stdin = open(stdin_path, "rb") if stdin_path else subprocess.DEVNULL
-        stdout = open(stdout_path, "wb") if stdout_path else subprocess.PIPE
-        try:
-            p = subprocess.run(argv, stdin=stdin, stdout=stdout, stderr=subprocess.PIPE, env=env, timeout=timeout)
-        finally:
-            for f in (stdin, stdout):
-                if hasattr(f, "close"):
-                    f.close()
-        out = p.stdout or b""
+        # The docker CLI streams the container's output to the host: the host's own capped reader does it here too.
+        rc, out, err = nh.run_capped(argv, env, stdin_path=stdin_path, stdout_path=stdout_path, timeout=timeout,
+                                     max_out=max_out)
         if part == "export" and "corrupt_export" in self.fail:
             out = b"not a bundle"
             if stdout_path:
                 Path(stdout_path).write_bytes(out)
-        return p.returncode, out, p.stderr
+        return rc, out, err
 
     # helpers for assertions
     def runs(self):
@@ -1401,6 +1408,229 @@ class TestInitLimits(unittest.TestCase):
             with mock.patch("sys.stdout", out):
                 rc = self.init.main(["export", "--work", str(self.tmp), "--max-bytes", str(limit)])
             self.assertEqual((rc, buf.getvalue()), want)
+
+
+# ---------------------------------------------------------------- output limits
+
+def py(code):
+    return [sys.executable, "-I", "-c", code]
+
+
+ENDLESS_LINE = "import sys\nwhile True:\n    sys.stdout.write('x' * 1000)\n    sys.stdout.flush()\n"
+ENDLESS_STDERR = "import sys\nwhile True:\n    sys.stderr.write('e' * 1000)\n    sys.stderr.flush()\n"
+
+
+class TestRunCapped(unittest.TestCase):
+    """The host's reader of every docker call's output, with small limits and real child processes."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="nh-cap-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+
+    def test_endless_line_to_file_stops_at_the_cap(self):
+        log = self.tmp / "stream.log"
+        t0 = time.monotonic()
+        rc, out, err = nh.run_capped(py(ENDLESS_LINE), self.env, stdout_path=str(log), max_out=10_000, timeout=30)
+        self.assertEqual(rc, nh.OUTPUT_LIMIT)
+        self.assertEqual(log.stat().st_size, 10_000)
+        self.assertEqual(log.read_bytes(), b"x" * 10_000)
+        self.assertLess(time.monotonic() - t0, 15)          # stopped, not drained until the timeout
+
+    def test_default_file_cap_is_the_log_limit(self):
+        log = self.tmp / "gate.log"
+        with mock.patch.object(nh, "LOG_MAX_BYTES", 5000):
+            rc, _o, _e = nh.run_capped(py(ENDLESS_LINE), self.env, stdout_path=str(log), timeout=30)
+        self.assertEqual((rc, log.stat().st_size), (nh.OUTPUT_LIMIT, 5000))
+
+    def test_memory_stdout_capped(self):
+        with mock.patch.object(nh, "CAPTURE_MAX_BYTES", 5000):
+            rc, out, _e = nh.run_capped(py(ENDLESS_LINE), self.env, timeout=30)
+        self.assertEqual((rc, len(out)), (nh.OUTPUT_LIMIT, 5000))
+
+    def test_stderr_capped(self):
+        with mock.patch.object(nh, "STDERR_MAX_BYTES", 5000):
+            rc, out, err = nh.run_capped(py(ENDLESS_STDERR), self.env, stdout_path=str(self.tmp / "o"), timeout=30)
+        self.assertEqual((rc, len(err)), (nh.OUTPUT_LIMIT, 5000))
+
+    def test_merged_stderr_counts_against_the_file_cap(self):
+        log = self.tmp / "proxy.log"
+        rc, _o, err = nh.run_capped(py(ENDLESS_STDERR), self.env, stdout_path=str(log), max_out=7000, timeout=30,
+                                    merge_stderr=True)
+        self.assertEqual((rc, err, log.stat().st_size), (nh.OUTPUT_LIMIT, b"", 7000))
+
+    def test_both_pipes_full_never_deadlock(self):
+        code = ("import sys\nsys.stderr.write('e' * 300000)\nsys.stderr.flush()\n"
+                "sys.stdout.write('o' * 300000)\nsys.stdout.flush()\nsys.exit(3)\n")
+        rc, out, err = nh.run_capped(py(code), self.env, timeout=30)
+        self.assertEqual((rc, len(out), len(err)), (3, 300000, 300000))
+
+    def test_exactly_at_the_cap_is_not_a_cut(self):
+        log = self.tmp / "s.log"
+        rc, _o, _e = nh.run_capped(py("import sys; sys.stdout.write('y' * 4096)"), self.env, stdout_path=str(log),
+                                   max_out=4096, timeout=30)
+        self.assertEqual((rc, log.stat().st_size), (0, 4096))
+
+    def test_timeout(self):
+        rc, out, err = nh.run_capped(py("import time; print('hi', flush=True); time.sleep(60)"), self.env, timeout=1)
+        self.assertEqual((rc, out, err), (None, b"", b""))
+
+    def test_stdin_from_file(self):
+        src = self.tmp / "in"
+        src.write_bytes(b"abc")
+        rc, out, _e = nh.run_capped(py("import sys; sys.stdout.write(sys.stdin.read().upper())"), self.env,
+                                    stdin_path=str(src), timeout=30)
+        self.assertEqual((rc, out), (0, b"ABC"))
+
+    def test_docker_cli_call_is_capped(self):
+        fake = self.tmp / "docker"
+        fake.write_text(f"#!{sys.executable} -I\n" + ENDLESS_LINE)
+        fake.chmod(0o755)
+        log = self.tmp / "stream.log"
+        rc, _o, _e = nh.DockerCLI(str(fake)).call(["run"], stdout_path=str(log), max_out=9000, timeout=30)
+        self.assertEqual((rc, log.stat().st_size), (nh.OUTPUT_LIMIT, 9000))
+        with mock.patch.object(nh, "CAPTURE_MAX_BYTES", 3000):
+            rc, out, _e = nh.DockerCLI(str(fake)).call(["logs", "x"], timeout=30)
+        self.assertEqual((rc, len(out)), (nh.OUTPUT_LIMIT, 3000))
+
+
+class TestLogLines(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="nh-lines-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_overlong_line_skipped_result_still_found(self):
+        log = self.tmp / "stream.log"
+        result = ('A {"type":"result","subtype":"success","is_error":false,"session_id":"s",'
+                  '"usage":{"inputTokens":7,"outputTokens":3}}')
+        log.write_bytes(b"A " + b"z" * 50_000 + b"\n" + result.encode() + b"\nI {\"ok\": true}\n")
+        skipped = [0]
+        with mock.patch.object(nh, "LINE_MAX_BYTES", 1000):
+            got = nh.parse_stream(nh.log_lines(str(log), skipped))
+        self.assertEqual(skipped, [1])
+        self.assertEqual(got["usage"], {"input_tokens": 7, "output_tokens": 3})
+        self.assertEqual(got["init"], {"ok": True})
+
+    def test_overlong_last_line_without_newline(self):
+        log = self.tmp / "stream.log"
+        log.write_bytes(b'I {"ok": true}\n' + b"A " + b"z" * 50_000)
+        skipped = [0]
+        with mock.patch.object(nh, "LINE_MAX_BYTES", 1000):
+            lines = list(nh.log_lines(str(log), skipped))
+        self.assertEqual((lines, skipped), (['I {"ok": true}'], [1]))
+
+    def test_reads_are_bounded(self):
+        log = self.tmp / "stream.log"
+        log.write_bytes(b"A " + b"z" * 200_000 + b"\nI {}\n")
+        sizes = []
+        real_open = open
+
+        class Spy:
+            def __init__(self, f):
+                self.f = f
+
+            def readline(self, n=-1):
+                sizes.append(n)
+                return self.f.readline(n)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                self.f.close()
+
+        with mock.patch.object(nh, "LINE_MAX_BYTES", 1000), \
+                mock.patch("builtins.open", lambda *a, **k: Spy(real_open(*a, **k))):
+            self.assertEqual(list(nh.log_lines(str(log))), ["I {}"])
+        self.assertTrue(sizes and all(0 < n <= 1001 or n == nh.OUTPUT_CHUNK for n in sizes), sizes)
+
+    def test_missing_file(self):
+        self.assertEqual(list(nh.log_lines(str(self.tmp / "none"))), [])
+
+
+class TestOutputLimitsRun(RunBase):
+    def test_agent_one_line_past_the_cap_fails_named(self):
+        for mode in ("flood", "flood_lines"):
+            with self.subTest(mode=mode), mock.patch.object(nh, "LOG_MAX_BYTES", 64 * 1024):
+                d = self.docker(agent_mode=mode)
+                run, code = self.run_with(d)
+                s = run.summary
+                self.assertEqual((code, s["verdict"]), (nh.EXIT_FAIL, nh.LOG_LIMIT), s)
+                self.assertIn("stream.log", s["detail"])
+                self.assertEqual(s["truncated_outputs"], ["stream.log"])
+                self.assertEqual((run.dir / "stream.log").stat().st_size, 64 * 1024)
+                self.assertIn(["kill", f"cortados-nh-{run.id}-task"], d.calls)    # the container is stopped
+                self.assertEqual(d.run_named("export"), [])                         # nothing delivered
+                self.assert_not_delivered(run)
+                self.assert_clean(d, run)
+
+    def test_agent_under_the_cap_passes(self):
+        with mock.patch.object(nh, "LOG_MAX_BYTES", 4 * 1024 ** 2):
+            d = self.docker(agent_mode="flood")
+            run, code = self.run_with(d)
+        self.assertEqual((code, run.summary["verdict"]), (nh.EXIT_PASS, nh.PASS), run.summary)
+        self.assertNotIn("truncated_outputs", run.summary)
+        self.assertEqual(run.summary["usage"]["input_tokens"], 1200)       # the final result event is still found
+
+    def test_gate_log_past_the_cap_is_never_a_pass(self):
+        accept = "python3 -c \"import sys\nfor _ in range(256): sys.stdout.write('g' * 4096)\" && " \
+                 "python3 -B -m unittest tests.test_fix"
+        with mock.patch.object(nh, "LOG_MAX_BYTES", 64 * 1024):
+            d = self.docker()
+            run, code = self.run_with(d, accept=accept)
+        s = run.summary
+        self.assertEqual((code, s["verdict"]), (nh.EXIT_FAIL, nh.LOG_LIMIT), s)
+        self.assertIn("gate.log", s["detail"])
+        self.assertEqual(s["truncated_outputs"], ["gate.log"])
+        self.assertEqual((run.dir / "gate.log").stat().st_size, 64 * 1024)
+        self.assertIn(["kill", f"cortados-nh-{run.id}-gate"], d.calls)
+        self.assert_not_delivered(run)
+        self.assert_clean(d, run, bundle_kept=True)
+
+    def test_every_docker_call_is_bounded(self):
+        d = self.docker()
+        run, code = self.run_with(d)
+        self.assertEqual(code, nh.EXIT_PASS, run.summary)
+        export = [kw for args, kw in zip(d.calls, d.kw) if args[0] == "run" and f"cortados-nh-{run.id}-export" in args]
+        self.assertEqual([kw["max_out"] for kw in export], [nh.RESULT_MAX_BYTES])
+        logs = [kw for args, kw in zip(d.calls, d.kw) if args[0] == "logs" and kw["stdout_path"]]
+        self.assertEqual(len(logs), 1)                                   # the proxy log goes to a capped file
+        self.assertTrue(logs[0]["merge_stderr"])
+        self.assertEqual(logs[0]["stdout_path"], str(run.dir / "proxy.log"))
+
+    def test_proxy_log_cut_is_reported_and_parsed(self):
+        d = self.docker()
+        real = d.call
+        event = '{"event": "refused", "host": "evil.example", "port": 443}'
+
+        def call(args, **kw):
+            if args[0] == "logs" and kw.get("stdout_path"):
+                code = f"import sys\nprint({event!r}, flush=True)\nwhile True:\n    sys.stderr.write('n' * 1000)\n"
+                return nh.run_capped(py(code), {"PATH": "/usr/bin:/bin"}, stdout_path=kw["stdout_path"],
+                                     merge_stderr=kw.get("merge_stderr", False), timeout=30)
+            return real(args, **kw)
+        d.call = call
+        with mock.patch.object(nh, "LOG_MAX_BYTES", 32 * 1024):
+            run, code = self.run_with(d)
+        s = run.summary
+        self.assertEqual((code, s["verdict"]), (nh.EXIT_PASS, nh.PASS), s)   # diagnostics only
+        self.assertEqual(s["truncated_outputs"], ["proxy.log"])
+        self.assertEqual(s["egress_refused"], ["evil.example:443"])
+        self.assertEqual((run.dir / "proxy.log").stat().st_size, 32 * 1024)
+
+    def test_export_past_the_result_cap(self):
+        with mock.patch.object(nh, "RESULT_MAX_BYTES", 100):
+            d = self.docker()
+            real = d.call
+
+            def call(args, **kw):
+                if args[0] == "run" and any(a.endswith("-export") for a in args):
+                    return nh.run_capped(py(ENDLESS_LINE), {"PATH": "/usr/bin:/bin"},
+                                         stdout_path=kw["stdout_path"], max_out=kw.get("max_out"), timeout=30)
+                return real(args, **kw)
+            d.call = call
+            run, code = self.run_with(d)
+        self.assertEqual((code, run.summary["verdict"]), (nh.EXIT_FAIL, nh.RESULT_TOO_LARGE), run.summary)
 
 
 class TestLogin(Base):

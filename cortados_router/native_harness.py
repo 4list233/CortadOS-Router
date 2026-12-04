@@ -23,6 +23,7 @@ import json
 import os
 import re
 import secrets
+import selectors
 import shlex
 import shutil
 import signal
@@ -108,6 +109,14 @@ RESULT_MAX_BYTES = 512 * 1024 ** 2   # the exported result bundle (base..result 
 TREE_MAX_BYTES = 4 * 1024 ** 3       # a commit's files when checked out: half the volume limit, history needs the rest
 BUNDLE_HEADER_MAX = 64 * 1024        # the result bundle's text header: one ref and its prerequisites
 LIMIT_EXCEEDED = 5                   # the init's exit code for a size limit
+# What the host keeps of a container's output (§4 "Output limits"). Past a cap the call is stopped, never drained on.
+LOG_MAX_BYTES = 64 * 1024 ** 2       # each log file on the host: stream.log, gate.log, proxy.log
+CAPTURE_MAX_BYTES = 1024 ** 2        # stdout of any other docker call, kept in memory (status lines, names)
+STDERR_MAX_BYTES = 1024 ** 2         # stderr of every docker call, kept in memory
+LINE_MAX_BYTES = 4 * 1024 ** 2       # one log line read back for parsing; a longer one is skipped, never held whole
+OUTPUT_CHUNK = 65536
+OUTPUT_LIMIT = "output_limit"        # DockerCLI.call's rc when a stream passed its cap (None: timed out)
+LOG_LIMIT = "FAIL:log_limit"
 ZERO_SHA = "0" * 40
 # Every git call that reads the agent's bundle into the clone: no hooks, no submodules, no tags, no FETCH_HEAD, no
 # auto maintenance, objects checked (fetch does not check a bundle's objects itself: _check_pack does).
@@ -254,7 +263,8 @@ class DockerCLI:
         return self._binary
 
     def call(self, args: list, *, stdin_path: str | None = None, stdout_path: str | None = None,
-             timeout: float = DOCKER_CALL_S, interactive: bool = False):
+             timeout: float = DOCKER_CALL_S, interactive: bool = False, max_out: int | None = None,
+             merge_stderr: bool = False):
         from cortados_router import isolation
         argv = [self.binary] + [str(a) for a in args]
         env = isolation._cli_env()
@@ -263,19 +273,86 @@ class DockerCLI:
                 return subprocess.run(argv, env=env, timeout=timeout).returncode, b"", b""
             except subprocess.TimeoutExpired:
                 return None, b"", b""
-        stdin = open(stdin_path, "rb") if stdin_path else subprocess.DEVNULL
-        stdout = open(stdout_path, "wb") if stdout_path else subprocess.PIPE
         try:
-            p = subprocess.run(argv, env=env, stdin=stdin, stdout=stdout, stderr=subprocess.PIPE, timeout=timeout)
-            return p.returncode, (p.stdout or b""), p.stderr
-        except subprocess.TimeoutExpired:
-            return None, b"", b""
+            return run_capped(argv, env, stdin_path=stdin_path, stdout_path=stdout_path, timeout=timeout,
+                              max_out=max_out, merge_stderr=merge_stderr)
         except OSError as exc:
             raise Refusal(DOCKER_UNAVAILABLE, f"cannot run docker: {type(exc).__name__}") from None
-        finally:
-            for f in (stdin, stdout):
-                if hasattr(f, "close"):
-                    f.close()
+
+
+def run_capped(argv, env, *, stdin_path: str | None = None, stdout_path: str | None = None,
+               timeout: float = DOCKER_CALL_S, max_out: int | None = None, merge_stderr: bool = False):
+    """(rc, stdout bytes, stderr bytes) of one process whose output the host keeps, with every stream bounded while it
+    is read: stdout goes to `stdout_path` (at most `max_out`, default LOG_MAX_BYTES) or into memory (default
+    CAPTURE_MAX_BYTES), stderr into memory (STDERR_MAX_BYTES) or, with `merge_stderr`, into stdout. Both pipes are
+    drained together, so neither can fill and block the process. A stream past its cap stops the process at once
+    (its whole session, SIGKILL) and rc is OUTPUT_LIMIT, with what was kept up to the cap; rc None = timed out.
+    Bytes are counted, not lines: one endless line without a newline stops at the same cap."""
+    if max_out is None:
+        max_out = LOG_MAX_BYTES if stdout_path else CAPTURE_MAX_BYTES
+    stdin = open(stdin_path, "rb") if stdin_path else subprocess.DEVNULL
+    sink = None
+    try:
+        sink = open(stdout_path, "wb") if stdout_path else None
+        proc = subprocess.Popen(argv, env=env, stdin=stdin, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT if merge_stderr else subprocess.PIPE, start_new_session=True)
+    except BaseException:
+        for f in (stdin, sink):
+            if hasattr(f, "close"):
+                f.close()
+        raise
+    kept = {"out": bytearray(), "err": bytearray()}
+    sizes = {"out": 0, "err": 0}
+    caps = {"out": max_out, "err": STDERR_MAX_BYTES}
+    sel = selectors.DefaultSelector()
+    sel.register(proc.stdout, selectors.EVENT_READ, "out")
+    if not merge_stderr:
+        sel.register(proc.stderr, selectors.EVENT_READ, "err")
+    deadline = time.monotonic() + timeout
+    status = 0
+    try:
+        while sel.get_map():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                status = None
+                break
+            for key, _ev in sel.select(min(left, 1.0)):
+                chunk = os.read(key.fd, OUTPUT_CHUNK)
+                if not chunk:
+                    sel.unregister(key.fileobj)
+                    continue
+                which = key.data
+                room = caps[which] - sizes[which]
+                take = chunk[:max(room, 0)]
+                sizes[which] += len(chunk)
+                if which == "out" and sink is not None:
+                    sink.write(take)
+                else:
+                    kept[which] += take
+                if sizes[which] > caps[which]:
+                    status = OUTPUT_LIMIT
+                    break
+            if status == OUTPUT_LIMIT:
+                break
+        if status == 0:
+            try:
+                status = proc.wait(timeout=max(deadline - time.monotonic(), 0.01))
+            except subprocess.TimeoutExpired:
+                status = None
+    finally:
+        if status in (None, OUTPUT_LIMIT) or proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            proc.wait()
+        sel.close()
+        for f in (proc.stdout, proc.stderr, stdin, sink):
+            if hasattr(f, "close"):
+                f.close()
+    if status is None:
+        return None, b"", b""
+    return status, bytes(kept["out"]), bytes(kept["err"])
 
 
 def _text(b) -> str:
@@ -544,6 +621,27 @@ def parse_stream(lines) -> dict:
     return out
 
 
+def log_lines(path, skipped: list | None = None):
+    """The lines of a host-side log, read in bounded memory: a line longer than LINE_MAX_BYTES is skipped in chunks
+    (counted in `skipped[0]` when given), never held whole. A missing file has no lines."""
+    try:
+        f = open(path, "rb")
+    except FileNotFoundError:
+        return
+    with f:
+        while True:
+            line = f.readline(LINE_MAX_BYTES + 1)
+            if not line:
+                return
+            if len(line) > LINE_MAX_BYTES and not line.endswith(b"\n"):
+                while line and not line.endswith(b"\n"):
+                    line = f.readline(OUTPUT_CHUNK)
+                if skipped is not None:
+                    skipped[0] += 1
+                continue
+            yield line.rstrip(b"\r\n").decode("utf-8", "replace")
+
+
 def init_line(text: str) -> dict | None:
     found = None
     for raw in text.splitlines():
@@ -703,7 +801,7 @@ class Run:
     def _step(self, part: str, network: str, mounts: list, cmd: list, *, image: str | None = None,
               env: dict | None = None, stdin_path: str | None = None, stdout_path: str | None = None,
               timeout: float = STEP_TIMEOUT_S, memory: int = STEP_MEMORY_MIB, cpus: str = TASK_CPUS,
-              workdir: str | None = None):
+              workdir: str | None = None, max_out: int | None = None):
         name = self.n(part)
         args = ["run", "--rm", "--name", name] + self.labels() + ["--network", network] + HARDEN + [
             "--memory", f"{memory}m", "--memory-swap", f"{memory}m", "--cpus", cpus, "--pids-limit", PIDS]
@@ -717,9 +815,12 @@ class Run:
             args += ["--workdir", workdir]
         args += [image or self.image] + cmd
         self.created["containers"].append(name)
-        rc, out, err = self.d(args, stdin_path=stdin_path, stdout_path=stdout_path, timeout=timeout)
-        if rc is None:                       # the CLI timed out: the container may still run
+        rc, out, err = self.d(args, stdin_path=stdin_path, stdout_path=stdout_path, timeout=timeout, max_out=max_out)
+        if rc is None or rc == OUTPUT_LIMIT:   # the CLI was stopped: the container may still run
             self.d(["kill", name])
+        if rc == OUTPUT_LIMIT:
+            self.summary.setdefault("truncated_outputs", []).append(
+                os.path.basename(stdout_path) if stdout_path else f"{part} output")
         return rc, out, err
 
     def init_cmd(self, *args) -> list:
@@ -771,9 +872,11 @@ class Run:
         rc, _out, _err = self._step("task", self.n("int"), [(self.n("work"), WORK, "rw"), (self.n("home"), HOME, "rw")],
                                     cmd, env=PROXY_ENV, stdout_path=log, timeout=self.i["max_s"] + AGENT_GRACE_S,
                                     memory=TASK_MEMORY_MIB, workdir=WORK)
-        with open(log, encoding="utf-8", errors="replace") as f:
-            parsed = parse_stream(f.read().splitlines())
+        skipped = [0]
+        parsed = parse_stream(log_lines(log, skipped))
+        parsed["skipped_lines"] = skipped[0]
         parsed["docker_rc"] = rc
+        parsed["truncated"] = rc == OUTPUT_LIMIT
         return parsed
 
     def export(self) -> str:
@@ -781,9 +884,9 @@ class Run:
         path = str(self.dir / "result.bundle")
         rc, _o, _e = self._step("export", "none", [(self.n("work"), WORK, "ro")],
                                 self.init_cmd("export", "--work", WORK, "--max-bytes", str(RESULT_MAX_BYTES)),
-                                stdout_path=path)
+                                stdout_path=path, max_out=RESULT_MAX_BYTES)
         size = os.path.getsize(path) if os.path.exists(path) else 0
-        if rc == LIMIT_EXCEEDED or size > RESULT_MAX_BYTES:
+        if rc in (LIMIT_EXCEEDED, OUTPUT_LIMIT) or size > RESULT_MAX_BYTES:
             raise Refusal(RESULT_TOO_LARGE, f"the result bundle is over {RESULT_MAX_BYTES} bytes")
         if rc != 0 or not size:                       # an empty or cut file says nothing: the work volume is kept
             raise Refusal(DELIVERY_FAILED, "the result bundle could not be read from the work volume")
@@ -906,17 +1009,20 @@ class Run:
         rc, _o, _e = self._step("gate", "none", [(self.n("gate"), WORK, "rw")], cmd, stdin_path=tar,
                                 stdout_path=str(self.dir / "gate.log"), timeout=GATE_MAX_S + AGENT_GRACE_S)
         os.unlink(tar)
+        if rc == OUTPUT_LIMIT:                 # a cut log proves nothing: never a PASS
+            return LOG_LIMIT
         return {0: PASS, 1: "FAIL:acceptance", 124: "FAIL:acceptance_timeout",
                 LIMIT_EXCEEDED: VOLUME_LIMIT}.get(rc, GATE_ERROR)
 
     def collect_proxy_log(self) -> None:
         if self.n("proxy") not in self.created["containers"]:
             return
-        rc, out, err = self.d(["logs", self.n("proxy")])
-        text = _text(out) + _text(err)
-        (self.dir / "proxy.log").write_text(text, encoding="utf-8")
+        log = str(self.dir / "proxy.log")
+        rc, _out, _err = self.d(["logs", self.n("proxy")], stdout_path=log, merge_stderr=True)
+        if rc == OUTPUT_LIMIT:                 # diagnostics only: the verdict stands, the cut is reported
+            self.summary.setdefault("truncated_outputs", []).append("proxy.log")
         refused = []
-        for line in text.splitlines():
+        for line in log_lines(log):
             try:
                 ev = json.loads(line)
             except ValueError:
@@ -993,6 +1099,9 @@ class Run:
             self.summary.update({"usage": ag["usage"], "session_id": ag["session_id"], "tool_calls": ag["tool_calls"],
                                  "agent_exit": init.get("exit"), "timed_out": init.get("timed_out"),
                                  "committed_leftovers": init.get("committed_leftovers")})
+            if ag["truncated"]:                    # stopped at the cap: whatever the cut log says, never a success
+                code, verdict, detail = EXIT_FAIL, LOG_LIMIT, f"stream.log passed {LOG_MAX_BYTES} bytes; task stopped"
+                return code
             if init.get("reason") == "volume_limit":
                 code, verdict = EXIT_FAIL, VOLUME_LIMIT
                 return code
@@ -1019,6 +1128,8 @@ class Run:
                 code, verdict = EXIT_FAIL, failure
                 return code
             verdict = self.gate(result, bundle)
+            if verdict == LOG_LIMIT:
+                detail = f"gate.log passed {LOG_MAX_BYTES} bytes; acceptance stopped"
             if verdict == PASS:
                 self.promote(result)
             code = EXIT_PASS if verdict == PASS else (EXIT_ERROR if verdict == GATE_ERROR else EXIT_FAIL)
