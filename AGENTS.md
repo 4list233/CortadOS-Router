@@ -76,6 +76,8 @@ is the long form.
   `isolation` Docker seam + `container_capacity` memory/CPU/IP ledger; `task_admission.guard` is the shared host
   session cap, selectively adopted from `feat-host-toggle-cap`, not another slot ledger; fake-only lifecycle and
   integration tests `tests/test_container_{lifecycle,runner,network,child_integration}.py`; docs/CONTAINER-PER-TASK.md),
+  `cost_controls.py` (#137: spend caps per Stack profile, off in `tables/spend-caps.json`, an owner decision; with
+  `provider/spend.py`, and `scripts/cost_report.py` for the daily report; docs/COST-CONTROLS.md),
   `steer.py` (standalone: a task's `steer.jsonl` note store and the child's PostToolUse/PostToolUseFailure hook that
   hands pending notes to its main loop as `additionalContext`, once; installed by `session.py --steer-dir`),
   `stack.py` (#133 stage 1, opt-in: a `start_task` with `profile`/`playbook`/`role` resolves the CortadOS Stack bundle

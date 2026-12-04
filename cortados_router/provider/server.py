@@ -587,6 +587,7 @@ RUNS_PATH = "/v1/cortados/runs/"
 OFFICE_HEARTBEAT_PATH = "/v1/cortados/office/heartbeat"
 # The client-side boundary hook's question (docs/BOUNDARY-HOOK.md, effect_boundary.check_answer): owner token only.
 BOUNDARY_CHECK_PATH = "/v1/cortados/boundary/check"
+SPEND_PATH = "/v1/cortados/spend"          # recorded $-eq per run (provider/spend.py, #137): owner token only
 _TOOL_USE_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _SCOPE_DENIED = "cortados: this token's scopes do not cover this endpoint"
 
@@ -642,6 +643,8 @@ def endpoint_id(path: str | None) -> str:
         return "local_switch"
     if p == BOUNDARY_CHECK_PATH:
         return "boundary_check"
+    if p == SPEND_PATH:
+        return "spend"
     if p.startswith("/v1/models"):
         return "models"
     if p in ("/health", "/resources", "/bridge/call"):
@@ -3527,10 +3530,28 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, self.server.registry.office.heartbeat(hb))
         if path == BOUNDARY_CHECK_PATH:
             return self._boundary_check(body)
+        if path == SPEND_PATH:
+            return self._spend(body)
         if path == "/v1/messages/count_tokens":
             # Estimate only (chars / 4): the CLI behind cortados counts its own tokens and exposes no counter.
             return self._json(200, {"input_tokens": len(json.dumps(body)) // 4})
         self._error(404, "not_found_error", path)
+
+    def _spend(self, body: dict[str, Any]) -> None:
+        """POST /v1/cortados/spend (provider/spend.py): owner token only (checked by do_POST before the body is read).
+        An unreadable ledger is a 503, never a zero: a runner keeping a cap must see that it cannot."""
+        from cortados_router.provider import spend
+        req = spend.parse(body)
+        if req is None:
+            return self._error(400, "invalid_request_error", "cortados: spend needs runs (1 to "
+                               f"{spend.RUNS_MAX} run ids) and since (epoch seconds)")
+        try:
+            out = spend.collect(*req, self.server.registry.runs)
+        except Exception as exc:
+            logger.warning("spend: ledger unreadable: %s", type(exc).__name__)
+            return self._error(503, "api_error", "cortados: recorded spend unavailable (see provider log)",
+                               reason="the spend ledger could not be read")
+        return self._json(200, out)
 
     def _boundary_hook(self) -> bool:
         """Whether this request's client runs the boundary hook (effect_boundary.HOOK_HEADER: exactly "1")."""

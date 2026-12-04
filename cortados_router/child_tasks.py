@@ -74,7 +74,7 @@ if __name__ == "__main__" and not __package__:
     # environment (it would shadow `tests`, `s1`, `cortados_router` in unrelated repos); put the root on sys.path here.
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from cortados_router import container_runner, exec_hosts, hosting_control, isolation as container_isolation, paths, redact, run_ended, session, stack, task_admission, steer as steer_notes, workspaces  # noqa: E402
+from cortados_router import container_runner, cost_controls, exec_hosts, hosting_control, isolation as container_isolation, paths, redact, run_ended, session, stack, task_admission, steer as steer_notes, workspaces  # noqa: E402
 from cortados_router.safe_text import escape_controls, quoted  # noqa: E402
 from cortados_router.provider import routing as _routing  # noqa: E402  (model names only; session loads it anyway)
 
@@ -176,6 +176,9 @@ REDACT_FAILED_PLACEHOLDER = "(withheld: the runner could not redact this log)"
 LOGS_WITHHELD_NOTE = ("logs withheld: the runner died before redaction, and the current credentials do not match the ones "
                       "this task was launched with. The raw stdout/stderr logs in the task dir contain the launch "
                       "credential and must not be read or shared.")
+# The partial result kept of a child that did not succeed (#137): its own newest answers. As large as a result, because
+# it goes through the same MCP tool result and stands in for one.
+PARTIAL_CHARS = RESULT_CHARS
 LOG_TAIL_CHARS = 2_000              # stderr tail shown on failure
 # The Claude desktop app's Code session times every MCP request out at 60 s (observed 2026-11-03: "Request timed out"
 # at ~61 s on wait_task calls). The reply must land before that, end to end: the polling loop AND the status() work
@@ -2201,6 +2204,63 @@ def session_candidates(origin: str) -> list:
     return out
 
 
+def _spend_gate(root: str, task_id: str, stack_plan, chrome, provider_url, token_file, red):
+    """The spend cap a Stack task starts under (#137, cost_controls), or None: no Stack profile, or caps not switched on
+    (then nothing is checked, asked or refused). With caps on, refused before anything about the task exists: the
+    profile's day is spent, its spend cannot be read (nothing is lost by waiting, and nothing is spent), a login-mode
+    task (never in the ledger, so it cannot be metered), or a caps table that cannot be used."""
+    if stack_plan is None:
+        return None
+    on = cost_controls.switch()
+    if on is None:
+        log_event("spend_caps_unreadable")      # not known to be on, so nothing is refused; never silently
+    if not on:
+        return None
+    profile = stack_plan["record"].get("profile")
+    try:
+        cap = cost_controls.cap_for(profile)
+    except cost_controls.CapError as exc:
+        log_event("refused", reason="spend_caps_table")
+        raise TaskError(f"start_task refused: {exc}") from None
+    if cap is None:
+        return None
+    if chrome:
+        log_event("refused", reason="spend_unmetered")
+        raise TaskError(f"start_task refused: Stack profile {quoted(str(profile))} has a spend cap, and a chrome: true "
+                        "task runs on the login (unrouted), so its spend is not recorded and cannot be capped")
+    asked = []
+    ask = cost_controls.fetcher(provider_url, next(iter(_spend_tokens(token_file, red)), ""), _urlopen)
+
+    def fetch(ids, since):
+        asked.append(True)
+        return ask(ids, since)
+    now = time.time()
+    try:
+        t = cost_controls.totals(root, None, cap["profile"], fetch, now)
+        if not asked:
+            ask([task_id], now)             # the day's first task: prove the ledger answers before spending anything
+    except (cost_controls.SpendUnreadable, cost_controls.CapError, OSError) as exc:
+        log_event("refused", reason="spend_unreadable")
+        why = str(exc) if not isinstance(exc, OSError) else type(exc).__name__
+        raise TaskError(f"start_task refused: the recorded spend of Stack profile {cap['profile']} could not be read "
+                        f"({why}), so its cap cannot be kept; start it again when the provider answers") from None
+    over = cost_controls.judge({**cap, "per_item_usd": None}, 0.0, t["day_usd"])
+    if over:
+        log_event("refused", reason=over["reason"])
+        raise TaskError(f"start_task refused: {over['message']}")
+    return cap
+
+
+def _spend_tokens(token_file, red) -> list:
+    """The credentials the child itself will run with, for the start gate's one reading: the named token file first."""
+    toks = []
+    try:
+        toks.append(session.read_token(token_file or session.DEFAULT_TOKEN_FILE))
+    except session.SessionError:
+        pass
+    return [t for t in toks + _host_tokens() + list(getattr(red, "raw", ()) or ()) if t]
+
+
 def _origin_arg(o: dict):
     """clean_origin's output back in its input shape (a --remote start's `origin` argument), or None when empty."""
     arg = {"session": o.get("origin_session"), "project": o.get("origin_project"), "device": o.get("origin_device"),
@@ -2495,6 +2555,7 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
     root = _private_root()
     prune_errors: list = []
     prune(root, errors=prune_errors, red=red)
+    spend_cap = _spend_gate(root, task_id, stack_plan, chrome, provider_url, token_file, red)
     # Host admission is held by _start across this launch (routed and login-mode children alike).
     # Chrome still serializes its browser use independently; queued runners consume host capacity.
     if ws_spec is not None:
@@ -2591,6 +2652,12 @@ def _start_task(progress, task, cwd, orchestrator, permission_mode, allowed_tool
         with open(cmd_path, encoding="utf-8") as f:
             spec = json.load(f)
         spec["event"] = _event_fields(meta)
+        if spend_cap is not None:
+            # what the task runs under, fixed at its start: the runner keeps its own copy in memory
+            meta["spend_cap"] = spend_cap
+            spec["spend"] = {"cap": spend_cap, "table": str(cost_controls.caps_path()), "check_s": cost_controls.CHECK_S,
+                             "unreadable_max_s": cost_controls.UNREADABLE_MAX_S,
+                             "safe_point_max_s": cost_controls.SAFE_POINT_MAX_S}
         _write_json(cmd_path, spec)
         if mode_note:
             meta["permission_mode_note"] = mode_note
@@ -3348,6 +3415,11 @@ def _recover(d: str, meta: dict):
             _children_report(d, res)            # a failed sub-orchestrator: its workers are cancelled (owner default)
         _run_ended_gone_wait(d)
         res["run_ended"] = _run_ended_begin(d)  # posted by status()/list/the flush, outside this lock
+        spent = cost_controls.read_record(d)
+        if meta.get("spend_cap") and spent is not None:
+            # #137: what the dead runner last read; the ledger itself still counts it for the day
+            res["spend"] = {**{k: v for k, v in spent.items() if k != "stopping"},
+                            "source": "ledger (last reading)" if spent.get("own_usd") is not None else "unknown"}
         res["logs_unredacted"] = True           # the runner never redacted them; see status()
         res["workspace"] = _settle_workspace(d)  # the child is stopped: its folder is archived or held, never left behind
         # Its run export waits for the logs: status() exports it once it may release them (_release_recovered_logs),
@@ -3383,6 +3455,7 @@ def _release_recovered_logs(d: str, meta: dict, res: dict, red: "Redactor") -> b
     if not launch_covered(meta, red):
         return False
     stdout = os.path.join(d, "stdout.log")
+    partial = _partial(d, red)                  # `red` covers the launch credentials (checked above)
     structural_error = None
     try:
         unparsed = redact_stream_file(stdout, red)
@@ -3408,6 +3481,8 @@ def _release_recovered_logs(d: str, meta: dict, res: dict, red: "Redactor") -> b
         res["activity_error"] = f"could not read stdout.log: {type(exc).__name__}"
     res["logs_unredacted"] = False
     res["logs_redacted"] = True
+    if partial is not None:
+        res["partial_result"] = partial         # a recovered task never succeeded
     _write_json(os.path.join(d, "result.json"), res)
     return True
 
@@ -3487,6 +3562,12 @@ def status(task_id, red=None, provider_url="", token="", deadline=None) -> dict:
         out["phase"] = "queued: waiting for the host's Chrome (one browser task at a time)"
     if state == "running" and os.path.exists(os.path.join(d, "unreaped.json")):
         out.update(phase="unreaped", reason="child not reaped after SIGKILL; workspace retained")
+    spent = cost_controls.read_record(d) if state == "running" and meta.get("spend_cap") else (res or {}).get("spend")
+    if isinstance(spent, dict):
+        out["spend"] = spent                    # #137: the capped task's recorded spend, its caps and where it is from
+    if (res or {}).get("stop_reason"):
+        out["stop_reason"] = res["stop_reason"]
+    partial = (res or {}).get("partial_result")
     if state == "running":
         out["last_output_at"] = _last_output_at(d)    # progress signal for --watch (None until the child has written)
     if meta.get("depth"):
@@ -3602,6 +3683,9 @@ def status(task_id, red=None, provider_url="", token="", deadline=None) -> dict:
     out = red.deep(out)
     if result is not None and isinstance(out, dict):
         out["result"] = result
+    if isinstance(partial, dict) and not withheld and state != "succeeded" and isinstance(out, dict):
+        # prose, like the result: redacted as text (a finding may start with "[" and is not JSON to walk)
+        out["partial_result"] = {k: _text_result(red, v)[0] if isinstance(v, str) else v for k, v in partial.items()}
     return out
 
 
@@ -3756,7 +3840,7 @@ def _watch_row(task_id: str, st: dict, watched_s: float) -> dict:
     orchestrator fetches those with task_status); warnings as a count, for the same reason."""
     row = {"task_id": task_id, "state": st.get("state"), "host": st.get("host"), "elapsed_s": st.get("elapsed_s"),
            "watched_s": round(watched_s, 1)}
-    for k in ("exit_code", "timed_out", "error", "output_error", "provider_refusal", "lane", "model"):
+    for k in ("exit_code", "timed_out", "stop_reason", "error", "output_error", "provider_refusal", "lane", "model"):
         if st.get(k) is not None:
             row[k] = st[k]
     ws = st.get("workspace")
@@ -4138,6 +4222,7 @@ def list_recent(n=20, ids=None) -> list:
             _run_ended_retry(os.path.join(root, tid), res)
         rows.append({"task_id": tid, "state": state, "cwd": meta.get("cwd"), "orchestrator": meta.get("orchestrator"),
                      **({"tombstone": True} if (res or {}).get("tombstone") is True else {}),
+                     **({"stop_reason": res["stop_reason"]} if (res or {}).get("stop_reason") else {}),
                      "task_preview": meta.get("task_preview"), "host": meta.get("host"),
                      **({"workspace": meta["workspace"]} if meta.get("workspace") else {}),
                      **({"stack": stack_summary(meta["stack"])} if isinstance(meta.get("stack"), dict) else {}),
@@ -5309,6 +5394,7 @@ def build_export_record(d: str, meta: dict, res: dict, red: "Redactor", router_r
         "title": meta.get("title"), "host": meta.get("host"), "client": meta.get("client"),
         "state": classify(res), "exit_code": res.get("exit_code"), "cancelled": bool(res.get("cancelled")),
         "timed_out": bool(res.get("timed_out")),
+        **({"stop_reason": res["stop_reason"]} if res.get("stop_reason") else {}),
         "started_at": started, "ended_at": ended,
         "elapsed_s": round(ended - started, 1) if isinstance(started, (int, float)) and isinstance(ended, (int, float)) else None,
         "cwd": _home_relative(meta.get("cwd")),
@@ -6157,6 +6243,52 @@ def summarize_stream(path: str, cwd: str) -> dict:
     return out
 
 
+def collect_partial(path: str, red: "Redactor") -> dict:
+    """What a child that did not succeed had answered (#137): the text of its OWN assistant messages (subagents' and the
+    CLI's synthetic error messages excluded), the newest PARTIAL_CHARS of it in order, redacted as the prose it is
+    (redact_for_export: known credentials, secret shapes). Read BEFORE stdout.log's structural redaction, which
+    withholds a finding that starts with "["; so `red` must hold the launch credentials. The text a model was still
+    writing is not in the stream and is lost. {"text", "messages", "omitted", "truncated", "complete"}."""
+    texts = []
+    with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
+        for line in f:
+            if '"assistant"' not in line:
+                continue                        # a cheap pre-check: tool results are most of a long log
+            try:
+                ev = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(ev, dict) or ev.get("type") != "assistant" or ev.get("parent_tool_use_id"):
+                continue
+            msg = ev.get("message") if isinstance(ev.get("message"), dict) else {}
+            if msg.get("model") == SYNTHETIC_MODEL or not isinstance(msg.get("content"), list):
+                continue
+            t = "\n".join(b["text"] for b in msg["content"] if isinstance(b, dict) and b.get("type") == "text"
+                          and isinstance(b.get("text"), str)).strip()
+            if t:
+                texts.append(t)
+    kept, room, truncated = [], PARTIAL_CHARS, False
+    for t in reversed(texts):
+        if room <= 0:
+            break
+        clean, _, _, cut = redact_for_export(red, t, limit=room, prose=True)   # redacted BEFORE it is cut
+        kept.append(clean)
+        truncated = truncated or bool(cut)
+        room -= len(clean) + 2
+    return {"text": "\n\n".join(reversed(kept)), "messages": len(kept), "omitted": len(texts) - len(kept),
+            "truncated": truncated or len(kept) < len(texts), "complete": False}
+
+
+def _partial(d: str, red: "Redactor"):
+    """collect_partial of a task, None when no child ever ran. A failure is recorded: the task's own outcome stands."""
+    try:
+        return collect_partial(os.path.join(d, "stdout.log"), red)
+    except FileNotFoundError:
+        return None
+    except Exception as exc:
+        return {"error": f"could not read the child's answers: {type(exc).__name__}"}
+
+
 class _CancelledBeforeSpawn(Exception):
     pass
 
@@ -6223,7 +6355,21 @@ def _prepare_run(d: str, spec: dict) -> None:
     return push_url
 
 
-STEER_POLL_S = 1.0          # how often the runner looks for notes the child's hook marked delivered
+def _spend_monitor(d: str, spec: dict):
+    """The running spend monitor of a capped task, or None. Its readings use the child's own provider and token."""
+    sp = spec.get("spend")
+    if not isinstance(sp, dict):
+        return None
+    m = cost_controls.Monitor(
+        d, sp["cap"], cost_controls.fetcher(os.environ.get("ANTHROPIC_BASE_URL") or "",
+                                            os.environ.get("ANTHROPIC_AUTH_TOKEN") or ""),
+        check_s=sp["check_s"], unreadable_max_s=sp["unreadable_max_s"], safe_point_max_s=sp["safe_point_max_s"],
+        write=_write_json, table=sp["table"])
+    m.start()
+    return m
+
+
+STEER_POLL_S = 1.0         # how often the runner looks for notes the child's hook marked delivered
 
 
 def _log_deliveries(d: str, seen: set) -> None:
@@ -6262,7 +6408,8 @@ def _run(d: str, lock_fd=None) -> int:
         meta["runner_pid"] = os.getpid()
         _write_json(os.path.join(d, "meta.json"), meta)
     chrome_fd = None
-    push_url = None                             # the Stack push's URL, set by _prepare_run before the spawn
+    monitor = None                              # cost_controls.Monitor of a capped task (#137)
+    push_url = None                            # the Stack push's URL, set by _prepare_run before the spawn
     try:
         if spec.get("env_file"):
             _load_runner_env(spec)              # a routed launchd runner: launchd gave it no env of the task's
@@ -6290,6 +6437,7 @@ def _run(d: str, lock_fd=None) -> int:
                         flag["term"] = True         # the SIGTERM landed while Popen ran: stop the child now
                     _note_child(d, pgid)
                     deadline = time.monotonic() + max_s
+                    monitor = _spend_monitor(d, spec)
                     cancelled_marker = os.path.join(d, "cancelled")
                     while proc.poll() is None:
                         if time.monotonic() >= steer_next:
@@ -6302,6 +6450,13 @@ def _run(d: str, lock_fd=None) -> int:
                                 result["timed_out"] = True
                                 result["error"] = (f"child exceeded {max_s} s ({spec.get('max_s_env') or MAX_S_ENV}) "
                                                    "and was terminated")
+                            reaped = _stop_group(proc, pgid, grace)
+                            break
+                        if monitor is not None and monitor.due() and proc.poll() is None:
+                            # #137: stopped, never silently: the reason is the task's error and its stop_reason, and what
+                            # it did is kept (the logs, the partial result, the workspace settles as for any failed task)
+                            result["stop_reason"] = monitor.stopped_for["reason"]
+                            result["error"] = monitor.stop_message()
                             reaped = _stop_group(proc, pgid, grace)
                             break
                         time.sleep(0.1)
@@ -6326,6 +6481,8 @@ def _run(d: str, lock_fd=None) -> int:
                         reaped = _try_stop_group(proc, pgid, grace, d, result)
                 result["exit_code"] = proc.returncode
                 result["cancelled"] = flag["term"]
+                if flag["term"] and result.pop("stop_reason", None):
+                    result.pop("error", None)       # a cancel that arrived during the stop: the owner's answer stands
                 _log_deliveries(d, steer_seen)     # a note the child took in its last moments
     except _CancelledBeforeSpawn:
         result["cancelled"] = True
@@ -6357,6 +6514,7 @@ def _run(d: str, lock_fd=None) -> int:
     # Redact the child's stored output with the exact launch credentials while the runner still has them: a later
     # status call only knows the token file as it is THEN (it may have been replaced or removed).
     red = Redactor([t for t in _launch_tokens() if len(t) >= MIN_TOKEN_LEN])
+    partial = _partial(d, red)                  # #137: recorded below only if the task did not succeed
     try:
         unparsed = redact_stream_file(os.path.join(d, "stdout.log"), red)   # structural first, then the raw pass
         if unparsed:
@@ -6390,8 +6548,10 @@ def _run(d: str, lock_fd=None) -> int:
         result["output"], n = redact_record(red, out)  # fails closed: what cannot be walked is WITHHELD, and counted
         if n:
             result["redact_unparsed_lines"] = result.get("redact_unparsed_lines", 0) + n
-    if err:
-        result["output_error"] = err
+    if err and not result.get("stop_reason"):
+        result["output_error"] = err            # a child stopped at its cap prints no record: that is not a fault
+    if monitor is not None:
+        result["spend"] = monitor.finish(bool(result.get("stop_reason")), result.get("output"))
     try:
         result["activity"], n = red.deep_count(summarize_stream(os.path.join(d, "stdout.log"), spec.get("cwd") or d))
         if n:
@@ -6441,10 +6601,13 @@ def _run(d: str, lock_fd=None) -> int:
         result["workspace"] = red.tree(result["workspace"])
     result["ended_at"] = time.time()
     final = classify(result)
+    if final != "succeeded" and result["logs_redacted"] and partial is not None:
+        result["partial_result"] = partial
     started = spec.get("started_at")
     result["event_log_error"] = log_event(
         "finished", **(spec.get("event") or {}), status=final, exit_code=result["exit_code"],
         timed_out=bool(result.get("timed_out")),
+        **({"stop_reason": result["stop_reason"]} if result.get("stop_reason") else {}),
         workspace_state=ws.get("state") if isinstance(ws, dict) else None,
         **({"stack_push": ws["stack_push"]} if isinstance(ws, dict) and isinstance(ws.get("stack_push"), str) else {}),
         duration_s=round(result["ended_at"] - started, 1) if isinstance(started, (int, float)) else None)
