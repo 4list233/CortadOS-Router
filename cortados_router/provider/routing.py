@@ -1693,6 +1693,14 @@ def _choose(core, body: dict[str, Any], *, client: str, conversation_id: str, cl
                     "error": f"internal: sub/{shown_pin(pinned)} resolved to the excluded model {shown_pin(r.get('model'))}; refused "
                              "(x-cortados-exclude-model)"}
         return r
+    # The burst cool-down (provider/cooldown.py, docs/CODEX-BURST-LIMIT.md): a model a vendor rate-limited minutes ago
+    # is avoided exactly as an avoid_model is, the soft form: left out while another route clears the band, and taken
+    # (recorded as exclude_relaxed) when every qualifying route is cooling, never a refusal. After the pin branches
+    # above on purpose: a pinned request is the person's choice and is neither moved nor refused for a cool-down.
+    from cortados_router.provider import cooldown
+    cooling_models = [m for m in cooldown.models() if not hit(m) and not hit_avoided(m)]
+    if cooling_models:
+        avoided_keys |= {canonical_model(m) for m in cooling_models} | {model_key(m) for m in cooling_models}
     named = side_query_model(body)
     if named and not (route_pick is not None and route_pick.restricts):
         sensitive = request_sensitivity(body, {}, local)
@@ -1733,19 +1741,25 @@ def _choose(core, body: dict[str, Any], *, client: str, conversation_id: str, cl
             constraints["excluded_routes"] += [r for r in routes if r not in constraints["excluded_routes"]]
         constraints["notes"] = list(constraints.get("notes") or []) + [f"excluded by client: {names}"]   # select logs it with the route
     strict_routes = list(constraints.get("excluded_routes") or [])
+    all_avoided = avoided_models + cooling_models
     avoid_routes = [[p, r] for p, r in constraints["allowed_routes"]
-                    if any(model_key(r) == model_key(m) for m in avoided_models) and [p, r] not in strict_routes]
+                    if any(model_key(r) == model_key(m) for m in all_avoided) and [p, r] not in strict_routes]
     relaxed: dict[str, Any] | None = None       # set when the avoidance was given up (recorded on the routes row)
     if avoid_routes:
         constraints["excluded_routes"] = strict_routes + avoid_routes
-        constraints["notes"] = list(constraints.get("notes") or []) + [
-            "avoided (built the work under review): " + ", ".join(shown_pin(m) for m in avoided_models)]
+        notes = list(constraints.get("notes") or [])
+        if avoided_models:
+            notes.append("avoided (built the work under review): " + ", ".join(shown_pin(m) for m in avoided_models))
+        if cooling_models:
+            notes.append("avoided (cooling down after a vendor rate limit or capacity error): "
+                         + ", ".join(shown_pin(m) for m in cooling_models))
+        constraints["notes"] = notes
 
     def relax(reason: str) -> None:
         nonlocal relaxed
         constraints["excluded_routes"] = list(strict_routes)
         constraints["notes"] = list(constraints.get("notes") or []) + [f"avoidance relaxed: {reason}"]
-        relaxed = {"avoided": [shown_pin(m) for m in avoided_models], "reason": reason}
+        relaxed = {"avoided": [shown_pin(m) for m in all_avoided], "reason": reason}
     restrict = route_pick is not None and route_pick.restricts
     full_allowed = list(constraints["allowed_routes"])
     pick_models: tuple[str, ...] = ()

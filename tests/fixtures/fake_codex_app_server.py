@@ -43,7 +43,9 @@ built from this process's own `-c` overrides and `--disable` flags exactly as th
 the real 0.163.0 (tests/fixtures/codex-config-read-0.163.0.json), a top-level `code_mode` override is ignored with a
 configWarning; the yield setting lives under features.code_mode.
 thread/start with dynamicTools and no experimentalApi
-capability is refused with the real -32600 error. Token usage: every model request adds 100 input / 10 output tokens
+capability is refused with the real -32600 error. "throttle" / "at capacity" in the text: a mid-turn `error` notification
+of that kind (willRetry=True) and then silence until stdin closes; "stall": silence with no notification; with "recover"
+the turn goes on to its normal answer after the notification. Token usage: every model request adds 100 input / 10 output tokens
 to the thread total, reported as the real server does, after the tool results and after the final message.
 """
 import itertools
@@ -216,6 +218,25 @@ def run_turn(mid, params):
     if "fail" in text:
         completed(turn_id, "failed", error={"message": "You've hit your usage limit.", "codexErrorInfo": "usageLimitExceeded"})
         return
+    if "throttle" in text or "at capacity" in text or "stall" in text:
+        # The live shapes of 2026-12-03 (provider.out): the app-server reports a mid-turn error it will retry itself,
+        # then goes quiet for its retry wait (65 s, then 600 s per attempt). "stall": nothing at all arrives.
+        if "throttle" in text:
+            notify("error", {"threadId": state["thread"], "turnId": turn_id, "willRetry": True, "error": {
+                "message": "Reconnecting... 2/5", "codexErrorInfo": {"responseStreamDisconnected": {"httpStatusCode": 429}},
+                "additionalDetails": "exceeded retry limit, last status: 429 Too Many Requests", "misalignment": None}})
+        elif "at capacity" in text:
+            notify("error", {"threadId": state["thread"], "turnId": turn_id, "willRetry": True, "error": {
+                "message": "Reconnecting... 2/5", "codexErrorInfo": {"responseStreamDisconnected": {"httpStatusCode": None}},
+                "additionalDetails": "Selected model is at capacity. Please try again later.", "misalignment": None}})
+        if "recover" not in text:
+            while True:                                 # the retry wait: nothing more until the client goes away
+                msg = read()
+                if msg is None:
+                    sys.exit(0)                         # stdin closed: the bridge gave the session up
+                if interrupted(msg, turn_id):
+                    return
+        # "recover": the retry worked; the turn goes on to its normal answer
     if "leak builtin" in text:
         item(turn_id, "item/started", {"type": "commandExecution", "id": "cmd-1", "command": "ls", "status": "inProgress"})
         completed(turn_id, "completed")

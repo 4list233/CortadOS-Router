@@ -1,0 +1,361 @@
+"""A Codex request-rate refusal (429), a capacity error or a silent stall must not hold a tool-less one-shot for the
+CLI's own retry wait (measured 2026-12-03: 65 s, then 600 s per attempt, up to 29 minutes). The one-shot is served
+once on the next route that qualifies for the same band, the refused model cools down for new routing (a routing
+exclusion only, never a usage mark), running tool-using conversations are left to the CLI's retries, a pinned request is
+not moved, and no verdict is ever invented. Fakes only: tests/fixtures/fake_codex_app_server.py plays the app-server,
+tests/fixtures/fake_claude_cli.py the replacement route; no vendor CLI is opened."""
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from unittest import mock
+
+from cortados_router import core
+from cortados_router.provider import codex_bridge, cooldown, routing
+from cortados_router.provider import server as provider_server
+from cortados_router.provider.bridge import BridgeError, ThrottledTurn
+from cortados_router.provider.server import ProviderServer, Registry
+from tests.provider_fakes import setUpModule, tearDownModule  # noqa: F401  (FAKE_* reach the fake CLIs, #106)
+
+FAKE_CODEX = Path(__file__).with_name("fixtures") / "fake_codex_app_server.py"
+FAKE_CLAUDE = Path(__file__).with_name("fixtures") / "fake_claude_cli.py"
+TOKEN = "test-token"
+READ_TOOL = {"name": "Read", "description": "Read a file", "input_schema": {
+    "type": "object", "properties": {"file_path": {"type": "string"}}, "required": ["file_path"]}}
+CODEX_ROUTE = {"provider": "codex-cli", "model": "gpt-test", "band": "R2", "route_id": "r-codex",
+               "route": {"chosen": {"lane": "codex", "provider": "codex-cli", "model": "gpt-test"}}}
+CLAUDE_ROUTE = {"provider": "claude-cli", "model": "claude-test", "band": "R2", "route_id": "r-claude",
+                "route": {"chosen": {"lane": "claude", "provider": "claude-cli", "model": "claude-test"}}}
+# The live notification shapes (provider.out, 2026-12-03), as codex_bridge sees `params["error"]`.
+LIVE_429 = {"message": "Reconnecting... 2/5", "codexErrorInfo": {"responseStreamDisconnected": {"httpStatusCode": 429}},
+            "additionalDetails": "exceeded retry limit, last status: 429 Too Many Requests", "misalignment": None}
+LIVE_CAPACITY = {"message": "Reconnecting... 2/5", "codexErrorInfo": {"responseStreamDisconnected": {"httpStatusCode": None}},
+                 "additionalDetails": "Selected model is at capacity. Please try again later.", "misalignment": None}
+LIVE_403 = {"message": "Reconnecting... 2/5", "codexErrorInfo": {"responseStreamDisconnected": {"httpStatusCode": 403}},
+            "additionalDetails": "unexpected status 403 Forbidden: Unknown error", "misalignment": None}
+LIVE_TLS = {"message": "Reconnecting... 2/5", "codexErrorInfo": {"responseStreamDisconnected": {"httpStatusCode": None}},
+            "additionalDetails": "stream disconnected before completion: IO error: received fatal alert: BadRecordMac"}
+EASY = {"steps": 0, "ambiguity": 0, "blast_radius": 0, "context_size": 0, "novelty": 0, "parallelizability": 0,
+        "outward": False, "needs_clarification": False, "diversity": False, "work_kind": "code", "urgency": "now", "parts": 0}
+
+
+class BurstEndpointTests(unittest.TestCase):
+    """The provider endpoint on a codex-cli route whose app-server is rate-limited, over HTTP, fakes only."""
+
+    def setUp(self):
+        self.scratch = tempfile.mkdtemp()
+        self.argv_file = os.path.join(self.scratch, "codex-argv.json")
+        self.claude_argv_file = os.path.join(self.scratch, "claude-argv.json")
+        self.codex_home = os.path.join(self.scratch, "codex-home")
+        os.mkdir(self.codex_home)
+        Path(self.codex_home, "config.toml").write_text('model = "gpt-test"\n')
+        os.environ["FAKE_CODEX_ARGV"] = self.argv_file
+        os.environ["FAKE_CLAUDE_ARGV"] = self.claude_argv_file
+        self.settle = codex_bridge.CODEX_SETTLE_S
+        codex_bridge.CODEX_SETTLE_S = 0.3
+        # A one-shot the bridge does not give up on would hold the request for TURN_TIMEOUT_S (30 min): the tests
+        # that pin today's behaviour must fail in seconds, not minutes.
+        for p in (mock.patch.object(provider_server, "TURN_TIMEOUT_S", 6.0),
+                  mock.patch.object(codex_bridge, "ONE_SHOT_STALL_S", 1.0)):
+            p.start()
+            self.addCleanup(p.stop)
+        cooldown.reset()
+        self.addCleanup(cooldown.reset)
+        self.first, self.second = dict(CODEX_ROUTE), dict(CLAUDE_ROUTE)
+        self.calls = []                                 # every router call's keyword arguments, in order
+
+        def router(body, client, **kw):
+            self.calls.append(kw)
+            return dict(self.first if len(self.calls) == 1 else self.second)
+        self.reg = Registry(gateway_url="", token=TOKEN, claude_bin=[sys.executable, str(FAKE_CLAUDE)],
+                            codex_bin=[sys.executable, str(FAKE_CODEX)], codex_home=self.codex_home,
+                            router=router, executed=lambda route: None)
+        self.notes = []
+        self.reg.route_note = lambda rid, note: self.notes.append((rid, note)) or True
+        self.made = []                                  # every backend session the registry built
+        new = self.reg._new
+
+        def watched(*args, **kw):
+            s = new(*args, **kw)
+            self.made.append(s)
+            return s
+        self.reg._new = watched
+        self.httpd = ProviderServer(("127.0.0.1", 0), self.reg)
+        self.url = f"http://127.0.0.1:{self.httpd.server_port}"
+        self.reg.gateway_url = self.url
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        for s in list(self.reg.sessions.values()):
+            self.reg.drop(s)
+        codex_bridge.CODEX_SETTLE_S = self.settle
+        for k in ("FAKE_CODEX_ARGV", "FAKE_CLAUDE_ARGV"):
+            os.environ.pop(k, None)
+
+    def request(self, body, headers=None):
+        req = urllib.request.Request(self.url + "/v1/messages", data=json.dumps(body).encode(), method="POST",
+                                     headers={"content-type": "application/json", "authorization": f"Bearer {TOKEN}",
+                                              "user-agent": "claude-cli/2.1.336 (external, cli)", **(headers or {})})
+        return urllib.request.urlopen(req, timeout=30)
+
+    def raw(self, body, headers=None):
+        with self.request(body, headers) as r:
+            return r.headers.get("x-cortados-route"), json.loads(r.read())
+
+    def error_of(self, body):
+        try:
+            with self.request(body) as r:
+                self.fail(f"expected an HTTP error, got {r.status}")
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())["error"]["message"]
+
+    def exited(self, s, within=8.0):
+        """The backend process of `s` is gone (no leak), waited for briefly: close() gives it 5 s before SIGKILL."""
+        deadline = time.time() + within
+        while s.proc.poll() is None and time.time() < deadline:
+            time.sleep(0.05)
+        return s.proc.poll() is not None
+
+    def one_shot(self, text):
+        return {"messages": [{"role": "user", "content": text}]}
+
+    def assert_served_elsewhere(self, kind, header, reply):
+        codex, claude = self.made
+        self.assertEqual(header, "claude-cli/claude-test band=R2 id=r-claude")        # the reply names the route that answered
+        self.assertTrue(reply["content"][0]["text"].startswith("echo:"), reply)       # the replacement's own answer
+        self.assertTrue(Path(self.claude_argv_file).exists())                          # the Claude CLI really ran
+        self.assertEqual(len(self.calls), 2)
+        self.assertIn("gpt-test", self.calls[1].get("exclude_model") or "")           # never the model that refused
+        self.assertEqual(self.calls[1].get("band_window"), ("R2", "R2"))               # the S1 band is kept
+        self.assertTrue(codex._closed and claude._closed)                              # both backends closed
+        self.assertTrue(self.exited(codex) and self.exited(claude))                    # and both processes gone
+        self.assertEqual(self.reg.sessions, {})
+        self.assertEqual([rid for rid, _ in self.notes], ["r-claude", "r-codex"])
+        for _, note in self.notes:
+            self.assertIn(f"codex_burst: {kind}", note)
+            self.assertIn("gpt-test", note)
+
+    def test_a_429_on_a_one_shot_is_served_once_on_another_route(self):
+        with self.assertLogs("cortados_router.provider", level="WARNING") as logs:
+            header, reply = self.raw(self.one_shot("throttle: may `ls` run?"))
+        self.assert_served_elsewhere("rate_limit", header, reply)
+        self.assertTrue(any("codex_burst: rate_limit" in line for line in logs.output), logs.output)
+        self.assertTrue(cooldown.cooling("codex", "gpt-test"))                        # new routing avoids the model
+        self.assertFalse(cooldown.cooling("codex", "gpt-other"))                       # per model, not per lane
+
+    def test_a_capacity_error_on_a_one_shot_is_served_once_on_another_route(self):
+        header, reply = self.raw(self.one_shot("the model is at capacity: may `ls` run?"))
+        self.assert_served_elsewhere("capacity", header, reply)
+        self.assertTrue(cooldown.cooling("codex", "gpt-test"))
+
+    def test_a_silent_stall_on_a_one_shot_is_served_once_on_another_route(self):
+        t0 = time.time()
+        header, reply = self.raw(self.one_shot("stall: may `ls` run?"))
+        self.assertLess(time.time() - t0, 5.0)                                         # ONE_SHOT_STALL_S, not the turn timeout
+        self.assert_served_elsewhere("stall", header, reply)
+        self.assertFalse(cooldown.cooling("codex", "gpt-test"))                        # a stall is no rate-limit evidence
+
+    def test_the_replacement_keeps_the_clients_own_exclusions(self):
+        header, reply = self.raw(self.one_shot("throttle: may `ls` run?"),
+                                 headers={provider_server.EXCLUDE_MODEL_HEADER: "claude-opus-5-5",
+                                          routing.AVOID_MODEL_HEADER: "claude-sonnet-5"})
+        self.assert_served_elsewhere("rate_limit", header, reply)
+        excluded = set((self.calls[1].get("exclude_model") or "").split(","))
+        self.assertEqual(excluded, {"claude-opus-5-5", "gpt-test"})
+        self.assertEqual(self.calls[1].get("avoid_model"), "claude-sonnet-5")
+
+    def test_a_pinned_one_shot_is_not_moved(self):
+        self.first = dict(CODEX_ROUTE, band="pin", pinned=True)
+        header, reply = self.raw(self.one_shot("throttle recover: may `ls` run?"))
+        self.assertEqual(header, "codex-cli/gpt-test band=pin id=r-codex")
+        self.assertEqual(reply["content"][0]["text"], "echo: throttle recover: may `ls` run?")   # Codex's own answer
+        self.assertEqual(len(self.calls), 1)                                           # never routed again
+        self.assertFalse(Path(self.claude_argv_file).exists())
+        self.assertEqual(len(self.made), 1)
+        self.assertTrue(cooldown.cooling("codex", "gpt-test"))                        # the evidence still counts
+
+    def test_a_tool_using_conversation_is_left_to_the_cli_retries(self):
+        header, reply = self.raw({"tools": [READ_TOOL], "messages": [{"role": "user", "content": "throttle recover"}]})
+        self.assertEqual(header, "codex-cli/gpt-test band=R2 id=r-codex")
+        self.assertEqual(reply["content"], [{"type": "text", "text": "echo: throttle recover"}])
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(len(self.made), 1)
+        self.assertEqual(len(self.reg.sessions), 1)                                    # the conversation is untouched
+        self.assertTrue(self.made[0].proc.poll() is None and not self.made[0]._closed)
+        self.assertTrue(cooldown.cooling("codex", "gpt-test"))
+        self.assertEqual(self.notes, [])
+
+    def test_no_verdict_is_invented_when_no_other_route_qualifies(self):
+        self.second = {"error": "every route is spent"}
+        code, message = self.error_of(self.one_shot("throttle: may `ls` run?"))
+        self.assertIn(code, (502, 529))
+        self.assertNotIn("echo", message)
+        self.assertEqual(len(self.calls), 2)
+        self.assertFalse(Path(self.claude_argv_file).exists())
+        [codex] = self.made
+        self.assertTrue(codex._closed and self.exited(codex))
+        self.assertEqual(self.reg.sessions, {})
+
+    def test_a_failed_replacement_is_an_error_never_a_verdict(self):
+        self.second = dict(CLAUDE_ROUTE)
+        with mock.patch.dict(os.environ, {"FAKE_CLAUDE_STALL": "1"}):                 # the replacement CLI hangs
+            code, message = self.error_of(self.one_shot("throttle: may `ls` run?"))
+        self.assertIn(code, (502, 529))
+        self.assertNotIn("echo", message)
+        codex, claude = self.made
+        self.assertTrue(codex._closed and claude._closed and self.exited(codex) and self.exited(claude))
+
+    def test_a_completed_codex_turn_ends_the_models_cool_down(self):
+        cooldown.note("codex", "gpt-test", "rate_limit")
+        self.raw({"tools": [READ_TOOL], "messages": [{"role": "user", "content": "hi"}]})
+        self.assertFalse(cooldown.cooling("codex", "gpt-test"))
+
+
+class ThrottleKindTests(unittest.TestCase):
+    def test_the_live_shapes_are_classified(self):
+        self.assertEqual(codex_bridge.throttle_kind(LIVE_429), "rate_limit")
+        self.assertEqual(codex_bridge.throttle_kind(LIVE_CAPACITY), "capacity")
+        self.assertEqual(codex_bridge.throttle_kind({"additionalDetails": "exceeded retry limit, last status: 429 Too Many Requests"}),
+                         "rate_limit")
+        for other in (LIVE_403, LIVE_TLS, {"message": "x", "codexErrorInfo": "usageLimitExceeded"},
+                      {"message": "request timed out"}, {}, None, "429"):
+            self.assertIsNone(codex_bridge.throttle_kind(other), other)
+
+    def test_the_failure_is_categorised_for_the_record(self):
+        diag = provider_server.failure_diagnostic(codex_bridge.CodexThrottled("rate_limit", "gpt-test"))
+        self.assertTrue(diag.startswith("codex_throttled: "), diag)
+        self.assertNotIn("gpt-test", diag)                                             # fixed text, never the model
+        diag = provider_server.failure_diagnostic(codex_bridge.CodexThrottled("stall", "gpt-test"))
+        self.assertTrue(diag.startswith("backend_timeout: "), diag)
+        exc = codex_bridge.CodexThrottled("capacity", "gpt-test")
+        self.assertIsInstance(exc, ThrottledTurn)
+        self.assertIsInstance(exc, BridgeError)
+        self.assertEqual((exc.kind, exc.model), ("capacity", "gpt-test"))
+
+
+class CooldownTests(unittest.TestCase):
+    def setUp(self):
+        cooldown.reset()
+        self.addCleanup(cooldown.reset)
+
+    def test_a_note_starts_a_cool_down_for_that_model_only(self):
+        window = cooldown.note("codex", "gpt-6-astra", "rate_limit", now=1000.0)
+        self.assertEqual(window, cooldown.BASE_S)
+        self.assertTrue(cooldown.cooling("codex", "gpt-6-astra", now=1000.0 + cooldown.BASE_S - 1))
+        self.assertFalse(cooldown.cooling("codex", "gpt-6-astra", now=1000.0 + cooldown.BASE_S))
+        self.assertFalse(cooldown.cooling("codex", "gpt-5.6-luna", now=1000.0))
+        self.assertFalse(cooldown.cooling("codex#b", "gpt-6-astra", now=1000.0))
+        self.assertEqual(cooldown.models(now=1000.0), ["gpt-6-astra"])
+        self.assertEqual(cooldown.models(now=1000.0 + cooldown.BASE_S), [])
+
+    def test_repeated_refusals_lengthen_the_cool_down_up_to_the_cap(self):
+        windows, t = [], 1000.0
+        for _ in range(6):
+            windows.append(cooldown.note("codex", "m", "rate_limit", now=t))
+            t += windows[-1]                            # refused again as soon as it is tried again
+        self.assertEqual(windows, [120.0, 240.0, 480.0, 600.0, 600.0, 600.0])
+        self.assertEqual(cooldown.MAX_S, 600.0)       # the vendor's own retry cadence, never longer
+
+    def test_a_refusal_long_after_the_last_starts_over(self):
+        cooldown.note("codex", "m", "rate_limit", now=1000.0)
+        cooldown.note("codex", "m", "rate_limit", now=1000.0 + cooldown.BASE_S)
+        self.assertEqual(cooldown.note("codex", "m", "rate_limit", now=1000.0 + cooldown.BASE_S + cooldown.MEMORY_S + 300),
+                         cooldown.BASE_S)
+
+    def test_a_completed_turn_clears_the_record(self):
+        cooldown.note("codex", "m", "rate_limit", now=1000.0)
+        cooldown.note("codex", "m", "rate_limit", now=1200.0)
+        self.assertTrue(cooldown.clear("codex", "m"))
+        self.assertFalse(cooldown.cooling("codex", "m", now=1201.0))
+        self.assertFalse(cooldown.clear("codex", "m"))
+        self.assertEqual(cooldown.note("codex", "m", "capacity", now=1300.0), cooldown.BASE_S)   # strikes reset too
+
+    def test_entries_describe_the_state_for_the_record(self):
+        cooldown.note("codex", "m", "capacity", now=1000.0)
+        [e] = cooldown.entries(now=1000.0)
+        self.assertEqual((e["lane"], e["model"], e["kind"], e["strikes"]), ("codex", "m", "capacity", 1))
+        self.assertEqual(e["left_s"], cooldown.BASE_S)
+
+
+class CooldownRoutingTests(unittest.TestCase):
+    """The cool-down is a routing exclusion of the soft kind (routing._choose's avoidance, #95): avoided while another
+    route clears the band, relaxed and recorded when none does, never a refusal, never a usage mark."""
+
+    def setUp(self):
+        self._keep = (core.STATE, core.lane_health, core.decide)
+        core.STATE = Path(tempfile.mkdtemp(prefix="cortados-codex-burst-"))     # never the live router.db
+        core.lane_health = lambda: {}
+        core.decide = lambda text, ctx=None: {"answers": dict(EASY), "degraded": False, "engine": "s1-test", "engine_ms": 1}
+        routing.execution_routing._scores.clear()
+        cooldown.reset()
+        self.addCleanup(cooldown.reset)
+
+    def tearDown(self):
+        core.STATE, core.lane_health, core.decide = self._keep
+
+    def choose(self, conversation_id, **kw):
+        body = {"model": "cortados", "messages": [{"role": "user", "content": "rename a variable"}]}
+        return routing.choose(core, body, client="claude-cli", conversation_id=conversation_id, claude_bin="python3",
+                              codex_bin="python3", **kw)
+
+    def hard_rules(self, r):
+        with sqlite3.connect(core.STATE / "router.db") as db:
+            row = db.execute("SELECT hard_rules, exclude_relaxed FROM routes WHERE turn_id=?", (r["route_id"],)).fetchone()
+        return json.loads(row[0]), (json.loads(row[1]) if row[1] else None)
+
+    def test_a_cooling_model_is_avoided_while_another_route_qualifies(self):
+        free = self.choose("free")
+        self.assertNotIn("error", free)
+        lane = free["route"]["chosen"]["lane"]
+        cooldown.note(lane, free["model"], "rate_limit")
+        routing.execution_routing._scores.clear()
+        kept_off = self.choose("kept-off")
+        self.assertNotIn("error", kept_off)
+        self.assertNotEqual(routing.model_key(kept_off["model"]), routing.model_key(free["model"]))
+        self.assertNotIn("exclude_relaxed", kept_off)
+        rules, relaxed = self.hard_rules(kept_off)
+        self.assertTrue(any("cooling down" in rule and free["model"] in rule for rule in rules), rules)
+        self.assertIsNone(relaxed)
+
+    def test_when_every_qualifying_route_is_cooling_the_least_bad_one_is_taken_and_recorded(self):
+        free = self.choose("free")
+        self.assertNotIn("error", free)
+        lane, model = free["route"]["chosen"]["lane"], free["model"]
+        cooldown.note(lane, model, "rate_limit")
+        routing.execution_routing._scores.clear()
+        with mock.patch.object(routing, "served_routes", return_value=((free["provider"], model),)):
+            r = self.choose("only-one")
+        self.assertNotIn("error", r)                                                   # never a refusal
+        self.assertEqual(routing.model_key(r["model"]), routing.model_key(model))
+        self.assertEqual(r["exclude_relaxed"]["avoided"], [model])
+        self.assertIn(r["exclude_relaxed"]["reason"], ("no other route available", "no other route clears the band"))
+        _, relaxed = self.hard_rules(r)
+        self.assertEqual(relaxed, r["exclude_relaxed"])
+
+    def test_a_pin_to_a_cooling_model_still_runs(self):
+        served = sorted(m for p, m in routing.served_routes(core) if p == "codex-cli")
+        self.assertTrue(served)
+        cooldown.note("codex", served[0], "rate_limit")
+        body = {"model": f"sub/{served[0]}", "messages": [{"role": "user", "content": "x"}]}
+        r = routing.choose(core, body, client="claude-cli", conversation_id="pin", claude_bin="python3", codex_bin="python3")
+        self.assertNotIn("error", r)
+        self.assertEqual((r["model"], r["pinned"]), (served[0], True))
+
+    def test_the_cool_down_marks_no_usage(self):
+        from cortados_router import scarcity
+        with mock.patch.object(scarcity, "_write_cache", side_effect=AssertionError("a cool-down must not touch the usage cache")):
+            cooldown.note("codex", "gpt-6.1-sol", "rate_limit")
+            self.assertTrue(cooldown.cooling("codex", "gpt-6.1-sol"))
+
+
+if __name__ == "__main__":
+    unittest.main()

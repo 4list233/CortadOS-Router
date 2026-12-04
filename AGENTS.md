@@ -119,6 +119,11 @@ is the long form.
   `dashboard.html` (`GET /dashboard`). `dashboard_auth.py` is the dashboard's password login (CLI `set-password` /
   `clear-password` / `status` / `logout-all`; sessions open only the read views and `local:switch` through
   `Handler._owner_or_session`, never the model endpoints; README "Dashboard password").
+  `quota_move.py` is the one bounded re-route of a turn the vendor refused: a used-up quota (marked, the lane kept out,
+  history preserved) and, since 2026-12-03, a tool-less one-shot Codex rate-limited (429), had no capacity for or left
+  silent for `codex_bridge.ONE_SHOT_STALL_S` (`bridge.ThrottledTurn`: served once elsewhere in the same S1 band, the
+  model excluded, nothing marked); `cooldown.py` then keeps new routing off that model for 120-600 s through
+  `routing._choose`'s soft avoidance (never a pin, never the usage cache); docs/CODEX-BURST-LIMIT.md.
   `provider/vendor_lanes_config.py` — fail-closed per-lane auto/pin switches (default off, no CLI probes).
   `provider/vendor_lane.py` — one stateless vendor turn, lazy adapter factory, text-tool corrective retry and cleanup.
 - `tables/` — routing table, budgets, generated model scores and tiers (`*.generated.json` are built
