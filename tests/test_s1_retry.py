@@ -6,6 +6,7 @@ import http.client
 import json
 import socket
 import unittest
+from unittest import mock
 import urllib.error
 
 from cortados_router import core
@@ -47,6 +48,52 @@ class S1RetryTests(unittest.TestCase):
         core.urllib.request.urlopen = fake
         core.S1_BREAKER.reset()                                  # each case alone: repeated timeouts open it (#132)
         return core.decide_s1("do a thing"), calls["n"]
+
+    def test_deadline_bounds_backoff_and_prevents_late_attempt(self):
+        clock, calls = [100.0], []
+        def opened(req, timeout=None):
+            calls.append(timeout)
+            clock[0] += 0.05
+            raise ConnectionResetError("reset")
+        def sleep(delay):
+            clock[0] += delay
+        token = core.S1_UNTIL.set(100.15)
+        self.addCleanup(core.S1_UNTIL.reset, token)
+        core.S1_RETRY_BACKOFF_S = 0.3
+        with mock.patch.object(core.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(core.time, "sleep", sleep), \
+                mock.patch.object(core.urllib.request, "urlopen", opened):
+            result = core.decide_s1("deadline")
+        self.assertTrue(result["degraded"])
+        self.assertEqual(len(calls), 1)
+        self.assertLessEqual(clock[0], 100.15)
+
+    def test_retry_uses_remaining_deadline_in_socket_and_header(self):
+        clock, calls = [100.0], []
+        def opened(req, timeout=None):
+            calls.append((timeout, float(req.get_header("X-request-timeout-s"))))
+            if len(calls) == 1:
+                clock[0] += 0.08
+                raise ConnectionResetError("reset")
+            return _Resp(GOOD)
+        token = core.S1_UNTIL.set(100.15)
+        self.addCleanup(core.S1_UNTIL.reset, token)
+        with mock.patch.object(core.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(core.urllib.request, "urlopen", opened):
+            result = core.decide_s1("deadline")
+        self.assertFalse(result["degraded"])
+        self.assertEqual(len(calls), 2)
+        for timeout, header in calls:
+            self.assertAlmostEqual(timeout, header)
+        self.assertAlmostEqual(calls[1][0], 0.07)
+
+    def test_expired_deadline_starts_no_s1_attempt(self):
+        token = core.S1_UNTIL.set(0.0)
+        self.addCleanup(core.S1_UNTIL.reset, token)
+        with mock.patch.object(core.urllib.request, "urlopen", return_value=_Resp(GOOD)) as opened:
+            result = core.decide_s1("expired")
+        self.assertTrue(result["degraded"])
+        opened.assert_not_called()
 
     def test_transient_then_success_is_not_degraded(self):
         res, n = self._run([urllib.error.URLError(ConnectionRefusedError(61, "Connection refused")), GOOD])  # urlopen wraps the OSError

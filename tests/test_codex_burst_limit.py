@@ -153,6 +153,16 @@ class BurstEndpointTests(unittest.TestCase):
             self.assertIn(f"codex_burst: {kind}", note)
             self.assertIn("gpt-test", note)
 
+    def test_burst_fallback_excludes_only_the_refused_account_route(self):
+        self.first = dict(CODEX_ROUTE, provider="codex-cli#b", account="b", config_dir=self.codex_home,
+                          route={"chosen": {"lane": "codex#b", "provider": "codex-cli#b", "model": "gpt-test"}})
+        with self.assertLogs("cortados_router.provider", level="WARNING"):
+            self.raw(self.one_shot("throttle: may ls run?"))
+        self.assertEqual(self.calls[1].get("exclude_route"), ("codex-cli#b", "gpt-test"))
+        self.assertNotIn("gpt-test", self.calls[1].get("exclude_model") or "")
+        self.assertTrue(cooldown.cooling("codex#b", "gpt-test"))
+        self.assertFalse(cooldown.cooling("codex", "gpt-test"))
+
     def test_a_429_on_a_one_shot_is_served_once_on_another_route(self):
         with self.assertLogs("cortados_router.provider", level="WARNING") as logs:
             header, reply = self.raw(self.one_shot("throttle: may `ls` run?"))
