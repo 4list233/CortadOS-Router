@@ -167,7 +167,7 @@ class ModelGuard(unittest.TestCase):
         self.assertEqual(br.compare(base, worse)[0], [])                        # lanes and cost alone see nothing
         new = scored(f=80, g=78, weak=85, other=60)                             # a source inflated the weak family
         problems = " ".join(br.guard(self.OLD, new, base, worse)[0])
-        for want in ("on average", "change model family", "weak/code moves", "decisions lose more than"):
+        for want in ("on average", "change model family", "weak/code rises", "decisions lose more than"):
             self.assertIn(want, problems)
 
     def test_small_quality_drop_and_few_changes_pass(self):
@@ -197,7 +197,9 @@ class ModelGuard(unittest.TestCase):
     def test_a_uniform_rescale_is_not_a_jump(self):
         base = picks(600, 400)
         self.assertEqual(br.guard(self.OLD, scored(f=60, g=58, weak=20, other=40), base, base)[0], [])
-        self.assertIn("f/code moves", " ".join(br.guard(self.OLD, scored(f=95, g=78, weak=40, other=60), base, base)[0]))
+        self.assertIn("f/code rises", " ".join(br.guard(self.OLD, scored(f=95, g=78, weak=40, other=60), base, base)[0]))
+        problems, numbers = br.guard(self.OLD, scored(f=65, g=78, weak=40, other=60), base, base)
+        self.assertEqual((problems, numbers["family_jumps"]), ([], {"f/code": -15.0, "f/general": -15.0}))   # a fall: reported, quality checks decide
 
 
 class Baseline(unittest.TestCase):

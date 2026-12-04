@@ -29,8 +29,9 @@ exports, starts the exported copy and waits.
   points, raise estimated cost by at most 10 %, and lose no route or price;
 - the chosen models keep their quality, measured on the CURRENT set's scale (so a source that inflates a weak family
   cannot pass it off): the mean chosen index falls by at most 2 points, at most 5 % of decisions lose more than 5 points,
-  at most 25 % of decisions change model family, and no chosen family's index moves more than 10 points beyond the
-  median move of all families (a uniform rescale is not a jump);
+  at most 25 % of decisions change model family, and no chosen family's index rises more than 10 points beyond the
+  median move of all families (a uniform rescale is not a jump; a larger fall is reported, and the checks before it
+  see where that family's traffic goes);
 - a family the current set does not know takes at most 15 % of decisions. Its quality is placed on the current scale by
   the median move and must pass the checks above. Beyond 15 % the night keeps the tables and names the family;
   `accept <family>` lifts only the share limit, never the quality checks;

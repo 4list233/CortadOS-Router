@@ -48,7 +48,7 @@ NIGHT = {"lane_points": 10.0, "cost_rise": 0.10,
          "big_drop": 5.0, "big_drop_share": 0.05,   # ... and at most 5 % of decisions may lose more than 5 points each
          "model_change": 0.25,      # at most a quarter of decisions may change model family
          "new_share": 0.15,         # a family the older set does not know may take at most 15 % of decisions (see accept)
-         "family_jump": 10.0}       # a chosen family's index may move at most 10 points beyond the median move of all
+         "family_jump": 10.0}       # a chosen family's index may rise at most 10 points beyond the median move of all
 # ... and against a fixed baseline at most BASELINE_DAYS old, so small nightly moves cannot add up without limit
 DRIFT = {"lane_points": 20.0, "cost_rise": 0.20, "mean_drop": 4.0, "big_drop": 5.0, "big_drop_share": 0.10,
          "model_change": 0.50, "new_share": 0.40, "family_jump": 20.0}
@@ -213,8 +213,9 @@ def guard(old_scores, new_scores, old_picks, new_picks, limits=NIGHT, accepted=(
         if f not in accepted and c > limits["new_share"] * n:
             problems.append(f"{label}: new family {f} takes {c} of {n} decisions (limit {limits['new_share']:.0%}; "
                             f"band_refresh.py accept {f} lets it in)")
-    for k, j in jumps.items():
-        problems.append(f"{label}: {k} moves {j:+g} points beyond the median move (limit {limits['family_jump']:g})")
+    for k, j in jumps.items():                   # a fall is only reported: the quality checks above see where its traffic goes
+        if j > 0:
+            problems.append(f"{label}: {k} rises {j:+g} points beyond the median move (limit {limits['family_jump']:g})")
     return problems, {"mean_quality_drop": round(mean_drop, 2), "big_drops": big, "family_changes": changed,
                       "new_families": dict(newcomers), "median_move": {u: round(v, 2) for u, v in shift.items()},
                       "family_jumps": jumps}
