@@ -1,0 +1,42 @@
+# Uses Docker's built-in frontend: no external frontend image or registry login needed.
+# cortados-harness-cursor: cortados-task + the pinned cursor-agent package (docs/HYBRID-HARNESS.md).
+# Built only by `python3 -B -m cortados_router.native_harness image build`, which passes every ARG from
+# integrations/container/cursor-pins.json and labels the image with that file's hash. Owner-run: it downloads.
+#
+# Checksum rule: while the pin for this architecture is "pending-first-build" the build RECORDS the package's SHA-256
+# in /opt/cortados/cursor-agent.sha256 (copied into the pin file by `image record`, reviewed and committed); once a
+# checksum is pinned the build ENFORCES it and fails on any difference. The launcher refuses to run while the pin for
+# the host's architecture is pending, so a recording build is never used for a task.
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+ARG CURSOR_VERSION
+ARG CURSOR_URL
+ARG CURSOR_SHA256
+USER root
+RUN set -eu; \
+    test -n "$CURSOR_VERSION" && test -n "$CURSOR_URL" && test -n "$CURSOR_SHA256"; \
+    case "$CURSOR_URL" in "https://downloads.cursor.com/lab/$CURSOR_VERSION/linux/"*"/agent-cli-package.tar.gz") ;; \
+      *) echo "unexpected package URL" >&2; exit 1 ;; esac; \
+    curl -fsSL --proto '=https' --tlsv1.2 "$CURSOR_URL" -o /tmp/agent-cli-package.tar.gz; \
+    actual="$(sha256sum /tmp/agent-cli-package.tar.gz | cut -d' ' -f1)"; \
+    if [ "$CURSOR_SHA256" = "pending-first-build" ]; then \
+      echo "CURSOR_PACKAGE_SHA256=$actual"; \
+    else \
+      printf '%s  /tmp/agent-cli-package.tar.gz\n' "$CURSOR_SHA256" | sha256sum -c -; \
+    fi; \
+    mkdir -p /opt/cortados /tmp/cursor-unpack; \
+    printf '%s\n' "$actual" > /opt/cortados/cursor-agent.sha256; \
+    tar -xzf /tmp/agent-cli-package.tar.gz -C /tmp/cursor-unpack --no-same-owner; \
+    entries="$(find /tmp/cursor-unpack -maxdepth 3 -type f -name cursor-agent)"; \
+    test "$(printf '%s\n' "$entries" | grep -c .)" = 1 || { echo "expected one cursor-agent entry point" >&2; exit 1; }; \
+    mv "$(dirname "$entries")" /opt/cursor-agent; \
+    rm -rf /tmp/agent-cli-package.tar.gz /tmp/cursor-unpack; \
+    chown -R root:root /opt/cursor-agent; chmod -R go-w /opt/cursor-agent; \
+    ln -s /opt/cursor-agent/cursor-agent /usr/local/bin/cursor-agent; \
+    mkdir -p /work /home/agent /login; \
+    chown 1000:1000 /work /home/agent /login; chmod 0700 /work /home/agent /login
+# The mount points above exist so a new named volume mounted there takes their owner (uid 1000) and mode.
+ENV DISABLE_AUTOUPDATER=1 NO_OPEN_BROWSER=1 AGENT_CLI_CREDENTIAL_STORE=file
+USER cortados
+WORKDIR /work
+CMD ["/bin/true"]
