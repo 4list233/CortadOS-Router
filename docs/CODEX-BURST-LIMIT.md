@@ -69,7 +69,11 @@ So the shortest wait is **60 s**, and that is what must be met.
    `x-cortados-avoid-model` are kept, and the old route's S1 band is passed as the band window so the replacement
    qualifies for the same band (a route pick's own window takes precedence). If nothing qualifies the client gets the
    same retryable 529 a full quota does. The replacement's answer is the reply; a failed replacement is a 502/529.
-   Nothing is ever answered on the model's behalf.
+   Nothing is ever answered on the model's behalf. The move ends at the **client's own wait**, counted from the
+   request's arrival (`timeouts.client_wait_s`, the formula above on the request's chars / 4 estimate): it covers the
+   slot wait, the re-route, the replacement's start-up and its turn. Past it the replacement's process tree is stopped,
+   its admission slot released and the retryable error returned; with no time left nothing is started, a child side
+   query's subscription fallback included. Conversations with tools and pinned requests keep the provider's turn limit.
 2. **Cool-down** (`provider/cooldown.py`): after a 429, a capacity error **or a stall** on (lane, model), new
    conversations and one-shots avoid that model through `routing._choose`'s soft avoidance, the #95 `avoid_model`
    mechanism: left out while another route clears the band, taken when every qualifying route is cooling, recorded as
@@ -119,6 +123,11 @@ So the shortest wait is **60 s**, and that is what must be met.
 - The lane in the key is the route's lane (`codex`); a second Codex account would cool separately, which matches the
   evidence for a per-model limit but is unproven for a second account.
 - The client's wait is read from version 2.1.336; a later version may differ. The retry count can be set by the vendor.
+- The wire does not tell a safety check from any other tool-less request, so a moved `route_task` subtask (client limit
+  300 s) or a long summary gets the same 60-120 s in all and then a retryable error.
+- The client's wait uses the larger of its own estimate and the main loop's context; the provider sees the request only,
+  so it can stop a replacement up to 60 s before the client would.
+- A re-route given up at the deadline ends on its own thread (S1's timeout is 15 s); its route row stays, nothing is started.
 - A turn that sends an event and then goes quiet is timed from that event, so it can pass the client's wait.
 - A clean turn ends the cool-down for everyone. In an intermittent throttle the model can be cooled and cleared
   repeatedly; each time costs the checks then waiting up to 25 s.

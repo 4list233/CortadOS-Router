@@ -72,7 +72,7 @@ from cortados_router.provider.bridge import (BridgeError, BridgeSession, ToolWai
                                              exit_text, marker_allowed, pause_marker)
 from cortados_router.provider.codex_bridge import CodexSession
 from cortados_router.provider import transcripts
-from cortados_router.provider.timeouts import IDLE_S, TOOL_WAIT_S, TURN_TIMEOUT_S, effective_tool_wait
+from cortados_router.provider.timeouts import IDLE_S, TOOL_WAIT_S, TURN_TIMEOUT_S, client_wait_s, effective_tool_wait
 
 DEFAULT_PORT = 8432                                     # next to S1's 8431
 # A turn covers the model's thinking until it finishes or asks for a tool; long agentic turns run minutes.
@@ -1307,7 +1307,7 @@ class Registry:
         self._admit(True, memory, take, self.release_opening)
 
     def reserve_transient(self, kind: str | None = None, *, side: bool = False,
-                          memory: bool = True) -> "admission.Backend":
+                          memory: bool = True, until: float | None = None) -> "admission.Backend":
         """Reserve one transient backend (a one-shot, a search, a vendor turn), by weight; release_transient gives it
         back. `side`: a tool-less side query of a child run, which has the reserved lane and no memory floor. The caller
         vouches for that (Handler._side_lane)."""
@@ -1316,6 +1316,7 @@ class Registry:
             self._admit(False, memory, lambda: self._backends.append(b), lambda: self.release_transient(b))
             return b
         end = time.monotonic() + admission.SIDE_WAIT_S
+        end = end if until is None else min(end, until)
         while True:
             with self._lock:
                 b.side = self._totals_locked().side < admission.SIDE_LANE_SLOTS
@@ -1424,17 +1425,19 @@ class Registry:
         return overlap
 
     @contextlib.contextmanager
-    def moving(self, old, *, one_shot: bool):
+    def moving(self, old, *, one_shot: bool, until: float | None = None):
         """A quota move of `old` (quota_move.move), which runs on the turn's worker thread: what starts inside belongs to
         old's run (docs/RUN-ENDED.md) and is one admitted backend (docs/BACKEND-ADMISSION.md), a replacement as a
         rebuild's or, for a one-shot, a transient of the same lane. Yields that backend; a replacement that publish_move
-        did not bind gives its opening back here. The memory floor does not apply to a conversation that moves."""
+        did not bind gives its opening back here. The memory floor does not apply to a conversation that moves.
+        `until` (monotonic): a one-shot waits for a side-lane slot no longer than that."""
         run_id = getattr(old, "run_id", None)
         if run_id and self.run_is_ended(run_id):
             raise RunEnded(RUN_ENDED_MESSAGE)           # before routing, so before any quota
         with run_procs.scope(self, run_id):
             if one_shot:
-                b = self.reserve_transient(side=bool(getattr(getattr(old, "admitted", None), "side", False)), memory=False)
+                b = self.reserve_transient(side=bool(getattr(getattr(old, "admitted", None), "side", False)), memory=False,
+                                           until=until)
                 try:
                     with run_procs.holding(b):
                         yield b
@@ -3432,6 +3435,7 @@ class Handler(BaseHTTPRequestHandler):
         self._error(404, "not_found_error", redact_query(self.path))
 
     def do_POST(self):
+        self._arrived = time.monotonic()                # the client's own wait is measured from here (_quota_fallback)
         self._authed, self._bridge = False, None
         self._office_tags = {}
         self._office_origin = None
@@ -4450,9 +4454,15 @@ class Handler(BaseHTTPRequestHandler):
         """Retry a full manual-reset pool once through normal policy, with history; or a tool-less one-shot a vendor
         rate-limited or stalled (quota_move.throttled), once on another route: `exclude_also` keeps the refused model
         out on top of the client's exclusions, `band` is the old route's S1 band, kept when the request gave no window
-        of its own (a route pick's window already bounds it)."""
+        of its own (a route pick's window already bounds it).
+        A movable one-shot (tool-less, not pinned) is bounded by its client's own wait from the request's arrival
+        (timeouts.client_wait_s), not by the provider's turn limit; past it nothing further is started for it, a child
+        side query's subscription fallback included."""
         from cortados_router.provider import quota_move
         reg = self.server.registry
+        until = None
+        if one_shot and not (getattr(session, "route", None) or {}).get("pinned"):
+            until = self._arrived + client_wait_s(routing.request_fit(wire.routing_body(body))["input_tokens"])
         def choose(exclude_also: str | None = None, band: str | None = None):
             if reg.router is None:
                 return {"error": "no router"}
@@ -4497,8 +4507,13 @@ class Handler(BaseHTTPRequestHandler):
                 if key in (session.route or {}):
                     route = {**route, key: session.route[key]}
             return route
-        return quota_move.move(reg, session, turn, body, wire, error, choose=choose,
-                               timeout=timeout, one_shot=one_shot)
+        try:
+            return quota_move.move(reg, session, turn, body, wire, error, choose=choose,
+                                   timeout=timeout, one_shot=one_shot, until=until)
+        except quota_move.QuotaUnavailable:
+            if until is not None and time.monotonic() >= until:
+                self._side_query_fallback_allowed = False
+            raise
 
     def _refusal_fallback(self, session, turn, body: dict[str, Any], result, *, created: bool, one_shot: bool,
                           wire: Wire, why_out: list[str] | None = None):
