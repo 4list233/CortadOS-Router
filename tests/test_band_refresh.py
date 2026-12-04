@@ -12,6 +12,7 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -702,6 +703,32 @@ class OneGeneration(unittest.TestCase):
         with mock.patch.object(routing, "_choose", fake_choose):
             routing.choose(core, {"model": "cortados"}, client="c", conversation_id="x")
         self.assertEqual(set(seen), {"A"})
+
+    def test_another_threads_reload_never_mixes_generations(self):
+        """Thread B loads set B after this decision pinned set A and before its first read returns: every read is A."""
+        from cortados_router import core
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        a, b = d / "a.json", d / "b.json"
+        a.write_text(json.dumps({"generated": "A"}))
+        b.write_text(json.dumps({"generated": "B"}))
+        published, other = [a], []
+
+        class Pin(list):
+            def append(self, scores):
+                super().append(scores)
+                published[0] = b                                   # the refresh lands here, and thread B reads it
+                t = threading.Thread(target=lambda: other.append(core.model_scores()["generated"]), daemon=True)
+                t.start()
+                t.join(10)
+        with mock.patch.object(core, "_scores_cache", None), mock.patch.object(core, "scores_path", lambda: published[0]):
+            token = core._scores_pin.set(Pin())
+            try:
+                seen = [core.model_scores()["generated"] for _ in range(3)]
+            finally:
+                core._scores_pin.reset(token)
+        self.assertEqual(other, ["B"])                             # the other thread did replace the shared cache
+        self.assertEqual(seen, ["A", "A", "A"])
 
 
 @unittest.skipUnless(os.path.exists("/usr/bin/python3"), "needs /usr/bin/python3")

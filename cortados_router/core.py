@@ -403,11 +403,12 @@ def model_scores() -> dict[str, Any] | None:
     try:
         p = scores_path()
         m = p.stat().st_mtime
-        if not _scores_cache or _scores_cache[:2] != (str(p), m):
-            _scores_cache = (str(p), m, json.loads(p.read_text()))
+        cached = _scores_cache                  # read once: another thread may replace the global at any point below
+        if not cached or cached[:2] != (str(p), m):
+            _scores_cache = cached = (str(p), m, json.loads(p.read_text()))
         if pin is not None:
-            pin.append(_scores_cache[2])
-        return _scores_cache[2]
+            pin.append(cached[2])
+        return cached[2]
     except Exception:
         return None
 
