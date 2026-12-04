@@ -1,7 +1,11 @@
 {
-  "_comment": "Copy to tables/accounts.json (git-ignored; holds machine-local config-dir paths). Lists accounts per vendor. The first account keeps the bare lane name ('claude'); others become '<vendor>#<id>' (e.g. 'claude#b'). The router meters each account's real usage from its own login and routes between them by scarcity, so unused weekly credit attracts work before it resets. For Claude, config_dir is a CLAUDE_CONFIG_DIR with that account logged in.",
+  "_comment": "Copy to tables/accounts.json (git-ignored; holds machine-local config-dir paths). Lists accounts per vendor. The first account keeps the bare lane name ('claude'); others become '<vendor>#<id>' (e.g. 'claude#b'). The router meters each account's real usage from its own login and routes between them by scarcity, so unused weekly credit attracts work before it resets. For Claude, config_dir is a CLAUDE_CONFIG_DIR with that account logged in. For Codex, codex_home is a dedicated CODEX_HOME with that account logged in (never ~/.codex; docs/CODEX-ACCOUNTS.md); leave the \"codex\" key out to keep the provider's single Codex home. A vendor whose list is not valid is refused, never run on a default login; an unreadable file refuses both.",
   "claude": [
     {"id": "a", "config_dir": "~/.claude-acctA"},
     {"id": "b", "config_dir": "~/.claude-acctB"}
+  ],
+  "codex": [
+    {"id": "a", "codex_home": "~/.cortados-codex/a"},
+    {"id": "b", "codex_home": "~/.cortados-codex/b", "reserve": false}
   ]
 }

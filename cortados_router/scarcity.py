@@ -801,6 +801,16 @@ def claude_lanes() -> list[tuple[str, str | None]]:
     return lanes
 
 
+def codex_lanes() -> list[tuple[str, str | None]]:
+    """(lane_key, canonical CODEX_HOME) per Codex account (#38), as claude_lanes does for Claude: unconfigured →
+    [("codex", None)], the single default login; a broken config → [], no Codex login is sampled."""
+    from cortados_router import codex_accounts
+    try:
+        return [(a["lane"], a["config_dir"]) for a in codex_accounts.load()]
+    except Exception:
+        return []
+
+
 # Env that makes a Claude CLI authenticate as something other than the login stored in its config dir, or send the turn
 # to another transport/provider: with any of them set, the config dir no longer names the effective login. Kept in step
 # with what the routed-subagents mod blanks on the child (a custom x-api-key header, a Unix socket, the alternative-
@@ -1723,8 +1733,15 @@ class CodexNotFound(RuntimeError):
 MAX_DISCOVERY_NOTES = 10        # a short list: enough to name the broken manifests, never a whole directory listing
 
 
-def _codex() -> dict[str, Any]:
+def _codex(home: str | None = None) -> dict[str, Any]:
+    """`home`: a named account's CODEX_HOME (codex_lanes). None: the default login, on the same home the provider's
+    backend runs on: its dedicated one (CORTADOS_PROVIDER_CODEX_HOME), else CODEX_HOME, else ~/.codex (#38)."""
     env = _cli_env()
+    explicit = home or _env_get("CORTADOS_PROVIDER_CODEX_HOME") or env.get("CORTADOS_PROVIDER_CODEX_HOME")
+    if explicit:
+        # A dedicated home is read on its own stored login only, as the backend runs it (codex_isolation.child_env).
+        env = {k: v for k, v in env.items() if k not in _CODEX_LOGIN_OVERRIDES}
+        env["CODEX_HOME"] = os.path.abspath(os.path.expanduser(explicit))
     # Resolve and freeze the login BEFORE the sampler starts, and run the sampler on exactly that directory: a CODEX_HOME
     # symlink that moves A -> B mid-probe must not stamp A's usage as B's (Codex review fu1). Metadata only.
     login = codex_login_identity(env)
@@ -1739,7 +1756,8 @@ def _codex() -> dict[str, Any]:
         raise CodexNotFound(searched)
     notes = [n[:200] for n in notes[:MAX_DISCOVERY_NOTES]]
     try:
-        return _codex_probe(env, binary, missing_bin, notes, login=login)
+        # `config_dir`: the named account the reading belongs to (None: the default login), as _claude stamps it.
+        return {**_codex_probe(env, binary, missing_bin, notes, login=login), "config_dir": home}
     except Exception as exc:
         # Discovery succeeded but the probe did not: keep which binary ran and what discovery tripped over, so a
         # fallback past a malformed manifest is visible next to the boot or parser failure it may explain.
@@ -2103,15 +2121,21 @@ def _sample_locked(force: bool = False, only: list[str] | None = None, *, serial
         sweep = _reaper.sweep_stale(PROBE_DIR)     # reclaim CLIs orphaned by a sampler process that died mid-probe
         now, plans = time.time(), _plans()
         lanes = dict(prev.get("lanes") or {})
-        # Expand the one `claude` sampler into one lane per configured account (claude, claude#b, …); every other vendor
-        # is unchanged. Each account lane reads its own login's /usage, so another process spending on an account shows
-        # up in that account's own reading. A run that wants no Claude lane (only=["codex"]) never reads accounts.json:
+        # Expand the `claude` and `codex` samplers into one lane per configured account (claude, claude#b, …; codex,
+        # codex#b, …: #38); every other vendor is unchanged. Each account lane reads its own login's /usage, so another process spending on an account shows
+        # up in that account's own reading. A run that wants neither vendor (only=["local"]) never reads accounts.json:
         # that file can live outside this run's home (CORTADOS_ROUTER_TABLES), and nothing here needs it.
         wants_claude = not only or any(o == "claude" or o.startswith("claude#") for o in only)
         cl = claude_lanes() if wants_claude else []
         claude_dir = {k: cd for k, cd in cl}
         plan = {k: SAMPLERS["claude"] for k, _ in cl}
-        plan.update({name: fn for name, fn in SAMPLERS.items() if name != "claude"})
+        wants_codex = not only or any(o == "codex" or o.startswith("codex#") for o in only)
+        codex_home = dict(codex_lanes()) if wants_codex else {}
+        for name, fn in SAMPLERS.items():
+            if name == "codex":
+                plan.update({k: fn for k in codex_home})
+            elif name != "claude":
+                plan[name] = fn
 
         def _base(lane: str) -> str:
             return lane.split("#", 1)[0]
@@ -2134,7 +2158,12 @@ def _sample_locked(force: bool = False, only: list[str] | None = None, *, serial
 
     def run(lane: str, results=results) -> None:
         try:
-            rec = plan[lane](lanes.get(lane), claude_dir[lane]) if lane in claude_dir else plan[lane]()
+            if lane in claude_dir:
+                rec = plan[lane](lanes.get(lane), claude_dir[lane])
+            elif codex_home.get(lane):                 # a named Codex account
+                rec = plan[lane](codex_home[lane])
+            else:
+                rec = plan[lane]()
             results[lane] = {**(finish(lane, rec) if lane != "local" else rec), "fetched_at": time.time(), "tried_at": time.time(), "error": None, "error_kind": None}
         except _lane_not_configured() as exc:
             # Not a failure and not a reading (#144): no CLI was opened. No windows, no fetched_at (never fresh), so

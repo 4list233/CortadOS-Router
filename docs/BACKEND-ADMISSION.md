@@ -97,6 +97,7 @@ the one a failed start left behind, keeps it until it exits; so does a rebuilt v
 conversations' side of the cap is never passed by more than 2. A rebuild waits on no other admission while it holds the
 charge, so it cannot deadlock; two processes that never die keep rebuilds at a full cap refused (retryably) until
 something else frees a slot. Branches and recoveries are one more conversation, as before.
+A continuation whose client changed its tools (#121) is such a replacement too, and is never charged to the rebuild budget.
 
 ### Side-query lane
 

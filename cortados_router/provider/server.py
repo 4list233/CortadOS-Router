@@ -184,6 +184,8 @@ BUSY_STATUS = 529
 # templates. Only these fixed strings are ever replayed; an error message can embed tool arguments (a malformed
 # item/tool/call), backend output or paths, and none of that may reach another request. First match wins.
 _FAILURE_CATEGORIES: tuple[tuple[str, str, str], ...] = (
+    (r"UnknownIssuer|invalid peer certificate", "backend_tls_error",
+     "the backend could not verify its TLS peer"),  # #103: before the generic failed-turn category; no raw text
     # Any status but "completed" (codex_bridge raises `the Codex turn {status}: ...` for every one of them, including
     # statuses this endpoint has never seen); a completed turn with leftover tool calls is a tool_result_mismatch.
     (r"^the Codex turn (?!completed )", "codex_turn_failed", "the Codex backend failed the turn"),
@@ -910,9 +912,10 @@ def _claude_session(reg: "Registry", *, account: str | None = None, config_dir: 
 def _codex_session(reg: "Registry", *, account: str | None = None, config_dir: str | None = None,
                    codex_home: str | None = None, **kw) -> CodexSession:
     # Code mode must not yield to the model before the request's turn budget is spent (codex_isolation.EXEC_YIELD_KEY).
-    # `codex_home`: the canonical home a floor-checked route was admitted on (routing._bind_codex); else the provider's.
-    return CodexSession(codex_bin=reg.codex_bin, codex_home=codex_home or reg.codex_home,
-                        exec_yield_ms=int(TURN_TIMEOUT_S * 1000), **kw)   # Codex multi-account is Phase B
+    # `codex_home`: the canonical home Registry._new froze: a floor-checked route's (routing._bind_codex), else the routed
+    # account's (`config_dir`, #38); else the provider's.
+    return CodexSession(codex_bin=reg.codex_bin, codex_home=codex_home or config_dir or reg.codex_home,
+                        exec_yield_ms=int(TURN_TIMEOUT_S * 1000), **kw)
 
 
 # Backend per route provider. Each factory takes the registry (for its binary and gateway settings, read at call time
@@ -1548,7 +1551,20 @@ class Registry:
             # when the route carries it, routing._bind_codex; else the provider's), and remembers it: a CODEX_HOME
             # symlink moved later cannot change which login a running backend uses, and a floor sent on a later
             # continuation is checked against this identity, never a re-resolved one (Codex review fu2).
-            home = (route or {}).get("codex_home") or self.codex_home or getenv("CODEX_HOME") or "~/.codex"
+            # A routed account (#38) runs on its own home, never the provider's; a route that names none is refused
+            # while accounts are configured (its usage would be metered on one login and spent on another), except
+            # a running conversation's frozen home (rebuild).
+            home = (route or {}).get("codex_home") or kw.get("config_dir")
+            if not home and route:
+                from cortados_router import core
+                try:
+                    named = any(a.get("account") for a in core.codex_accounts())
+                except core.AccountsConfigError as exc:
+                    logger.warning("codex accounts: %s", exc)
+                    raise UnservedProvider("the Codex accounts config is not valid (see the provider log)") from exc
+                if named:
+                    raise UnservedProvider(f"routed to {provider!r} without a Codex account, while accounts are configured")
+            home = home or self.codex_home or getenv("CODEX_HOME") or "~/.codex"
             codex_login = os.path.realpath(os.path.abspath(os.path.expanduser(home)))
             kw["codex_home"] = codex_login
         s = factory(self, **kw)
@@ -1559,7 +1575,8 @@ class Registry:
         s.client = client                           # the opener's User-Agent name: find's scope without an identity
         s.rebuild_budget = RebuildBudget()          # its lineage's rebuilds (REBUILD_MAX), shared on rebuild
         s.tool_names, s.tools_warned = {t["name"] for t in turn.tools}, False   # what the backend was started with
-        s.tools_note = None                         # TOOLS_ADDED_NOTE, sent with the next turn once
+        s.tools_note = None                         # legacy diagnostic; refreshes never set it
+        s.tools_signature = json.dumps(sorted(turn.tools, key=lambda t: t["name"]), sort_keys=True)
         s.awaiting_tool_result = False
         s.opened_at = time.time()                   # the live view's elapsed (live_conversations)
         b = run_procs.held_backend()                # its admission record (_starting), None outside one
@@ -1944,7 +1961,7 @@ class Registry:
             return b
 
     def rebuild(self, old, turn: anthropic_wire.ClientTurn, *, superseded: bool, transcript: list,
-                scope: str | None, wire_path: str | None, client: str | None = None):
+                scope: str | None, wire_path: str | None, client: str | None = None, refresh: bool = False):
         """A fresh backend for `old`'s conversation, seeded with the client's current history (issue #43): the same
         route (provider, model, account, the frozen Codex home), so the routing decision and its quota reservation
         stand; the request's own system prompt and tools, so the rebuilt backend serves what the client sends now.
@@ -1989,13 +2006,17 @@ class Registry:
             win = ANY_WINDOW if _any_window(r) else r.get(ASKED_WINDOW_KEY)
             with self._lock:
                 joined = self._exact(turn.history, scope, wire_path, client, win)
+                if refresh:
+                    signature = json.dumps(sorted(turn.tools, key=lambda t: t["name"]), sort_keys=True)
+                    joined = [s for s in joined if s is not old and getattr(s, "tools_signature", None) == signature]
                 # Review round 3, P1: an identical request may have rebuilt AND finished its first turn while this
                 # one waited (before the gate, or on it). That session no longer matches exactly (it holds the
                 # reply), but it is this very request's rebuild: by the gate key and the new turn's fingerprint.
                 advanced = [] if joined else [
                     s for s in self.sessions.values()
                     if getattr(s, "rebuilt_for", None) == (key, fp) and _in_window(s, win)
-                    and len(s.history) == n + 1 and s.history[:n] == turn.history]
+                    and len(s.history) == n + 1 and s.history[:n] == turn.history
+                    and (not refresh or getattr(s, "tools_signature", None) == signature)]
                 last = getattr(advanced[0], "last_reply", None) if len(advanced) == 1 else None
                 if last and last[0] == n + 1 and last[1] == fp:
                     advanced[0].last_used = time.time()     # a retry loop's use, as in find()
@@ -2016,7 +2037,7 @@ class Registry:
                 raise LostSession("the conversation moved on while this request waited for it: another request "
                                   "with the same history was served first; send the current history")
             return self._rebuild_gated(old, turn, superseded=superseded, transcript=transcript, scope=scope,
-                                       wire_path=wire_path, client=client, anchor=anchor, rebuilt_for=(key, fp))
+                                       wire_path=wire_path, client=client, anchor=anchor, rebuilt_for=(key, fp), refresh=refresh)
 
     @contextlib.contextmanager
     def _gate(self, key, busy: str):
@@ -2055,13 +2076,15 @@ class Registry:
                                "band window; retry once it has finished")
 
     def _rebuild_gated(self, old, turn, *, superseded: bool, transcript: list, scope: str | None,
-                       wire_path: str | None, client: str | None, anchor, rebuilt_for=None):
+                       wire_path: str | None, client: str | None, anchor, rebuilt_for=None, refresh: bool = False):
         """rebuild()'s work once its in-flight gate is held: reserve, start, publish, retire the old session.
         `old` may be a ReapedConversation (#132 item 6): there is no live session to take over or close, so the new
         backend counts as a new conversation against MAX_SESSIONS, and the record is consumed once it is published."""
         recovered = isinstance(old, ReapedConversation)
         budget = self._budget(old)
-        charge = 0 if getattr(old, "free", False) else 1   # retired while waiting on a tool: the provider's doing
+        # Not charged: a conversation retired while waiting on a tool (the provider's doing), and a healthy one whose
+        # client changed its tools (#121).
+        charge = 0 if refresh or getattr(old, "free", False) else 1
         with self._lock:
             if recovered and (self.recoverable.get(old.id) is not old
                               or time.time() - old.closed_at > recover_ttl_s()):
@@ -2087,6 +2110,8 @@ class Registry:
                     raise ConversationBusy("cortados: the conversation was rebuilt or closed while this request was "
                                            "looked up; retry")
                 if not old.history or old.history[-1] != anchor:
+                    if refresh:
+                        raise ConversationBusy("cortados: conversation advanced during tool refresh; retry")
                     logger.info("conversation %s advanced after the rebuild lookup; served as a branch, kept",
                                 str(old.id)[:8])
                     old.lock.release()
@@ -4133,8 +4158,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(503, "overloaded_error", f"cortados: {route['error']}", wire,
                                    reason="no route of the route pick is available" if route.get("pick_refused") else
                                    "no route is available")
-            logger.info("route %s: %s/%s band %s%s", route["route_id"], route["provider"], route["model"],
-                        route["band"], " (S1 degraded)" if route.get("degraded") else "")
+            # A degraded fallback is a warning (#132: at INFO, an hour of 98 % degraded calls went unnoticed).
+            logger.log(logging.WARNING if route.get("degraded") else logging.INFO, "route %s: %s/%s band %s%s",
+                       route["route_id"], route["provider"], route["model"], route["band"],
+                       " (S1 degraded)" if route.get("degraded") else "")
             # The conversation's route pick (its window-only form is the band window's label), part of its identity
             # (_in_window); None when the request asked for none. What it asked for, also when E3 escalated the route.
             route = dict(route, **{ASKED_WINDOW_KEY: _pick_label(pick)})
@@ -5019,27 +5046,12 @@ class Handler(BaseHTTPRequestHandler):
                 # rather than nowhere (P2 known limit: the conversation would otherwise have to be restarted).
                 logger.warning("conversation %s: the system prompt changed mid-conversation; the running CLI keeps the "
                                "one it started with", session.id[:8])
-            names = {t["name"] for t in turn.tools}
-            if session is not None and not getattr(session, "tools_warned", True) and names != session.tool_names:
-                # Same limit for the tool set: find() continues by history and the backend was started with the
-                # opening request's tools (Codex declares them once, on thread/start), so a tool added or dropped
-                # mid-conversation is never re-declared. Said once per conversation, names only; routing is unchanged.
-                session.tools_warned = True
-                added, dropped = sorted(names - session.tool_names), sorted(session.tool_names - names)
-                # The usual cause of an ADDED tool is a Claude Code client with tool search on (#117): it declares an
-                # MCP tool only once ToolSearch has loaded it. The backend cannot call it ("No such tool available"),
-                # so this says so plainly, and the model is told once (TOOLS_ADDED_NOTE) so it can tell the user
-                # instead of retrying. Growing the backend's tool set is #121; launch bounded clients with tool search
-                # off (session.TOOL_SEARCH_OFF).
-                logger.warning("conversation %s: the tool set changed mid-conversation (added %s, dropped %s); the "
-                               "running backend keeps the tools it started with, so an added tool CANNOT be called in "
-                               "this conversation (calls fail as \"No such tool available\"; the model is told). "
-                               "Usual cause: a Claude Code client with tool search on; start it with "
-                               "ENABLE_TOOL_SEARCH=false or a new conversation (#117, #121)", session.id[:8],
-                               [anthropic_wire.shown_name(n) for n in added],
-                               [anthropic_wire.shown_name(n) for n in dropped])
-                if added:
-                    session.tools_note = TOOLS_ADDED_NOTE
+            refresh = (session is not None and isinstance(session, (BridgeSession, CodexSession))
+                       and getattr(session, "tools_signature", None) !=
+                       json.dumps(sorted(turn.tools, key=lambda t: t["name"]), sort_keys=True))
+            # #121: current schemas are authoritative, including drops and same-name edits. Stateless lanes already
+            # take the current catalog each turn. Stateful bridges are replaced through the canonical seeded rebuild,
+            # on the frozen route and only after its full replay fits; healthy refreshes spend no recovery budget.
             if one_shot:
                 # The transcript re-reads the whole history, so a shape error in an older user item surfaces here,
                 # not in parse_request: it is a request-shape error all the same and answers 400.
@@ -5073,6 +5085,10 @@ class Handler(BaseHTTPRequestHandler):
             open_body = dict(body, _no_vendor_lanes=True, _vendor_lane_error="settings-refused",
                              **{routing.NO_LOCAL_KEY: True})
             rebuild = None
+        if refresh:
+            session = self._rebuild(Rebuild(session, superseded=True), turn, body, wire, scope, pick, refresh=True)
+            if session is None:
+                return
         if rebuild is not None:
             session = self._rebuild(rebuild, turn, body, wire, scope, pick)
             if session is None:
@@ -5637,7 +5653,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, wire.message_json(msg_id, model, blocks, stop, usage), session=rp.session)
 
     def _rebuild(self, rb: "Rebuild", turn, body: dict[str, Any], wire: Wire, scope: str | None,
-                 pick: "routing.Pick | None" = None):
+                 pick: "routing.Pick | None" = None, *, refresh: bool = False):
         """Serve a continuation whose client rewrote the history on a rebuilt backend (Registry.rebuild); the new
         session, or None once a refusal has been answered. The conversation's model is fixed (a changed sub/ pin is
         refused exactly as on any continuation); a refusal to rebuild names its reason."""
@@ -5671,7 +5687,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             return self._own_first_turn(reg.rebuild(
                 rb.session, turn, superseded=rb.superseded, transcript=transcript, scope=scope,
-                wire_path=self.path.split("?")[0], client=self._client()))
+                wire_path=self.path.split("?")[0], client=self._client(), refresh=refresh))
         except Refused as exc:                          # the limit, committed by a concurrent rebuild
             self._terminal(turn, wire, str(exc), reason=REFUSED_REASONS.get(exc.code, REBUILD_LIMIT_REASON))
         except Replay as rp:                            # an identical request rebuilt it and was answered first
@@ -6064,7 +6080,7 @@ class ProviderServer(ThreadingHTTPServer):
         state = paths.state_dir()
         return usage.collect_live(state_dir=state, scarcity_reader=lambda: usage.read_scarcity_cache(state / "scarcity.json"),
                                   s1_url=s1_url, freshness=scarcity.reading_freshness,
-                                  claude_lanes=scarcity.claude_lanes(), now=now)
+                                  claude_lanes=scarcity.claude_lanes() + scarcity.codex_lanes(), now=now)
 
     def tasks_view(self, registry: Registry) -> dict[str, Any]:
         """GET /v1/cortados/tasks: read-only recorded decisions; no registry/live routing lock."""
@@ -6087,7 +6103,8 @@ class ProviderServer(ThreadingHTTPServer):
         # strict cache-only read, not scarcity.current(refresh=False): that hides a missing/corrupt cache as no lanes
         return usage.collect(state_dir=state, scarcity_reader=lambda: usage.read_scarcity_cache(state / "scarcity.json"),
                              refusals=registry.runs.all_refusals(), runs_since_start=registry.runs.model_counts(),
-                             s1_url=s1_url, freshness=scarcity.reading_freshness, claude_lanes=scarcity.claude_lanes(),
+                             s1_url=s1_url, freshness=scarcity.reading_freshness,
+                             claude_lanes=scarcity.claude_lanes() + scarcity.codex_lanes(),
                              heartbeats=registry.live.snapshot, encoded=True)
 
 
@@ -6132,6 +6149,7 @@ def serve(host: str, port: int, token: str, *, claude_bin: str, codex_bin: str, 
 
     threading.Thread(target=reap_loop, args=(registry, threading.Event(), REAP_TICK_S), daemon=True,
                      name="cortados-provider-reaper").start()
+    threading.Thread(target=warn_codex_drift, args=(codex_bin,), daemon=True, name="cortados-codex-drift").start()
     if not fixed_model:
         from cortados_router import scarcity_poll
         scarcity_poll.start_default()
@@ -6144,6 +6162,17 @@ def serve(host: str, port: int, token: str, *, claude_bin: str, codex_bin: str, 
         for s in list(registry.sessions.values()):
             registry.drop(s)                                # each drop enqueues that conversation's shadow decisions
         compaction_store.STORE.shutdown()                   # then drain them (bounded) and count what did not run
+
+
+def warn_codex_drift(codex_bin: str) -> None:
+    """One warning per Codex CLI / sidecar drift at start (#53); diagnostics only, never a reason not to serve."""
+    try:
+        from cortados_router import codex_install_check
+        found = codex_install_check.warnings(codex_bin)
+    except Exception as exc:
+        found = [f"Codex install check failed ({type(exc).__name__})"]
+    for line in found:
+        logging.getLogger(__name__).warning("%s", line)
 
 
 def raise_nofile_limit() -> None:
@@ -6210,6 +6239,9 @@ def main(argv=None) -> None:
         # the in-process quota sampler (scarcity._antigravity) reads it from here; a relative path is reported by the
         # sampler as binary-missing, never resolved on PATH (agy_isolation.resolve_binary)
         os.environ["CORTADOS_AGY_BIN"] = a.agy_bin
+    if a.codex_home:
+        # the in-process quota sampler (scarcity._codex) reads the home the backend spends (#38)
+        os.environ["CORTADOS_PROVIDER_CODEX_HOME"] = a.codex_home
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
     raise_nofile_limit()
     token = getenv("CORTADOS_PROVIDER_TOKEN")

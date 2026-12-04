@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""A fake `docker` CLI for the suite (tests/__init__.py points CORTADOS_DOCKER_BIN here; no test runs a real docker).
+
+Every invocation appends its argv (without argv[0]) as one JSON line to $FAKE_DOCKER_LOG when that is set. Answers come
+from the JSON state file $FAKE_DOCKER_STATE (missing file: an empty, running daemon):
+
+  {"server_version": "27.3.1",
+   "down": false,                                    # true: every command fails like a stopped daemon
+   "fail": {"<subcommand>": {"rc": 1, "stderr": "...", "stdout": ""}},   # forced failure of one subcommand
+   "images": {"<image>": {"labels": {"cortados.pins": "<hash>"}}},
+   "containers": {"<name>": {"State": {"Running": true, "ExitCode": 0, "OOMKilled": false, "Status": "running"},
+                             "Created": "2026-12-01T00:00:00.000000000Z", "Labels": {"cortados.task": "<id>"}}},
+   "stubborn": ["<name>"]}                           # `stop` leaves these running (only `kill` ends them)
+
+`stop`/`kill`/`rm -f` remove the container from the state (the launch uses --rm); `run` adds one named by --name.
+Supported: version, image inspect, container inspect, inspect, ps -a --filter label=... --format, run, stop, kill, rm.
+"""
+import json
+import os
+import sys
+
+DOWN = "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?"
+
+
+def load(path):
+    if not path or not os.path.exists(path):
+        return {}
+    with open(path) as f:
+        return json.load(f)
+
+
+def save(path, state):
+    if path:
+        with open(path, "w") as f:
+            json.dump(state, f)
+
+
+def opt(args, name, default=None):
+    if name in args:
+        i = args.index(name)
+        return args[i + 1] if i + 1 < len(args) else default
+    return default
+
+
+def label_match(labels, flt):
+    key, _, val = flt.partition("=")
+    if key not in labels:
+        return False
+    return not _ or labels[key] == val
+
+
+def main(argv):
+    log = os.environ.get("FAKE_DOCKER_LOG")
+    if log:
+        with open(log, "a") as f:
+            f.write(json.dumps(argv) + "\n")
+    path = os.environ.get("FAKE_DOCKER_STATE")
+    st = load(path)
+    if not argv:
+        print("usage: docker", file=sys.stderr)
+        return 1
+    sub = argv[0]
+    key = " ".join(argv[:2]) if sub in ("image", "container") else sub
+    forced = (st.get("fail") or {}).get(key) or (st.get("fail") or {}).get(sub)
+    if forced:
+        sys.stdout.write(forced.get("stdout", ""))
+        sys.stderr.write(forced.get("stderr", "forced failure"))
+        return forced.get("rc", 1)
+    if st.get("down"):
+        print(DOWN, file=sys.stderr)
+        return 1
+    containers = st.setdefault("containers", {})
+    if sub == "network" and len(argv) > 1 and argv[1] == "inspect":
+        print(json.dumps(st.get("network", {"Internal": True, "IPAM": {"Config": [{"Subnet": "10.77.0.0/24"}]}})))
+        return 0
+    if sub == "version":
+        print(st.get("server_version", "27.3.1"))
+        return 0
+    if key == "image inspect":
+        name = argv[-1]
+        img = (st.get("images") or {}).get(name)
+        if img is None:
+            print(f"Error response from daemon: No such image: {name}", file=sys.stderr)
+            return 1
+        print(json.dumps(img.get("labels")))
+        return 0
+    if key == "container inspect" or sub == "inspect":
+        name = argv[-1]
+        c = containers.get(name)
+        if c is None:
+            print(f"Error response from daemon: No such container: {name}", file=sys.stderr)
+            return 1
+        fmt = opt(argv, "--format", "")
+        if ".State" in fmt:
+            print(json.dumps(c.get("State", {})))
+        elif ".Created" in fmt:
+            print(json.dumps(c.get("Created", "")))
+        else:
+            print(json.dumps(c.get("Id", name)))
+        return 0
+    if sub == "ps":
+        flt = opt(argv, "--filter", "")
+        flt = flt[len("label="):] if flt.startswith("label=") else None
+        for name, c in sorted(containers.items()):
+            if flt is None or label_match(c.get("Labels") or {}, flt):
+                print(name)
+        return 0
+    if sub in ("stop", "kill"):
+        name = argv[-1]
+        if name not in containers:
+            print(f"Error response from daemon: No such container: {name}", file=sys.stderr)
+            return 1
+        if sub == "stop" and name in (st.get("stubborn") or []):
+            print(name)
+            return 0
+        del containers[name]
+        save(path, st)
+        print(name)
+        return 0
+    if sub == "rm":
+        name = argv[-1]
+        if containers.pop(name, None) is None:
+            print(f"Error response from daemon: No such container: {name}", file=sys.stderr)
+            return 1
+        save(path, st)
+        print(name)
+        return 0
+    if sub == "run":
+        name = opt(argv, "--name", "anon")
+        containers[name] = {"State": {"Running": True, "ExitCode": 0, "OOMKilled": False, "Status": "running"},
+                            "Created": "2026-12-01T00:00:00.000000000Z", "Labels": {}}
+        save(path, st)
+        if "run_wait_s" in st:
+            import time
+            time.sleep(st["run_wait_s"])
+        if st.get("run_result"):
+            print(json.dumps({"type": "result", "is_error": False, "result": st["run_result"]}))
+        return st.get("run_exit_code", 0)
+    print(f"fake-docker: unsupported command {argv!r}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -21,6 +21,7 @@ from unittest import mock
 
 from cortados_router import child_tasks as ct
 from cortados_router import subagent_mcp as m
+from tests.fixtures.fake_output import READY_DIR_ENV
 from tests.git_isolation import isolate_git
 
 # Cross-language vectors (review 2026-11-13): the Python copies (child_tasks.office_name, subagent_mcp.origin_tag) and
@@ -71,7 +72,10 @@ FAKE = textwrap.dedent('''\
     #!{py}
     import json, os, signal, subprocess, sys, time
     sys.path.insert(0, {fixture_dir!r})
-    from fake_output import atomic_output
+    from fake_output import atomic_output, publish_ready
+    if os.environ.get("FAKE_START_GATE"):
+        with open(os.environ["FAKE_START_GATE"], "rb", buffering=0) as gate:
+            gate.read(1)
     prompt = sys.stdin.read()
     mode = os.environ.get("FAKE_CLAUDE_MODE", "ok")
     with atomic_output(os.path.join(os.getcwd(), "fake-argv.json")) as f:
@@ -88,6 +92,7 @@ FAKE = textwrap.dedent('''\
                            "CORTADOS_PROVIDER_TOKEN_FILE", "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_MODEL",
                            "ANTHROPIC_DEFAULT_OPUS_MODEL", "CLAUDE_CONFIG_DIR", "ANTHROPIC_BASE_URL",
                            "ANTHROPIC_AUTH_TOKEN", "HOME", "PATH", "ENABLE_TOOL_SEARCH")}}}}, f)
+    publish_ready()
     if mode == "sleep":
         time.sleep(60)
     if mode == "stubborn":
@@ -391,6 +396,8 @@ class ChildTaskBase(unittest.TestCase):
         self.tmp = os.path.realpath(tempfile.mkdtemp())   # macOS /var is a symlink; the private-dir check refuses symlinks
         self.work = os.path.join(self.tmp, "work")
         os.mkdir(self.work)
+        ready = os.path.join(self.tmp, "fake-ready")      # the fakes' readiness: never in a task's workspace (#157)
+        os.mkdir(ready)
         isolate_git(self)                                 # repo tasks settle real worktrees: no machine git config (#119)
         bin_ = os.path.join(self.tmp, "fake-claude")
         with open(bin_, "w") as f:
@@ -407,6 +414,7 @@ class ChildTaskBase(unittest.TestCase):
         self.write_hosts({"default": "here", "hosts": {"here": {"root": self.ws_root}}})
         self.env = mock.patch.dict(os.environ, {"CORTADOS_TASKS_DIR": os.path.join(self.tmp, "tasks"),
                                                 "CORTADOS_CHILD_CLAUDE_BIN": bin_, "FAKE_CLAUDE_MODE": "ok",
+                                                READY_DIR_ENV: ready,
                                                 "CORTADOS_EXEC_HOSTS_FILE": self.hosts_file,
                                                 "CORTADOS_EXEC_HOST": "",
                                                 "CLAUDECODE": "1",
@@ -473,6 +481,22 @@ class ChildTaskBase(unittest.TestCase):
         r, out = self.call("start_task", task=kw.pop("task", "hello"), cwd=kw.pop("cwd", self.work), **kw)
         self.assertFalse(r.get("isError"), r)
         return out["task_id"]
+
+    def wait_ready(self, tid):
+        from tests.fixtures.fake_output import ready_path
+        self.wait_started(ready_path(tid), tid)
+
+    def wait_started(self, path, tid):
+        """Wait for a file task `tid`'s fake publishes during its startup."""
+        from tests.fixtures.fake_output import wait_ready
+        # The suite's existing bound for a real process event on a loaded machine (#96). It only ends a hung test: the
+        # wait itself returns at readiness or at the child's death.
+        from tests.test_s1_nightly import NightlyEndToEnd
+
+        def stop():
+            self.call("cancel_task", task_id=tid)
+            return self.call("wait_task", task_id=tid, timeout_s=30)
+        wait_ready(path, lambda: self.call("task_status", task_id=tid)[1], stop, NightlyEndToEnd.EVENT_WAIT_S)
 
     def _air(self, transport=None, caps=True):
         """Configure host 'air' as another machine. Its side (HOME, tasks dir, state, hosts file, token, provider URL)
@@ -860,7 +884,7 @@ class ChildTaskTests(ChildTaskBase):
         second waits for the host's Chrome lock (phase 'queued') until the first ends, then runs (owner, #89)."""
         os.environ["FAKE_CLAUDE_MODE"] = "sleep"
         tid = self.start(chrome=True)
-        self.assertTrue(_wait_file(os.path.join(self.work, "fake-argv.json")))   # the first holds Chrome
+        self.wait_ready(tid)   # the first holds Chrome
         second_work = os.path.join(self.tmp, "second")
         other_work = os.path.join(self.tmp, "other")
         os.mkdir(second_work)
@@ -886,7 +910,7 @@ class ChildTaskTests(ChildTaskBase):
         self.call("cancel_task", task_id=tid)
         _, w = self.call("wait_task", task_id=tid, timeout_s=30)
         self.assertEqual(w["state"], "cancelled")
-        self.assertTrue(_wait_file(os.path.join(second_work, "fake-argv.json")), "the queued chrome task did not start")
+        self.wait_ready(tid2)
         self.assertFalse(os.path.exists(os.path.join(ct.task_path(tid2), ct.QUEUED_MARKER)))
         for t in (tid2, other):
             self.call("cancel_task", task_id=t)
@@ -972,7 +996,7 @@ class ChildTaskTests(ChildTaskBase):
     def test_a_queued_chrome_task_can_be_cancelled(self):
         os.environ["FAKE_CLAUDE_MODE"] = "sleep"
         tid = self.start(chrome=True)
-        self.assertTrue(_wait_file(os.path.join(self.work, "fake-argv.json")))
+        self.wait_ready(tid)
         tid2 = self.start(chrome=True)
         self.assertTrue(_wait_file(os.path.join(ct.task_path(tid2), ct.QUEUED_MARKER)))
         self.call("cancel_task", task_id=tid2)
@@ -1204,7 +1228,7 @@ class ChildTaskTests(ChildTaskBase):
         os.environ["FAKE_CLAUDE_MODE"] = "sleep"
         _, out2 = self.call("start_task", task="zzz", cwd=self.air_root)   # an existing dir ON THE HOST is fine
         self.assertFalse(out2.get("workspace"))
-        self.assertTrue(_wait_file(os.path.join(self.air_root, "fake-argv.json")))
+        self.wait_ready(out2["task_id"])
         _, c = self.call("cancel_task", task_id=out2["task_id"])
         self.assertEqual((c["cancelled"], c["host"]), (True, "air"))
         _, w2 = self.call("wait_task", task_id=out2["task_id"], timeout_s=30)
@@ -1479,7 +1503,7 @@ class ChildTaskTests(ChildTaskBase):
         self._gui_host()
         os.environ["FAKE_CLAUDE_MODE"] = "sleep"
         r, out = self.call("start_task", task="browse", cwd=self.work, chrome=True)
-        self.assertTrue(_wait_file(os.path.join(self.work, "fake-argv.json")))
+        self.wait_ready(out["task_id"])
         pid = _load(os.path.join(self.work, "fake-argv.json"))["pid"]
         _, c = self.call("cancel_task", task_id=out["task_id"])
         self.assertTrue(c["cancelled"])
@@ -1571,7 +1595,7 @@ class ChildTaskTests(ChildTaskBase):
         r, _ = self.call("start_task", task="browse", cwd=self.work, chrome=True)
         tid, text = self._uncertain_start(r)
         self.assertIn("launchctl bootstrap did not answer", text)
-        self.assertTrue(_wait_file(os.path.join(self.work, "fake-argv.json")))   # the runner really is running
+        self.wait_ready(tid)   # the runner really is running
         pid = _load(os.path.join(self.work, "fake-argv.json"))["pid"]
         _, st = self.call("task_status", task_id=tid)
         self.assertEqual(st["state"], "running")
@@ -2302,7 +2326,7 @@ class ChildTaskTests(ChildTaskBase):
         self.assertFalse(c["cancelled"])
         meta["runner_pid"] = real
         ct._write_json(os.path.join(d, "meta.json"), meta)
-        _wait_file(os.path.join(self.work, "fake-argv.json"))
+        self.wait_ready(tid)
         _, c = self.call("cancel_task", task_id=tid)
         self.assertTrue(c["cancelled"])
         self.call("wait_task", task_id=tid, timeout_s=30)
@@ -2310,6 +2334,7 @@ class ChildTaskTests(ChildTaskBase):
     def test_cancel_kills_stubborn_child_and_grandchild(self):
         os.environ["FAKE_CLAUDE_MODE"] = "stubborn"
         tid = self.start()
+        self.wait_ready(tid)
         gpath = os.path.join(self.work, "grandchild.pid")
         self.assertTrue(_wait_file(gpath))
         time.sleep(0.2)
@@ -3005,6 +3030,7 @@ class ChildTaskTests(ChildTaskBase):
     def test_crash_then_token_rotation_withholds_logs(self):
         os.environ["FAKE_CLAUDE_MODE"] = "echo-sleep"
         tid = self.start()
+        self.wait_ready(tid)
         self.assertTrue(_wait_file(os.path.join(self.work, "echoed")))
         self._kill_runner(tid)
         with open(self.cfg["token_file"], "w") as f:              # rotated after the crash
@@ -3024,6 +3050,7 @@ class ChildTaskTests(ChildTaskBase):
     def test_crash_with_same_credentials_releases_redacted_logs(self):
         os.environ["FAKE_CLAUDE_MODE"] = "echo-sleep"
         tid = self.start()
+        self.wait_ready(tid)
         self.assertTrue(_wait_file(os.path.join(self.work, "echoed")))
         self._kill_runner(tid)
         r, st = self.call("task_status", task_id=tid)
@@ -3036,6 +3063,7 @@ class ChildTaskTests(ChildTaskBase):
     def test_runner_death_stops_child_group(self):
         os.environ["FAKE_CLAUDE_MODE"] = "stubborn"
         tid = self.start()
+        self.wait_ready(tid)
         gpath = os.path.join(self.work, "grandchild.pid")
         self.assertTrue(_wait_file(gpath))
         time.sleep(0.3)
@@ -3481,6 +3509,7 @@ class ChildTaskTests(ChildTaskBase):
         os.environ["FAKE_CLAUDE_MODE"] = "stubborn"
         with mock.patch.object(ct, "KILL_GRACE_S", 30):
             tid = self.start()
+            self.wait_ready(tid)
             self.assertTrue(_wait_file(os.path.join(self.work, "grandchild.pid")))
             time.sleep(0.3)
             self._kill_runner(tid)

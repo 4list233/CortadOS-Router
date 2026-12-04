@@ -176,6 +176,8 @@ CHILD_TOOLS = [
                      "this conversation."),
      "inputSchema": {"type": "object", "properties": {
          "task": {"type": "string", "description": "The complete, self-contained task prompt."},
+         "isolation": {"type": "string", "enum": ["host", "container"],
+                       "description": "Optional: execution host default (host while disabled). Explicit container fails closed; never host fallback."},
          "repo": {"type": "string", "description": "Optional: a clone URL (https://github.com/owner/name.git, "
                   "git@github.com:owner/name.git, or GitHub's owner/name), or the name of a repository already cloned "
                   "on the host. The host "
@@ -277,7 +279,12 @@ CHILD_TOOLS = [
                          "backslashes; at most 64."},
          "acceptance_paths": {"type": "array", "items": {"type": "string"}, "description": "Optional, with profile: "
                               "repo-relative paths or globs of the verifier-owned exam and fixtures, read-only to "
-                              "the worker (Stack task file). Same rules as owned_paths."}},
+                              "the worker (Stack task file). Same rules as owned_paths."},
+         "files": {"type": "array", "items": {"type": "string"}, "description": "Optional: absolute paths ON THE "
+                   "EXECUTION HOST of the files or folders this task will change. Name them for any task that edits "
+                   "local files outside its own repo worktree (host 'here' with cwd): the start is REFUSED, naming the "
+                   "holder, while another running task there has reserved one of them, so two tasks never write one "
+                   "file. Released when the task is over. At most 64; a folder covers everything in it."}},
          "required": ["task"]}},
     {"name": "task_status",
      "description": "State of a child task (running/succeeded/failed/cancelled), elapsed time, models used, and the final "
@@ -286,7 +293,11 @@ CHILD_TOOLS = [
     {"name": "wait_task"},              # built at tools/list time by _wait_task_tool(): its cap comes from the env
     {"name": "list_tasks",
      "description": "Most recent child tasks, newest first, with state and a short preview.",
-     "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer", "description": "1-200, default 20"}}}},
+     "inputSchema": {"type": "object", "properties": {
+         "limit": {"type": "integer", "description": "1-200, default 20"},
+         "mine": {"type": "boolean", "description": "true: instead, EVERY task of THIS session that has not ended "
+                  "(limit ignored), with one watch_command for all of them. Use it after a resume or restart, when "
+                  "the session's background watch commands are gone, and run watch_command in the background."}}}},
     {"name": "cancel_task",
      "description": "Terminate a running child task (its own process group only, on whichever execution host runs it).",
      "inputSchema": {"type": "object", "properties": {"task_id": {"type": "string"}}, "required": ["task_id"]}},
@@ -484,6 +495,23 @@ def task_origin(cfg: dict) -> dict:
     return origin_identity()
 
 
+def recovery_note(cfg: dict):
+    """The MCP `instructions` of a session that has tasks which may still be running (#102: after a restart its
+    background watch commands are gone and it hears of no end), or None. Claude Code starts this server anew for a
+    resumed session and shows its instructions to the model. Local records only, no ssh; never fails the handshake."""
+    try:
+        tag = task_origin(cfg)["session"] if cfg.get("client") is None else None
+        n = len(_child_module().session_candidates(tag)) if tag else 0
+    except Exception as exc:                            # said on stderr, never a failed handshake
+        print(f"cortados-route: cannot look up this session's tasks: {type(exc).__name__}", file=sys.stderr)
+        return None
+    if not n:
+        return None
+    return (f"This session started {n} child task(s) earlier that may still be running, and its background watch "
+            "commands ended with the previous process. Before other work, call list_tasks with mine: true and run the "
+            "watch_command it returns in the background, so you are told when each task ends.")
+
+
 def call_child_tool(name: str, a: dict, cfg: dict) -> dict:
     """Run one child-task tool. Errors come back as isError tool results; the provider token is scrubbed from every
     model-visible string (a child could echo it)."""
@@ -518,7 +546,8 @@ def call_child_tool(name: str, a: dict, cfg: dict) -> dict:
                            profile=a.get("profile"), playbook=a.get("playbook"), role=a.get("role"),
                            overlay=a.get("overlay"), exclude_models=a.get("exclude_models"),
                            review_of=a.get("review_of"), acceptance=a.get("acceptance"),
-                           owned_paths=a.get("owned_paths"), acceptance_paths=a.get("acceptance_paths"))
+                           owned_paths=a.get("owned_paths"), acceptance_paths=a.get("acceptance_paths"),
+                           files=a.get("files"), isolation=a.get("isolation"))
             if isinstance(out, dict) and out.get("origin_session") is None and cfg.get("client") != \
                     ct.BOT_ORIGIN and "origin_note" not in out:
                 # a nested task may have inherited its parent's origin (then origin_session is set): only a task that
@@ -531,7 +560,22 @@ def call_child_tool(name: str, a: dict, cfg: dict) -> dict:
                           token=token)              # wait() reads the cap via wait_max_s(); a bad one is a TaskError
         elif name == "list_tasks":
             ids = a.get("ids")                  # internal (bot gateway): not advertised in the schema
-            out = {"tasks": ct.list_recent(a.get("limit", 20), ids if isinstance(ids, list) else None)}
+            if a.get("mine") is True and cfg.get("client") != ct.BOT_ORIGIN:
+                tag = task_origin(cfg)["session"]
+                if tag is None:
+                    raise ct.TaskError("this session's tasks cannot be told apart: " + (untagged_reason() or "no tag"))
+                rows = ct.session_tasks(tag)
+                for r in rows:
+                    r.pop("origin_machine", None)
+                out = {"tasks": rows}
+                if rows:                        # --watch takes at most 64 ids per command (effect_boundary's rule)
+                    tids = [r["task_id"] for r in rows]
+                    cmds = [ct.watch_command(" ".join(tids[i:i + 64])) for i in range(0, len(tids), 64)]
+                    out["watch_command"] = cmds[0]
+                    if cmds[1:]:
+                        out["more_watch_commands"] = cmds[1:]
+            else:
+                out = {"tasks": ct.list_recent(a.get("limit", 20), ids if isinstance(ids, list) else None)}
         elif name == "steer_task":
             out = ct.steer(a.get("task_id"), a.get("message"))
         else:
@@ -822,8 +866,10 @@ def handle(msg: dict, cfg: dict) -> dict | None:
     if method == "initialize":
         req = params.get("protocolVersion")
         version = req if req in SUPPORTED_PROTOCOLS else PROTOCOL   # only echo versions we actually implement
+        note = recovery_note(cfg)
         return {**base, "result": {"protocolVersion": version, "capabilities": {"tools": {}},
-                                    "serverInfo": {"name": "cortados-route", "version": "0"}}}
+                                    "serverInfo": {"name": "cortados-route", "version": "0"},
+                                    **({"instructions": note} if note else {})}}
     if method == "tools/list":
         return {**base, "result": {"tools": [TOOL] + _child_tools() + [LOCAL_TOOL, HOST_TOOL]}}
     if method == "tools/call":

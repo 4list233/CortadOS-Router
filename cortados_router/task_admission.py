@@ -1,8 +1,8 @@
 """Uniform, host-owned session admission: hosting switch and optional slot cap.
 
 The task records/liveness reader own running state. One lock serializes the owner
-switch and admission through launch; no separate slot ledger. A future container
-launcher must use this same guard and task-record lifecycle, not a second cap.
+switch and admission through launch; no separate slot ledger. Host and container
+launches (#138) use this same guard and task-record lifecycle, not a second cap.
 """
 from contextlib import contextmanager
 import fcntl

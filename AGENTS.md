@@ -11,6 +11,15 @@ cheapest capable subscription route wins. `README.md` is the design summary; `do
 is the long form.
 
 ## Layout
+- Stage 1 container artifacts (not a live launch path): `cortados_router/container_images.py`
+  owns `load_table`, `pins_hash`, `expected_label` and the `cortados.pins` label contract;
+  stage 2 imports this pure module. `tables/container-images.json` supplies the pins,
+  `integrations/container/` the Dockerfile and contract guide, `scripts/container_image.sh`
+  build/verify and `scripts/container_spike.sh` a synthetic containment check.
+  `scripts/host_capacity_measure.py` samples host RSS read-only, never configures capacity.
+  Tests: `tests/test_container_images.py`, `tests/test_host_capacity_measure.py`;
+  evidence and owner-only prerequisites: `docs/runbooks/CONTAINER-SPIKE-REPORT.md`,
+  `docs/runbooks/CONTAINER-HOST-SETUP.md`. Air arm64 pilot run 2026-12-03; amd64 not run.
 - `cortados_router/` — router package. `core.py` resolve/decide (CLI: `table`, `decide`),
   `scarcity.py` quota reading via vendor CLIs (`scarcity_codex.py` parses Codex's `/status`; the agy probe runs through
   `agy_isolation.py`: allowlisted env, configured absolute binary, allowlists of agy 1.5.16's real config files (missing settings = first-run pending), the subscription proven from
@@ -21,6 +30,8 @@ is the long form.
   `api_credits.py` (#114: the API credit lane's grants budget, 95 % stop line, flock'd reserve/settle ledger, upper-bound
   cost estimate; actual-rate settlement with cache-duration breakdowns, and explicit audited `reconcile` baseline/stale-release
   commands (#170, docs/API-CREDIT-170.md); fails closed; executor `provider/anthropic_proxy.py`, README "API credit lane"),
+  `codex_accounts.py` (#38: the one reader of the "codex" list in accounts.json, one dedicated CODEX_HOME per account,
+  shared by core, the sampler and the backend; docs/CODEX-ACCOUNTS.md),
   `standard_usage.py` + `scarcity_v2.py` (#147 scarcity v2 steps 1–3, docs/SCARCITY-V2.md "Build status": each pool's
   standardized usage in $-eq; the equal-usage controller, in shadow on every scored decision (router.db `v2_pick` /
   `v2_shadow`, `scripts/scarcity_v2_shadow_report.py`), routing only behind `selection.scarcity_v2.enabled`, off;
@@ -59,6 +70,10 @@ is the long form.
   Grounds (#91, README "Task run export"); a task dir whose export failed is never pruned; `steer()` queues a steering
   note for a running child, main session any task, a sub-orchestrator its own workers, remote by the `steer` op;
   sub-orchestrators have a 6 h cap, every other child 3 h; docs/STEER-TASK.md),
+  `container_runner.py` (disabled-by-default stage 2 container lifecycle adapter: `child_tasks` start/run/recovery →
+  `isolation` Docker seam + `container_capacity` memory/CPU/IP ledger; `task_admission.guard` is the shared host
+  session cap, selectively adopted from `feat-host-toggle-cap`, not another slot ledger; fake-only lifecycle and
+  integration tests `tests/test_container_{lifecycle,runner,network,child_integration}.py`; docs/CONTAINER-PER-TASK.md),
   `steer.py` (standalone: a task's `steer.jsonl` note store and the child's PostToolUse/PostToolUseFailure hook that
   hands pending notes to its main loop as `additionalContext`, once; installed by `session.py --steer-dir`),
   `stack.py` (#133 stage 1, opt-in: a `start_task` with `profile`/`playbook`/`role` resolves the CortadOS Stack bundle
@@ -135,7 +150,18 @@ is the long form.
   `provider/vendor_lane.py` — one stateless vendor turn, lazy adapter factory, text-tool corrective retry and cleanup.
 - `tables/` — routing table, budgets, generated model scores and tiers (`*.generated.json` are built
   nightly by `tables/benchmarks/build_tiers.py`; do not hand-edit them).
-- `s1/` — S1 scorer: dataset, labelling, SFT, evaluation, serving, nightly job.
+  Generated tables live outside the checkout (#80). `bin/refresh-tiers.sh` (run by `s1/nightly.sh`) writes every file in
+  `paths.GENERATED_TABLES` to `paths.generated_dir()`: `$CORTADOS_ROUTER_GENERATED`, else a `$CORTADOS_ROUTER_TABLES` outside
+  this checkout, else `~/.cortados/tables`. The router reads a file there when it exists, else the committed copy under
+  `tables/` (the seed); a seed whose `generated` stamp is later wins. Reason: the refresh rewrote tracked files on the
+  Studio, which stopped `git pull`, and the fleet read tables on no branch; a nightly commit-and-push would need push
+  credentials on the S1 host. Update the seed only in a reviewed commit, built with `CORTADOS_ROUTER_GENERATED=$PWD/tables`.
+  Tests: `tests/test_generated_tables.py`.
+- Ops scripts (dry run unless `--apply`, never run unasked): `scripts/rotate_s1_token.py` (#82, every place the S1 token is
+  read; docs/runbooks/S1-TOKEN-ROTATION.md), `scripts/air_housekeeping.py` (#52, log rotation, router.db sync, leftovers
+  audit; docs/runbooks/AIR-HOUSEKEEPING.md). `cortados_router/codex_install_check.py` (#53) warns at provider start when the
+  Codex CLI or its `codex-code-mode-host` copy drifts (docs/PROVIDER-PLAN.md "Codex CLI reinstall").
+- `s1/` — S1 scorer: dataset, labelling, SFT, evaluation, serving, continuous supervisor and nightly pipeline. Operator URL/token locations, safe rotation and stop-flag cutover: [docs/S1-CONTINUOUS-OPERATIONS.md](docs/S1-CONTINUOUS-OPERATIONS.md).
 - `integrations/hermes/` — Hermes plugin and patches.
 - `tests/` — stdlib unittest suite; `tests/fixtures/` pins the benchmark catalog;
   `tests/integration/` needs pytest + an importable Hermes and is skipped otherwise.
@@ -258,7 +284,8 @@ silent fallback to the requesting machine)
 through the provider (every child spends subscription quota). Workspaces (`cortados_router/workspaces.py`): `repo`
 [+ `branch`] gives a git worktree under `<root>/active/<task_id>`, settled to `archive/` (pushed; HEAD detached so
 the branch is free for the next task) or `held/` (unpushed, or a plain folder containing a nested `.git`; keeps its
-branch, so a new task on it is refused naming the held path; a pending autostash or stopped operation naming unpushed
+branch, so a new task on it is refused naming the held path, until a daily cleanup proves it published and unused and
+archives it: `_release_held` / `held_in_use`, #100; a pending autostash or stopped operation naming unpushed
 commits holds too) when the task ends; commits only `ORIG_HEAD` or the worktree's reflog reach get
 `refs/cortados-recovery/<YYYYMMDD>/<task_id>/*` refs in the clone before archiving (a failed write holds; the daily
 cleanup deletes them 30 days after creation, owner 2026-11-14; undated older refs are dated on first sight); only
@@ -296,6 +323,12 @@ tasks root: `tests/__init__.py` sets a throwaway `CORTADOS_TASKS_DIR` and guards
 `depth`/`delegate`; the host keeps the deeper depth. Tests: `tests/test_nested_tasks.py` (fake claude playing the
 sub-orchestrator and workers under real runners); the suite's ancestry scope is set in `tests/__init__.py`
 (`ANCESTRY_SCOPE = "tasks_dir"`, a module attribute on purpose).
+
+Two writers, and a resumed session (#102): `start_task` `files` (absolute paths on the execution host) reserves what a
+task will change; an overlap with a live task's reservation there is refused before anything is created (`files.json`
+in the task dir, `files.lock`; host capability `files`). After a restart the cortados-route server's MCP `instructions`
+send the session to `list_tasks` with `mine: true`: its unfinished tasks and one `watch_command` to run in the
+background. Tests: `tests/test_file_reservations.py`.
 
 Being told when a child ends (#87): `start_task` returns `watch_command`, a blocking CLI for this machine
 (`python3 -B <repo>/cortados_router/child_tasks.py --watch <task_id> [...] [--timeout S] [--interval S] [--stall S]`).

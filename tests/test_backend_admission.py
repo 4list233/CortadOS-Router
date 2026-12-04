@@ -1005,5 +1005,64 @@ class LiveTests(EndpointBase):
         self.assertNotIn("admission", live.session_view(snap, "x"))
 
 
+class SweepLifetimeTests(RegistryBase):
+    """wip-sweep-routing's exams of its own process gate (provider/backend_admission.py, 55ea1a3e), asked of the one
+    admission owner that replaced it. Its FIFO wait is a retryable refusal here (docs/BACKEND-ADMISSION.md)."""
+
+    def test_no_process_starts_until_one_closes_and_a_double_close_frees_one_slot(self):
+        with cap(4):
+            ss = [self.open() for _ in range(4)]
+            with self.refused():
+                self.open()
+            self.assertEqual(len(self.made), 4)                         # refused before any process started
+            self.reg.drop(ss[0])
+            self.open()
+            ss[0].close()
+            with self.refused():
+                self.open()
+            self.assertEqual((len(self.made), self.view()["conversations"]), (5, 4))
+
+    def test_a_failed_close_keeps_its_slot_until_the_process_is_gone(self):
+        with cap(4):
+            ss = [self.open() for _ in range(4)]
+            with mock.patch.object(ss[0], "close", side_effect=ValueError("not confirmed")):
+                with self.assertRaises(ValueError):
+                    self.reg.drop(ss[0])
+            with self.refused():
+                self.open()
+            ss[0].close()
+            self.open()
+
+    def test_an_account_alias_is_admitted_before_its_start_and_a_refusal_returns_the_opening(self):
+        with cap(4):
+            ss = [self.open("claude-cli#b") for _ in range(4)]
+            self.assertEqual(self.view()["resident"], {"claude": {"count": 4, "mb": 4 * CLAUDE}})
+            with self.refused() as cm:
+                self.open("claude-cli#b")
+            self.assertIsInstance(cm.exception, server.UnservedProvider)
+            self.assertEqual(self.reg._opening, 0)
+            self.reg.drop(ss[0])
+            self.open("claude-cli#b")
+
+    def test_a_tool_refresh_is_a_bounded_uncharged_overlap(self):
+        # #121 on batch B's admission: the refreshed backend is a replacement, so a full cap does not stop it, but only
+        # OVERLAP_MAX run over the cap; the next is retryable and leaves its conversation as it is.
+        def refresh(old):
+            t = wire.ClientTurn("", [dict(READ, name="Late")], [], {}, history=list(old.history))
+            return self.reg.rebuild(old, t, superseded=True, refresh=True, transcript=[], scope=old.scope,
+                                    wire_path="/v1/messages")
+        with cap(4):
+            ss = [self.open(conv=f"c{i}") for i in range(4)]
+            for s in ss[:admission.OVERLAP_MAX]:
+                s.dies = False                                          # its process outlives close()
+                self.assertEqual(refresh(s).rebuild_budget.used, 0)
+            with self.refused():
+                refresh(ss[3])
+            self.assertIs(self.reg.get(ss[3].id), ss[3])
+            self.assertEqual((ss[3].closes, ss[3].rebuild_budget.pending, ss[3].lock.locked()), (0, 0, False))
+            ss[0].proc.rc = 0
+            self.assertEqual(refresh(ss[3]).tool_names, {"Late"})
+
+
 if __name__ == "__main__":
     unittest.main()

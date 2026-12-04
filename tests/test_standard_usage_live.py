@@ -99,6 +99,25 @@ class SplitByRoom(Base):
         s = self.shares(allowed=tuple(p for p in u143.SERVED if p[0].startswith("claude")))
         self.assertAlmostEqual(s["claude"], 0.5, delta=0.08)
 
+    def test_a_second_codex_account_is_a_pool_of_its_own(self):
+        # #38's accounts (batch C) in the live split: each Codex login is weighed on its own reading, on the vendor's size.
+        rows = [{"lane": l, "provider": p, "account": a, "reserve": False, "config_dir": d} for l, p, a, d in
+                (("codex", "codex-cli", "a", "/x/ca"), ("codex#b", "codex-cli#b", "b", "/x/cb"))]
+        self.state({"codex": 30, "codex#b": 30, "claude": 30})
+        h = u143.health(**{"codex": -0.5, "codex#b": -0.5, "claude": -0.5})
+        core.lane_health = lambda: h                       # as the real one: each row names the login it was sampled from
+        for r in rows:
+            core._sc_mod.lanes[r["lane"]]["config_dir"] = h[r["lane"]]["config_dir"] = r["config_dir"]
+        allowed = u143.SERVED + tuple(("codex-cli#b", m) for m in u143.CODEX_MODELS)
+        pick = lambda n: collections.Counter(self.resolve(R3_CODE, allowed=allowed, split_key=f"k{i}")["chosen"]["lane"]
+                                             for i in range(n))
+        with mock.patch.object(core, "codex_accounts", lambda: [dict(r) for r in rows]):
+            got = pick(300)
+            self.assertAlmostEqual(got["codex"] / 300, got["codex#b"] / 300, delta=0.1)
+            self.assertGreater(got["codex#b"], got["claude"])
+            core._sc_mod.lanes["codex#b"]["config_dir"] = h["codex#b"]["config_dir"] = "/x/other"           # a reading of another login proves nothing
+            self.assertEqual(pick(60)["codex#b"], 0)
+
     def test_the_rule_says_the_shares_and_where_each_size_comes_from(self):
         self.state({"codex": 30, "claude": 30}, ucs={"codex:all": UCS["codex:all"]})
         rule = self.rule()
@@ -140,8 +159,24 @@ class HardRulesStand(Base):
             for gone in ("underuse split", "paid-for frontier capacity", "switching margin"):
                 self.assertNotIn(gone, text)
 
+    def test_another_pools_expiring_credit_never_moves_a_session_inside_the_picked_pool(self):
+        # The split picked the pool; what Codex would lose at its reset (selection.expiring_soon_points) must not also
+        # decide whether a session on claude#b keeps its model.
+        self.state({"codex": 30, "claude": 30, "claude#b": 30})
+        key = next(f"k{i}" for i in range(50)
+                   if self.resolve(LIGHT, allowed=u143.SERVED, split_key=f"k{i}")["chosen"]["lane"] == "claude#b")
+        st = {"lane": "claude#b", "model": "claude-opus-5-5", "band": "R1", "pinned": False}
+        got = []
+        for expiring in (0, 60):
+            h = u143.health(**{l: -0.5 for l in ("codex", "claude", "claude#b")})
+            h["codex"]["expiring_pct"] = expiring
+            core.lane_health = lambda h=h: h
+            c = self.resolve(LIGHT, allowed=u143.SERVED, split_key=key, sticky=st)["chosen"]
+            got.append((c["lane"], c["model"]))
+        self.assertEqual(got, [("claude#b", "claude-opus-5-5")] * 2)
 
-LIGHT = u143.dec(steps=2, ambiguity=1, novelty=1, blast=1)            # D 5 code, R1: the API lane may take it
+
+LIGHT =u143.dec(steps=2, ambiguity=1, novelty=1, blast=1)            # D 5 code, R1: the API lane may take it
 API = core.API_LANE
 PACING_OFF = copy.deepcopy(u143._TABLE)
 PACING_OFF["selection"]["api_pacing"] = {**PACING_OFF["selection"]["api_pacing"], "enabled": False}

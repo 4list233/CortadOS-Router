@@ -855,8 +855,8 @@ class TagNormalisationTests(unittest.TestCase):
     def test_example_config_carries_explicit_tags(self):
         cfg = json.loads((Path(__file__).resolve().parent.parent / "tables" / "resources.example.json").read_text())
         ids = [m["id"] for n in cfg["nodes"] for m in (n.get("ollama") or {}).get("models", [])]
-        self.assertEqual(ids, ["Qwen27b_heretic:latest", "Huihui_Qwen_9b:latest", "Huihui_Qwen3.8:latest",
-                               "Phi_4:latest"])
+        # #129: the Pro now serves only its MLX 27B, still under an explicit public tag.
+        self.assertEqual(ids, ["Qwen27b_heretic:latest"])
 
 
 class UntaggedPinTests(LocalHarness):
