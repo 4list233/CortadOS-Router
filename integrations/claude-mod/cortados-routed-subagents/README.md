@@ -189,6 +189,20 @@ unknown node, node asleep, 10 s without an answer) come back as text with the to
 `orchestratorMode` says; the same switch is on the dashboard and in the `local_switch` MCP tool (repo README, "Flipping
 the switch from anywhere").
 
+## Route options (`/route`)
+
+`/route` (no arguments; anything else answers `usage:` and sends nothing) shows the models that clear band R3, with each
+account and lane that serves them and how much quota is left: one `GET /v1/cortados/route-options?band=R3` on the
+provider (same URL and token discovery as `/cortados-local`; cached readings, no vendor CLI, no model call). It is
+**read-only and switches nothing**: a mod cannot set the main loop's model, and a desktop session ignores a provider
+base URL (`docs/ORCHESTRATOR-ROUTE-PICKER.md` E9). A routed main loop is started in a terminal with the launcher:
+`python3 -m cortados_router.session --route R3:<id>[+<id>]` (or `R3:*`). A route whose reading is missing or stale is
+`unread`, never a number. A failure (no URL or token, unreachable, 3 s without an answer, an HTTP error, an answer over
+262,144 characters or not a complete R3 view) is one line starting `/route: ` with at most the HTTP status: no endpoint
+text, no token, no earlier list. Labels keep printable ASCII only, secrets are scrubbed before a label is cut, and the
+whole text is at most 1,900 characters (`… N more not shown`). Works whatever `orchestratorMode` says; the launcher's
+own sessions run without this mod, so `/route` is not there.
+
 ## Main-session guard (warn only)
 
 With `mainSessionGuard` on (the default), the mod watches the **main session's** `Edit`, `Write`, `NotebookEdit`
@@ -306,7 +320,7 @@ the host can stat it (docs/BOUNDARY-HOOK.md, "Isolation"). Updating from 0.3.x: 
 ```
 
 then restart Claude Code (a running session keeps the old module). Nothing to configure: the hook ships inside the
-mod. Check with `/plugin` that `cortados-routed-subagents` shows 0.4.2 or later.
+mod. Check with `/plugin` that `cortados-routed-subagents` shows 0.4.2 or later (0.4.3 for `/route`).
 
 ## What is not routed
 
@@ -424,7 +438,7 @@ Run the mod's tests in the native hook host (no model calls):
 CORTADOS_HOME=$(mktemp -d) CORTADOS_SCARCITY_REFRESH=off claude plugin test integrations/claude-mod/cortados-routed-subagents
 ```
 
-Run from the repository root. This covers `hooks/register.test.ts`, `hooks/guard.test.ts` and `hooks/gate.test.ts`.
+Run from the repository root. This covers every `hooks/*.test.ts` (register, guard, gate, local, route, route-real).
 
 ## Notes
 
