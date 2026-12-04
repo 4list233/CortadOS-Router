@@ -13,7 +13,8 @@ from cortados_router.broker import audit, paths, sockets
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BROKER = os.path.join(REPO, "cortados_router", "broker")
-ERRORS = {"AdapterError", "ExecutorError", "SocketError", "ManifestError", "AuditError", "HelperRefused"}
+ERRORS = {"AdapterError", "ExecutorError", "SocketError", "ManifestError", "AuditError", "HelperRefused",
+          "TokenError", "PolicyError", "RuleError", "BrokerError"}     # the last four: stage 2c
 
 
 def read(*parts):

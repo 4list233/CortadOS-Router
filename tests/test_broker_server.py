@@ -49,10 +49,16 @@ class ServerBase(Stage2cBase):
         a, b = socket.socketpair()
         t = threading.Thread(target=srv.handle_connection, args=(b,))
         t.start()
-        a.sendall(json.dumps(request).encode() + b"\n")
+        try:
+            a.sendall(json.dumps(request).encode() + b"\n")
+        except (BrokenPipeError, ConnectionResetError):
+            pass        # a refused peer is answered and closed before its request is read
         data = b""
         while not data.endswith(b"\n"):
-            chunk = a.recv(65536)
+            try:
+                chunk = a.recv(65536)
+            except ConnectionResetError:
+                break
             if not chunk:
                 break
             data += chunk
@@ -335,10 +341,10 @@ class Sockets(ServerBase):
         cfg = dict(CONFIG, outward_band_floor="R0")
         self.broker = self.make_broker(cfg)
         token = self.mint(servers=("slack",))
+        for i in range(3):      # three asks before any result: a run tainted by a result never counts (5.6)
+            self.tool(token, "slack", "post_message", {"channel": "C1", "text": str(i)})
         for i in range(3):
-            self.tool(token, "slack", "post_message", {"channel": "C1", "text": str(i)})
             self.approve_pending()
-            self.tool(token, "slack", "post_message", {"channel": "C1", "text": str(i)})
         pending = self.sock("owner", ADMIN_UID, {"op": "pending"})
         rule_id = pending["suggestions"][0]["rule_id"]
         self.assertEqual(self.sock("owner", RUNNER_UID, {"op": "rule_accept", "rule_id": rule_id})["reason"],

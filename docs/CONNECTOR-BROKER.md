@@ -1317,6 +1317,9 @@ the live evidence of §13 stage 4.
 | `gh_read_config_invalid` / `gh_read_repo_not_allowed` / `gh_read_not_found` / `gh_read_rate_limited` / `gh_read_too_large` / `credential_pattern_in_output` / `gh_read_error` | executor (§7.3) | tool error |
 | `band_floor_unset` / `band_below_floor:<band>` / `band_unknown` | approved outward call without a passing floor | denied; shadow line |
 | `too_many_pending` | 21st pending ask | denied |
+| `confirm_always` | a `write`-or-stronger call on a `confirm: always` server that `decide` allowed (§5.5; stage 2c) | ask; the `call_decision` reason |
+| `ask_not_found` / `approval_class_mismatch` / `approval_mismatch` | `approve`/`deny` of an unknown, expired or already answered ask; a destructive/spend approval without its `--class` typed back, or any other class than the ask's; a grant whose task, server, tool, hash or class differs from the call (§5.2; stage 2c) | refused, nothing granted / the call denied, nothing consumed |
+| `invalid_call` / `busy` | `tools/call` arguments outside the exact-call encoding (non-JSON values, surrogates); a 9th concurrent call of a task after 10 s (§6) | denied, nothing dispatched / JSON-RPC `-32000` |
 | `upstream_timeout` / `upstream_error` / `result_truncated` | adapter | tool error / marked result |
 | `token_expired` / `token_revoked` / `relay_stamp_mismatch` | token after its life / missing or wrong stamp | 401 / 403 |
 | `audit_write_failed:<phase>` | a write, short write, `fsync` or rename error other than `ENOSPC`; phase `append`, `checkpoint`, `rotate`, `prune`, `repair` or `init` (§6.3) | refuse the action, acknowledge nothing; the daemon closes every listener and exits, the next start re-classifies (L20–L22); `init` removes what it created and refuses (L23); fixed health/stderr reason |
