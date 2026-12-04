@@ -2056,8 +2056,12 @@ def resolve(decision: dict[str, Any], unit_kind: str = "interactive", history_ch
         if sticky and sticky.get("model"):
             cur = next((c for c in cands if c["model"] == sticky["model"] and c["lane"] == sticky.get("lane")), None)
             band_rose = BAND_ORDER.index(band) > BAND_ORDER.index(sticky.get("band", band)) if band in BAND_ORDER else False
-            best_cost = min((c["cost"] for c in cands if ok_of(c) and c["index"] >= target), default=None)
-            near = best_cost is not None and cur is not None and cur["cost"] <= best_cost + float(sel.get("sticky_slack_points", 15))
+            # The live split placed this conversation: `cost` carries the credits for quota a pool would lose at its reset,
+            # which the split replaces, so the near-tie is judged inside the picked pool on what a model burns alone.
+            spend = (lambda c: c["weight"]) if room_routed else (lambda c: c["cost"])
+            best_cost = min((spend(c) for c in cands if ok_of(c) and c["index"] >= target
+                             and (not room_routed or c["lane"] == cands[0]["lane"])), default=None)
+            near = best_cost is not None and cur is not None and spend(cur) <= best_cost + float(sel.get("sticky_slack_points", 15))
             # inside one big pool the burn weights sit within ~3 points of each other (Codex: Luna 0.1 … Astra 2.7), so "near-tie on cost" alone
             # kept a session on Astra for every trivial follow-up (Forest 2026-09-29). Stay only if the current model is also in the best route's
             # price class (≤ 2× its $/1M); otherwise the session steps back down to the cheapest qualifying model.
@@ -2078,7 +2082,7 @@ def resolve(decision: dict[str, Any], unit_kind: str = "interactive", history_ch
                 cands.remove(cur); cands.insert(0, cur)
                 rules.append(f"sticky: session stays on {cur['lane']}/{cur['model']}" + (" (browser/desktop session pinned)" if sticky.get("pinned") else " (near-tie on cost)"))
             elif cur:
-                rules.append(f"session moves off {cur['lane']}/{cur['model']}: " + ("pool spent" if not ok_of(cur) else "band rose" if band_rose else "outgrown" if cur["index"] < target else f"cost {cur['cost']} vs best {best_cost}"))
+                rules.append(f"session moves off {cur['lane']}/{cur['model']}: " + ("pool spent" if not ok_of(cur) else "band rose" if band_rose else "outgrown" if cur["index"] < target else f"{'weight' if room_routed else 'cost'} {spend(cur)} vs best {best_cost}"))
         cu = sel.get("ceiling_underuse") or {}
         if D is not None and D >= int(cu.get("min_D", 6)) and not pool_routed:
             # #143: never a route the host's admission check (the client's quota floor) refuses.

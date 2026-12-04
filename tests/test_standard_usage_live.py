@@ -99,6 +99,25 @@ class SplitByRoom(Base):
         s = self.shares(allowed=tuple(p for p in u143.SERVED if p[0].startswith("claude")))
         self.assertAlmostEqual(s["claude"], 0.5, delta=0.08)
 
+    def test_a_second_codex_account_is_a_pool_of_its_own(self):
+        # #38's accounts (batch C) in the live split: each Codex login is weighed on its own reading, on the vendor's size.
+        rows = [{"lane": l, "provider": p, "account": a, "reserve": False, "config_dir": d} for l, p, a, d in
+                (("codex", "codex-cli", "a", "/x/ca"), ("codex#b", "codex-cli#b", "b", "/x/cb"))]
+        self.state({"codex": 30, "codex#b": 30, "claude": 30})
+        h = u143.health(**{"codex": -0.5, "codex#b": -0.5, "claude": -0.5})
+        core.lane_health = lambda: h                       # as the real one: each row names the login it was sampled from
+        for r in rows:
+            core._sc_mod.lanes[r["lane"]]["config_dir"] = h[r["lane"]]["config_dir"] = r["config_dir"]
+        allowed = u143.SERVED + tuple(("codex-cli#b", m) for m in u143.CODEX_MODELS)
+        pick = lambda n: collections.Counter(self.resolve(R3_CODE, allowed=allowed, split_key=f"k{i}")["chosen"]["lane"]
+                                             for i in range(n))
+        with mock.patch.object(core, "codex_accounts", lambda: [dict(r) for r in rows]):
+            got = pick(300)
+            self.assertAlmostEqual(got["codex"] / 300, got["codex#b"] / 300, delta=0.1)
+            self.assertGreater(got["codex#b"], got["claude"])
+            core._sc_mod.lanes["codex#b"]["config_dir"] = h["codex#b"]["config_dir"] = "/x/other"           # a reading of another login proves nothing
+            self.assertEqual(pick(60)["codex#b"], 0)
+
     def test_the_rule_says_the_shares_and_where_each_size_comes_from(self):
         self.state({"codex": 30, "claude": 30}, ucs={"codex:all": UCS["codex:all"]})
         rule = self.rule()
