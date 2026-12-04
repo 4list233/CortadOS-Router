@@ -39,7 +39,8 @@ ENV_VALUE_REFUSED = "env_value_refused"
 REASONS = (CONTAINER_DISABLED, CONTAINER_CONFIG_INVALID, CONTAINER_RUNTIME_UNAVAILABLE, IMAGE_MISSING,
            IMAGE_PINS_MISMATCH, RESOURCES_EXCEED_HOST, QUEUE_TIMEOUT, QUEUE_CANCELLED, CAPACITY_LEDGER_CORRUPT,
            REQUEST_UNKNOWN, MOUNT_OUTSIDE_ROOT, ENV_NAME_REFUSED, ENV_VALUE_REFUSED, RECLAIM_PENDING,
-           "container_incompatible", "container_stack_unavailable", "egress_unavailable")
+           "container_incompatible", "container_stack_unavailable", "egress_unavailable",
+           "credential_unavailable", "owner_token_exposed")   # container_runner, #195
 
 DOCKER_BIN_ENV = "CORTADOS_DOCKER_BIN"
 # Docker Engine majors this code was written against (the CLI flags used here exist in all of them). Docker Desktop

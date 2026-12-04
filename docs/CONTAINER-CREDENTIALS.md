@@ -99,6 +99,15 @@ CORTADOS_HOME=$(mktemp -d) CORTADOS_VENDOR_LANES_CONFIG=/nonexistent CORTADOS_SC
 fake Docker, captures what `docker run` received (argv, env file, every file of the read-write mounts at run time, and
 the read-only mounts), and fails on any occurrence of the owner token. It fails on the code before this change.
 
+## Evidence: Docker smoke, 2026-12-04 (Air, Docker Desktop)
+
+The real provider gate (`Registry` + `ProviderServer`, only `_messages` stubbed to a canned reply) on `127.0.0.1`, a
+credential minted through the real endpoint, and Claude Code 2.1.333 in `cortados-task:latest` (`--read-only`,
+`--user 1000:1000`, `--cap-drop ALL`) reaching it through `host.docker.internal`. Claude Code made one provider call,
+`POST /v1/messages`, carrying `x-cortados-run-id`: 200 on the task credential; 403 with another run id in its
+`ANTHROPIC_CUSTOM_HEADERS`; 401 after an owner revoke. No `/v1/models` call, so the scope leaves it out. The container,
+the fake provider, its throwaway home and the scratch files were removed afterwards.
+
 ## What still blocks turning containers on
 
 Unchanged by this work: stage 3's internal network and provider relay (the container cannot reach `127.0.0.1:8432`

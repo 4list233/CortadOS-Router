@@ -280,5 +280,48 @@ class GateTests(StoreCase):
         self.assertEqual(self.req("POST", "/v1/messages", self.MSG, OWNER, None)[0], 200)
 
 
+
+class ContractTests(unittest.TestCase):
+    def test_the_paths_and_bounds_are_one(self):
+        from cortados_router import boundary_hook, container_runner as cr
+        self.assertEqual(clients.BOUNDARY_CHECK_PATH, server.BOUNDARY_CHECK_PATH)
+        self.assertEqual(clients.BOUNDARY_CHECK_PATH, boundary_hook.CHECK_PATH)
+        self.assertEqual((cr.MINT_PATH, cr.REVOKE_PATH),
+                         (clients.TASK_CREDENTIALS_PATH, clients.TASK_CREDENTIALS_REVOKE_PATH))
+        self.assertEqual(cr.CREDENTIAL_MAX_TTL_S, clients.TASK_CREDENTIAL_MAX_TTL_S)
+        self.assertEqual(server.RUN_ID_HEADER, boundary_hook.RUN_HEADER)
+        self.assertEqual(clients._RUN_ID_RE.pattern, server._RUN_ID_RE.pattern)
+
+    def test_the_boundary_hook_sends_the_sessions_run_id(self):
+        from cortados_router import boundary_hook
+        seen = {}
+
+        class Resp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, n):
+                return b'{"known": false}'
+
+        def urlopen(req, timeout=None):
+            seen.update({k.lower(): v for k, v in req.header_items()})
+            return Resp()
+        env = {"ANTHROPIC_BASE_URL": "http://127.0.0.1:9", "ANTHROPIC_AUTH_TOKEN": "cxt_x" * 5,
+               "ANTHROPIC_CUSTOM_HEADERS": "x-cortados-origin: abc\nx-cortados-run-id: " + TID}
+        with mock.patch.dict(os.environ, env), mock.patch.object(boundary_hook.urllib.request, "urlopen", urlopen):
+            boundary_hook.ask("toolu_1")
+        self.assertEqual(seen.get("x-cortados-run-id"), TID)
+        seen.clear()
+        with mock.patch.dict(os.environ, {**env, "ANTHROPIC_CUSTOM_HEADERS": "x-cortados-run-id: bad id!"}), \
+                mock.patch.object(boundary_hook.urllib.request, "urlopen", urlopen):
+            boundary_hook.ask("toolu_1")
+        self.assertNotIn("x-cortados-run-id", seen)
+
+
 if __name__ == "__main__":
     unittest.main()

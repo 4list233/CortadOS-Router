@@ -7,13 +7,110 @@ capacity and prevents workspace settlement. All subprocesses use argv, never she
 import json
 import os
 import signal
+import stat
 import subprocess
 import time
+import urllib.error
+import urllib.request
 
 from cortados_router import container_capacity as capacity, exec_hosts, isolation
 
 IMAGE = "cortados-task"
 NETWORK = "cortados-tasks"  # PRD §4.4; stage 3 provisions the internal network.
+
+# Per-task provider credential (#195, docs/CONTAINER-CREDENTIALS.md). Paths: provider/clients.py (kept equal by a test).
+MINT_PATH = "/v1/cortados/task-credentials"
+REVOKE_PATH = "/v1/cortados/task-credentials/revoke"
+CREDENTIAL_SLACK_S = 600          # beyond max_s + grace: the runner revokes at the end; expiry is the backstop
+CREDENTIAL_MAX_TTL_S = 6 * 3600 + 600   # clients.TASK_CREDENTIAL_MAX_TTL_S
+CREDENTIAL_TIMEOUT_S = 10.0
+CREDENTIAL_UNAVAILABLE = "credential_unavailable"
+OWNER_TOKEN_EXPOSED = "owner_token_exposed"
+_MAX_ANSWER = 65536
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kw):
+        return None               # a redirect would carry the owner token elsewhere: an answer, not a hop
+
+
+_open = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect()).open
+
+
+def _provider_post(url, token, path, body):
+    """POST `body` to the provider with the owner token; the JSON answer, or an exception (never its text logged)."""
+    req = urllib.request.Request(url.rstrip("/") + path, data=json.dumps(body).encode(), method="POST",
+                                 headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+    with _open(req, timeout=CREDENTIAL_TIMEOUT_S) as r:
+        if r.status != 200:
+            raise OSError(f"provider answered {r.status}")
+        raw = r.read(_MAX_ANSWER + 1)
+    if len(raw) > _MAX_ANSWER:
+        raise OSError("provider answer too large")
+    answer = json.loads(raw)
+    if not isinstance(answer, dict):
+        raise ValueError("provider answer is not an object")
+    return answer
+
+
+def _launch_credential():
+    """(provider URL, owner token) from the runner's OWN environment (the launch env session.prepare built), never from
+    a file in the task dir, which the container can write."""
+    url = (os.environ.get("ANTHROPIC_BASE_URL") or "").strip()
+    token = (os.environ.get("ANTHROPIC_AUTH_TOKEN") or "").strip()
+    if not url.startswith(("http://", "https://")) or not token:
+        raise isolation.IsolationError(CREDENTIAL_UNAVAILABLE, "the runner has no provider URL or launch token")
+    return url, token
+
+
+def mint(url, owner, task_id, ttl_s):
+    """A fresh task credential from the provider; IsolationError(CREDENTIAL_UNAVAILABLE) on any failure."""
+    try:
+        answer = _provider_post(url, owner, MINT_PATH, {"task_id": task_id, "run_id": task_id, "ttl_s": int(ttl_s)})
+    except (OSError, ValueError, urllib.error.URLError) as exc:
+        raise isolation.IsolationError(CREDENTIAL_UNAVAILABLE, f"mint failed: {type(exc).__name__}") from None
+    token = answer.get("token")
+    if (not isinstance(token, str) or not token.startswith("cxt_") or token == owner
+            or any(c in token for c in "\n\r\x00")):
+        raise isolation.IsolationError(CREDENTIAL_UNAVAILABLE, "mint answered no task credential")
+    return token
+
+
+def revoke(url, owner, task_id):
+    """"revoked" (also: none was live) or "failed" (expiry and the run-ended pass still end it). Never raises."""
+    try:
+        _provider_post(url, owner, REVOKE_PATH, {"task_id": task_id})
+        return "revoked"
+    except Exception:
+        return "failed"
+
+
+def _scan_handoff(d, command, env, owners):
+    """Refuse (OWNER_TOKEN_EXPOSED) when any launch token occurs in what the container is handed: the docker argv, its
+    env, or any regular file under the read-write task dir. Symlinks are not followed (the container sees the link)."""
+    owners = [t for t in owners if t]
+    if not owners:
+        return
+    def hit(text):
+        return any(t in text for t in owners)
+    if any(hit(a) for a in command) or any(hit(k) or hit(v) for k, v in env.items()):
+        raise isolation.IsolationError(OWNER_TOKEN_EXPOSED, "a launch token is in the container's argv or env")
+    needles = [t.encode("utf-8") for t in owners]
+    for top, dirs, names in os.walk(d):
+        dirs[:] = [x for x in dirs if not os.path.islink(os.path.join(top, x))]
+        for n in names:
+            p = os.path.join(top, n)
+            try:
+                fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+            except OSError:
+                continue          # a symlink (ELOOP) or vanished file
+            with os.fdopen(fd, "rb") as f:
+                if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                    continue
+                data = f.read()
+            if any(x in data for x in needles):
+                raise isolation.IsolationError(OWNER_TOKEN_EXPOSED,
+                                               f"a launch token is in {os.path.relpath(p, d)} of the task dir")
 
 
 def host_for(meta):
@@ -86,8 +183,9 @@ def alive(d, meta):
         return None
 
 
-def _settings(d, argv, host):
-    """Only the per-task provider credential may enter settings, never inherited keys.
+def _settings(d, argv, host, credential):
+    """Only the per-task provider credential (`credential`, minted for this task) may enter settings, never inherited
+    keys: the routed child's ANTHROPIC_AUTH_TOKEN / ANTHROPIC_API_KEY there are the owner token and are replaced.
 
     The host interpreter path in router hooks is replaced with the image's python3.
     Network relay provisioning and provider URL translation belong to stage 3.
@@ -100,9 +198,7 @@ def _settings(d, argv, host):
         settings = json.load(f)
     env = settings.get("env") or {}
     safe = isolation.container_env(env)
-    for key in ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"):
-        if key in env:
-            safe[key] = env[key]  # the existing routed child's provider-only token, in 0600 settings
+    safe["ANTHROPIC_AUTH_TOKEN"] = safe["ANTHROPIC_API_KEY"] = credential   # never the inherited value (#195)
     settings["env"] = safe
     # Router-generated hook commands quote their interpreter; do not rewrite arbitrary text.
     import shlex
@@ -137,6 +233,7 @@ def run(d, spec, flag, holder, stdin, stdout, stderr, result):
     admitted = None
     attempted = False
     proc = None
+    issued = None                 # (provider URL, owner token) once a task credential was minted: revoked in finally
     try:
         def queued(ticket):
             _write_meta(d, {"phase": "queued", "queued_s": max(0, time.time() - ticket.enqueued_at)})
@@ -149,8 +246,13 @@ def run(d, spec, flag, holder, stdin, stdout, stderr, result):
         if stopped():
             result.update(cancelled=True, error="queue_cancelled")
             return
+        url, owner = _launch_credential()
+        ttl = min(int(spec["max_s"] + spec.get("grace_s", 0)) + CREDENTIAL_SLACK_S, CREDENTIAL_MAX_TTL_S)
+        credential = mint(url, owner, tid, ttl)
+        issued = (url, owner)
+        holder["secrets"] = [credential]    # the runner's log redactor masks it too
         argv = ["claude"] + spec["argv"][1:]  # never the host's absolute CLI path
-        settings = _settings(d, argv, host)
+        settings = _settings(d, argv, host, credential)
         # A fresh, writable task-local HOME; no host home, login, MCP or gh config.
         home = os.path.join(d, "home")
         os.mkdir(home, 0o700)
@@ -168,6 +270,8 @@ def run(d, spec, flag, holder, stdin, stdout, stderr, result):
                                     spec["cwd"], d, workspace, host.router, root, host.root, argv, repo_dir=repo)
         command = isolation.run_command(block, run_spec)  # validates all mounts before publishing env
         isolation.write_env_file(run_spec.env_file, env)
+        from cortados_router.child_tasks import launch_tokens
+        _scan_handoff(d, command, env, launch_tokens(os.environ) + [owner])
         record["ip_index"] = admitted.ip_index
         _write_meta(d, {"phase": "running", "container": record})
         if stopped():
@@ -205,6 +309,9 @@ def run(d, spec, flag, holder, stdin, stdout, stderr, result):
     except (isolation.IsolationError, capacity.CapacityError) as exc:
         result["error"] = exc.reason
     finally:
+        if issued is not None:
+            # Every exit path, before the reclaim: the task's provider access ends with its run (#195).
+            result["credential_revoke"] = revoke(issued[0], issued[1], tid)
         if admitted is not None and not isinstance(admitted, capacity.Refused):
             if attempted:
                 clean = cleanup(d, meta, spec["grace_s"])

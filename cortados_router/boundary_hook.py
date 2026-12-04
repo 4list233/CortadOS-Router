@@ -99,14 +99,31 @@ def provider() -> tuple:
     return url, token
 
 
+RUN_HEADER = "x-cortados-run-id"
+RUN_ID_RE = re.compile(r"[A-Za-z0-9_-]{8,64}")
+
+
+def run_id():
+    """The session's own x-cortados-run-id (a line of its ANTHROPIC_CUSTOM_HEADERS), or None. A container task's
+    credential is bound to its run and the provider refuses it without this header (docs/CONTAINER-CREDENTIALS.md)."""
+    for line in (os.environ.get("ANTHROPIC_CUSTOM_HEADERS") or "").splitlines():
+        name, sep, value = line.partition(":")
+        if sep and name.strip().lower() == RUN_HEADER and RUN_ID_RE.fullmatch(value.strip()):
+            return value.strip()
+    return None
+
+
 def ask(tool_use_id: str) -> dict:
     """The provider's record of tool_use_id (check_answer's shape). Raises on any failure."""
     url, token = provider()
     if not url.startswith(("http://", "https://")) or not token:
         raise RuntimeError("no provider URL or token in this session")
+    headers = {"content-type": "application/json", "authorization": "Bearer " + token, "x-api-key": token}
+    rid = run_id()
+    if rid:
+        headers[RUN_HEADER] = rid
     req = urllib.request.Request(url + CHECK_PATH, data=json.dumps({"tool_use_id": tool_use_id}).encode(),
-                                 method="POST", headers={"content-type": "application/json",
-                                                         "authorization": "Bearer " + token, "x-api-key": token})
+                                 method="POST", headers=headers)
     with urllib.request.urlopen(req, timeout=TIMEOUT_S) as resp:
         if resp.status != 200:
             raise RuntimeError("the provider answered HTTP %d" % resp.status)

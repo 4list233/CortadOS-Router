@@ -3320,11 +3320,13 @@ def _recover(d: str, meta: dict):
         else:
             child = _stop_recorded_child(d, RECOVERY_GRACE_S)
         removed = _remove_settings(d)
+        revoked = None
         if meta.get("isolation") == "container":
             try:
                 os.unlink(os.path.join(d, container_isolation.ENV_FILE_NAME))
             except FileNotFoundError:
                 pass
+            revoked = _revoke_recovered(os.path.basename(d))
         if os.path.exists(os.path.join(d, "cancelled")):
             res = {"cancelled": True, "settings_removed": removed, "ended_at": time.time(),
                    "error": "cancelled before the runner recorded a result; no child output"}
@@ -3343,6 +3345,7 @@ def _recover(d: str, meta: dict):
             if pending.get("timed_out"):
                 res["error"] = "container_timeout (cleanup completed during recovery)"
             res["container_cleanup"] = cleanup
+            res["credential_revoke"] = revoked
         res["child_cleanup"] = child
         if meta.get("delegate"):
             _children_report(d, res)            # a failed sub-orchestrator: its workers are cancelled (owner default)
@@ -3358,6 +3361,20 @@ def _recover(d: str, meta: dict):
     finally:
         if fd is not None:
             os.close(fd)
+
+
+def _revoke_recovered(task_id: str) -> str:
+    """A container task whose runner died: revoke its provider credential by task id (#195), with THIS process's own
+    provider URL and token (never the task dir's settings, which the container could write). "revoked", "failed" or
+    "skipped" (not configured here: the provider's ended-run pass and the expiry still end it). Never raises."""
+    try:
+        url = session.resolve_provider_url()
+        tokens = _host_tokens()
+    except Exception:
+        return "skipped"
+    if not url or not tokens:
+        return "skipped"
+    return container_runner.revoke(url, tokens[0], task_id)
 
 
 def _tail(path: str, n: int, red: "Redactor") -> str:
@@ -6356,7 +6373,9 @@ def _run(d: str, lock_fd=None) -> int:
     result["run_ended"] = _run_ended_begin(d)
     # Redact the child's stored output with the exact launch credentials while the runner still has them: a later
     # status call only knows the token file as it is THEN (it may have been replaced or removed).
-    red = Redactor([t for t in _launch_tokens() if len(t) >= MIN_TOKEN_LEN])
+    # The container's task credential (#195) is masked too: holder["secrets"], kept in memory only.
+    red = Redactor([t for t in _launch_tokens() + list(holder.get("secrets") or ()) if len(t) >= MIN_TOKEN_LEN])
+    holder.pop("secrets", None)
     try:
         unparsed = redact_stream_file(os.path.join(d, "stdout.log"), red)   # structural first, then the raw pass
         if unparsed:

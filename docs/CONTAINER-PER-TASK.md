@@ -256,9 +256,10 @@ This is NOT full PRD stage 2 acceptance or a deployment approval.
 1. Stage 3 must provision the internal network and provider/egress relay; this adapter only verifies the network.
    Provider URLs/host loopback are not translated yet, so the Air's `127.0.0.1:8432` cannot serve a real container.
 2. Stack container tasks fail closed pending stage 4. Native harnesses and connectors remain later stages.
-3. Existing routed settings carry the provider credential, per the stage 2a handoff below. Per-task scoped token
-   issuance/revocation from the PRD is not implemented by this adapter; resolve that before a live enabled pilot.
-   No GitHub/cloud credential is copied into the env file or settings env.
+3. Per-task provider credential (#195, docs/CONTAINER-CREDENTIALS.md): the runner mints one `task:model` credential
+   per container task from the provider, writes it (never the owner token) into the mounted settings file, refuses the
+   launch (`owner_token_exposed`) if any launch token is in the argv, env or task dir, and revokes it on every exit;
+   `_recover` revokes for a dead runner. No GitHub/cloud credential is copied into the env file or settings env.
 4. Docker `--rm` may remove inspect state before the runner reads it. OOM is classified when state is observable;
    robust OOM evidence across that race is unfinished (nonzero exit still fails, never becomes success).
 5. Image UID 1000 versus the execution host's private 0700/0600 bind mounts, Linux hook execution, actual
@@ -270,6 +271,7 @@ This is NOT full PRD stage 2 acceptance or a deployment approval.
 
 - `ANTHROPIC_CUSTOM_HEADERS` is newline-separated and a docker env file cannot hold a newline
   (`env_value_refused`); the provider token (`ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY`) is a refused name. Part b
-  passes both the way host children already get them: the 0600 settings file in the mounted task dir.
+  passes both the way host children already get them: the 0600 settings file in the mounted task dir. Since #195 the
+  value there is the task's own credential, never the owner token.
 - `isolation_default: "container"` on a host whose block is off silently means `host` (owner decision); part b may
   want to record that in the start reply.
