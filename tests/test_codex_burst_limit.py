@@ -15,10 +15,11 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from cortados_router import core
-from cortados_router.provider import codex_bridge, cooldown, routing
+from cortados_router.provider import codex_bridge, cooldown, quota_move, routing, timeouts
 from cortados_router.provider import server as provider_server
 from cortados_router.provider.bridge import BridgeError, ThrottledTurn
 from cortados_router.provider.server import ProviderServer, Registry
@@ -241,8 +242,117 @@ class BurstEndpointTests(unittest.TestCase):
         self.raw({"tools": [READ_TOOL], "messages": [{"role": "user", "content": "hi"}]})
         self.assertFalse(cooldown.cooling("codex", "gpt-test"))
 
+    # --- the client's own wait bounds a movable one-shot's replacement
+    def wait(self, seconds, turn=30.0):
+        for p in (mock.patch.object(provider_server, "client_wait_s", lambda tokens: seconds, create=True),
+                  mock.patch.object(provider_server, "TURN_TIMEOUT_S", turn)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def assert_released(self):
+        for s in self.made:
+            self.assertTrue(s._closed and self.exited(s))
+        deadline = time.time() + 5                       # the request's own finally runs after its answer is sent
+        while self.reg.admission_view()["resident"] and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertEqual((self.reg.sessions, self.reg.admission_view()["resident"]), ({}, {}))
+
+    def test_a_hung_replacement_is_stopped_at_the_clients_deadline(self):
+        self.wait(3.0)
+        t0 = time.time()
+        with mock.patch.dict(os.environ, {"FAKE_CLAUDE_STALL": "1"}):
+            code, message = self.error_of(self.one_shot("throttle: may `ls` run?"))
+        took = time.time() - t0
+        self.assertEqual(code, 529)
+        self.assertIn("timed out", message)
+        self.assertTrue(2.5 < took < 12.0, took)
+        self.assertEqual(len(self.made), 2)
+        self.assert_released()
+
+    def test_a_replacement_that_answers_inside_the_clients_wait_is_returned(self):
+        self.wait(10.0)
+        header, reply = self.raw(self.one_shot("stall: may `ls` run?"))
+        self.assert_served_elsewhere("stall", header, reply)
+        self.assert_released()
+
+    def test_no_replacement_starts_once_the_first_attempt_used_the_time_up(self):
+        self.wait(0.5)                                                   # the stall limit is 1 s here
+        code, message = self.error_of(self.one_shot("stall: may `ls` run?"))
+        self.assertEqual((code, len(self.calls), len(self.made)), (529, 1, 1))       # nor routed
+        self.assertIn("timed out", message)
+        self.assert_released()
+
+    def test_a_slow_reroute_is_not_waited_for_and_starts_nothing(self):
+        self.wait(2.0)
+        go = threading.Event()
+        self.addCleanup(go.set)
+        router = self.reg.router
+
+        def slow(body, client, **kw):
+            route = router(body, client, **kw)
+            if len(self.calls) > 1:
+                go.wait(15)
+            return route
+        self.reg.router = slow
+        t0 = time.time()
+        code, _ = self.error_of(self.one_shot("throttle: may `ls` run?"))
+        self.assertLess(time.time() - t0, 10.0)
+        self.assertEqual((code, len(self.made)), (529, 1))
+        go.set()
+        time.sleep(0.3)
+        self.assertEqual(len(self.made), 1)                              # the late route starts nothing
+        self.assert_released()
+
+    def test_a_replacement_hung_in_its_start_up_is_stopped_too(self):
+        self.wait(2.0)
+        self.second = dict(CODEX_ROUTE, model="gpt-other", route_id="r-other",
+                           route={"chosen": {"lane": "codex", "provider": "codex-cli", "model": "gpt-other"}})
+        call, started = codex_bridge.CodexSession._call, []
+
+        def hang(s, method, *args, **kw):
+            if method == "thread/start" and self.made:
+                started.append(s)
+                with s._cv:
+                    s._cv.wait_for(lambda: s._closed or s._exited is not None, timeout=20)
+                raise BridgeError("exited")
+            return call(s, method, *args, **kw)
+        t0 = time.time()
+        with mock.patch.object(codex_bridge.CodexSession, "_call", hang):
+            code, _ = self.error_of(self.one_shot("throttle: may `ls` run?"))
+        self.assertLess(time.time() - t0, 12.0)
+        self.assertEqual((code, len(started)), (529, 1))
+        self.assertTrue(self.exited(started[0]))
+        self.assert_released()
+
+    def test_a_child_side_query_gets_no_second_fallback_after_the_deadline(self):
+        self.wait(3.0)
+        self.first["side_query_fallback_allowed"] = True
+        with mock.patch.dict(os.environ, {"FAKE_CLAUDE_STALL": "1"}):
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                self.raw(dict(self.one_shot("throttle: may `ls` run?"), model="claude-opus-5-5"),
+                         headers={provider_server.RUN_ID_HEADER: "t20261203000000-aaaaaaaa"})
+        self.assertEqual((caught.exception.code, len(self.made)), (529, 2))
+        self.assert_released()
+
+    def test_only_a_movable_one_shot_is_bounded_by_the_clients_wait(self):
+        seen, now = [], time.monotonic()
+        handler = SimpleNamespace(server=SimpleNamespace(registry=self.reg), _arrived=now)
+        body = self.one_shot("x")
+        for one_shot, pinned in ((True, False), (True, True), (False, False)):
+            session = SimpleNamespace(route=dict(CODEX_ROUTE, **({"pinned": True} if pinned else {})))
+            with mock.patch.object(quota_move, "move", lambda *a, **kw: seen.append(kw)):
+                provider_server.Handler._quota_fallback(handler, session, None, body, provider_server.ANTHROPIC,
+                                                        BridgeError("x"), pick=None, floor=None, one_shot=one_shot,
+                                                        timeout=1000.0)
+        self.assertEqual([kw["timeout"] for kw in seen], [1000.0] * 3)
+        self.assertEqual([kw.get("until") for kw in seen], [now + 60.0, None, None])
+
 
 class ClientWaitTests(unittest.TestCase):
+    def test_the_wait_follows_the_clients_formula(self):
+        self.assertEqual([timeouts.client_wait_s(n) for n in (0, 50_000, 50_001, 100_000, 100_001, 350_000, 2_000_000)],
+                         [60, 60, 70, 70, 80, 120, 120])
+
     def test_a_moved_safety_check_fits_the_clients_shortest_wait(self):
         # docs/CODEX-BURST-LIMIT.md "What the client waits": S1 for the request and for its re-route (3-4 s each), both
         # backends' starts (about 2 s together) and a replacement answer (5-15 s) inside 60 s.

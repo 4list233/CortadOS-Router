@@ -168,6 +168,19 @@ class QuotaMoveAdmissionTests(unittest.TestCase):
         self.move(old, one_shot=True)
         self.assertEqual((seen[0]["side_lane"]["in_use"], seen[0]["mb"]), (2, 0))
 
+    def test_a_conversations_move_keeps_its_longer_limit(self):
+        old, given, new = self.open(), [], self.reg._new
+
+        def watched(*a, **kw):
+            s = new(*a, **kw)
+            run = s.run_turn
+            s.run_turn = lambda timeout: given.append(timeout) or run(timeout)
+            return s
+        with mock.patch.object(self.reg, "_new", watched), \
+                mock.patch.object(server, "client_wait_s", lambda tokens: 0.1, create=True):
+            self.move(old)
+        self.assertGreater(given[0], 15)
+
 
 if __name__ == "__main__":
     unittest.main()
