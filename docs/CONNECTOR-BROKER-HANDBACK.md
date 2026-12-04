@@ -68,7 +68,22 @@ All `[BOUNDED]`, also in `decisions.tsv`:
 | Where does the pinned `gh` program come from? On the Air it is in your home folder, where any session running as you can replace it | Let install copy the reviewed `gh` to a root-owned path, as the example config assumes |
 | OD-1 to OD-6 in §14.1 of the design are still open | Keep the defaults written there |
 
-## What remains
+## Stage 2c (task `t20261204044658-e27c46c0`, 2026-12-04, worker; not yet verified or reviewed)
+
+Built, still a library nothing imports: `tokens.py` (digest-only mint, constant-time verify, monotonic expiry,
+revocation, listener and peer binding), `policy.py` (scope, five classes on `connectors.decide`, confirm-always, exact-call
+asks and grants consumed once, band floor and its shadow file, taint, private ask files), `rules.py` (narrow rules, §5.6),
+`server.py` (relay and tailnet listeners, mint/owner socket handlers, MCP sessions, `calls.jsonl`, the daemon's start
+order and fatal path). `mcp_http.py` now also refuses a result holding the stored refresh token. Tests:
+`test_broker_tokens`, `_policy`, `_rules`, `_server` (red commit `5e78f05`). Defaults used for open owner decisions and
+every `[BOUNDED]` choice: `decisions.tsv` 2026-12-04 rows.
+
+Still open after 2c: the shared fixtures `fake-mcp-stdio` / `fake-gh` (tests use in-process fakes); adapters still refuse
+results over 256 KiB instead of truncating; OAuth refresh's `secret_set` intent (stage 3, with the store); secret names
+over 64 characters; per-token 0600 record files (not built: the `token_minted` record is the metadata, D in
+`decisions.tsv`); the band source (`routes:band`, stage 4).
+
+## What remains (as written before stage 2c)
 
 **Stage 2c** (nothing built):
 - `server.py` (both HTTP listeners), `tokens.py`, `policy.py`, `rules.py`, pending asks, `calls.jsonl`, `band-shadow.jsonl`.

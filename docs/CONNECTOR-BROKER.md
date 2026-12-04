@@ -1,7 +1,7 @@
 # Connector broker and shared secrets controller (#76, stage 1: design)
 
-Status: **stages 2a and 2b are code in `cortados_router/broker/` (a library nothing imports); stages 2c, 3 and 4 are not
-built. Nothing deployed, no host wiring, no user created, no sign-in, no credential read**
+Status: **stages 2a, 2b and 2c are code in `cortados_router/broker/` (a library nothing imports; 2c, 2026-12-04, awaits
+its verifier and security review); stages 3 and 4 are not built. Nothing deployed, no host wiring, no user created, no sign-in, no credential read**
 (`docs/CONNECTOR-BROKER-HANDBACK.md`).
 First written 2026-12-01 by worker task `t20261201172454-8667fb29` (candidate `a9884a1`); **repaired** the same day by
 worker task `t20261201181615-9222f836` after reviewer task `t20261201181245-625ab045` answered REQUEST_CHANGES on three

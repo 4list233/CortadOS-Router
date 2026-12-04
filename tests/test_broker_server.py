@@ -480,6 +480,20 @@ class Daemon(Stage2cBase):
             self.assertEqual(caught.exception.reason, reason)
         self.assertEqual(len(self.records()), before)
 
+    def test_audit_not_usable_refuses_to_serve(self):
+        self.fresh()            # no audit state at all: never installed
+        daemon = self.start_daemon(listener_factory=lambda *a: self.fail("bound before the audit start sequence"))
+        with self.assertRaises(server.BrokerError) as caught:
+            daemon.start()
+        self.assertEqual(caught.exception.reason, "audit_not_initialized")
+        self.assertEqual((daemon.listeners, daemon.sockets), ([], []))
+        self.init()
+        held = self.start()     # another daemon holds the audit lock
+        with self.assertRaises(server.BrokerError) as caught:
+            self.start_daemon(listener_factory=lambda *a: self.fail("bound")).start()
+        self.assertEqual(caught.exception.reason, "audit_locked")
+        self.kill(held)
+
     def test_tailnet_bind_unavailable(self):
         def factory(kind, host, port, handler):
             if kind == "tailnet":
