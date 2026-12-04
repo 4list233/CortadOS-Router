@@ -251,7 +251,9 @@ class CursorSize(unittest.TestCase):
         got = learn([10, 12, 14], [], lane="cursor", window="month (included, both pools)",
                     routes=[(0, "cursor", "auto", 2_500_000), (1, "cursor", "auto", 2_500_000)])
         self.assertEqual(got["cursor:all"]["eq_per_pct"], 2.5)                 # $5 + $5 over 4 points
-        self.assertEqual(got["cursor:all"]["tokens_per_pct"], 1_250_000)
+        self.assertEqual((got["cursor:all"]["confidence"], got["cursor:all"]["lower_bound"]), ("weak", True))
+        # the old ranking reads tokens_per_pct: it stays unlearned, so routing with the switch off is as it was
+        self.assertIsNone(got["cursor:all"]["tokens_per_pct"])
 
 
 if __name__ == "__main__":

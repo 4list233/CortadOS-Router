@@ -137,7 +137,8 @@ def learn(days: int = 14) -> dict:
     for ts, rt, model, tok, lane, i, o, cr, cw in rows:
         p = pool_of(rt, model, lane)
         if p and tok:
-            tokens[p].append((ts, int(tok)))
+            if str(lane or "").split("#", 1)[0] not in ROUTES_TOKEN_LANES:   # the old ranking never saw their tokens
+                tokens[p].append((ts, int(tok)))
             # Work that also moves the lane's main meter (ALSO_MAIN_SUBS) explains both.
             acct, _, sub = p.partition(":")
             on = [p, acct + ":all"] if sub in ALSO_MAIN_SUBS else [p]
@@ -147,8 +148,6 @@ def learn(days: int = 14) -> dict:
                     unpriced[q] += 1
                 else:
                     eqs[q].append((ts, e))
-                if q != p and sub != "fable":        # Fable's tokens stay out of the account's tokens_per_pct, as before
-                    tokens[q].append((ts, int(tok)))
     out = {}
     for p, pts in series.items():
         pts.sort()
@@ -182,6 +181,9 @@ def learn(days: int = 14) -> dict:
             # never "good": provider-only ledger, so tokens_per_pct undercounts (see the module caveat)
         else:
             out[p] = {"tokens_per_pct": None, "intervals": 0, "confidence": "none", "latest_used_pct": latest}
+            if eq_moved > 0:                     # sized in $-eq only (Cursor): the live split reads it
+                out[p].update(eq_per_pct=round(eq / eq_moved, 3), eq_unpriced_rows=unpriced.get(p, 0), lower_bound=True,
+                              confidence="rough" if eq_moved >= 5 else "weak")
     OUT.write_text(json.dumps({"learned_at": time.strftime("%Y-%m-%d %H:%M"), "days": days, "pools": out}, indent=1))
     return out
 
