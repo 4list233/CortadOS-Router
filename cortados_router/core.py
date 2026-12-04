@@ -951,7 +951,7 @@ def standard_usage_pools(now: float | None = None) -> tuple[list[dict[str, Any]]
     cfg = scarcity_v2_cfg()
     ucs = sc.unit_costs() or {}
     prices = su.prices_from_scores(model_scores())
-    got = su.inputs(STATE, reading, prices, ucs, cfg, now)
+    got = su.inputs(STATE, reading, prices, ucs, cfg, now, api_takes=_api_lane_takes)
     d = got["demand"]
     pools = su.pools_from_reading(reading, now, unit_costs=ucs, cfg=cfg, owner_pct_h=got["owner_pct_h"],
                                   owner_band_eq_h=d["owner_band_eq_h"], forced_eq_h=d["forced_eq_h"],
@@ -960,8 +960,20 @@ def standard_usage_pools(now: float | None = None) -> tuple[list[dict[str, Any]]
                                   state=lambda lane, v: reading_state(lane, v, held_max_age_s(lane), now),
                                   other_login=_other_login_lanes(reading),
                                   local=lambda: local_gate_reports(prices),
-                                  ledger_eq=got.get("ledger_eq"))
+                                  ledger_eq=got.get("ledger_eq"),
+                                  api_eq_h=d.get("api_eq_h"), cost_factor=d.get("cost_factor"))
     return pools, got
+
+
+def _api_lane_takes(row: dict[str, Any]) -> bool:
+    """Whether the API credit lane may have opened this logged conversation (api_lane_refusal on its S1 answers). The
+    provider's own checks (sensitivity, wire, cost) are not logged, so this is an upper bound."""
+    try:
+        answers = json.loads(row.get("answers") or "null")
+    except ValueError:
+        return False
+    cfg = (table().get("selection") or {}).get("api_credit_lane") or {}
+    return api_lane_refusal({"answers": answers, "degraded": bool(row.get("degraded"))}, cfg) is None
 
 
 def local_gate_reports(prices: dict[str, float] | None = None) -> list[dict[str, Any]]:

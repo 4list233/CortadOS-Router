@@ -5,7 +5,8 @@ allocate(pools, flex_eq_h, cfg) finds the one water level L that the forecast fl
 and gives each pool a RATE: the $-eq per hour it must absorb to end its window at L (its own cap if lower).
 
   1. Spend-down pools first (the API grant never refills): r_s = K_s × (cap_s − f_s)⁺ / H_s, the pace that reaches its
-     stop line exactly at its last counting hour.
+     stop line exactly at its last counting hour, limited to the demand its lane may serve (`takes_eq_h`) and to
+     SPEND_DOWN_MAX_SHARE of all flexible demand (B1: an expiring grant never starves the other pools).
   2. Water-fill the subscription pools: Σ_p K_p × (min(L, cap_p) − f_p)⁺ / H_p = max(0, R − Σ r_s), solved by bisection
      (the left side is monotone in L). r_p = K_p × (min(L, cap_p) − f_p)⁺ / H_p, forecast end F_p = max(f_p, min(L, cap_p)).
   3. cap_p is uniform (#170, owner 2026-12-01; [ESCALATE E1] built as recommended): cfg["cap_pct"] (CAP_PCT, 95: the
@@ -19,7 +20,7 @@ and gives each pool a RATE: the $-eq per hour it must absorb to end its window a
 Expiry pressure is the 1 / H_p in the rate: the same gap needs 6× the hourly rate with 24 hours left as with 6 days.
 
 pick(...) turns rates into one pool for one conversation: among the pools with a qualifying route, weight
-w_p = r_p / price(base model of p) (its rate in conversations of this kind per hour), drawn by core.split_pick on the
+w_p = r_p / (price(base model of p) × cost_factor_p) (its rate in conversations of this kind per hour), drawn by core.split_pick on the
 conversation id (deterministic: the same id gets the same pool while the weights hold). A pool behind its 5-hour gate
 weighs 0 for that sample (owner item 8: gates only). Every weight 0 (no forecast demand, or every pool at or above its
 cap), among the open (ungated) pools:
@@ -45,6 +46,13 @@ UNSIZED_CAP_PENALTY = 10.0        # §2.4 (standard_usage.UNKNOWN_K_CAP_PENALTY)
 CONFIDENT_K_SOURCES = ("grant", "prior", "derived", "learned", "plan")   # E-F: the plan's included dollars too
 BISECT_STEPS = 60
 CAPACITY = "capacity"             # the kind of a capacity pool (standard_usage.capacity_pool: a local node)
+SPEND_DOWN_MAX_SHARE = 0.5        # B1: the most of all flexible demand the spend-down pools may plan on together
+MAX_TAKE = 0.95                   # B1: the most of the conversations it may serve that a spend-down pool is given
+
+
+def cost_factor(p: dict[str, Any]) -> float:
+    """The pool's measured cost of a conversation against the average pool's (standard_usage.cost_factors), else 1."""
+    return float(p.get("cost_factor") or 1.0)
 
 
 def cap_of(p: dict[str, Any], cfg: dict[str, Any] | None = None) -> float:
@@ -107,9 +115,20 @@ def allocate(pools: list[dict[str, Any]], flex_eq_h: float, cfg: dict[str, Any] 
     rest = [p for p in use if p not in sd]
     cap = {p["pool"]: cap_of(p, cfg) for p in use}
     f = {p["pool"]: float(p["baseline_pct"]) for p in use}
-    rate = {p["pool"]: p["K"] * max(0.0, cap[p["pool"]] - f[p["pool"]]) / p["H"] for p in sd}
     flex = max(0.0, float(flex_eq_h or 0.0))
-    flex_rest = max(0.0, flex - sum(rate.values()))
+    rate: dict[str, float] = {}
+    take: dict[str, float] = {}
+    room = flex * float(cfg.get("spend_down_max_share", SPEND_DOWN_MAX_SHARE))
+    for p in sd:
+        # B1: the pace to the stop line, at most the demand its lane may serve (in the lane's own cost), and never more
+        # than its share of all demand, so a grant near its date cannot take every other pool's work.
+        pid, cost = p["pool"], cost_factor(p)
+        may = room if p.get("takes_eq_h") is None else min(room, max(0.0, float(p["takes_eq_h"])))
+        rate[pid] = min(p["K"] * max(0.0, cap[pid] - f[pid]) / p["H"], may * cost)
+        room -= rate[pid] / cost
+        if p.get("takes_eq_h"):
+            take[pid] = rate[pid] / (float(p["takes_eq_h"]) * cost)
+    flex_rest = max(0.0, flex - sum(rate[p["pool"]] / cost_factor(p) for p in sd))
 
     def absorb(L: float) -> float:
         return sum(p["K"] * max(0.0, min(L, cap[p["pool"]]) - f[p["pool"]]) / p["H"] for p in rest)
@@ -133,7 +152,8 @@ def allocate(pools: list[dict[str, Any]], flex_eq_h: float, cfg: dict[str, Any] 
         out[pid] = {"rate_eq_h": round(rate[pid], 4), "cap": round(cap[pid], 2), "f": round(f[pid], 2),
                     "F": round(end, 2), "H": p["H"], "K": p["K"], "spend_down": p in sd,
                     "gated": bool((p.get("gate") or {}).get("gated")), "age_s": p.get("age_s"),
-                    "fetched_at": p.get("fetched_at"), "held": bool(p.get("held"))}
+                    "fetched_at": p.get("fetched_at"), "held": bool(p.get("held")), "cost_factor": cost_factor(p),
+                    "take": take.get(pid)}
     total_cap = sum(float(p["capacity_eq_h"]) for p in cap_pools)
     for p in cap_pools:
         c = float(p["capacity_eq_h"])
@@ -171,8 +191,17 @@ def pick(base_price: dict[str, float | None], key: str | None, alloc: dict[str, 
         # $1/1M, said here because it is a default; prices under $0.10 are floored so one near-free model cannot
         # take every conversation by division alone. A capacity pool's rate is its share of the overflow, 0 below the
         # caps (overflow only, E5), so it has no weight while the subscription pools have room.
-        w = 0.0 if a["gated"] else a["rate_eq_h"] / max(0.1, float(price) if price else 1.0)
+        # B3: the price is scaled by the pool's measured tokens per conversation (cost_factor, 1 when not measured).
+        w = 0.0 if a["gated"] else a["rate_eq_h"] / (max(0.1, float(price) if price else 1.0) * cost_factor(a))
         weights[p] = round(w, 6)
+    for p in pools:
+        # B1: a spend-down lane sees only the work it may serve, so it needs `take` of THOSE conversations, not its
+        # share of all demand: w / (w + the others) = take.
+        t = planned[p].get("take")
+        others = sum(w for q, w in weights.items() if q != p)
+        if t and weights[p] > 0 and others > 0:
+            t = min(MAX_TAKE, t)
+            weights[p] = round(others * t / (1.0 - t), 6)
     live = [(p, w) for p, w in weights.items() if w > 0]
     if live:
         if key:

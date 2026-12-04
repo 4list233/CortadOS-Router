@@ -18,6 +18,11 @@ from typing import Any
 LIMIT = 100.0
 NEAR_ZERO = 10.0
 STATUS = "reset available: owner action"
+# A configured credit that is not applied, and why (usage view and dashboard).
+IGNORED = ("reset credit ignored: invalid entry in manual-resets.json",
+           "reset credit ignored: its date has expired",
+           "reset credit ignored: its date is not this window's end")
+UNTIL_SLACK_S = 3600.0      # how far past the window's end a typed date may lie
 # A vendor refusal names no window. Any window this full at its last sample may have filled since, so a refusal is
 # attributed only when exactly one window is, and that one is at the old spent line (99%).
 MAYBE_FULL = 95.0
@@ -75,18 +80,35 @@ def load_config() -> dict:
         return {}
 
 
-def policy(lane: str, w: dict, now: float, cfg: dict) -> tuple[int, float] | None:
+def judge(lane: str, w: dict, now: float, cfg: dict) -> tuple[tuple[int, float] | None, str | None]:
+    """((count, until), None) of a configured credit that holds for this window, else (None, the fixed reason it is
+    ignored); (None, None) when the window has no entry, is short or has no reset ahead."""
     row = cfg.get(lane + ":" + (w.get("pool") or "all"))
-    if not isinstance(row, dict) or lane.split("#")[0] not in ("claude", "codex"):
-        return None
-    count, until = row.get("manual_resets"), expiry(row.get("manual_resets_until"))
     reset = number(w.get("reset_epoch"))
     # Only a known long window owns/consumes a grant. Short windows borrow the
     # matching long grant in project; an unrelated future week gets no credit.
-    if (type(count) is not int or count < 0 or until is None or now >= until
-            or reset is None or reset <= now or reset > until + 60 or is_short(w)):
-        return None
-    return count, until
+    if (row is None or lane.split("#")[0] not in ("claude", "codex") or is_short(w)
+            or reset is None or reset <= now):
+        return None, None
+    row = row if isinstance(row, dict) else {}
+    count, until = row.get("manual_resets"), expiry(row.get("manual_resets_until"))
+    if type(count) is not int or count < 0 or until is None:
+        return None, IGNORED[0]
+    if now >= until:
+        return None, IGNORED[1]
+    # The entry is for the window that ends at `until`. A later end would grant the same credit again next week.
+    if reset > until + 60 or until > reset + UNTIL_SLACK_S:
+        return None, IGNORED[2]
+    return (count, until), None
+
+
+def policy(lane: str, w: dict, now: float, cfg: dict) -> tuple[int, float] | None:
+    return judge(lane, w, now, cfg)[0]
+
+
+def ignored_note(lane: str, w: dict, now: float) -> str | None:
+    """Why this window's configured credit counts for nothing. Display only: no routing or admission code reads it."""
+    return judge(lane, w, now, load_config())[1]
 
 
 def key(w: dict) -> str:
