@@ -150,6 +150,10 @@ is the long form.
   model excluded, nothing marked); `cooldown.py` then keeps new routing off that model for 60-600 s (a stall cools it
   too, first window 60 s; a 429 or capacity error 120 s) through `routing._choose`'s soft avoidance (never a pin,
   never the usage cache), then lets one probe at a time back until a clean turn; docs/CODEX-BURST-LIMIT.md.
+  `provider/safety_filter.py` — #193: structured Codex content-filter errors on permission safety checks trigger one
+  unchanged Claude-subscription retry through `quota_move`; a bounded six-hour run preference keeps later checks
+  on Claude through normal scarcity selection. No verdict cache or permission bypass; metadata-only refusal notes.
+  Contract and focused acceptance: `docs/SAFETY-CHECK-FILTER.md`; tests in `tests/test_codex_burst_limit.py`.
   `provider/vendor_lanes_config.py` — fail-closed per-lane auto/pin switches (default off, no CLI probes).
   `provider/vendor_lane.py` — one stateless vendor turn, lazy adapter factory, text-tool corrective retry and cleanup.
 - `tables/` — routing table, budgets, generated model scores and tiers (`*.generated.json` are built

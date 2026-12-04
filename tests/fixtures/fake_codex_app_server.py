@@ -215,6 +215,12 @@ def run_turn(mid, params):
     user = {"type": "userMessage", "id": str(uuid.uuid4()), "clientId": None, "content": [{"type": "text", "text": text}]}
     item(turn_id, "item/started", user)
     item(turn_id, "item/completed", user)
+    if "filter-check:" in text:
+        error = {"message": "private filter diagnostic", "codexErrorInfo": "contentFilter"}
+        if "mid-filter-check:" in text:
+            notify("error", {"threadId": state["thread"], "turnId": turn_id, "willRetry": False, "error": error})
+        completed(turn_id, "failed", error=error)
+        return
     if "fail" in text:
         completed(turn_id, "failed", error={"message": "You've hit your usage limit.", "codexErrorInfo": "usageLimitExceeded"})
         return

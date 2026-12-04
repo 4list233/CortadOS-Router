@@ -4139,7 +4139,7 @@ class Handler(BaseHTTPRequestHandler):
                 run_id, run_valid = self._run_id()
                 route = route_fn(wire.routing_body(body), self._client(),
                                  **({"run_id": run_id} if run_id and run_valid and
-                                    routing.side_query_model(dict(wire.routing_body(body), tools=[])) else {}),
+                                    (turn.safety_check or routing.side_query_model(dict(wire.routing_body(body), tools=[]))) else {}),
                                  **({"side_query_fallback": True} if getattr(self, "_side_query_fallback", False) else {}),
                                  **({"exclude_model": exclude} if exclude else {}),
                                  **({"avoid_model": avoid} if avoid else {}),
@@ -4506,8 +4506,18 @@ class Handler(BaseHTTPRequestHandler):
         A movable one-shot (tool-less, not pinned) is bounded by its client's own wait from the request's arrival
         (a safety check: timeouts.client_wait_s; any other: ONE_SHOT_WAIT_S), not by the provider's turn limit; past it
         nothing further is started for it, a child side query's subscription fallback included."""
-        from cortados_router.provider import quota_move
+        from cortados_router.provider import quota_move, safety_filter
         reg = self.server.registry
+        filtered = isinstance(error, safety_filter.SafetyContentFilter) and turn.safety_check and one_shot
+        if filtered:
+            # Suppress the outer side-query retry: this path already owns the one Claude attempt.
+            self._side_query_fallback_allowed = False
+            safety_filter.record(reg, session.route)
+            if (session.route or {}).get("pinned"):
+                return None
+            run_id, valid = self._run_id()
+            if valid:
+                safety_filter.prefers_claude(run_id, remember=True)
         until = None
         if one_shot and not (getattr(session, "route", None) or {}).get("pinned"):
             until = self._arrived + (client_wait_s(routing.request_fit(wire.routing_body(body))["input_tokens"])
@@ -4518,7 +4528,7 @@ class Handler(BaseHTTPRequestHandler):
             exclude, _ = _exclude_model_header(self.headers)
             avoid, _ = _exclude_model_header(self.headers, AVOID_MODEL_HEADER)
             local, _ = _local_header(self.headers)
-            opts = {}
+            opts = {"safety_claude": True} if filtered else {}
             if exclude_route:
                 opts["exclude_route"] = exclude_route
             if exclude:
@@ -4539,7 +4549,7 @@ class Handler(BaseHTTPRequestHandler):
             if floors:
                 opts["min_left_pct"] = max(floors)
             run_id, run_valid = self._run_id()
-            if run_id and run_valid and routing.side_query_model(dict(wire.routing_body(body), tools=[])):
+            if run_id and run_valid and (turn.safety_check or routing.side_query_model(dict(wire.routing_body(body), tools=[]))):
                 opts["run_id"] = run_id
             if getattr(self, "_side_query_fallback", False):
                 opts["side_query_fallback"] = True
@@ -6161,12 +6171,14 @@ def serve(host: str, port: int, token: str, *, claude_bin: str, codex_bin: str, 
         from cortados_router.provider import routing
 
         def router(body, client, exclude_model=None, min_left_pct=None, local=None, workload=None, band_window=None,
-                   route_pick=None, avoid_model=None, run_id=None, side_query_fallback=False):
+                   route_pick=None, avoid_model=None, run_id=None, side_query_fallback=False,
+                   exclude_route=None, safety_claude=False):
             return routing.choose(core, body, client=client, conversation_id=uuid.uuid4().hex, claude_bin=claude_bin,
                                   codex_bin=codex_bin, exclude_model=exclude_model, min_left_pct=min_left_pct,
                                   codex_home=codex_home, local=local, workload=workload, band_window=band_window,
                                   route_pick=route_pick, avoid_model=avoid_model, run_id=run_id,
-                                  side_query_fallback=side_query_fallback)
+                                  side_query_fallback=side_query_fallback, exclude_route=exclude_route,
+                                  safety_claude=safety_claude)
 
         def executed(route):
             core.log_execution(route["route_id"], route["provider"], route["model"])

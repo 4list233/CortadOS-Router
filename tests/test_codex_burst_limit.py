@@ -20,7 +20,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from cortados_router import core, subagent_mcp
-from cortados_router.provider import anthropic_wire, codex_bridge, cooldown, quota_move, routing, timeouts
+from cortados_router.provider import anthropic_wire, codex_bridge, cooldown, quota_move, routing, timeouts, safety_filter
 from cortados_router.provider import server as provider_server
 from cortados_router.provider.bridge import BridgeError, ThrottledTurn
 from cortados_router.provider.server import ProviderServer, Registry
@@ -152,6 +152,76 @@ class BurstEndpointTests(unittest.TestCase):
         for _, note in self.notes:
             self.assertIn(f"codex_burst: {kind}", note)
             self.assertIn("gpt-test", note)
+
+    def test_content_filter_replays_the_safety_check_on_claude(self):
+        for text in ("filter-check: may ls run?", "mid-filter-check: may ls run?"):
+            with self.subTest(text=text):
+                self.calls.clear()
+                self.made.clear()
+                self.notes.clear()
+                header, reply = self.raw(self.one_shot(text))
+                self.assertIn("claude-cli", header)
+                expected = anthropic_wire.one_shot_content(self.one_shot(text)["messages"])
+                self.assertEqual(reply["content"][0]["text"], "echo: " + " ".join(b["text"] for b in expected))
+                self.assertEqual(len(self.made), 2)
+                self.assertTrue(self.calls[1].get("safety_claude"))
+                self.assertTrue(any("safety_content_filter" in n for _, n in self.notes))
+                self.assertFalse(any("usage limit" in n for _, n in self.notes))
+                self.assertFalse(cooldown.entries())
+
+    def test_content_filter_remembers_only_its_run_even_when_claude_is_unavailable(self):
+        with mock.patch.object(safety_filter, "_runs", safety_filter.OrderedDict()):
+            self.second = {"error": "unavailable"}
+            with self.assertRaises(urllib.error.HTTPError):
+                self.raw(self.one_shot("filter-check: may ls run?"),
+                         {"x-cortados-run-id": "test-safety-run"})
+            self.assertTrue(safety_filter.prefers_claude("test-safety-run"))
+            self.assertFalse(safety_filter.prefers_claude("another-run"))
+            self.assertEqual(len(self.calls), 2)
+
+    def test_content_filter_does_not_override_a_pin(self):
+        self.first = dict(CODEX_ROUTE, pinned=True)
+        code, _ = self.error_of(self.one_shot("filter-check: may ls run?"))
+        self.assertGreaterEqual(code, 500)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_content_filter_claude_timeout_is_an_error_and_releases_admission(self):
+        self.wait(2.0)
+        with mock.patch.dict(os.environ, {"FAKE_CLAUDE_STALL": "1"}):
+            code, message = self.error_of(self.one_shot("filter-check: may ls run?"))
+        self.assertEqual(code, 529)
+        self.assertIn("timed out", message)
+        self.assertEqual(len(self.calls), 2)
+        self.assert_released()
+
+    def test_content_filter_diagnostics_are_metadata_only(self):
+        with self.assertLogs("cortados_router.provider", level="WARNING") as logs:
+            self.raw(self.one_shot("mid-filter-check: PRIVATE ACTION"))
+        self.assertNotIn("PRIVATE ACTION", "\n".join(logs.output))
+        self.assertNotIn("private filter diagnostic", "\n".join(logs.output))
+        self.assertNotIn("PRIVATE ACTION", str(self.notes))
+
+    def test_content_filter_on_other_requests_is_not_moved(self):
+        code, _ = self.error_of(self.other("filter-check: ordinary request"))
+        self.assertEqual(code, 502)
+        self.assertEqual(len(self.made), 1)
+
+    def test_content_filter_never_accepts_a_non_claude_replacement(self):
+        self.second = dict(CODEX_ROUTE, model="gpt-other")
+        code, _ = self.error_of(self.one_shot("filter-check: may ls run?"))
+        self.assertGreaterEqual(code, 500)
+        self.assertEqual(len(self.made), 1)
+        self.assertTrue(any("safety_content_filter" in n for _, n in self.notes))
+
+    def test_content_filter_claude_refusal_is_an_error(self):
+        code, _ = self.error_of(self.one_shot("filter-check: please refuse"))
+        self.assertGreaterEqual(code, 500)
+        self.assertEqual(len(self.made), 2)
+
+    def test_content_filter_claude_failure_is_an_error(self):
+        code, _ = self.error_of(self.one_shot("filter-check: backend failure"))
+        self.assertGreaterEqual(code, 500)
+        self.assertLessEqual(len(self.made), 2)
 
     def test_burst_fallback_excludes_only_the_refused_account_route(self):
         self.first = dict(CODEX_ROUTE, provider="codex-cli#b", account="b", config_dir=self.codex_home,
@@ -498,6 +568,30 @@ class ThrottleKindTests(unittest.TestCase):
         self.assertEqual((exc.kind, exc.model), ("capacity", "gpt-test"))
 
 
+class SafetyFilterMemoryTests(unittest.TestCase):
+    def test_memory_is_bounded_expires_and_does_not_refresh_on_read(self):
+        with mock.patch.object(safety_filter, "_runs", safety_filter.OrderedDict()), \
+                mock.patch.object(safety_filter, "MAX_RUNS", 2), \
+                mock.patch.object(safety_filter.time, "monotonic", return_value=0) as now:
+            for run in ("a", "b", "c"):
+                safety_filter.prefers_claude(run, remember=True)
+            self.assertFalse(safety_filter.prefers_claude("a"))
+            self.assertTrue(safety_filter.prefers_claude("b"))
+            now.return_value = safety_filter.TTL_S
+            self.assertFalse(safety_filter.prefers_claude("b"))
+            self.assertEqual(len(safety_filter._runs), 0)
+
+    def test_only_exact_structured_filter_on_checks_qualifies(self):
+        for error in ({}, {"message": "possible cybersecurity risk"},
+                      {"codexErrorInfo": "usageLimitExceeded"},
+                      {"codexErrorInfo": {"responseStreamDisconnected": {"httpStatusCode": 403}}},
+                      {"codexErrorInfo": "contentFilter extra"}):
+            safety_filter.check(error, safety_check=True)
+        safety_filter.check({"codexErrorInfo": "contentFilter"}, safety_check=False)
+        with self.assertRaises(safety_filter.SafetyContentFilter):
+            safety_filter.check({"codexErrorInfo": "contentFilter"}, safety_check=True)
+
+
 class CooldownTests(unittest.TestCase):
     def setUp(self):
         cooldown.reset()
@@ -631,6 +725,31 @@ class CooldownRoutingTests(unittest.TestCase):
         with sqlite3.connect(core.STATE / "router.db") as db:
             row = db.execute("SELECT hard_rules, exclude_relaxed FROM routes WHERE turn_id=?", (r["route_id"],)).fetchone()
         return json.loads(row[0]), (json.loads(row[1]) if row[1] else None)
+
+    def test_remembered_safety_check_uses_normal_claude_selection(self):
+        with mock.patch.object(safety_filter, "_runs", safety_filter.OrderedDict()):
+            safety_filter.prefers_claude("run-a", remember=True)
+            r = routing.choose(core, classifier(["may ls run?"]), run_id="run-a",
+                               client="claude-cli", conversation_id="safety", claude_bin="python3", codex_bin="python3")
+            self.assertNotIn("error", r)
+            self.assertEqual(r["provider"].split("#")[0], "claude-cli")
+            self.assertFalse(r.get("pinned"))
+            self.assertGreaterEqual(r["band"], routing.child_model_band(core, "claude-sonnet-5", side_query=True))
+            rules, _ = self.hard_rules(r)
+            self.assertTrue(any("safety_content_filter" in rule for rule in rules))
+            with mock.patch.object(routing, "_choose", return_value={}) as choose:
+                self.choose("ordinary", run_id="run-a")
+                self.assertNotIn("safety_claude", choose.call_args.kwargs)
+                routing.choose(core, classifier(["may ls run?"]), run_id="run-b",
+                               client="claude-cli", conversation_id="other-run")
+                self.assertNotIn("safety_claude", choose.call_args.kwargs)
+
+    def test_safety_filter_has_no_codex_or_haiku_escape(self):
+        with mock.patch.object(routing, "served_routes", return_value=(
+                ("codex-cli", "gpt-5.4"), ("claude-cli", "claude-haiku-4-5"))):
+            r = routing.choose(core, classifier(["may ls run?"]), safety_claude=True,
+                               client="claude-cli", conversation_id="empty", claude_bin="python3", codex_bin="python3")
+            self.assertIn("error", r)
 
     def test_a_cooling_model_is_avoided_while_another_route_qualifies(self):
         free = self.choose("free")
