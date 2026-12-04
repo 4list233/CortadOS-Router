@@ -278,9 +278,11 @@ class Pass4RegressionTests(unittest.TestCase):
 
     def test_single_account_keeps_cursor_fallback_when_no_native_candidate(self):
         # a Claude model reachable ONLY via Cursor (no claude-cli reach) must still route to Cursor; with no native
-        # candidate present, native-first must not suppress it (single-account regression from pass 3).
+        # candidate present, native-first must not suppress it (single-account regression from pass 3). The model is
+        # priced: since the standard usage split (798ab91) an unpriced route never wins, even as the sole route.
         ms = {"use_cases": {"code": ""}, "reference_index": {b: {"general": v, "code": v} for b, v in (("R1", 10), ("R2", 50), ("R3", 80), ("R4", 95))},
               "models": [{"family": "claude-opus-5", "ceiling": False, "proxy": False, "index": {"general": 85, "code": 88},
+                          "price_1m_blended_usd": 10.0,
                           "reach": [{"lane": "cursor", "provider": "cursor-cli", "model": "claude-opus-5-thinking-high", "pool": "other-models"}]}]}
         core.model_scores = lambda: ms
         core.lane_health = lambda: {"cursor": {"ok": True, "why": None, "scarcity": 0.0, "expiring_pct": 0, "tightest": {}, "pools": {}}}

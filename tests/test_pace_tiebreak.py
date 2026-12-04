@@ -152,7 +152,7 @@ class PaceTiebreakPinTests(unittest.TestCase):
         try:
             return core.resolve({"answers": None, "degraded": True, "engine": "s1", "engine_ms": 0}, execution=True,
                                  accounts_aware=True,
-                                 allowed_routes=(("claude-cli", "claude-sonnet-5"), ("claude-cli#b", "claude-sonnet-5")))
+                                 allowed_routes=(("claude-cli", "claude-sonnet-5-5"), ("claude-cli#b", "claude-sonnet-5-5")))
         finally:
             core.scored_candidates = keep
 
@@ -225,7 +225,7 @@ class PaceTiebreakPinTests(unittest.TestCase):
         try:
             r = core.resolve({"answers": answers, "degraded": False, "engine": "s1", "engine_ms": 0}, execution=True,
                              accounts_aware=True,
-                             allowed_routes=(("claude-cli", "claude-sonnet-5"), ("claude-cli#b", "claude-sonnet-5")))
+                             allowed_routes=(("claude-cli", "claude-sonnet-5-5"), ("claude-cli#b", "claude-sonnet-5-5")))
         finally:
             core.scored_candidates = keep
         self.assertEqual(r["chosen"]["provider"], "claude-cli#b")

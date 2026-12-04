@@ -16,7 +16,7 @@ from cortados_router import session
 from cortados_router.provider import route_options, routing
 
 SECRET = "tok-SECRET-123"
-OPUS, SOL, ASTRA, FABLE = "claude-opus-5-5", "gpt-6.1-sol", "gpt-6-astra", "claude-fable-5-1"
+OPUS, SOL, ASTRA, FABLE = "claude-opus-5-5", "gpt-6.1-sol", "gpt-6-astra", "claude-fable-5-2"
 
 
 class TTY(io.StringIO):
@@ -38,7 +38,7 @@ R3_VIEW = {"band": "R3", "errors": [], "cloud": {
     "reference": {"general": 79.6},
     "models": [model(ASTRA, "GPT-6 Astra", 100.0, ROUTES_CODEX, ceiling=True),
                model(OPUS, "Claude Opus 5.5", 99.8, ROUTES_CLAUDE, ceiling=True),
-               model(FABLE, "Claude Fable 5.1", 91.2,
+               model(FABLE, "Claude Fable 5.2", 91.2,
                      [dict(ROUTES_CLAUDE[0], left_pct=12.0), dict(ROUTES_CLAUDE[1], state="spent", left_pct=0.0)],
                      ceiling=True),
                model(SOL, "GPT-6.1 Sol", 90.1, ROUTES_CODEX, short=("code",)),
@@ -164,11 +164,14 @@ class RouteFlagTests(RouteBase):
         self.assertIn(session.LOCAL_PICK_NOTE, args.route_notes)
 
     def test_a_route_too_long_once_resolved_is_a_clean_error(self):
-        # review round 1 (P2): 79 typed characters become 130 once the aliases resolve to table ids, past the
-        # provider's routing.PIN_NAME_MAX; refused before anything is saved or launched, never a crash.
+        # review round 1 (P2): 93 typed characters become 137 once the aliases resolve to table ids, past the
+        # provider's routing.PIN_NAME_MAX; refused before anything is saved or launched, never a crash. (Since the
+        # 2026-12-04 alias move, haiku resolves to a shorter id, so one listed id is a long one to stay over the limit.)
         self.offline = True
-        typed = "R1:fable+haiku+opus+sonnet+claude-opus-5+gpt-5.6-luna+gpt-5.6-terra+gpt-6.1-sol"
+        typed = "R1:fable+haiku+opus+sonnet+claude-opus-5-thinking-high+gpt-5.6-luna+gpt-5.6-terra+gpt-6.1-sol"
         self.assertLessEqual(len(typed), routing.PIN_NAME_MAX)
+        resolved = "R1:" + "+".join(sorted(session.resolve_pick_name(n, None) for n in typed[3:].split("+")))
+        self.assertGreater(len(resolved), routing.PIN_NAME_MAX)   # the case under test: too long only once resolved
         rc, out, err, ex = self.main("--route", typed)
         self.assertEqual(rc, 2, err)
         self.assertIn(f"at most {routing.PIN_NAME_MAX} printable characters", err)
@@ -248,7 +251,7 @@ class MenuTests(RouteBase):
             "> R3 models (general index ≥ 79.6; state from cached readings, no vendor CLI opened)",
             "  [ ] 1 GPT-6 Astra       codex 71% left   frontier",
             "  [ ] 2 Claude Opus 5.5   claude A 62% left · claude B 40% left · API credit $142 left   frontier",
-            "  [ ] 3 Claude Fable 5.1  claude A 12% left · claude B spent   frontier",
+            "  [ ] 3 Claude Fable 5.2  claude A 12% left · claude B spent   frontier",
             "  [ ] 4 GPT-6.1 Sol       codex 71% left   short of code",
             "  [ ] 5 Claude Opus 5     claude A · claude B",
             "  [ ] 6 GPT-5.6 Sol       codex 71% left",

@@ -234,10 +234,11 @@ class CodexEndpointTests(unittest.TestCase):
 
     def test_an_api_pin_on_any_listed_excluded_model_answers_400(self):
         self.reg.router = lambda body, client, exclude_model=None: self.fail("an api/ pin is never routed")
-        code, err = self.send_with({"model": "api/claude-sonnet-5", "messages": [{"role": "user", "content": "hi"}]},
+        # The listed `sonnet` alias names the current Sonnet (routing.SUB_ALIASES), so the pin names that model.
+        code, err = self.send_with({"model": "api/claude-sonnet-5-5", "messages": [{"role": "user", "content": "hi"}]},
                                    {provider_server.EXCLUDE_MODEL_HEADER: "claude-opus-5-5,sonnet"})
         self.assertEqual(code, 400)
-        self.assertIn("api/claude-sonnet-5 is the excluded model", err["message"])
+        self.assertIn("api/claude-sonnet-5-5 is the excluded model", err["message"])
 
     def test_the_exclude_header_on_a_continuing_conversation_is_not_passed_to_the_router(self):
         calls = []
