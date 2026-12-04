@@ -246,7 +246,8 @@ class GroupGuard(unittest.TestCase):
         problems = br.guard(self.OLD, self.OLD, base, base, old_probes=old_p, new_probes=bad)[0]
         self.assertEqual(problems, ["models: writing/R4 standard task shape moves from f to weak "
                                     "(5 on the older scale, below 78 by more than 10)"])
-        self.assertEqual(br.guard(self.OLD, self.OLD, base, base, old_probes=old_p, new_probes=old_p)[0], [])
+        problems, numbers = br.guard(self.OLD, self.OLD, base, base, old_probes=old_p, new_probes=old_p)
+        self.assertEqual((problems, numbers["shapes_checked"]), ([], 2))
 
 
 class Baseline(unittest.TestCase):

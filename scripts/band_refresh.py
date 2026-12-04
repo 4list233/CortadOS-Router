@@ -250,7 +250,7 @@ def guard(old_scores, new_scores, old_picks, new_picks, limits=NIGHT, accepted=(
         if c and c >= min(size, limits["collapse_count"]):
             problems.append(f"{label}: {k}: {c} of {size} decisions land more than {limits['collapse']:g} index points "
                             f"below the older set's bar for them (the band's reference, or the earlier pick if lower)")
-    shapes = {(p.get("use") or "general", p.get("band")): p for p in new_probes}
+    shapes, checked = {(p.get("use") or "general", p.get("band")): p for p in new_probes}, 0
     for a in old_probes:                         # standard task shapes, only where no recent decision shows the group
         k, b = (a.get("use") or "general", a.get("band")), shapes.get((a.get("use") or "general", a.get("band"))) or {}
         if f"{k[0]}/{k[1]}" in groups or not a.get("family") or not b.get("family"):
@@ -259,12 +259,14 @@ def guard(old_scores, new_scores, old_picks, new_picks, limits=NIGHT, accepted=(
         if qa is None or qb is None:
             continue
         bad, bar = collapsed(a, qa, qb)
+        checked += bar is not None
         if bad:
             problems.append(f"{label}: {k[0]}/{k[1]} standard task shape moves from {a['family']} to {b['family']} "
                             f"({qb:g} on the older scale, below {bar:g} by more than {limits['collapse']:g})")
     return problems, {"mean_quality_drop": round(mean_drop, 2), "big_drops": big, "family_changes": changed,
                       "new_families": dict(newcomers), "median_move": {u: round(v, 2) for u, v in shift.items()},
-                      "family_jumps": jumps, "collapsed_groups": {k: g for k, g in sorted(groups.items()) if g[0]}}
+                      "family_jumps": jumps, "collapsed_groups": {k: g for k, g in sorted(groups.items()) if g[0]},
+                      "shapes_checked": checked}
 
 
 def changes(old_tiers, new_tiers, old_rows, new_rows):
