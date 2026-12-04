@@ -61,8 +61,9 @@ So the shortest wait is **60 s**, and that is what must be met.
 
 ## What the provider does now
 
-1. **A movable turn is given up at the first 429 or capacity error, or after 25 s of silence** (`codex_bridge`:
-   `CodexThrottled`, a `bridge.ThrottledTurn`). Movable = a tool-less one-shot the client did not pin. The
+1. **A movable turn is given up at the first 429 or capacity error, or after a silence** of 25 s for a safety check and
+   90 s for any other (`codex_bridge`: `CodexThrottled`, a `bridge.ThrottledTurn`). A safety check is what
+   `anthropic_wire.classifier_mark` recognises (docs/SIDE-QUERY-CACHE.md; `ClientTurn.safety_check`). Movable = a tool-less one-shot the client did not pin. The
    app-server process is closed (stdin EOF, SIGKILL after 5 s) and the server's existing quota fallback
    (`quota_move.move`, the batch B mechanism) serves the request **once** on the next route that qualifies: the
    refused model is excluded from that one choice, the client's own `x-cortados-exclude-model` /
@@ -70,7 +71,8 @@ So the shortest wait is **60 s**, and that is what must be met.
    qualifies for the same band (a route pick's own window takes precedence). If nothing qualifies the client gets the
    same retryable 529 a full quota does. The replacement's answer is the reply; a failed replacement is a 502/529.
    Nothing is ever answered on the model's behalf. The move ends at the **client's own wait**, counted from the
-   request's arrival (`timeouts.client_wait_s`, the formula above on the request's chars / 4 estimate): it covers the
+   request's arrival (a safety check: `timeouts.client_wait_s`, the formula above on the request's chars / 4 estimate;
+   any other one-shot: `timeouts.ONE_SHOT_WAIT_S`, 300 s): it covers the
    slot wait, the re-route, the replacement's start-up and its turn. Past it the replacement's process tree is stopped,
    its admission slot released and the retryable error returned; with no time left nothing is started, a child side
    query's subscription fallback included. Conversations with tools and pinned requests keep the provider's turn limit.
@@ -81,8 +83,9 @@ So the shortest wait is **60 s**, and that is what must be met.
    `scarcity.py`'s usage cache. 429 / capacity: 120 s; stall: 60 s; doubled on a refusal after the window but within 20
    minutes of the last one, 600 s cap. Refusals *inside* a window are one episode: several turns stalling together
    count once. Process state; a restart starts clean.
-3. **Waiters are given up together**: a movable turn whose model refused or stalled another turn after it began is
-   given up after 15 s of silence instead of 25 s. This shortened wait is not evidence and notes nothing.
+3. **Waiters are given up together**: a safety check whose model refused or stalled another turn after it began is
+   given up after 15 s of silence instead of 25 s (other one-shots keep their 90 s: 22 % of them take over 15 s). This
+   shortened wait is not evidence and notes nothing.
 4. **Recovery is one probe at a time**: when a window ends, one routing decision may return to the model; the others
    keep avoiding it until a turn that **began after the last refusal** completes cleanly, which clears the record. A
    failed probe starts the next, longer window; one that reports nothing is replaced after 60 s; one routed elsewhere
@@ -100,13 +103,19 @@ So the shortest wait is **60 s**, and that is what must be met.
 
 - **Give up at the first 429 / capacity error**, not after the CLI's retries: its first retry comes at 65 s and the
   next every 600 s, while the replacement answers in 5-15 s; and a one-shot carries nothing a retry would preserve.
-- **`ONE_SHOT_STALL_S = 25`** (was 60, which lost the check: the CLI's first retry is silent and its first visible 429 comes
+- **`CHECK_STALL_S = 25`**, safety checks only (was 60, which lost the check: the CLI's first retry is silent and its first visible 429 comes
   at about 65 s, after both the limit and the client's shortest wait). S1 4 + limit 25 + S1 again for the re-route 4 + both
   backends' starts 2 + replacement answer 15 = 50 s of 60. The 10 s left covers one slow S1 (95 % within 12.5 s), not
   two at once with a slow replacement (Claude checks: median 4 s, 95 % 15-27 s). **What it cuts off:** of 2,496 Codex
   checks in 5 days that answered within a minute, 26 took over 25 s (1.0 %: sol 21 of 1,470, astra 3 of 148, luna 2 of 853);
   30 s would cut 18 (0.7 %) and leave 5 s. These are whole-turn times, so an upper bound; some of the 26 were
   themselves throttled. Such a check is still answered, by the replacement. Every event resets the clock.
+- **`ONE_SHOT_STALL_S = 90`**, every other movable one-shot (#191). Measured on 2026-12-03 from a copy of `router.db`: 15,082
+  one-turn Codex requests that are not safety checks, whole-turn times (an upper bound on silence): median 6.6 s, 95 % within
+  28 s, 1,150 over 25 s (7.6 %), 125 over 60 s, 56 over 90 s (0.4 %), 24 over 120 s. Answers of 4,000 tokens and more
+  took a median of 102 s. The limit is past the CLI's first visible 429 (63-71 s), so a throttle is seen as one and moved then.
+- **`ONE_SHOT_WAIT_S = 300`**: `route_task`'s own wait, the shortest known client limit of these requests. Two S1 calls at
+  their timeout (30) + the limit (90) + both starts (2) + the slowest answer of 1,000 tokens or more measured (131) = 253 s.
 - **`COOLING_STALL_S = 15`**: 96 % of sol's answers come within 15 s. Giving siblings up at once would let one slow answer
   cancel checks that are about to finish; the throttle is intermittent (a 17 s answer came amid the 20:36 stalls).
 - **Stall cool-down 60 s**: a stall is weaker evidence than a 429, so a wrong one costs a healthy model at most a minute
@@ -123,13 +132,13 @@ So the shortest wait is **60 s**, and that is what must be met.
 - The lane in the key is the route's lane (`codex`); a second Codex account would cool separately, which matches the
   evidence for a per-model limit but is unproven for a second account.
 - The client's wait is read from version 2.1.336; a later version may differ. The retry count can be set by the vendor.
-- The wire does not tell a safety check from any other tool-less request, so a moved `route_task` subtask (client limit
-  300 s) or a long summary gets the same 60-120 s in all and then a retryable error.
+- A safety check sent without the client's cache marker (prompt caching switched off) is not recognised: it gets the 90 s.
 - The client's wait uses the larger of its own estimate and the main loop's context; the provider sees the request only,
   so it can stop a replacement up to 60 s before the client would.
-- A re-route given up at the deadline ends on its own thread (S1's timeout is 15 s); its route row stays, nothing is started.
+- A re-route given up at the deadline ends its S1 call then (`core.S1_UNTIL`); its route row may stay, nothing is started.
 - A turn that sends an event and then goes quiet is timed from that event, so it can pass the client's wait.
 - A clean turn ends the cool-down for everyone. In an intermittent throttle the model can be cooled and cleared
   repeatedly; each time costs the checks then waiting up to 25 s.
-- A probe that becomes a long tool conversation says nothing until its first turn ends; the next probe goes after 60 s.
+- A probe that becomes a long tool conversation, or a one-shot other than a safety check that stays silent, says nothing
+  until its turn ends; the next probe goes after 60 s.
 - A safety check that names a Claude model (`choose_side_query`) never goes to Codex and is unaffected.

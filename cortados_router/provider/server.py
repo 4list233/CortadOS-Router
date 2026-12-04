@@ -72,7 +72,8 @@ from cortados_router.provider.bridge import (BridgeError, BridgeSession, ToolWai
                                              exit_text, marker_allowed, pause_marker)
 from cortados_router.provider.codex_bridge import CodexSession
 from cortados_router.provider import transcripts
-from cortados_router.provider.timeouts import IDLE_S, TOOL_WAIT_S, TURN_TIMEOUT_S, client_wait_s, effective_tool_wait
+from cortados_router.provider.timeouts import (IDLE_S, ONE_SHOT_WAIT_S, TOOL_WAIT_S, TURN_TIMEOUT_S, client_wait_s,
+                                               effective_tool_wait)
 
 DEFAULT_PORT = 8432                                     # next to S1's 8431
 # A turn covers the model's thinking until it finishes or asks for a tool; long agentic turns run minutes.
@@ -1569,6 +1570,7 @@ class Registry:
             kw["codex_home"] = codex_login
         s = factory(self, **kw)
         s.codex_login = codex_login
+        s.safety_check = turn.safety_check          # codex_bridge's silence limit
         s.route, s.route_logged, s.system = route, False, turn.system
         s.scope = scope                             # conversation_scope of the request that opened it (failure())
         s.wire_path = wire_path                     # the wire it was opened on (/v1/messages, /v1/responses): _replays
@@ -4483,13 +4485,14 @@ class Handler(BaseHTTPRequestHandler):
         out on top of the client's exclusions, `band` is the old route's S1 band, kept when the request gave no window
         of its own (a route pick's window already bounds it).
         A movable one-shot (tool-less, not pinned) is bounded by its client's own wait from the request's arrival
-        (timeouts.client_wait_s), not by the provider's turn limit; past it nothing further is started for it, a child
-        side query's subscription fallback included."""
+        (a safety check: timeouts.client_wait_s; any other: ONE_SHOT_WAIT_S), not by the provider's turn limit; past it
+        nothing further is started for it, a child side query's subscription fallback included."""
         from cortados_router.provider import quota_move
         reg = self.server.registry
         until = None
         if one_shot and not (getattr(session, "route", None) or {}).get("pinned"):
-            until = self._arrived + client_wait_s(routing.request_fit(wire.routing_body(body))["input_tokens"])
+            until = self._arrived + (client_wait_s(routing.request_fit(wire.routing_body(body))["input_tokens"])
+                                     if turn.safety_check else ONE_SHOT_WAIT_S)
         def choose(exclude_also: str | None = None, band: str | None = None):
             if reg.router is None:
                 return {"error": "no router"}

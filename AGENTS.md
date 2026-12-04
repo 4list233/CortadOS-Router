@@ -142,7 +142,7 @@ is the long form.
   `Handler._owner_or_session`, never the model endpoints; README "Dashboard password").
   `quota_move.py` is the one bounded re-route of a turn the vendor refused: a used-up quota (marked, the lane kept out,
   history preserved) and, since 2026-12-03, a tool-less one-shot Codex rate-limited (429), had no capacity for or left
-  silent for `codex_bridge.ONE_SHOT_STALL_S` (`bridge.ThrottledTurn`: served once elsewhere in the same S1 band, the
+  silent for `codex_bridge.CHECK_STALL_S` (a safety check) or `ONE_SHOT_STALL_S` (any other) (`bridge.ThrottledTurn`: served once elsewhere in the same S1 band, the
   model excluded, nothing marked); `cooldown.py` then keeps new routing off that model for 60-600 s (a stall cools it
   too, first window 60 s; a 429 or capacity error 120 s) through `routing._choose`'s soft avoidance (never a pin,
   never the usage cache), then lets one probe at a time back until a clean turn; docs/CODEX-BURST-LIMIT.md.

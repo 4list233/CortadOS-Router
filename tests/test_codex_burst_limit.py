@@ -6,6 +6,7 @@ not moved, and no verdict is ever invented. Fakes only: tests/fixtures/fake_code
 tests/fixtures/fake_claude_cli.py the replacement route; no vendor CLI is opened."""
 import json
 import os
+import socket
 import sqlite3
 import sys
 import tempfile
@@ -18,12 +19,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from cortados_router import core
-from cortados_router.provider import codex_bridge, cooldown, quota_move, routing, timeouts
+from cortados_router import core, subagent_mcp
+from cortados_router.provider import anthropic_wire, codex_bridge, cooldown, quota_move, routing, timeouts
 from cortados_router.provider import server as provider_server
 from cortados_router.provider.bridge import BridgeError, ThrottledTurn
 from cortados_router.provider.server import ProviderServer, Registry
 from tests.provider_fakes import setUpModule, tearDownModule  # noqa: F401  (FAKE_* reach the fake CLIs, #106)
+from tests.test_side_query_cache import SHAPES, classifier, recorded
 
 FAKE_CODEX = Path(__file__).with_name("fixtures") / "fake_codex_app_server.py"
 FAKE_CLAUDE = Path(__file__).with_name("fixtures") / "fake_claude_cli.py"
@@ -64,6 +66,7 @@ class BurstEndpointTests(unittest.TestCase):
         # A one-shot the bridge does not give up on would hold the request for TURN_TIMEOUT_S (30 min): the tests
         # that pin today's behaviour must fail in seconds, not minutes.
         for p in (mock.patch.object(provider_server, "TURN_TIMEOUT_S", 6.0),
+                  mock.patch.object(codex_bridge, "CHECK_STALL_S", 1.0, create=True),
                   mock.patch.object(codex_bridge, "ONE_SHOT_STALL_S", 1.0)):
             p.start()
             self.addCleanup(p.stop)
@@ -127,6 +130,11 @@ class BurstEndpointTests(unittest.TestCase):
         return s.proc.poll() is not None
 
     def one_shot(self, text):
+        """An auto-mode safety check, in the shape Claude Code sends (docs/SIDE-QUERY-CACHE.md)."""
+        return classifier([text], claude_md=False)
+
+    def other(self, text):
+        """Any other tool-less one-shot: a route_task subtask, a summary."""
         return {"messages": [{"role": "user", "content": text}]}
 
     def assert_served_elsewhere(self, kind, header, reply):
@@ -161,7 +169,7 @@ class BurstEndpointTests(unittest.TestCase):
     def test_a_silent_stall_on_a_one_shot_is_served_once_on_another_route(self):
         t0 = time.time()
         header, reply = self.raw(self.one_shot("stall: may `ls` run?"))
-        self.assertLess(time.time() - t0, 5.0)                                         # ONE_SHOT_STALL_S, not the turn timeout
+        self.assertLess(time.time() - t0, 5.0)                                         # CHECK_STALL_S, not the turn timeout
         self.assert_served_elsewhere("stall", header, reply)
         self.assertTrue(cooldown.cooling("codex", "gpt-test"))          # the next check must not wait on it again
         [e] = cooldown.entries()
@@ -169,7 +177,7 @@ class BurstEndpointTests(unittest.TestCase):
         self.assertLessEqual(e["left_s"], cooldown.STALL_BASE_S)         # the short first window: one slow answer is weak evidence
 
     def test_waiting_one_shots_are_given_up_early_once_the_model_cools(self):
-        with mock.patch.object(codex_bridge, "ONE_SHOT_STALL_S", 30.0), \
+        with mock.patch.object(codex_bridge, "CHECK_STALL_S", 30.0, create=True), \
                 mock.patch.object(codex_bridge, "COOLING_STALL_S", 1.0):
             threading.Timer(1.5, cooldown.note, ("codex", "gpt-test", "rate_limit")).start()
             t0 = time.time()
@@ -181,11 +189,51 @@ class BurstEndpointTests(unittest.TestCase):
 
     def test_a_turn_begun_after_the_refusal_keeps_its_full_limit(self):
         cooldown.note("codex", "gpt-test", "rate_limit")
-        with mock.patch.object(codex_bridge, "ONE_SHOT_STALL_S", 2.5), \
+        with mock.patch.object(codex_bridge, "CHECK_STALL_S", 2.5, create=True), \
                 mock.patch.object(codex_bridge, "COOLING_STALL_S", 0.2):
             t0 = time.time()
             self.raw(self.one_shot("stall: may `ls` run?"))
         self.assertGreaterEqual(time.time() - t0, 2.5)                   # the probe, or the last route left
+
+    # --- other tool-less one-shots (#191): moved too, on longer limits
+    def test_only_a_safety_check_gets_the_short_silence_limit(self):
+        with mock.patch.object(codex_bridge, "CHECK_STALL_S", 0.5, create=True), \
+                mock.patch.object(codex_bridge, "ONE_SHOT_STALL_S", 3.0):
+            t0 = time.time()
+            header, reply = self.raw(self.other("stall: summarise this"))
+            self.assertGreaterEqual(time.time() - t0, 3.0)
+            self.assert_served_elsewhere("stall", header, reply)
+            self.calls.clear()
+            cooldown.reset()
+            t0 = time.time()
+            self.raw(self.one_shot("stall: may `ls` run?"))
+            self.assertLess(time.time() - t0, 3.0)
+
+    def test_another_one_shot_is_not_given_up_early_when_the_model_cools(self):
+        with mock.patch.object(codex_bridge, "ONE_SHOT_STALL_S", 3.0), \
+                mock.patch.object(codex_bridge, "COOLING_STALL_S", 0.2):
+            threading.Timer(0.7, cooldown.note, ("codex", "gpt-test", "rate_limit")).start()
+            t0 = time.time()
+            self.raw(self.other("stall: summarise this"))
+        self.assertGreaterEqual(time.time() - t0, 3.0)
+
+    def test_another_one_shot_is_still_moved_at_a_429_or_capacity_error(self):
+        for kind, text in (("rate_limit", "throttle: summarise"), ("capacity", "at capacity: summarise")):
+            with self.subTest(kind), mock.patch.object(codex_bridge, "ONE_SHOT_STALL_S", 30.0):
+                for seen in (self.calls, self.made, self.notes):
+                    seen.clear()
+                cooldown.reset()
+                self.assert_served_elsewhere(kind, *self.raw(self.other(text)))
+
+    def test_a_replacement_on_codex_keeps_the_limit_of_its_request(self):
+        self.second = dict(CODEX_ROUTE, model="gpt-other", route_id="r-other",
+                           route={"chosen": {"lane": "codex", "provider": "codex-cli", "model": "gpt-other"}})
+        with mock.patch.object(codex_bridge, "CHECK_STALL_S", 0.5, create=True), \
+                mock.patch.object(codex_bridge, "ONE_SHOT_STALL_S", 4.0):
+            t0 = time.time()
+            self.error_of(self.one_shot("stall: may `ls` run?"))         # both models are silent
+        self.assertLess(time.time() - t0, 4.0)
+        self.assertEqual(len(self.made), 2)
 
     def test_the_replacement_keeps_the_clients_own_exclusions(self):
         header, reply = self.raw(self.one_shot("throttle: may `ls` run?"),
@@ -198,7 +246,7 @@ class BurstEndpointTests(unittest.TestCase):
 
     def test_a_pinned_one_shot_is_not_moved(self):
         self.first = dict(CODEX_ROUTE, band="pin", pinned=True)
-        header, reply = self.raw(self.one_shot("throttle recover: may `ls` run?"))
+        header, reply = self.raw(self.other("throttle recover: may `ls` run?"))
         self.assertEqual(header, "codex-cli/gpt-test band=pin id=r-codex")
         self.assertEqual(reply["content"][0]["text"], "echo: throttle recover: may `ls` run?")   # Codex's own answer
         self.assertEqual(len(self.calls), 1)                                           # never routed again
@@ -334,18 +382,19 @@ class BurstEndpointTests(unittest.TestCase):
         self.assertEqual((caught.exception.code, len(self.made)), (529, 2))
         self.assert_released()
 
-    def test_only_a_movable_one_shot_is_bounded_by_the_clients_wait(self):
+    def test_a_movable_one_shot_is_bounded_by_its_own_clients_wait(self):
         seen, now = [], time.monotonic()
         handler = SimpleNamespace(server=SimpleNamespace(registry=self.reg), _arrived=now)
-        body = self.one_shot("x")
-        for one_shot, pinned in ((True, False), (True, True), (False, False)):
+        check, other = self.one_shot("x"), self.other("x")
+        for body, one_shot, pinned in ((check, True, False), (other, True, False), (check, True, True),
+                                       (other, False, False)):
             session = SimpleNamespace(route=dict(CODEX_ROUTE, **({"pinned": True} if pinned else {})))
             with mock.patch.object(quota_move, "move", lambda *a, **kw: seen.append(kw)):
-                provider_server.Handler._quota_fallback(handler, session, None, body, provider_server.ANTHROPIC,
-                                                        BridgeError("x"), pick=None, floor=None, one_shot=one_shot,
-                                                        timeout=1000.0)
-        self.assertEqual([kw["timeout"] for kw in seen], [1000.0] * 3)
-        self.assertEqual([kw.get("until") for kw in seen], [now + 60.0, None, None])
+                provider_server.Handler._quota_fallback(handler, session, anthropic_wire.parse_request(body), body,
+                                                        provider_server.ANTHROPIC, BridgeError("x"), pick=None,
+                                                        floor=None, one_shot=one_shot, timeout=1000.0)
+        self.assertEqual([kw["timeout"] for kw in seen], [1000.0] * 4)
+        self.assertEqual([kw.get("until") for kw in seen], [now + 60.0, now + 300.0, None, None])
 
 
 class ClientWaitTests(unittest.TestCase):
@@ -356,9 +405,42 @@ class ClientWaitTests(unittest.TestCase):
     def test_a_moved_safety_check_fits_the_clients_shortest_wait(self):
         # docs/CODEX-BURST-LIMIT.md "What the client waits": S1 for the request and for its re-route (3-4 s each), both
         # backends' starts (about 2 s together) and a replacement answer (5-15 s) inside 60 s.
-        self.assertLessEqual(4 + 2 + codex_bridge.ONE_SHOT_STALL_S + 4 + 15, 60)
-        self.assertGreaterEqual(codex_bridge.ONE_SHOT_STALL_S, 20)       # not so short that normal answers are cut
-        self.assertLess(codex_bridge.COOLING_STALL_S, codex_bridge.ONE_SHOT_STALL_S)
+        self.assertLessEqual(4 + 2 + codex_bridge.CHECK_STALL_S + 4 + 15, 60)
+        self.assertGreaterEqual(codex_bridge.CHECK_STALL_S, 20)          # not so short that normal answers are cut
+        self.assertLess(codex_bridge.COOLING_STALL_S, codex_bridge.CHECK_STALL_S)
+
+    def test_another_moved_one_shot_fits_route_tasks_wait(self):
+        self.assertEqual(timeouts.ONE_SHOT_WAIT_S, subagent_mcp.DEFAULT_TIMEOUT_S)
+        # two S1 calls at their own limit, both backends' starts and the slowest long answer measured (131 s) fit
+        self.assertLessEqual(15 + 2 + codex_bridge.ONE_SHOT_STALL_S + 15 + 131, timeouts.ONE_SHOT_WAIT_S)
+        self.assertGreater(codex_bridge.ONE_SHOT_STALL_S, 71)            # the CLI's first visible 429 (63-71 s) comes first
+
+    def test_a_safety_check_is_recognised_by_the_shape_claude_code_sends(self):
+        for name in ("with_claude_md", "without_claude_md"):
+            for shape in SHAPES[name]:
+                self.assertTrue(anthropic_wire.parse_request(recorded(shape)).safety_check)
+        for content in ("x", "<transcript> in a summary", [{"type": "text", "text": "<transcript>\n"},
+                                                           {"type": "text", "text": "a"}, {"type": "text", "text": "b"}]):
+            turn = anthropic_wire.parse_request({"messages": [{"role": "user", "content": content}]})
+            self.assertFalse(turn.safety_check)
+
+
+class RerouteThreadTests(unittest.TestCase):
+    def test_a_reroute_given_up_on_ends_with_its_s1_call(self):
+        with socket.create_server(("127.0.0.1", 0)) as s1:               # takes the connection and never answers
+            end = time.monotonic() + 0.5
+
+            def left():
+                if time.monotonic() >= end:
+                    raise quota_move.QuotaUnavailable("late")
+                return end - time.monotonic()
+            with mock.patch.object(core, "S1_URL", f"http://127.0.0.1:{s1.getsockname()[1]}"), \
+                    mock.patch.object(core, "S1_TIMEOUT_S", 5.0):
+                with self.assertRaises(quota_move.QuotaUnavailable):
+                    quota_move._bounded(lambda: core.decide_s1("x"), left)
+                for t in [t for t in threading.enumerate() if t.name == "cortados-reroute"]:
+                    t.join(1.0)
+                    self.assertFalse(t.is_alive())
 
 
 class ThrottleKindTests(unittest.TestCase):

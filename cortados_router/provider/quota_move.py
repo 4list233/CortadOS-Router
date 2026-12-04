@@ -99,10 +99,13 @@ TIMED_OUT = "subscription quota fallback timed out; retry"
 
 def _bounded(choose, left):
     """choose() for at most left(): the re-route (S1) runs on its own thread, in this move's context (without_lanes),
-    and a late answer is dropped, so a slow one holds neither the turn nor its admission slot."""
+    and a late answer is dropped, so a slow one holds neither the turn nor its admission slot. Its S1 call ends then too."""
+    from cortados_router import core
     out: dict = {}
+    until = time.monotonic() + left()
 
     def run():
+        core.S1_UNTIL.set(until)                        # in the copied context only
         try:
             out["route"] = choose()
         except BaseException as exc:
@@ -122,18 +125,27 @@ def _bounded(choose, left):
 def _stopped_at(backend, deadline):
     """End what `backend` (the one-shot replacement's admission record) started once monotonic `deadline` passes, its
     start-up included: the thread waiting on that process then sees it exit and releases everything. Looks again until
-    the block ends, for a process started at the last moment. Yields the event that calls it off (the answer is there)."""
-    done = threading.Event()
+    the block ends, for a process started at the last moment. Yields what the answer calls to call it off: the first to
+    take `end` wins, so an answer is never stopped, and one that comes after the stop began is a timeout."""
+    done, end = threading.Event(), threading.Lock()
 
     def watch():
-        wait = max(0.0, deadline - time.monotonic())
-        while not done.wait(wait):
+        if done.wait(max(0.0, deadline - time.monotonic())) or not end.acquire(blocking=False):
+            return
+        while True:
             run_procs.stop_trees(list(backend.trees))
-            wait = 0.1
+            if done.wait(0.1):
+                return
+
+    def answered():
+        if not end.acquire(blocking=False):
+            raise QuotaUnavailable(TIMED_OUT)
+        done.set()
     threading.Thread(target=watch, daemon=True, name="cortados-move-deadline").start()
     try:
-        yield done
+        yield answered
     finally:
+        end.acquire(blocking=False)                     # a move that failed before the deadline: nothing left to stop
         done.set()
 
 
@@ -220,7 +232,7 @@ def move(reg, old, turn, body, wire, error, *, choose, timeout, one_shot, until=
                 new.send_user(anthropic_wire.rebuild_content(seed, turn), timeout=left())
                 result = new.run_turn(left())
                 if answered is not None:
-                    answered.set()
+                    answered()
                 if not one_shot and not reg.publish_move(old, new):
                     raise QuotaUnavailable("quota fallback lost its conversation binding; retry")
                 if one_shot:

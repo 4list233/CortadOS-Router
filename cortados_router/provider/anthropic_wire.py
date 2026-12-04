@@ -149,6 +149,8 @@ class ClientTurn:
     # random and never reused, so a client whose history matches a session's AND carries one has seen that session's
     # output: server.Registry.find accepts that as the proof of caller for a request without a conversation identity.
     history_tool_ids: bool = False
+    # Claude Code's auto-mode safety check (classifier_mark): its client waits 60-120 s (docs/CODEX-BURST-LIMIT.md).
+    safety_check: bool = False
 
 
 def _system_text(system: Any) -> str:
@@ -394,7 +396,8 @@ def _parse_request(body: dict[str, Any]) -> ClientTurn:
                       stream=bool(body.get("stream")), model=str(body.get("model") or MODEL_ID),
                       prefix_digest=conversation_digest(messages[:start]),
                       history_tool_ids=any(tool_use_ids(m.get("content")) for m in messages
-                                           if m.get("role") == "assistant"))
+                                           if m.get("role") == "assistant"),
+                      safety_check=not tools and classifier_mark(messages)[1] is not None)
 
 
 def transcript_text(messages: list[dict[str, Any]]) -> str:
@@ -417,6 +420,18 @@ def one_shot_content(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [{"type": "text", "text": "Conversation so far:\n" + transcript_text(messages)}]
 
 
+def classifier_mark(messages: list[dict[str, Any]]) -> tuple[list[tuple[Any, dict[str, Any]]], int | None]:
+    """The request's (role, block) list and the index of the action under review in it: the last block after the
+    `<transcript>` block that carries the client's own cache marker, never the last of all. None: not Claude Code's
+    auto-mode classifier. The one place that recognises it (docs/SIDE-QUERY-CACHE.md)."""
+    raw = [(m.get("role"), b) for m in messages if isinstance(m.get("content"), list)
+           for b in m["content"] if isinstance(b, dict)]
+    texts = [b["text"] if b.get("type") == "text" and isinstance(b.get("text"), str) else "" for _, b in raw]
+    start = next((i for i, t in enumerate(texts) if t.strip() == "<transcript>"), len(raw))
+    return raw, max((i for i in range(start + 1, len(raw) - 1) if raw[i][1].get("cache_control") and texts[i].strip()),
+                    default=None)
+
+
 def classifier_prompt(messages: list[dict[str, Any]], content: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
     """`content` (one_shot_content of `messages`) with one cache marker, for Claude Code's auto-mode classifier on the
     Claude CLI (docs/SIDE-QUERY-CACHE.md); None for any other request, which is then sent as it is.
@@ -426,12 +441,7 @@ def classifier_prompt(messages: list[dict[str, Any]], content: list[dict[str, An
     (checked below); a flattened conversation is only cut at the client's own block boundaries, where the API looks for
     earlier cache entries. The marker is the provider's own: the client's carry TTLs that collide with the CLI's
     (without_cache_control). Never the last block: the CLI marks that one itself."""
-    raw = [(m.get("role"), b) for m in messages if isinstance(m.get("content"), list)
-           for b in m["content"] if isinstance(b, dict)]
-    texts = [b["text"] if b.get("type") == "text" and isinstance(b.get("text"), str) else "" for _, b in raw]
-    start = next((i for i, t in enumerate(texts) if t.strip() == "<transcript>"), len(raw))
-    at = max((i for i in range(start + 1, len(raw) - 1) if raw[i][1].get("cache_control") and texts[i].strip()),
-             default=None)
+    raw, at = classifier_mark(messages)
     if at is None:
         return None
     if len(messages) == 1:

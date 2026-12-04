@@ -13,6 +13,7 @@ if _compat_root not in _compat_sys.path:
 
 from cortados_router.compat import getenv as _env_get
 
+import contextvars
 import json
 import math
 import os
@@ -171,6 +172,8 @@ def table() -> dict[str, Any]:
 from cortados_router.s1_endpoint import resolve_url as _resolve_s1_url
 S1_URL = _resolve_s1_url()   # explicit CORTADOS_S1_URL, else a named device from the endpoints file, else loopback
 S1_TIMEOUT_S = float(_env_get("CORTADOS_S1_TIMEOUT_S", "15"))
+# Monotonic time at which this context's caller stops waiting (quota_move._bounded): its S1 calls end by then.
+S1_UNTIL: contextvars.ContextVar = contextvars.ContextVar("cortados_s1_until", default=math.inf)
 S1_RETRIES = int(_env_get("CORTADOS_S1_RETRIES", "1"))   # retries when S1 was not reached at all (refused / reset); see _s1_unreached
 S1_RETRY_BACKOFF_S = float(_env_get("CORTADOS_S1_RETRY_BACKOFF_S", "0.3"))
 S1_TOKEN = _env_get("CORTADOS_S1_TOKEN")   # sent as a bearer when the chosen scorer requires one (a non-loopback bind)
@@ -239,7 +242,8 @@ def _ask_s1(text: str, unit_kind: str, call: s1_breaker.Call, *, task_context=No
                 raise ValueError('task context unavailable')
             digest = context_digest(task_context)
             payload['task_context'] = task_context
-        headers = {"Content-Type": "application/json", "X-Request-Timeout-S": str(S1_TIMEOUT_S)}
+        timeout = max(0.01, min(S1_TIMEOUT_S, S1_UNTIL.get() - time.monotonic()))
+        headers = {"Content-Type": "application/json", "X-Request-Timeout-S": str(timeout)}
         if S1_TOKEN:
             headers["Authorization"] = f"Bearer {S1_TOKEN}"
         req = urllib.request.Request(f"{S1_URL}/score", data=json.dumps(payload).encode(),
@@ -255,7 +259,7 @@ def _ask_s1(text: str, unit_kind: str, call: s1_breaker.Call, *, task_context=No
     d = None
     for _attempt in range(S1_RETRIES + 1):
         try:
-            with urllib.request.urlopen(req, timeout=S1_TIMEOUT_S) as r:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
                 d = json.loads(r.read())
             break
         except Exception as exc:
