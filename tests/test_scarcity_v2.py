@@ -91,12 +91,16 @@ class Allocate(unittest.TestCase):
     def test_no_demand(self):
         a = sv2.allocate(audit_pools(self.now), 0.0)
         self.assertEqual(a["L"], 0.0)
-        self.assertGreater(a["pools"]["anthropic-api"]["rate_eq_h"], 0)                    # its pace stays
+        # B1 (2026-12-03 evaluation): a pace with no demand behind it took every conversation when the demand could not
+        # be read; with no demand every rate is 0 and the pool with the most room is picked.
+        self.assertEqual({p["rate_eq_h"] for p in a["pools"].values()}, {0.0})
 
-    def test_spend_down_pace_can_take_all_demand(self):
+    def test_spend_down_pace_never_takes_all_demand(self):
+        # B1: until 2026-12-03 this pinned the opposite (flex_rest 0, every other pool's rate 0).
         a = sv2.allocate(audit_pools(self.now), 0.5)
-        self.assertEqual(a["flex_rest_eq_h"], 0.0)
-        self.assertEqual(a["pools"]["claude#b"]["rate_eq_h"], 0.0)
+        self.assertAlmostEqual(a["pools"]["anthropic-api"]["rate_eq_h"], 0.25)
+        self.assertAlmostEqual(a["flex_rest_eq_h"], 0.25)
+        self.assertAlmostEqual(sum(p["rate_eq_h"] for p in a["pools"].values()), 0.5, places=3)
 
     def test_all_zero_falls_back_to_most_room(self):
         a = sv2.allocate(audit_pools(self.now), 0.0)

@@ -135,7 +135,7 @@ def _one_lane(lane: str, v: dict[str, Any], now: float, freshness: Callable | No
     if not math.isfinite(fetched):   # json.dumps would emit -Infinity/NaN, which strict JSON parsers reject
         fetched = 0.0
     from cortados_router.reading_state import reading_state, held_max_age_s
-    from cortados_router.manual_resets import project
+    from cortados_router.manual_resets import ignored_note, project
     v = project(lane, v, now)
     state = reading_state(lane, v, held_max_age_s(lane), now)
     if freshness is not None:
@@ -146,6 +146,9 @@ def _one_lane(lane: str, v: dict[str, Any], now: float, freshness: Callable | No
     keys = _WIN_KEYS + ("manual_resets_remaining", "manual_reset_status", "pacing_used_pct", "capacity_factor")
     wins = [{k: w.get(k) for k in keys if k in w} for w in (v.get("windows") or []) if isinstance(w, dict)]
     for w in wins:
+        note = ignored_note(lane, w, now)
+        if note:
+            w["manual_reset_note"] = note
         if _num(w.get("headroom_pct")):
             w["left_pct"] = float(w["headroom_pct"])
         elif _num(w.get("used_pct")):
@@ -667,6 +670,10 @@ _WINDOW = _Obj({"window": _text, "pool": _text, "used_pct": _number, "headroom_p
                 "resets_at": _text, "reset_epoch": _number, "resets_in_h": _number, "scarcity": _number,
                 "expiring_pct": _number, "stale": _bool,
                 "manual_resets_remaining": _number, "manual_reset_status": _enum("reset available: owner action"),
+                # manual_resets.IGNORED (tests check they match)
+                "manual_reset_note": _enum("reset credit ignored: invalid entry in manual-resets.json",
+                                           "reset credit ignored: its date has expired",
+                                           "reset credit ignored: its date is not this window's end"),
                 "pacing_used_pct": _number, "capacity_factor": _number})
 _LANE = _Obj({"lane": _label, "label": _label, "account": _label, "left_pct": _number,
               "windows": _List(_WINDOW, WINDOWS_MAX, "windows_truncated"),

@@ -235,8 +235,9 @@ class MeasuredInputs(unittest.TestCase):
 
     def test_owner_rate_counts_the_current_window_only(self):
         n = self.now
-        hist = [(n - 20 * H, "codex", "week", 90.0), (n - 12 * H, "codex", "week", 95.0),
-                (n - 10 * H, "codex", "week", 1.0), (n, "codex", "week", 6.0)]
+        # B4: once it holds a full day of readings (tests.test_scarcity_v2_blockers: the carry before that)
+        hist = [(n - 40 * H, "codex", "week", 90.0), (n - 32 * H, "codex", "week", 95.0),
+                (n - 30 * H, "codex", "week", 1.0), (n, "codex", "week", 16.0)]
         self.assertEqual(su.owner_direct_rates(hist, [], {"codex": 11.0}, n), {"codex": 0.5})
 
     def test_owner_rate_needs_a_span_and_a_size(self):

@@ -39,6 +39,7 @@ behind its own 5-hour gate; a local node is a CAPACITY pool (capacity_pool), the
 from __future__ import annotations
 
 import json
+import math
 import os
 import sqlite3
 import threading
@@ -51,6 +52,10 @@ STOP_HOURS_BEFORE_RESET = 1.0      # = provider/floor.py STOP_HOURS_BEFORE_RESET
 MIN_PLANNING_H = 0.25              # never divide by a vanishing horizon: a pool at its reset plans over 15 minutes
 DEMAND_HOURS = 24.0                # trailing window of the demand and absorption forecasts (§3.1)
 OWNER_MAX_SPAN_H = 7 * 24.0        # the owner's direct-use rate is measured over the window so far, at most a week
+OWNER_CARRY_H = 24.0               # B4: the previous window's rate counts until the new one has this many hours
+FORCED_HOURS = 72.0                # B5: the trailing window of the forced-demand forecast, in blocks of FORCED_BLOCK_H
+FORCED_BLOCK_H = 4.0
+COST_MIN_ROWS = 20                 # B3: conversations a vendor needs before its own cost per conversation is used
 SPEND_DOWN_LANES = ("anthropic-api",)   # budgets.json lanes.anthropic-api.spend_down: the grant never refills
 API_STOP_FRACTION = 0.95           # api_credits.STOP_FRACTION, for a reading written before it carried stop_line_usd
 UNKNOWN_K_CAP_PENALTY = 10.0       # §2.4: a pool sized by neither an owner prior nor a confident learned K plans 10 lower
@@ -224,7 +229,9 @@ def pools_from_reading(reading: dict[str, Any], now: float, *, unit_costs: dict[
                        flex_absorbing_eq_h: dict[str, float] | None = None,
                        state: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
                        other_login: set[str] | frozenset[str] = frozenset(),
-                       local: Callable[[], list[dict[str, Any]]] | None = None) -> list[dict[str, Any]]:
+                       local: Callable[[], list[dict[str, Any]]] | None = None,
+                       api_eq_h: float | None = None, cost_factor: dict[str, float] | None = None
+                       ) -> list[dict[str, Any]]:
     """Every pool of a scarcity reading (scarcity.current()'s shape) as one standardized record, in lane order.
 
     owner_pct_h      per pool id, the owner's DIRECT use in % of the window per hour (owner_direct_rates);
@@ -242,7 +249,9 @@ def pools_from_reading(reading: dict[str, Any], now: float, *, unit_costs: dict[
                      from the lane's own fetched_at (tests, and the replay);
     other_login      lanes whose cached reading was sampled from a different login than the configured account;
     local            a callable returning the local nodes' gate reports (core.local_gate_reports; capacity_pool's
-                     input), injected so this function stays pure. None: no capacity pools.
+                     input), injected so this function stays pure. None: no capacity pools;
+    api_eq_h, cost_factor  demand_from_routes' figures: the spend-down pool's `takes_eq_h` (B1) and each lane's measured
+                     cost of a conversation (B3).
     Every record carries `plannable` (a pool the controller may plan: a main pool, a sub-pool of a lane with no main
     window such as Antigravity's two groups, a capacity pool), `age_s` (None without a reading) and `held`."""
     cfg = cfg or {}
@@ -302,6 +311,10 @@ def pools_from_reading(reading: dict[str, Any], now: float, *, unit_costs: dict[
                                    "spend_down": base_lane(lane) in SPEND_DOWN_LANES and sub == "all",
                                    "plannable": sub == "all" or not has_main, "age_s": age_s,
                                    "fetched_at": fetched_at, "held": held}
+            if (cost_factor or {}).get(lane):
+                rec["cost_factor"] = cost_factor[lane]
+            if rec["spend_down"] and api_eq_h is not None:
+                rec["takes_eq_h"] = api_eq_h
             if gate is not None:
                 rec["gate"] = {"window": gate.get("window"), "used_pct": float(gate["used_pct"]),
                                "gated": float(gate["used_pct"]) >= stop_pct(gate, FIVE_HOUR_GATE_PCT)
@@ -433,7 +446,9 @@ def owner_direct_rates(history: list[tuple[float, str, str, float]], ledger: lis
     """Per pool id, the owner's DIRECT use in % per hour: over the window so far (since the last reset seen in the
     history, at most max_span_h), the % the pool moved beyond what the provider's ledger explains
     (Δused − ledger $-eq / K), ÷ the span. history rows: (ts, pool id, window name, used %); ledger rows: (ts, pool id,
-    $-eq). A pool without K, or a span under min_span_h, is left out (no measurement, not 0). Never negative."""
+    $-eq). A pool without K, or a span under min_span_h, is left out (no measurement, not 0). Never negative.
+    B4: a reset does not change the owner's habits, so the last measurable window's rate fills what the new one lacks
+    of OWNER_CARRY_H (a whole day: a quiet night is not a rate); a full day of new readings replaces it."""
     series: dict[str, list[tuple[float, float]]] = {}
     for ts, pid, _w, used in history:
         if now - max_span_h * 3600 <= ts <= now:
@@ -444,35 +459,117 @@ def owner_direct_rates(history: list[tuple[float, str, str, float]], ledger: lis
         if not K:
             continue
         pts.sort()
-        start = 0
-        for i in range(1, len(pts)):
-            if pts[i][1] < pts[i - 1][1] - 0.5:
-                start = i                                # the window reset here: measure the current window only
-        seg = pts[start:]
-        span_h = (seg[-1][0] - seg[0][0]) / 3600.0 if len(seg) > 1 else 0.0
-        if span_h < min_span_h:
+        segs = [[pts[0]]]                                # one list of readings per window
+        for prev, pt in zip(pts, pts[1:]):
+            if pt[1] < prev[1] - 0.5:
+                segs.append([])                          # the window reset here
+            segs[-1].append(pt)
+
+        def measured(seg: list[tuple[float, float]]) -> tuple[float, float]:
+            """(hours, the % the ledger does not explain) of one window's readings."""
+            moved = max(0.0, seg[-1][1] - seg[0][1])
+            explained = sum(e for ts, p, e in ledger if p == pid and seg[0][0] < ts <= seg[-1][0]) / K
+            return (seg[-1][0] - seg[0][0]) / 3600.0, max(0.0, moved - explained)
+        span_h, own = measured(segs[-1])
+        known = next((o / h for h, o in map(measured, reversed(segs[:-1])) if h >= min_span_h), None)
+        if known is not None and span_h < OWNER_CARRY_H:
+            own, span_h = own + known * (OWNER_CARRY_H - span_h), OWNER_CARRY_H
+        if span_h >= min_span_h:
+            out[pid] = round(own / span_h, 4)
+    return out
+
+
+def _demand_kind(r: dict[str, Any]) -> str:
+    """forced (only its own pool may take it) | owner (his routed main loop) | flex, of one subscription routes row."""
+    pin = r.get("band") == "pin" or r.get("engine") == "pin"
+    if r.get("degraded") and not pin:
+        return "forced"
+    if pin and base_lane(r["lane"]) not in ("claude", "anthropic-api"):
+        return "forced"                                  # a Codex pin has one login: only that pool can take it
+    return "owner" if r.get("band_window") and not r.get("office_run") and not pin else "flex"
+
+
+def _row_weight(r: dict[str, Any]) -> float:
+    return weighted_tokens(r.get("tok_input"), r.get("tok_output"), r.get("tok_cache_read"), r.get("tok_cache_write"))
+
+
+def forced_forecast(rows: list[dict[str, Any]], prices: dict[str, float], now: float) -> dict[str, float]:
+    """B5: the STEADY forced demand per pool in $-eq per hour, from FORCED_HOURS of routes rows. The 4-hour blocks are
+    capped at their 75th percentile, so work that recurs (all day, or 8 hours of every day) counts in full and a burst
+    in under a quarter of the blocks does not become a rate for the rest of the week (its use is already in used %)."""
+    since = now - FORCED_HOURS * 3600
+    rows = [r for r in rows if r.get("ts") is not None and since <= float(r["ts"]) <= now and r.get("lane")]
+    if not rows:
+        return {}
+    span_h = (now - min(float(r["ts"]) for r in rows)) / 3600.0      # a young log is not diluted by empty days
+    n = max(6, math.ceil(span_h / FORCED_BLOCK_H))
+    blocks: dict[str, list[float]] = {}
+    for r in rows:
+        if r["lane"].startswith("local") or _demand_kind(r) != "forced":
             continue
-        moved = max(0.0, seg[-1][1] - seg[0][1])
-        explained = sum(e for ts, p, e in ledger if p == pid and seg[0][0] < ts <= seg[-1][0]) / K
-        out[pid] = round(max(0.0, moved - explained) / span_h, 4)
+        e = eq_usd(prices.get(str(r.get("model") or "")), _row_weight(r))
+        if e:
+            i = min(n - 1, int((now - float(r["ts"])) / 3600.0 / FORCED_BLOCK_H))
+            blocks.setdefault(r["lane"], [0.0] * n)[i] += e
+    out = {}
+    for lane, b in blocks.items():
+        top = sorted(b)[math.ceil(0.75 * n) - 1]
+        out[lane] = round(sum(min(x, top) for x in b) / (n * FORCED_BLOCK_H), 4)
+    return out
+
+
+def cost_factors(rows: list[dict[str, Any]]) -> dict[str, float]:
+    """B3: {lane: weighted tokens one conversation takes there ÷ the average pool's} from flexible routes rows. Compared
+    within the same band and shape (one turn or more), over the same mix for every vendor, because harder work goes to
+    some pools only; a thin cell is drawn to its average. Accounts of one vendor share a figure. A vendor with under
+    COST_MIN_ROWS conversations is left out (its list price stands)."""
+    cells: dict[tuple[Any, bool], dict[str, list[float]]] = {}
+    lanes: dict[str, set[str]] = {}
+    for r in rows:
+        v = base_lane(r["lane"])
+        lanes.setdefault(v, set()).add(r["lane"])
+        c = cells.setdefault((r.get("band"), (r.get("tok_turns") or 1) > 1), {}).setdefault(v, [0.0, 0.0])
+        c[0] += 1
+        c[1] += _row_weight(r)
+    total = sum(w for by in cells.values() for _n, w in by.values())
+    out: dict[str, float] = {}
+    for v, ids in lanes.items():
+        if total <= 0 or sum(by[v][0] for by in cells.values() if v in by) < COST_MIN_ROWS:
+            continue
+        expected = 0.0
+        for by in cells.values():
+            n = sum(c[0] for c in by.values())
+            mean = sum(c[1] for c in by.values()) / n
+            mine = by.get(v, [0.0, 0.0])
+            expected += n * (mine[1] + COST_MIN_ROWS * mean) / (mine[0] + COST_MIN_ROWS)
+        for lane in ids:
+            out[lane] = round(min(4.0, max(0.25, expected / total)), 4)
     return out
 
 
 def demand_from_routes(rows: list[dict[str, Any]], prices: dict[str, float], now: float,
-                       hours: float = DEMAND_HOURS) -> dict[str, Any]:
+                       hours: float = DEMAND_HOURS,
+                       api_takes: Callable[[dict[str, Any]], bool] | None = None) -> dict[str, Any]:
     """The controller's demand forecast from routes rows of the last `hours` (§3.1), all in $-eq per hour.
-    Row keys: ts, lane, model, band, degraded, engine, band_window, office_run, tok_input/output/cache_read/cache_write.
+    Row keys: ts, lane, model, band, degraded, engine, band_window, office_run, tok_input/output/cache_read/cache_write,
+    tok_turns, answers, v2_pick.
       flex_eq_h        S1-routed work plus Claude pins (either account may take them), not the owner's own sessions;
       owner_band_eq_h  the owner's routed orchestrator main loop (a band window set, not a child task);
       forced_eq_h      per pool, work only that pool may take: degraded traffic and pins on Codex;
       absorbing_eq_h   per pool, everything actually routed onto it;
       flex_absorbing_eq_h  per pool, the flexible part of it (the rows counted in flex_eq_h): what projected_pct adds,
                        since owner_band and forced are already in the baseline;
+      api_eq_h         the part of flex_eq_h the API credit lane may serve (`api_takes(row)`, never a pin); None without
+                       the rule;
+      cost_factor      cost_factors of the flexible rows (pins left out);
       rows / unpriced  counts (an unpriced model's tokens are left out and counted, never priced by a guess).
-    Priced at the chosen model (the shadow log does not keep the base model of every call yet; §8.5 caveat)."""
+    flex_eq_h is priced at the base model as far as the log knows it (B2): the cheaper of the model that served and the
+    controller's recorded pick (`v2_pick`, its pool's base model; both qualified for that request). Everything a pool
+    absorbed stays at the model that served."""
     since = now - hours * 3600
     span = hours
-    flex = owner = 0.0
+    flex = owner = api = 0.0
+    routed: list[dict[str, Any]] = []
     forced: dict[str, float] = {}
     absorbing: dict[str, float] = {}
     flex_abs: dict[str, float] = {}
@@ -484,7 +581,7 @@ def demand_from_routes(rows: list[dict[str, Any]], prices: dict[str, float], now
         lane, model = r.get("lane"), r.get("model")
         if not lane:
             continue
-        w = weighted_tokens(r.get("tok_input"), r.get("tok_output"), r.get("tok_cache_read"), r.get("tok_cache_write"))
+        w = _row_weight(r)
         if w <= 0:
             continue
         loc = local_pool_id(lane) or ("local" if lane == "local" else None)
@@ -502,17 +599,21 @@ def demand_from_routes(rows: list[dict[str, Any]], prices: dict[str, float], now
             unpriced += 1
             continue
         absorbing[lane] = absorbing.get(lane, 0.0) + e
-        pin = r.get("band") == "pin" or r.get("engine") == "pin"
-        if r.get("degraded") and not pin:
+        kind = _demand_kind(r)
+        if kind == "forced":
             forced[lane] = forced.get(lane, 0.0) + e
-        elif pin and base_lane(lane) != "claude" and base_lane(lane) != "anthropic-api":
-            forced[lane] = forced.get(lane, 0.0) + e    # a Codex pin has one login: only that pool can take it
-        elif r.get("band_window") and not r.get("office_run") and not pin:
+        elif kind == "owner":
             owner += e
         else:
-            flex += e
             flex_abs[lane] = flex_abs.get(lane, 0.0) + e
+            base = min(e, eq_usd(prices.get(str(r.get("v2_pick") or "").partition("/")[2]), w) or e)
+            flex += base
+            if not (r.get("band") == "pin" or r.get("engine") == "pin"):
+                routed.append(r)
+                if api_takes is not None and api_takes(r):
+                    api += base
     return {"flex_eq_h": round(flex / span, 4), "owner_band_eq_h": round(owner / span, 4),
+            "api_eq_h": round(api / span, 4) if api_takes is not None else None, "cost_factor": cost_factors(routed),
             "forced_eq_h": {k: round(v / span, 4) for k, v in forced.items()},
             "absorbing_eq_h": {k: round(v / span, 4) for k, v in absorbing.items()},
             "flex_absorbing_eq_h": {k: round(v / span, 4) for k, v in flex_abs.items()},
@@ -540,7 +641,7 @@ def _routes_rows(db: Path, since: float) -> list[dict[str, Any]]:
         if not cols:
             return []
         want = ["ts", "lane", "model", "band", "degraded", "engine", "band_window", "office_run",
-                "tok_input", "tok_output", "tok_cache_read", "tok_cache_write"]
+                "tok_input", "tok_output", "tok_cache_read", "tok_cache_write", "tok_turns", "answers", "v2_pick"]
         sel = ", ".join(k if k in cols else f"NULL AS {k}" for k in want)
         c.row_factory = sqlite3.Row
         return [dict(r) for r in c.execute(f"SELECT {sel} FROM routes WHERE ts >= ?", (since,))]
@@ -602,7 +703,8 @@ def _history_rows(path: Path, since: float, tail_bytes: int = 4 << 20) -> list[t
 
 
 def inputs(home: Path, reading: dict[str, Any], prices: dict[str, float], unit_costs: dict[str, Any],
-           cfg: dict[str, Any], now: float | None = None, max_age_s: float = 300.0) -> dict[str, Any]:
+           cfg: dict[str, Any], now: float | None = None, max_age_s: float = 300.0,
+           api_takes: Callable[[dict[str, Any]], bool] | None = None) -> dict[str, Any]:
     """The measured inputs (demand and the owner's direct-use rates) from `home` (CORTADOS_HOME): router.db,
     usage.db and scarcity-history.jsonl, read-only. Cached per home for one 5-minute clock tick (not on the files'
     mtimes: router.db changes with every logged route, so a file key would re-read 24 h of routes and a week of the
@@ -616,16 +718,19 @@ def inputs(home: Path, reading: dict[str, Any], prices: dict[str, float], unit_c
     with _cache_lock:
         if _cache["key"] == key:
             return _cache["value"]
-        value = _read_inputs(files, reading, prices, unit_costs, cfg, now)
+        value = _read_inputs(files, reading, prices, unit_costs, cfg, now, api_takes)
         _cache.update(key=key, value=value)
         return value
 
 
 def _read_inputs(files: tuple[Path, Path, Path], reading: dict[str, Any], prices: dict[str, float],
-                 unit_costs: dict[str, Any], cfg: dict[str, Any], now: float) -> dict[str, Any]:
+                 unit_costs: dict[str, Any], cfg: dict[str, Any], now: float,
+                 api_takes: Callable[[dict[str, Any]], bool] | None = None) -> dict[str, Any]:
     errors: list[str] = []
     try:
-        demand = demand_from_routes(_routes_rows(files[0], now - DEMAND_HOURS * 3600), prices, now)
+        rows = _routes_rows(files[0], now - FORCED_HOURS * 3600)
+        demand = demand_from_routes(rows, prices, now, api_takes=api_takes)
+        demand["forced_eq_h"] = forced_forecast(rows, prices, now)
     except Exception as exc:
         errors.append(f"routes: {type(exc).__name__}")
         demand = demand_from_routes([], prices, now)

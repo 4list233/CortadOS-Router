@@ -22,7 +22,12 @@ Keys use existing unit-cost identities `lane:pool`: `claude:all`,
   seconds, equal to the current weekly window end.
 
 Missing/invalid policy grants no capacity. Expiry is enforced without requiring a
-new reading; an old policy cannot credit the next weekly window. Keep account
+new reading; an old policy cannot credit the next weekly window. An entry that is
+invalid, expired, or dated for another window (its date more than a minute before, or
+an hour after, this window's end) gives no credit, and the usage view, live view and
+dashboard say why (`manual_reset_note`, "reset credit ignored: …"). The note is display
+only: no admission or routing code reads it. Not detected: a reset used before the meter
+was seen at 100% (see "Consumption"), so never list an account whose reset is used. Keep account
 lane identities stable during a grant; a changed config_dir invalidates old state.
 A separate long sub-pool does not inherit a main pool's reset entitlement.
 Short general windows use the corresponding long pool's remaining credit for
@@ -109,24 +114,18 @@ Create/merge into the Air's live `tables/manual-resets.json` after acceptance:
 
 ```json
 {
-  "claude:all": {
-    "manual_resets": 1,
-    "manual_resets_until": "2026-12-07T19:00:00Z"
-  },
-  "claude#b:all": {
-    "manual_resets": 1,
-    "manual_resets_until": "2026-12-09T12:00:00Z"
-  },
   "codex:all": {
-    "manual_resets": 2,
-    "manual_resets_until": "2026-12-09T04:47:00Z"
+    "manual_resets": 1,
+    "manual_resets_until": "2026-12-10T07:26:00Z"
   }
 }
 ```
 
-Exact epochs came from a read-only inspection of the execution host's live
-scarcity.json on December 2. **Codex says December 9 04:47 UTC**, not the brief's
-approximate December 8. Re-check weekly epochs and account identities on the Air
+Codex only: it has one spare reset, and Claude A and B have used theirs (2026-12-03).
+The date is the end of Codex's week as the 2026-12-03 evaluation read it
+(`docs/research/SCARCITY-EVAL-2026-12-03.md`, branch `eval-scarcity-20261203`).
+A reset that restarts the week moves that end and makes the entry out of date: it
+then counts for nothing and says so. Re-check the weekly epoch and account identity on the Air
 before applying. No independent Fable reset entitlement is assumed here.
 No live file was changed by this task.
 
