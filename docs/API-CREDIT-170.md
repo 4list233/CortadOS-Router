@@ -27,5 +27,11 @@ and `python3 -B cortados_router/core.py table`; then full discovery and verify-r
   Monthly spend is not rewritten.
 - Prove API relay tokens reach actual SQLite columns with nonzero cache tokens.
   Do not infer historical costs from missing token columns.
+- 2026-12-03: a send the API provably never received whole (the write failed part-way, or its fatal
+  bad-record-MAC alert) settles at $0; it used to keep its upper bound as spend. Any other unknown ending still
+  keeps it, and is now logged.
+- `reconcile --console-remaining R --as-of T` may add `--console-month-spent M` (Console month to date at T; replaces
+  the month's recorded days), `--day-spent D` (what this ledger held for T's UTC day at T, so it is not counted twice;
+  round down when unsure) and `--source "..."` (audit trail). Spend recorded after T is added on top.
 - Prepare corrections on copies only. Organization balance is not this grant's
   balance: no invented grant amount or assumed per-grant allocation.

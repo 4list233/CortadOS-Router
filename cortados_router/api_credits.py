@@ -17,10 +17,12 @@ plus the organisation's monthly spend limit (UTC month). They are configured by 
     ledger (amount - remaining_usd, when a grant states its remaining as of a date) + every dollar this ledger committed
     (spent + reserved) since the earliest counting grant's start (its remaining_as_of, else its granted time; the whole
     UTC day, so earlier spend that day is counted too). A newer audited Console baseline in the ledger replaces the
-    config baseline only for the exact same set of counting grants; the whole baseline UTC day still counts.
+    config baseline only for the exact same set of counting grants; the baseline UTC day still counts, less what
+    the ledger is stated to have held for it at the reading (day_spent_usd).
     Spend on a grant that has since expired stays counted: that can only make the remaining smaller, never larger.
   * Month budget M = the org monthly limit. Month use U_M = this ledger's committed dollars from the last UTC day of the
-    previous month on (a turn reserved just before midnight on the 1st may be billed in the new month).
+    previous month on (a turn reserved just before midnight on the 1st may be billed in the new month). A Console
+    month-to-date figure in this month's baseline (month_spent_usd) replaces the days it covers.
   * STOP LINE (hard stop, owner rule): a request is admitted only when, after reserving it, U_G <= 95% of G AND
     U_M <= 95% of M. headroom = min(0.95 G - U_G, 0.95 M - U_M). headroom <= 0 turns the lane off by itself.
   * Alerts at 50 / 80 / 95 % of the binding budget: pct_used = max(U_G / G, U_M / M).
@@ -641,6 +643,9 @@ def _validate(data: Any) -> dict[str, Any]:
                 or not _finite_nonneg(baseline.get("as_of")) or not isinstance(baseline.get("grants"), list) \
                 or not baseline["grants"] or any(not isinstance(g, str) for g in baseline["grants"]):
             raise LedgerError("api-credit ledger has an invalid Console baseline")
+        if any(k in baseline and not _finite_nonneg(baseline[k]) for k in ("month_spent_usd", "day_spent_usd")) \
+                or not isinstance(baseline.get("source", ""), str):
+            raise LedgerError("api-credit ledger has an invalid Console baseline")
     audits = data.get("reconciliations", [])
     if not isinstance(audits, list):
         raise LedgerError("api-credit ledger has an invalid reconciliation history")
@@ -730,6 +735,13 @@ def _sum_since(data: dict[str, Any], first_day: str) -> float:
     return sum(_committed(led) for day, led in data["days"].items() if day >= first_day)
 
 
+def _since_baseline(data: dict[str, Any], baseline: dict[str, Any]) -> float:
+    """Committed dollars since the Console reading: its whole UTC day on, less what the ledger held for that day then."""
+    day = _day(baseline["as_of"])
+    counted = min(float(baseline.get("day_spent_usd") or 0.0), _committed(data["days"].get(day) or {}))
+    return _sum_since(data, day) - counted
+
+
 def _month_first_day(now: float) -> str:
     dt = datetime.fromtimestamp(now, timezone.utc)
     start = datetime(dt.year, dt.month, 1, tzinfo=timezone.utc) - timedelta(days=MONTH_SPILL_DAYS)
@@ -757,6 +769,11 @@ def _numbers(cfg: dict[str, Any], data: dict[str, Any], now: float) -> dict[str,
     if cursor and month_from <= cursor:
         raise LedgerError("the ledger no longer holds this month's days (pruned); refusing")
     month_used = _sum_since(data, month_from)
+    baseline = data.get("console_baseline")
+    if baseline and "month_spent_usd" in baseline and _day(baseline["as_of"])[:7] == _day(now)[:7]:
+        if baseline["as_of"] > now:
+            raise LedgerError("Console baseline is in the future")
+        month_used = baseline["month_spent_usd"] + _since_baseline(data, baseline)
     month_limit = cfg["org_monthly_limit_usd"]
     out: dict[str, Any] = {
         "month": {"limit_usd": month_limit, "used_usd": round(month_used, 6),
@@ -771,16 +788,17 @@ def _numbers(cfg: dict[str, Any], data: dict[str, Any], now: float) -> dict[str,
     first = min(_day(g["counted_from"]) for g in grants)
     amount = sum(g["amount_usd"] for g in grants)
     outside = sum(g["used_outside_usd"] for g in grants)
-    baseline = data.get("console_baseline")
+    since = None
     if baseline and baseline["grants"] == _grant_ids(grants):
         if baseline["as_of"] > now or baseline["remaining_usd"] > amount:
             raise LedgerError("Console baseline is in the future or exceeds the counting grants")
         if baseline["as_of"] > max(g["counted_from"] for g in grants):
             first = _day(baseline["as_of"])
             outside = amount - baseline["remaining_usd"]
+            since = _since_baseline(data, baseline)
     if cursor and first <= cursor:
         raise LedgerError("the ledger no longer holds a counting grant's window (pruned); refusing")
-    grant_used = outside + _sum_since(data, first)
+    grant_used = outside + (_sum_since(data, first) if since is None else since)
     headroom = min(stop * amount - grant_used, stop * month_limit - month_used)
     pct = 100.0 * max(grant_used / amount, month_used / month_limit)
     out.update(grant={"amount_usd": amount, "used_usd": round(grant_used, 6), "stop_line_usd": round(stop * amount, 6),
@@ -976,16 +994,22 @@ def _grant_ids(grants: list[dict[str, Any]]) -> list[str]:
 
 def reconcile(now: float, *, path: Path | None = None, config: Path | None = None,
               dry_run: bool = True, release_stale: bool = False,
-              console_remaining: float | None = None, as_of: str | None = None) -> dict[str, Any]:
+              console_remaining: float | None = None, as_of: str | None = None,
+              console_month_spent: float | None = None, day_spent: float | None = None,
+              source: str | None = None) -> dict[str, Any]:
     """Inspect/preview by default. Explicit mutations are locked, validated and audited.
     A legacy day-only reservation gets a conservative LOWER bound on its age.
-    Releasing an unknown cost at zero is an explicit owner reconciliation, never automatic."""
+    Releasing an unknown cost at zero is an explicit owner reconciliation, never automatic.
+    With a Console balance: `console_month_spent` is the Console's month-to-date cost at `as_of`, `day_spent` what this
+    ledger had committed for the as-of UTC day by then (0: the whole day is counted again), `source` where it was read."""
     p = path or ledger_path()
     cfg = load_config(config)
     if not _finite_nonneg(now):
         raise LedgerError("reconciliation time must be finite and non-negative")
     if (console_remaining is None) != (as_of is None):
         raise ConfigError("--console-remaining and --as-of must be supplied together")
+    if console_remaining is None and any(v is not None for v in (console_month_spent, day_spent, source)):
+        raise ConfigError("--console-month-spent, --day-spent and --source need --console-remaining")
     baseline = None
     if console_remaining is not None:
         remaining = _money(console_remaining, "Console remaining", positive=False)
@@ -1005,12 +1029,23 @@ def reconcile(now: float, *, path: Path | None = None, config: Path | None = Non
         if stamp <= max(g["counted_from"] for g in grants):
             raise ConfigError("--as-of must be newer than every counting grant's remaining_as_of")
         baseline = {"remaining_usd": remaining, "as_of": stamp, "grants": _grant_ids(grants)}
+        if console_month_spent is not None:
+            baseline["month_spent_usd"] = _money(console_month_spent, "Console month to date", positive=False)
+        if day_spent is not None:
+            baseline["day_spent_usd"] = _money(day_spent, "--day-spent", positive=False)
+        if source is not None:
+            if not source.strip() or len(source) > 200 or not source.isprintable():
+                raise ConfigError("--source must be 1-200 printable characters")
+            baseline["source"] = source
 
     def apply(data: dict[str, Any]) -> dict[str, Any]:
         before = _numbers(cfg, data, now)
         old = data.get("console_baseline")
         if baseline and old and baseline["as_of"] <= old["as_of"]:
             raise ConfigError("--as-of must be newer than the existing ledger Console baseline")
+        if baseline and baseline.get("day_spent_usd", 0.0) > \
+                _committed(data["days"].get(_day(baseline["as_of"])) or {}) + 1e-9:
+            raise ConfigError("--day-spent is more than the ledger holds for the --as-of UTC day")
         reservations = []
         changes = []
         for day, led in sorted(data["days"].items()):
@@ -1040,7 +1075,8 @@ def reconcile(now: float, *, path: Path | None = None, config: Path | None = Non
                                       "as_of": g["counted_from"]} for g in cfg["grants"]],
                 "console_baseline": data.get("console_baseline"), "changes": changes,
                 "before": before, "resulting_state": _numbers(cfg, data, now),
-                "warning": "Whole UTC baseline day is counted again; monthly spend is unchanged. "
+                "warning": "The UTC baseline day is counted again except --day-spent; monthly spend changes only with "
+                           "--console-month-spent. "
                            "An organization balance cannot establish an individual grant's balance."}
 
     # A dry-run creates neither a ledger nor a lock file. Atomic replacement makes this a consistent snapshot.
@@ -1058,17 +1094,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--release-stale", action="store_true")
     parser.add_argument("--console-remaining", type=float)
     parser.add_argument("--as-of")
+    parser.add_argument("--console-month-spent", type=float, help="the Console's month-to-date cost at --as-of")
+    parser.add_argument("--day-spent", type=float, help="what this ledger held for the --as-of UTC day at that time")
+    parser.add_argument("--source", help="where the Console figure was read (audit trail)")
     args = parser.parse_args(argv)
     try:
         if args.command == "status":
-            if args.release_stale or args.console_remaining is not None or args.as_of or args.dry_run:
+            if args.release_stale or args.console_remaining is not None or args.as_of or args.dry_run \
+                    or args.console_month_spent is not None or args.day_spent is not None or args.source is not None:
                 parser.error("mutation/dry-run options require reconcile")
             out = state(time.time(), path=args.path, config=args.config)
         else:
             dry = args.dry_run or not (args.release_stale or args.console_remaining is not None)
             out = reconcile(time.time(), path=args.path, config=args.config, dry_run=dry,
                             release_stale=args.release_stale, console_remaining=args.console_remaining,
-                            as_of=args.as_of)
+                            as_of=args.as_of, console_month_spent=args.console_month_spent,
+                            day_spent=args.day_spent, source=args.source)
     except LedgerError as exc:
         print(json.dumps({"error": str(exc)}, sort_keys=True))
         return 2

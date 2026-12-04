@@ -318,6 +318,44 @@ class TestReconcile(Base):
         self.write_config({**CONFIG, "grants": [{**GRANT, "name": "replacement"}]})
         self.assertEqual(self.state()["grant"]["used_usd"], 2)
 
+    def test_console_month_to_date_replaces_an_overcounted_month_and_counts_the_day_once(self):
+        # 2026-12-03: the ledger held $52.80 for a month the Console billed $22.29 for. The grant baseline alone left
+        # the month (the binding budget) overcounted and added the whole baseline day again.
+        ac.settle(self.reserve(44, NOW - 86400), 44, path=self.ledger)
+        ac.settle(self.reserve(3, NOW - 7200), 3, path=self.ledger)          # before the Console reading
+        args = {"console_remaining": 177.71, "as_of": "2026-11-22T14:00:00-05:00", "console_month_spent": 22.29,
+                "day_spent": 3, "source": "owner Console screenshot"}
+        self.call(dry_run=False, **args)
+        st = self.state()
+        self.assertAlmostEqual(st["grant"]["used_usd"], 22.29)
+        self.assertAlmostEqual(st["month"]["used_usd"], 22.29)
+        self.assertAlmostEqual(st["pct_used"], 11.14, delta=0.01)
+        ac.settle(self.reserve(2), 2, path=self.ledger)                      # spend after the reading still counts
+        st = self.state()
+        self.assertAlmostEqual(st["grant"]["used_usd"], 24.29)
+        self.assertAlmostEqual(st["month"]["used_usd"], 24.29)
+        audit = json.loads(self.ledger.read_text())["reconciliations"][-1]
+        self.assertEqual((audit["month_spent_usd"], audit["day_spent_usd"], audit["source"]),
+                         (22.29, 3, "owner Console screenshot"))
+        # the next month is this ledger's own days again: the old month's reading never carries over
+        self.assertAlmostEqual(self.state(ts("2026-12-02T12:00:00+00:00"))["month"]["used_usd"], 0)
+
+    def test_console_month_to_date_options_are_validated(self):
+        ac.settle(self.reserve(3), 3, path=self.ledger)
+        before = self.ledger.read_bytes()
+        ok = {"console_remaining": 180, "as_of": "2026-11-22T14:00:00-05:00"}
+        for bad in ({**ok, "console_month_spent": -1}, {**ok, "day_spent": 3.01}, {**ok, "day_spent": float("nan")},
+                    {**ok, "source": ""}, {**ok, "source": "x" * 201}, {"console_month_spent": 20}, {"day_spent": 1},
+                    {"source": "x"}):
+            with self.subTest(bad), self.assertRaises(ac.ConfigError):
+                self.call(dry_run=False, **bad)
+            self.assertEqual(self.ledger.read_bytes(), before)
+        self.call(dry_run=False, console_month_spent=20, **ok)
+        good = json.loads(self.ledger.read_text())
+        for key, value in (("month_spent_usd", "20"), ("day_spent_usd", -1), ("source", 5)):
+            self.ledger.write_text(json.dumps({**good, "console_baseline": {**good["console_baseline"], key: value}}))
+            self.assertFalse(self.state()["on"], key)
+
     def test_baseline_validation_and_refusal_leave_ledger_unchanged(self):
         self.reserve(1)
         before = self.ledger.read_bytes()
