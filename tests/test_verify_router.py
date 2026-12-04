@@ -1,10 +1,17 @@
 """The verify-router skill's helpers (#112): where verification finds S1 and what its live-home check compares.
-Fakes only: no network, no real provider.env, no live ~/.cortados, no child process."""
+Fakes only: no network, no real provider.env, no live ~/.cortados. Only LiveHomeAttributionTest (#196) starts processes:
+verify.py itself, on a fake HOME, with a stand-in for the router its children run."""
 import importlib.util
 import io
+import json
 import os
+import re
+import shutil
 import sqlite3
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 import urllib.error
 from pathlib import Path
@@ -257,3 +264,154 @@ class PerCallDegradedTest(unittest.TestCase):
         self.assertEqual(r["safe"]["calls"], [{"degraded": False, "engine_error": None}])
         self.assertNotIn("degraded", r["outward"]["why"])
         self.assertEqual(self.verdicts(r)["local-bound continuation is rescored by S1"], "BLOCKED")
+
+
+class LiveHomeAttributionTest(unittest.TestCase):
+    """#196: "live ~/.cortados untouched by verification" fails for what verification (its own process or a child) changed
+    in the live home, and only for that. The live provider rewrites scarcity.json and scarcity-history.jsonl every few
+    minutes on the same host, and verification's children write files of the same names into their throwaway homes.
+
+    Driven from outside, so any way of telling the writers apart will do: the real verify.py runs as a script and the test
+    reads that check's line in the evidence block. HOME is a fake home, so `~/.cortados` is a throwaway "live" home. The
+    script runs from a scratch copy of the repository in which only cortados_router/core.py is replaced: every scenario
+    child imports or runs core.py first, so each ends at once and the first one does what the test asks. The other
+    scenarios therefore report FAIL; they are not looked at. Nothing under the temp dir is executed as a program, the
+    interpreter only reads scripts there. A fix may add files beside verify.py or in cortados_router/ (both are copied)."""
+
+    CHECK = re.compile(r"^- \[(\w+)\] live ~/\.cortados untouched by verification\b(.*)$", re.M)
+    SHARED = ("scarcity.json", "scarcity-history.jsonl")
+
+    # How the router writes the two files (scarcity._write_cache, scarcity.sample): replace for one, append for the other.
+    WRITERS = """
+import os
+def write(home, name, text):
+    path = os.path.join(home, name)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if name.endswith(".jsonl"):
+        with open(path, "a") as f:
+            f.write(text)
+    else:
+        with open(path + ".tmp", "w") as f:
+            f.write(text)
+        os.replace(path + ".tmp", path)
+"""
+    CORE = WRITERS + """
+import json, sys, time
+cfg = json.loads(CONFIG)
+try:
+    os.close(os.open(cfg["started"] + ".once", os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+except FileExistsError:
+    sys.exit("stand-in core.py")
+for name in cfg["shared"]:
+    write(os.environ["CORTADOS_HOME"], name, "{}\\n")
+LIVE = cfg["live"]
+exec(cfg["child"])
+open(cfg["started"], "w").close()
+end = time.time() + 20
+while not os.path.exists(cfg["go"]) and time.time() < end:
+    time.sleep(0.01)
+sys.exit("stand-in core.py")
+"""
+    # verification's own process changes the live home: it runs cfg["own"] just before it starts its first child.
+    OWN = WRITERS + """
+import json, runpy, subprocess, sys
+cfg = json.loads(CONFIG)
+LIVE = cfg["live"]
+popen_init, done = subprocess.Popen.__init__, []
+def init(self, *a, **k):
+    if not done:
+        done.append(1)
+        exec(cfg["own"], globals())
+    return popen_init(self, *a, **k)
+subprocess.Popen.__init__ = init
+sys.argv = [cfg["verify"]]
+runpy.run_path(cfg["verify"], run_name="__main__")
+"""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="verify-196-")
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(os.path.realpath(tmp.name))
+        self.live = self.tmp / "home" / ".cortados"
+        self.live.mkdir(parents=True)
+        (self.tmp / "tmp").mkdir()
+        for name in (*self.SHARED, "unit-cost.json", "old.json"):
+            (self.live / name).write_text("{}\n")
+        db = sqlite3.connect(str(self.live / "router.db"))      # verification reads it: reading is not a change
+        db.execute("CREATE TABLE routes (turn_id TEXT PRIMARY KEY, platform TEXT)")
+        db.commit()
+        db.close()
+        self.repo = self.tmp / "repo"
+        ignore = shutil.ignore_patterns("__pycache__", "*.pyc")
+        skill = Path(".claude") / "skills" / "verify-router"
+        shutil.copytree(REPO / skill, self.repo / skill, ignore=ignore)
+        shutil.copytree(REPO / "cortados_router", self.repo / "cortados_router", ignore=ignore)
+        for name in ("integrations", "tables", "scripts"):
+            os.symlink(REPO / name, self.repo / name)
+        self.script = self.repo / skill / "verify.py"
+
+    def check(self, child="", own="", outside=None):
+        """(verdict, evidence) of the check after one run. child / own: code a verification child / verification's own
+        process runs, with write() and LIVE (the live home). outside: called in this process, which verification did not
+        start, while that child is still running."""
+        started, go = self.tmp / "started", self.tmp / "go"
+        config = json.dumps({"live": str(self.live), "shared": self.SHARED, "child": child, "own": own,
+                             "started": str(started), "go": str(go), "verify": str(self.script)})
+        (self.repo / "cortados_router" / "core.py").write_text(f"CONFIG = {config!r}\n" + self.CORE)
+        argv = [str(self.script)]
+        if own:
+            argv = ["-c", f"CONFIG = {config!r}\n" + self.OWN]
+        env = {k: v for k, v in os.environ.items() if not k.startswith("CORTADOS_")}
+        # An S1 address that is not a URL: verification reports S1 down without a connection.
+        env.update(HOME=str(self.tmp / "home"), TMPDIR=str(self.tmp / "tmp"), CORTADOS_S1_URL="none",
+                   CORTADOS_SCARCITY_REFRESH="off")
+        p = subprocess.Popen([sys.executable, "-B", *argv], cwd=str(self.repo), env=env, text=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            end = time.time() + 20
+            while not started.exists() and p.poll() is None and time.time() < end:
+                time.sleep(0.01)
+            ran = started.exists()
+            if ran and outside:
+                outside()
+            go.touch()
+            out, err = p.communicate(timeout=60)
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.communicate()
+        self.assertTrue(ran, f"no verification child ran the stand-in core.py\n{out}\n{err}")
+        found = self.CHECK.findall(out)
+        self.assertEqual(len(found), 1, f"the evidence block must hold the live-home check once\n{out}\n{err}")
+        return found[0]
+
+    def provider_writes(self):
+        scope = {}
+        exec(self.WRITERS, scope)
+        for name in self.SHARED:
+            scope["write"](str(self.live), name, '{"writer": "the live provider"}\n')
+
+    # Every way of changing the live home, one file each: the two shared files, another file, a new one, a deleted one.
+    CHANGES = """
+for name in (*cfg["shared"], "unit-cost.json", "new-dir/new.json"):
+    write(LIVE, name, "verification")
+os.unlink(os.path.join(LIVE, "old.json"))
+"""
+
+    def assert_all_named(self, result):
+        verdict, evidence = result
+        self.assertEqual(verdict, "FAIL", f"verification changed the live home{evidence}")
+        missing = [n for n in (*self.SHARED, "unit-cost.json", "new-dir/new.json", "old.json")
+                   if not re.search(re.escape(n) + r"(?!\.?\w)", evidence)]      # scarcity.json.tmp does not name scarcity.json
+        self.assertEqual(missing, [], f"changed by verification but not named{evidence}")
+
+    def test_the_live_providers_writes_pass(self):
+        verdict, evidence = self.check(outside=self.provider_writes)
+        self.assertEqual(verdict, "PASS", f"only the live provider wrote in the live home{evidence}")
+
+    def test_a_childs_changes_fail_and_are_named(self):
+        # The provider rewrites the two shared files after the child did: that must not hide the child's writes.
+        self.assert_all_named(self.check(child=self.CHANGES, outside=self.provider_writes))
+
+    def test_verifications_own_changes_fail_and_are_named(self):
+        self.assert_all_named(self.check(own=self.CHANGES))
