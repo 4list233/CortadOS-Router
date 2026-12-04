@@ -116,6 +116,7 @@ is the long form.
   `live:heartbeat`, a heartbeat client bound to one `host`, `run:ended`; the owner token is checked first and unchanged)
   and `TaskCredentials`, the per-task container credentials (#195: `$CORTADOS_HOME/task-credentials.json`, hashes only,
   scope `task:model` = `/v1/messages`, `count_tokens`, boundary check; bound to task, `x-cortados-run-id` and listener;
+  no owner routing controls: model, headers and body fields are limited to what the runner bound at mint;
   minted/revoked by the container runner through owner-only `POST /v1/cortados/task-credentials[/revoke]`; revoked by
   `release_run` too; docs/CONTAINER-CREDENTIALS.md, tests `tests/test_task_credentials.py`).
   A child run's end closes all its backends within 60 s: `POST /v1/cortados/runs/ended`, `run_procs.py` (a run's processes),

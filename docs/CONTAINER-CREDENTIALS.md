@@ -36,11 +36,44 @@ it: an unknown scope refuses the whole file). It opens exactly:
 - the request's `x-cortados-run-id` header equals the entry's `run_id` (absent or different: 403). A child task's run
   id is its task id. The boundary hook sends the header from the session's `ANTHROPIC_CUSTOM_HEADERS`.
 
-**Minting** (`POST /v1/cortados/task-credentials`, owner token only, body `{"task_id", "run_id", "ttl_s"}`): the
+**Minting** (`POST /v1/cortados/task-credentials`, owner token only, body `{"task_id", "run_id", "ttl_s"}` plus the
+optional grants `model` and `headers`, see "What a task may ask for"): the
 provider draws `cxt_` + 32 random bytes (url-safe), stores the hash with its own listener, answers
 `{"token", "expires_at"}` with `Cache-Control: no-store`. One live credential per task: a second mint for the same task
 replaces (revokes) the first. `ttl_s` is an integer in [60, 22200] (the provider's 6 h run bound plus 10 min); outside
 it is a 400, never clamped. At most 256 live entries (503 beyond).
+
+### What a task may ask for
+
+Owner-only routing controls are not the task's (security review of ffb7e2c, finding 1). The provider enforces this in
+two places, before any dispatch; the owner token and the reader and heartbeat clients pass neither:
+
+- `_bind_task_headers` (in the scope gate) drops EVERY `x-cortados-*` header of the request, unknown ones included, and
+  sets the ones the runner authorised. The runner reads them from its own launch environment at mint time, so a pin,
+  `review_of` / `exclude_models` and `local` are in the credential's record (`clients.TASK_HEADERS`), never the request's.
+- `do_POST` refuses (403, `x-should-retry: false`) any `model` but `cortados`, a bare `claude-…` id (a band hint, as for
+  every depth 1 child) and the exact `sub/…` pin bound at mint, and keeps only `clients.TASK_BODY_FIELDS`.
+
+| Request input | Owner token | Task credential |
+|---|---|---|
+| `model`: `api/…`, `sub/…`, `cortados@…` (`local[:…]` included), aliases, others | as before | 403, unless it is the `sub/…` pin bound at mint |
+| `x-cortados-run-id` | recorded | must be the credential's own run (403) |
+| `x-cortados-local`, `x-cortados-avoid-model` | read | bound value imposed; the request's ignored |
+| `x-cortados-exclude-model`, `-band`, `-pick`, `-workload`, `-min-left-pct` | read | ignored |
+| `x-cortados-session`, `-project`, `-device`, `-task-title`, `-origin` (attribution) | read | bound value imposed; the request's ignored |
+| `x-cortados-via`, `x-cortados-sensitive-notice` | read | ignored (the notice is always shown) |
+| `x-cortados-reveal`, `x-cortados-boundary-hook` | read | kept only when sent and bound at mint |
+| any other `x-cortados-*` | - | dropped |
+| `User-Agent` (route log client, switching margin) | read | fixed to `claude-cli` |
+| `x-claude-code-session-id`, `session-id` | conversation identity | kept: the identity always includes the bound run id, so no other run's conversation matches |
+| cookie | never read beside a token | the same |
+| `anthropic-beta`, `anthropic-version` headers; query string | not read by these endpoints | the same |
+| body `_…` (internal routing flags), `speed`, `service_tier`, `inference_geo`, `betas`, `anthropic_beta`, `mcp_servers`, `container`, `thread`, `fallbacks`, any other field outside `TASK_BODY_FIELDS` | read or relayed | dropped |
+| `count_tokens` body | size estimate only | the same |
+| boundary check `tool_use_id` | every record | its own run's records only |
+
+**Boundary records** (finding 2) carry the run id of the turn that minted the tool id. A task credential asking about
+another run's id, or one minted without a run, gets the answer of an id that was never minted.
 
 **Revoking** (`POST /v1/cortados/task-credentials/revoke`, owner token only, body `{"task_id"}`) deletes the entry.
 Also revoked: every credential of a run the provider releases (`Registry.release_run`, i.e. `POST /runs/ended` and the
@@ -83,6 +116,10 @@ own logs; image: built from the Dockerfile, no token.
 | mint or revoke with a task credential or a reader token | 403 |
 | provider restart | a live credential still works (same listener); a revoked one stays refused |
 | runner crash after mint | `_recover` revokes; else the ended-run pass; else expiry |
+| a task names `api/…`, an unbound `sub/…` or a route pick | 403 before any dispatch |
+| a task sends steering headers or internal body flags | ignored; the bound values apply |
+| a task asks about another run's boundary record | `{"known": false, "marked": true}` |
+| a grant outside `TASK_MODEL_RE` / `TASK_HEADERS` at mint | 400; the runner refuses the task |
 | mint fails (provider down) | task refused `credential_unavailable`, no `docker run` |
 | owner token anywhere in what the container gets | `owner_token_exposed`, no `docker run` |
 
@@ -92,7 +129,8 @@ own logs; image: built from the Dockerfile, no token.
 CORTADOS_HOME=$(mktemp -d) CORTADOS_VENDOR_LANES_CONFIG=/nonexistent CORTADOS_SCARCITY_REFRESH=off \
   python3 -B -m unittest tests.test_task_credentials tests.test_container_runner tests.test_container_child_integration \
   tests.test_isolation tests.test_container_lifecycle tests.test_container_network tests.test_container_capacity \
-  tests.test_office_claw3d_clients tests.test_boundary_hook tests.test_provider tests.test_child_tasks
+  tests.test_office_claw3d_clients tests.test_boundary_hook tests.test_provider_effect_boundary tests.test_provider \
+  tests.test_child_tasks
 ```
 
 `tests.test_container_runner.OwnerTokenScanTests` hands a launch with a known owner token through the real runner and

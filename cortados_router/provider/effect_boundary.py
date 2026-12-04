@@ -572,8 +572,10 @@ class BoundaryLedger:
                 return
             self._drop(tid)
 
-    def record(self, conversation: Any, tool: Any, profile: str, project: str | None) -> str:
-        """Mint a new marked id for one tool call and record it; returns the id."""
+    def record(self, conversation: Any, tool: Any, profile: str, project: str | None,
+               run_id: str | None = None) -> str:
+        """Mint a new marked id for one tool call and record it under its owning run (None: the request named none);
+        returns the id."""
         conv = conversation if isinstance(conversation, str) and conversation else "-"
         tid = MARK_PREFIX + secrets.token_hex(12)
         with self._lock:
@@ -586,7 +588,8 @@ class BoundaryLedger:
             while len(self._records) >= self.max_total:
                 self._drop(next(iter(self._records)))
             self._records[tid] = {"conversation": conv, "tool": tool if isinstance(tool, str) else None,
-                                  "profile": profile, "project": project, "expires": now + self.ttl_s}
+                                  "profile": profile, "project": project, "run_id": run_id,
+                                  "expires": now + self.ttl_s}
             self._per_conversation.setdefault(conv, []).append(tid)
         return tid
 
@@ -625,12 +628,14 @@ def protected_rules(profile: str) -> dict[str, Any]:
             "build_files": [] if profile == COST else sorted(PROTECTED_PATHS["build_files"])}
 
 
-def check_answer(tool_use_id: Any, ledger: BoundaryLedger | None = None) -> dict[str, Any]:
+def check_answer(tool_use_id: Any, ledger: BoundaryLedger | None = None,
+                 run_id: str | None = None) -> dict[str, Any]:
     """POST /v1/cortados/boundary/check's answer for `tool_use_id`. {"known": False, "marked": bool} when there is no
     live record; else the record (tool, profile, project, the file-writing tools and their input keys, the protected
-    path rules, bash: allowed or not, expires_in). Metadata only."""
+    path rules, bash: allowed or not, expires_in). Metadata only. `run_id`: answer only for records that run owns (a
+    task credential, #195); another's is answered exactly as an id never minted. None: every record (the owner)."""
     rec = (ledger or LEDGER).lookup(tool_use_id)
-    if rec is None:
+    if rec is None or (run_id is not None and rec["run_id"] != run_id):
         return {"known": False, "marked": is_marked(tool_use_id)}
     profile = rec["profile"]
     orch = profile in ORCHESTRATOR_PROFILES
@@ -655,7 +660,7 @@ class Boundary:
     emitted one is blocked ("write-no-hook")."""
 
     def __init__(self, reason: Any, project: str | None, *, hook: bool = False, conversation: Any = None,
-                 ledger: BoundaryLedger | None = None):
+                 ledger: BoundaryLedger | None = None, run_id: str | None = None):
         self.reason = reason if isinstance(reason, str) else None
         self.profile = profile_for(reason)
         self.project = project
@@ -666,11 +671,12 @@ class Boundary:
                                                                 frozenset())
         self.conversation = conversation if isinstance(conversation, str) else None
         self.ledger = ledger or LEDGER
+        self.run_id = run_id
 
     @classmethod
     def for_turn(cls, reason: Any, body: dict[str, Any], *, hook: bool = False, conversation: Any = None,
-                 ledger: BoundaryLedger | None = None) -> "Boundary":
-        b = cls(reason, project_dir(body), hook=hook, conversation=conversation, ledger=ledger)
+                 ledger: BoundaryLedger | None = None, run_id: str | None = None) -> "Boundary":
+        b = cls(reason, project_dir(body), hook=hook, conversation=conversation, ledger=ledger, run_id=run_id)
         if b.reason not in BIND_PROFILES:
             logger.warning("effect boundary: bind reason %r unknown; the %s profile applies", b.reason, SENSITIVE)
         if b.read_only:
@@ -709,7 +715,7 @@ class Boundary:
 
     def mark(self, name: Any) -> str:
         """A new id for a tool call this boundary let through, recorded in the ledger (the client hook's source)."""
-        return self.ledger.record(self.conversation, name, self.profile, self.project)
+        return self.ledger.record(self.conversation, name, self.profile, self.project, self.run_id)
 
     def mark_blocks(self, blocks: Any) -> None:
         """Give every tool-call block of a judged, allowed reply a minted id (in place)."""

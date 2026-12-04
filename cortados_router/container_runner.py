@@ -63,10 +63,33 @@ def _launch_credential():
     return url, token
 
 
-def mint(url, owner, task_id, ttl_s):
+# The launch headers the provider may bind into the credential (clients.TASK_HEADERS; a test keeps the two equal).
+GRANT_HEADERS = ("x-cortados-local", "x-cortados-avoid-model", "x-cortados-session", "x-cortados-project",
+                 "x-cortados-device", "x-cortados-task-title", "x-cortados-origin", "x-cortados-reveal",
+                 "x-cortados-boundary-hook")
+
+
+def _grants(argv):
+    """What this task was started with, for the credential to carry (the provider trusts none of it from the task's own
+    requests): the owner-named pin of the launch argv and the launch headers, from the runner's OWN environment."""
+    out, headers = {}, {}
+    model = argv[argv.index("--model") + 1] if "--model" in argv else "cortados"
+    if model != "cortados":
+        out["model"] = model
+    for line in (os.environ.get("ANTHROPIC_CUSTOM_HEADERS") or "").splitlines():
+        name, _, value = line.partition(":")
+        if name.strip().lower() in GRANT_HEADERS and value.strip():
+            headers[name.strip().lower()] = value.strip()
+    if headers:
+        out["headers"] = headers
+    return out
+
+
+def mint(url, owner, task_id, ttl_s, grants=None):
     """A fresh task credential from the provider; IsolationError(CREDENTIAL_UNAVAILABLE) on any failure."""
     try:
-        answer = _provider_post(url, owner, MINT_PATH, {"task_id": task_id, "run_id": task_id, "ttl_s": int(ttl_s)})
+        answer = _provider_post(url, owner, MINT_PATH, {"task_id": task_id, "run_id": task_id, "ttl_s": int(ttl_s),
+                                                        **(grants or {})})
     except (OSError, ValueError, urllib.error.URLError) as exc:
         raise isolation.IsolationError(CREDENTIAL_UNAVAILABLE, f"mint failed: {type(exc).__name__}") from None
     token = answer.get("token")
@@ -248,7 +271,7 @@ def run(d, spec, flag, holder, stdin, stdout, stderr, result):
             return
         url, owner = _launch_credential()
         ttl = min(int(spec["max_s"] + spec.get("grace_s", 0)) + CREDENTIAL_SLACK_S, CREDENTIAL_MAX_TTL_S)
-        credential = mint(url, owner, tid, ttl)
+        credential = mint(url, owner, tid, ttl, _grants(spec["argv"]))
         issued = (url, owner)
         holder["secrets"] = [credential]    # the runner's log redactor masks it too
         argv = ["claude"] + spec["argv"][1:]  # never the host's absolute CLI path

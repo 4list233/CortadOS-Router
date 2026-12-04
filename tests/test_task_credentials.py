@@ -405,6 +405,7 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(cr.CREDENTIAL_MAX_TTL_S, clients.TASK_CREDENTIAL_MAX_TTL_S)
         self.assertEqual(server.RUN_ID_HEADER, boundary_hook.RUN_HEADER)
         self.assertEqual(clients._RUN_ID_RE.pattern, server._RUN_ID_RE.pattern)
+        self.assertEqual(set(cr.GRANT_HEADERS), set(clients.TASK_HEADERS))
 
     def test_the_boundary_hook_sends_the_sessions_run_id(self):
         from cortados_router import boundary_hook

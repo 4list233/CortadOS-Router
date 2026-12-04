@@ -309,7 +309,7 @@ def keyword_match(section: dict[str, Any], text: str) -> bool:
 
 def complete(body: dict[str, Any], node: dict[str, Any], model: dict[str, Any], *,
              boundary: bool = False, bind_reason: str | None = None, hook: bool = False,
-             conversation: str | None = None) -> tuple[list, str, dict]:
+             conversation: str | None = None, run_id: str | None = None) -> tuple[list, str, dict]:
     """One whole (non-streaming) answer from the node for `body`, as (blocks, stop_reason, usage) in the shape the
     bridges return: text and tool_use blocks only (thinking is dropped, as the CLI lanes never send it). Used where
     the answer must be written by the server itself: the refusal fallback (server.py), whose stream has already
@@ -322,8 +322,10 @@ def complete(body: dict[str, Any], node: dict[str, Any], model: dict[str, Any], 
     an answer proposing a blocked call (Boundary.blocked_reply, read on the node's raw content) is LocalUnavailable
     too, so the caller keeps what it had and nothing outward reaches the client. `hook`: the client runs the boundary
     hook (effect_boundary.HOOK_HEADER; without it a sensitive turn is read-only); every tool call returned gets a
-    minted id recorded under `conversation` (effect_boundary.Boundary.mark), which the client's hook checks."""
-    fence = (effect_boundary.Boundary.for_turn(bind_reason, body, hook=hook, conversation=conversation)
+    minted id recorded under `conversation` and its owning run `run_id` (effect_boundary.Boundary.mark), which the
+    client's hook checks."""
+    fence = (effect_boundary.Boundary.for_turn(bind_reason, body, hook=hook, conversation=conversation,
+                                              run_id=run_id)
              if boundary else None)
     if fence:
         body, dropped = fence.tools_for_node(body)
@@ -1083,7 +1085,8 @@ def _blocked(handler, hit: tuple[str, str], *, stream_started: bool = False, pro
 def serve(handler, body: dict[str, Any], node: dict[str, Any], model: dict[str, Any], *,
           echo_model: str, reply: list | None = None, auto_routed: bool = False,
           bind_reason: str | None = None, hook: bool = False, conversation: str | None = None,
-          reroute: bool = False, commit: Callable[[list], None] | None = None, cloud_ok: bool = False) -> str:
+          reroute: bool = False, commit: Callable[[list], None] | None = None, cloud_ok: bool = False,
+          run_id: str | None = None) -> str:
     """_serve, counted in the node's in-flight turns (busy) until the turn is over for the node. The count is given back
     BEFORE the bytes that complete the answer reach the client (#182): after them, a client that opens its next
     conversation at once raced this thread and found the node busy with a turn already over (a local route pick
@@ -1106,7 +1109,7 @@ def serve(handler, body: dict[str, Any], node: dict[str, Any], model: dict[str, 
     try:
         return _serve(handler, body, node, model, echo_model=echo_model, reply=reply, auto_routed=auto_routed,
                       bind_reason=bind_reason, hook=hook, conversation=conversation, reroute=reroute,
-                      commit=commit, cloud_ok=cloud_ok, release=release)
+                      commit=commit, cloud_ok=cloud_ok, release=release, run_id=run_id)
     finally:
         release()
 
@@ -1115,7 +1118,7 @@ def _serve(handler, body: dict[str, Any], node: dict[str, Any], model: dict[str,
            echo_model: str, reply: list | None = None, auto_routed: bool = False,
            bind_reason: str | None = None, hook: bool = False, conversation: str | None = None,
            reroute: bool = False, commit: Callable[[list], None] | None = None, cloud_ok: bool = False,
-           release: Callable[[], None]) -> str:
+           release: Callable[[], None], run_id: str | None = None) -> str:
     """Relay one turn to the node's /v1/messages and the answer back to the client. Returns the outcome: "completed"
     (a whole message or a parsed message_stop), "rejected" (the node answered an HTTP error, relayed as-is),
     "unreachable" (503 sent), or "incomplete" (the stream broke). The response names `echo_model` (what the client
@@ -1147,8 +1150,8 @@ def _serve(handler, body: dict[str, Any], node: dict[str, Any], model: dict[str,
 
     The client-side hook (effect_boundary "client-side boundary hook"): `hook` says the client runs it (HOOK_HEADER;
     without it a sensitive turn is read-only). Every tool-call block the boundary lets through reaches the client with
-    an id minted by the provider and recorded under `conversation` (Boundary.mark), never the node's own id: the
-    client's hook asks about that id before the tool runs.
+    an id minted by the provider and recorded under `conversation` and its owning run `run_id` (Boundary.mark), never
+    the node's own id: the client's hook asks about that id before the tool runs.
 
     The gate's never-fits refusal (GATE_TOO_LARGE: the turn needs more memory than the node's whole budget) is not
     retryable. With `reroute` (the opening turn of a conversation a rule moved here) nothing is sent and TOO_LARGE is
@@ -1166,7 +1169,8 @@ def _serve(handler, body: dict[str, Any], node: dict[str, Any], model: dict[str,
     ends the answer, whatever that answer is (#182)."""
     reply = [] if reply is None else reply
     # Every automatic move, and every turn of a local route pick (the orchestrator profiles, E8): effect_boundary.fenced.
-    fence = (effect_boundary.Boundary.for_turn(bind_reason, body, hook=hook, conversation=conversation)
+    fence = (effect_boundary.Boundary.for_turn(bind_reason, body, hook=hook, conversation=conversation,
+                                              run_id=run_id)
              if effect_boundary.fenced(auto_routed, bind_reason) else None)
     boundary = fence is not None
     if fence:

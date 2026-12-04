@@ -114,7 +114,28 @@ TASK_TOKEN_PREFIX = "cxt_"
 TASK_CREDENTIAL_MIN_TTL_S = 60
 TASK_CREDENTIAL_MAX_TTL_S = 6 * 3600 + 600           # the provider's run bound (6 h) plus the runner's slack
 MAX_TASK_CREDENTIALS = 256
-MAX_TASK_CREDENTIALS_BYTES = 256 * 1024
+MAX_TASK_CREDENTIALS_BYTES = 1024 * 1024             # 256 entries with every grant at its longest fit
+# What the runner may authorise for one task, bound into its credential at mint time (owner token only) and imposed on
+# every model request of the task (server.Handler._bind_task_headers): nothing of it is read from the request. The
+# names are session.custom_headers'; no band, pick, workload, strict exclusion or quota floor is among them.
+TASK_MODEL_RE = re.compile(r"sub/[A-Za-z0-9._/:\[\]-]{1,124}")      # an owner-named pin (child_tasks.pin_model)
+_TAG = re.compile(r"[\x20-\x7e]{1,80}")
+TASK_HEADERS: dict[str, re.Pattern] = {
+    "x-cortados-local": re.compile(r"sensitive|prefer"),
+    "x-cortados-avoid-model": re.compile(r"[A-Za-z0-9._/\[\]:,-]{1,1040}"),       # review_of / exclude_models
+    "x-cortados-session": _TAG, "x-cortados-project": _TAG, "x-cortados-device": _TAG,
+    "x-cortados-task-title": _TAG, "x-cortados-origin": _TAG,
+    "x-cortados-reveal": re.compile("1"), "x-cortados-boundary-hook": re.compile("1"),
+}
+# Claims about the one client that sends the request: kept only when that request makes them AND they were authorised.
+TASK_CLAIM_HEADERS = frozenset({"x-cortados-reveal", "x-cortados-boundary-hook"})
+# A task's own model names: S1, or the bare Claude ids of Claude Code's side queries (band hints, routing.choose).
+_TASK_ROUTED_MODEL_RE = re.compile(r"cortados|claude-[a-z0-9][a-z0-9.-]{0,100}(\[1m\])?")
+# The /v1/messages fields a task's body keeps. Everything else is dropped: the provider's own routing flags (`_...`)
+# and the fields that choose a price, place or beta on the API credit lane (speed, service_tier, inference_geo, betas).
+TASK_BODY_FIELDS = frozenset({
+    "model", "messages", "system", "tools", "tool_choice", "max_tokens", "stream", "thinking", "temperature", "top_p",
+    "top_k", "stop_sequences", "metadata", "output_config", "output_format", "context_management", "cache_control"})
 _TASK_ID_RE = re.compile(r"t\d{14}-[0-9a-f]{8}")       # child_tasks.TASK_ID_RE
 _RUN_ID_RE = re.compile(r"[A-Za-z0-9_-]{8,64}")       # provider/server.py _RUN_ID_RE
 _LISTENER_RE = re.compile(r"[A-Za-z0-9_.:\[\]-]{1,80}:\d{1,5}")
@@ -130,6 +151,14 @@ class Client:
     run_id: str | None = None
     listener: str | None = None
     expires_at: float | None = None
+    # what the runner authorised for the task (TASK_MODEL_RE, TASK_HEADERS): an owner-named pin, header items
+    model: str | None = None
+    headers: tuple[tuple[str, str], ...] = ()
+
+    def allows_model(self, model: Any) -> bool:
+        """Whether a task credential's request may name `model`: a routed name, or exactly the pin bound at mint."""
+        return isinstance(model, str) and (bool(_TASK_ROUTED_MODEL_RE.fullmatch(model))
+                                           or (self.model is not None and model == self.model))
 
     def allows(self, method: str, path: str) -> bool:
         table = TASK_SCOPES if self.task_id else SCOPES
@@ -279,6 +308,14 @@ class TaskCredentialStoreError(TaskCredentialError):
     """The store file is unusable (not the request): nothing is accepted, minted or revoked until it is fixed."""
 
 
+def _grants_ok(model: Any, headers: Any) -> bool:
+    """Whether (model, headers) is a grant the runner may bind: absent, or inside TASK_MODEL_RE / TASK_HEADERS."""
+    return ((model is None or isinstance(model, str) and bool(TASK_MODEL_RE.fullmatch(model)))
+            and isinstance(headers, dict)
+            and all(k in TASK_HEADERS and isinstance(v, str) and TASK_HEADERS[k].fullmatch(v)
+                    for k, v in headers.items()))
+
+
 def _parse_task_store(raw: bytes, owner_digest: str | None) -> list[dict]:
     try:
         doc = json.loads(raw.decode("utf-8"))
@@ -293,6 +330,7 @@ def _parse_task_store(raw: bytes, owner_digest: str | None) -> list[dict]:
                 and isinstance(e.get("listener"), str) and _LISTENER_RE.fullmatch(e["listener"])
                 and isinstance(e.get("token_sha256"), str) and _SHA_RE.fullmatch(e["token_sha256"])
                 and e.get("scopes") == [TASK_SCOPE]
+                and _grants_ok(e.get("model"), e.get("headers", {}))
                 and all(isinstance(e.get(k), (int, float)) and not isinstance(e.get(k), bool)
                         for k in ("created_at", "expires_at"))):
             raise TaskCredentialStoreError("a task credential entry is malformed")
@@ -375,7 +413,8 @@ class TaskCredentials:
         if found is None or now >= found["expires_at"] or found["listener"] != listener:
             return None
         return Client(name="task-" + found["task_id"], scopes=frozenset(found["scopes"]), task_id=found["task_id"],
-                      run_id=found["run_id"], listener=found["listener"], expires_at=found["expires_at"])
+                      run_id=found["run_id"], listener=found["listener"], expires_at=found["expires_at"],
+                      model=found.get("model"), headers=tuple(found.get("headers", {}).items()))
 
     def run_ids(self) -> set[str]:
         with self._lock:
@@ -411,9 +450,13 @@ class TaskCredentials:
                 self._sig = None                        # the next match re-reads what was just written
                 return answer
 
-    def mint(self, task_id: str, run_id: str, listener: str, ttl_s: int) -> tuple[str, float]:
+    def mint(self, task_id: str, run_id: str, listener: str, ttl_s: int, model: str | None = None,
+             headers: dict[str, str] | None = None) -> tuple[str, float]:
         """A new credential for `task_id` (replacing any it had): (token, expires_at). The token is returned once and
-        never stored."""
+        never stored. `model` / `headers`: what the runner authorises for the task (TASK_MODEL_RE, TASK_HEADERS)."""
+        headers = {} if headers is None else headers
+        if not _grants_ok(model, headers):
+            raise TaskCredentialError("model or headers is not something a task may be granted")
         if not isinstance(task_id, str) or not _TASK_ID_RE.fullmatch(task_id):
             raise TaskCredentialError("task_id is not a task id")
         if not isinstance(run_id, str) or not _RUN_ID_RE.fullmatch(run_id):
@@ -433,7 +476,8 @@ class TaskCredentials:
             exp = now + ttl_s
             kept.append({"task_id": task_id, "run_id": run_id, "listener": listener,
                          "token_sha256": token_digest(token), "scopes": [TASK_SCOPE], "created_at": now,
-                         "expires_at": exp})
+                         "expires_at": exp, **({"model": model} if model else {}),
+                         **({"headers": headers} if headers else {})})
             return kept, exp
         return token, self._update(change)
 
