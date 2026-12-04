@@ -1,7 +1,8 @@
 # cortados-pulse — a Claude Code pane for the router
 
 A mod: a pane beside the chat that shows what CortadOS is running and the resource pool behind it. It reads two of the
-provider's views with the same token: `GET /v1/cortados/live` every 10 seconds and `GET /resources` every 20.
+provider's views with the same token: its session view (`GET /v1/cortados/live/session`) every 30 seconds and
+`GET /resources` every 60 (#187: 10 and 20 until 2026-12-03).
 
 **The default view (0.6.3).** The owner found the pane "way too complicated", so by default it shows five things, top
 to bottom:
@@ -96,9 +97,11 @@ The sections below are the details view.
   `S1 up: <model> · promotion held · candidate promotion held`) or `no heartbeat yet`;
 - the last line links the browser dashboard, `<provider>/dashboard`, which shows the same live view in full.
 
-**Refresh timing.** The pane polls on its own 10 s timer (not at the end of a turn): the session view every tick,
-`/resources` every 20 s, the local nodes and this machine's own task log every 30 s, and once more right after a
-`start_task` of this session returns. Each provider read is given up after 15 s, so a request that never answers
+**Refresh timing.** The pane polls on its own 30 s timer (not at the end of a turn): the session view every tick,
+`/resources` and the local nodes every 60 s, this machine's own task log every 30 s, and once more right after a
+`start_task` of this session returns. The provider builds the inputs every view shares once per 5 s for all pollers
+(`live.SHARED_INPUTS_S`), and a local node that did not answer is reported from memory for its backoff (30 s,
+doubling to 2 min) instead of being asked by every poll (#187). Each provider read is given up after 15 s, so a request that never answers
 cannot stop the polling (the polls run one at a time).
 
 Both views are cache-only on the provider (they never open a vendor CLI or ssh), so the polls are cheap. The served

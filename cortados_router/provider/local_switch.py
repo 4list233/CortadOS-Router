@@ -12,6 +12,8 @@ from __future__ import annotations
 import http.client
 import json
 import logging
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable
 
@@ -39,6 +41,17 @@ BACKENDS = {"ollama", "vllm-mlx", "strata"}
 REASON_MAX = 200
 MODEL_MAX = 200
 MODELS_MAX = 32
+# #187: a node that did not answer (503: asleep, offline, gate down) is not asked again on every poll. On 2026-12-02
+# the Air's provider logged `node pc unreachable: TimeoutError` 3,607 times in three hours: every pulse pane (then
+# every 30 s), dashboard tab (30 s) and route-options read asked the PC's gate afresh, each a GATE_TIMEOUT_S wait on
+# a request thread (docs/POSTMORTEM-AIR-OVERLOAD-2026-12-02.md §3). After a failed probe the view answers from memory
+# for NODE_BACKOFF_S, doubling per consecutive failure to NODE_BACKOFF_MAX_S, and says so in the row. 30 s: the
+# dashboard's own cadence, so one failure costs at most one probe per dashboard tick however many pollers there are.
+# 120 s: a node that wakes is shown within two minutes (the owner's "prompt" recovery) while a node that stays down
+# costs one 6 s timeout per two minutes instead of twenty a minute. A gate that answered (502, 409) is cheap and its
+# fix should show at once: no backoff. POST (the owner acting) always asks; success clears the hold.
+NODE_BACKOFF_S = 30.0
+NODE_BACKOFF_MAX_S = 120.0
 
 
 class SwitchError(Exception):
@@ -47,6 +60,66 @@ class SwitchError(Exception):
     def __init__(self, status: int, message: str):
         super().__init__(message)
         self.status = status
+
+
+class NodeBackoff:
+    """Per node (id and address: a reconfigured node is asked again) the time of its last failed probe, how many
+    failed in a row, the message to repeat, and until when the node is not asked. Thread-safe; in memory (a provider
+    restart asks every node once more)."""
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic, wall: Callable[[], float] = time.time):
+        self._clock, self._wall = clock, wall
+        self._lock = threading.Lock()
+        self._nodes: dict[tuple[str, str], dict[str, Any]] = {}
+
+    @staticmethod
+    def _key(node: dict[str, Any]) -> tuple[str, str]:
+        return (str(node.get("node")), str(node.get("base_url")))
+
+    def held(self, node: dict[str, Any]) -> dict[str, Any] | None:
+        """The row fields of a node not to be asked now ({error, backoff}), or None: ask it. When the hold has run
+        out, this caller probes and the others asking meanwhile are held for the probe's own bound (GATE_TIMEOUT_S), so
+        one wake-up does not become a burst of probes."""
+        now = self._clock()
+        with self._lock:
+            e = self._nodes.get(self._key(node))
+            if e is None:
+                return None
+            if now >= e["until"]:
+                e["until"] = now + GATE_TIMEOUT_S
+                return None
+            left, ago = e["until"] - now, now - e["failed_mono"]
+            n = e["failures"]
+            return {"error": f"{e['error']}; not asked again for {left:.0f} s ({n} failed probe{'s' if n != 1 else ''} "
+                             f"in a row, last {ago:.0f} s ago)",
+                    "backoff": {"failures": n, "retry_in_s": round(left, 1), "last_failed_at": e["failed_at"]}}
+
+    def failed(self, node: dict[str, Any], error: str) -> dict[str, Any]:
+        """Record a probe that got no answer; returns the row's `backoff` field for the wait now starting."""
+        now = self._clock()
+        with self._lock:
+            e = self._nodes.setdefault(self._key(node), {"failures": 0})
+            e["failures"] += 1
+            wait = min(NODE_BACKOFF_S * 2 ** (e["failures"] - 1), NODE_BACKOFF_MAX_S)
+            e.update(until=now + wait, failed_mono=now, failed_at=round(self._wall(), 3), error=error)
+            return {"failures": e["failures"], "retry_in_s": wait, "last_failed_at": e["failed_at"]}
+
+    def ok(self, node: dict[str, Any]) -> int:
+        """The node answered: forget it. Returns how many probes had failed in a row before (0: none)."""
+        with self._lock:
+            e = self._nodes.pop(self._key(node), None)
+        return e["failures"] if e else 0
+
+
+BACKOFF = NodeBackoff()
+
+
+def _answered(node: dict[str, Any], backoff: NodeBackoff) -> None:
+    """The node answered a probe or a switch: clear its record, and say so once when it had been failing."""
+    before = backoff.ok(node)
+    if before:
+        logger.info("local switch: node %s reachable again after %d failed probe%s", node["node"], before,
+                    "s" if before != 1 else "")
 
 
 def _text(v: Any, cap: int) -> str | None:
@@ -142,31 +215,45 @@ def _auto(node: dict[str, Any]) -> dict[str, Any] | None:
     return {"model": local_lane.pin_id(a["model"]), "bands": list(a["bands"])} if a else None
 
 
-def node_status(node: dict[str, Any], call: Callable = _gate_call) -> dict[str, Any]:
-    """One node's row of the view: label, reachable, the gate's status fields and the node's auto_route setting."""
+def node_status(node: dict[str, Any], call: Callable = _gate_call, backoff: NodeBackoff | None = None) -> dict[str, Any]:
+    """One node's row of the view: label, reachable, the gate's status fields and the node's auto_route setting. A node
+    that gave no answer (503) is not asked again before its backoff runs out (#187): the row then repeats the last
+    probe's error, says how long the hold is, and carries `backoff` {failures, retry_in_s, last_failed_at}."""
+    backoff = BACKOFF if backoff is None else backoff
     row = {"node": node["node"], "label": node["label"], "auto_route": _auto(node),
            "models": [local_lane.pin_id(m) for m in node["models"]]}
+    held = backoff.held(node)
+    if held is not None:
+        return {**row, "reachable": False, **held, **_clean(None)}
     try:
         st = call(node, "GET")
     except SwitchError as exc:
-        return {**row, "reachable": False, "error": str(exc), **_clean(None)}
+        out = {**row, "reachable": False, "error": str(exc), **_clean(None)}
+        if exc.status == 503:
+            out["backoff"] = backoff.failed(node, str(exc))
+        return out
+    _answered(node, backoff)
     return {**row, "reachable": True, "error": None, **st}
 
 
 def view(config_path: str | None = None, call: Callable = _gate_call) -> dict[str, Any]:
-    """GET /v1/cortados/local: every configured local node, asked in parallel (each bounded by GATE_TIMEOUT_S).
+    """GET /v1/cortados/local: every configured local node, asked in parallel (each bounded by GATE_TIMEOUT_S), through
+    the process-wide BACKOFF: a node that did not answer is reported from memory until its hold runs out (#187).
     local_lane.LocalConfigError propagates: the server answers it like /v1/models does, without file paths."""
     nodes = local_lane.nodes(config_path)
     if not nodes:
         return {"nodes": [], "note": "no local node is configured on the provider (CORTADOS_LOCAL_RESOURCES_CONFIG)"}
     with ThreadPoolExecutor(max_workers=min(4, len(nodes))) as ex:
-        rows = list(ex.map(lambda n: node_status(n, call), nodes))
+        rows = list(ex.map(lambda n: node_status(n, call, BACKOFF), nodes))
     return {"nodes": rows}
 
 
-def switch(node_id: Any, on: Any, config_path: str | None = None, call: Callable = _gate_call) -> dict[str, Any]:
+def switch(node_id: Any, on: Any, config_path: str | None = None, call: Callable = _gate_call,
+           backoff: NodeBackoff | None = None) -> dict[str, Any]:
     """POST /v1/cortados/local/switch {"node", "on"}: set the node's switch through its gate and return its new row.
-    SwitchError(400) for a malformed body, (404) for a node that is not configured, else the gate call's errors."""
+    SwitchError(400) for a malformed body, (404) for a node that is not configured, else the gate call's errors. The
+    owner's POST always asks the node, backoff or not; its answer clears the hold, no answer (503) extends it."""
+    backoff = BACKOFF if backoff is None else backoff
     if not isinstance(node_id, str) or not node_id.strip():
         raise SwitchError(400, 'body must be {"node": "<node id>", "on": true|false} (node missing)')
     if not isinstance(on, bool):
@@ -176,7 +263,13 @@ def switch(node_id: Any, on: Any, config_path: str | None = None, call: Callable
     if node is None:
         known = ", ".join(n["node"] for n in nodes) or "none"
         raise SwitchError(404, f"unknown local node {node_id.strip()[:40]!r} (configured: {known})")
-    st = call(node, "POST", {"on": on})
+    try:
+        st = call(node, "POST", {"on": on})
+    except SwitchError as exc:
+        if exc.status == 503:
+            backoff.failed(node, str(exc))
+        raise
+    _answered(node, backoff)
     logger.info("local switch: node %s set %s", node["node"], "on" if on else "off")
     return {"node": node["node"], "label": node["label"], "auto_route": _auto(node),
             "models": [local_lane.pin_id(m) for m in node["models"]], "reachable": True, "error": None, **st}

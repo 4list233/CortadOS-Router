@@ -52,13 +52,16 @@ export const FALLBACK: Cfg = {
 }
 
 /** How often the pane re-reads /resources. The scarcity cache behind it is sampled every 15-30 min and the route
- * counts move slowly, so 20 s already shows every change promptly; /resources is cache-only on the provider (never
- * opens a vendor CLI), so the poll is cheap on both ends. */
-export const POLL_MS = 20_000
-/** How often the pane re-reads /v1/cortados/live: children start and end and conversations come and go within
- * seconds, so the Running section is read twice per /resources poll. The live view is cache-only on the provider too
- * (no vendor CLI, no ssh), and the pane's one timer ticks at this rate, reading /resources every other tick. */
-export const LIVE_POLL_MS = 10_000
+ * counts move slowly, so a minute shows every change promptly; /resources is cache-only on the provider (never
+ * opens a vendor CLI). Read every other live tick. */
+export const POLL_MS = 60_000
+/** How often the pane re-reads its session view (/v1/cortados/live/session). The pane's one timer ticks at this rate,
+ * reading /resources every other tick and the nodes every other tick. 30 s (#187; was 10): on 2026-12-02 the
+ * provider, one saturated process, threw away 3,452 session replies the panes had given up on, each a full build;
+ * at 30 s a pane costs a sixth of the polls of the 5 s dashboard tab while a task's start still shows within one
+ * tick, and the provider builds the inputs once per 5 s for every poller (live.SHARED_INPUTS_S). A start_task of
+ * this session still refreshes the pane at once. */
+export const LIVE_POLL_MS = 30_000
 export const LIVE_PATH = '/v1/cortados/live'
 /** This session's own subtree (provider/live.py SESSION_PATH, session_view). */
 export const SESSION_PATH = '/v1/cortados/live/session'
@@ -123,8 +126,9 @@ const aliasErr = atom({ plugin: 'cortados-pulse', key: 'aliasErr' } as const, nu
 /** GET /v1/cortados/local: each local node's switch, admission, backend, loaded models and capacity, asked through its
  * gate (the provider bounds each gate call at 6 s). The owner token opens it. */
 export const LOCAL_SWITCH_PATH = '/v1/cortados/local'
-/** Read every third live tick: each read asks every node's gate (pmset, the backend's model list). */
-export const NODES_POLL_MS = 30_000
+/** Read every other live tick: each read asks every node's gate (pmset, the backend's model list); a node that did
+ * not answer is reported from the provider's memory for its backoff (local_switch.NodeBackoff, #187). */
+export const NODES_POLL_MS = 60_000
 /** Every provider read is given up after this long, so one hung request can never stop the polling (the mod host's
  * fetch has no timeout of its own; the poll runs one at a time and would wait on it forever). The read is aborted then,
  * and stays outstanding (fetchBounded) until the host's fetch settles. */

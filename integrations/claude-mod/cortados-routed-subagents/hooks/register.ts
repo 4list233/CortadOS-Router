@@ -2612,6 +2612,126 @@ export async function runLocalCommand($: any, cfg: Cfg, args: unknown): Promise<
   }
 }
 
+// ---------------------------------------------------------------- /route
+// Read-only (docs/ORCHESTRATOR-ROUTE-PICKER.md step 7, E9): the R3 route options the launcher's menu reads
+// (provider/route_options.py), as text. A mod cannot set the main loop's model and a desktop session ignores a provider
+// base URL, so the command only says how a routed main loop is started. One GET per call; nothing is cached or switched.
+export const ROUTE_COMMAND = 'route'
+/** The view is built from cached readings and opens no vendor CLI (the launcher waits 2 s); 3 s covers a slow hop. */
+export const ROUTE_TIMEOUT_MS = 3_000
+/** A real R3 answer is about 4 KB; a larger answer than this is not parsed. */
+export const ROUTE_BODY_MAX = 262_144
+/** Whole command output, in characters. */
+export const ROUTE_TEXT_MAX = 1_900
+const ROUTE_LINE_MAX = 400
+const ROUTE_STATES: ReadonlySet<string> = new Set(['ok', 'spent', 'refusing', 'unread'])
+// Credential- or address-looking text the view never carries. Bounded repeats only: a label may be long and hostile.
+const ROUTE_SECRET_RE = /(?:sk-|ghp_|github_pat_|xox[a-z]-)[A-Za-z0-9_-]{6,}|Bearer [^\s]{1,256}|https?:\/\/[^\s]+|[^\s@]{1,64}@[^\s@]{1,255}/gi
+
+/** One label from the answer: terminal sequences and everything but printable ASCII (controls, bidi and zero-width
+ * characters) removed, secrets replaced, and only then cut. The token is scrubbed again after the removal, which can
+ * join a token split by an invisible character. '' for anything but a string. */
+export function routeLabel(v: unknown, token: string, max: number): string {
+  if (typeof v !== 'string') return ''
+  const plain = scrubToken(v, token).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').replace(/[^\x20-\x7e]+/g, '')
+  const t = scrubToken(plain, token).replace(ROUTE_SECRET_RE, '***').replace(/ +/g, ' ').trim()
+  return t.length > max ? t.slice(0, max - 3) + '...' : t
+}
+
+/** One route as the launcher's menu shows it (session._route_text), or null when the row is malformed. */
+function routeText(r: any, token: string): string | null {
+  if (!r || typeof r !== 'object' || !ROUTE_STATES.has(r.state)) return null
+  const lane = routeLabel(r.lane ?? r.provider, token, 40)
+  if (!lane) return null
+  const left = r.left_pct ?? null
+  const usd = r.left_usd ?? null
+  if (left !== null && !(Number.isFinite(left) && left >= 0 && left <= 100)) return null
+  if (usd !== null && !Number.isFinite(usd)) return null
+  const account = routeLabel(r.account, token, 24)
+  const who = r.provider === 'anthropic-api' ? 'API credit' : account ? `${lane.split('#', 1)[0]} ${account}` : lane
+  const resets = routeLabel(r.resets_at, token, 40)
+  let state = r.state
+  if (r.state === 'ok' && left !== null) state = `${Math.round(left)}% left`
+  else if (r.state === 'ok' && usd !== null) state = `$${usd.toFixed(2)} left`
+  else if (r.state === 'spent' && resets) state = `spent, resets ${resets}`
+  return `${who} ${state}${r.reserve === true ? ' (reserve)' : ''}`
+}
+
+/** One model as one line, or null when the row is malformed (the whole list is refused then, never half shown). */
+function routeModelLine(m: any, token: string): string | null {
+  const id = routeLabel(m?.id, token, 64)
+  const name = routeLabel(m?.name, token, 48)
+  if (!id || !name || !Array.isArray(m.routes)) return null
+  const routes: string[] = []
+  for (const r of m.routes) {
+    const t = routeText(r, token)
+    if (t === null) return null
+    routes.push(t)
+  }
+  const short = (Array.isArray(m.short_of) ? m.short_of : []).map((u: unknown) => routeLabel(u, token, 20)).filter(Boolean)
+  const notes = (short.length ? ` [short of R3 for ${short.join(', ')}]` : '') +
+    (m.below_face_floor === true ? ' [below the interactive floor]' : '')
+  const line = `- ${name} (${id}): ${routes.join('; ') || 'no route'}${notes}`
+  return line.length > ROUTE_LINE_MAX ? line.slice(0, ROUTE_LINE_MAX - 3) + '...' : line
+}
+
+/** The whole text for one answer, or null when it is not a complete R3 view. */
+export function routeOptionsText(data: any, token: string): string | null {
+  const models = data?.cloud?.models
+  if (data?.version !== 1 || data.band !== 'R3' || !Array.isArray(data.errors) || data.errors.length || !Array.isArray(models)) return null
+  const lines: string[] = []
+  for (const m of models) {
+    const line = routeModelLine(m, token)
+    if (line === null) return null
+    lines.push(line)
+  }
+  const head = 'R3 route options (read-only; cached readings). This session is not switched: a routed main loop needs the terminal launcher.'
+  const foot = 'Start one from the CortadOS-Router folder: python3 -m cortados_router.session --route R3:<id>[+<id>] (or --route R3:* for any model listed).'
+  // Scrubbed once more as a whole before anything is counted: two fields side by side may spell what neither holds.
+  const rows = scrubToken(lines.length ? lines.join('\n') : 'no model clears R3 on a served lane', token).split('\n')
+  const shown: string[] = []
+  let room = ROUTE_TEXT_MAX - head.length - foot.length - 40      // 40: line breaks and the "more" line
+  for (const row of rows) {
+    if (row.length + 1 > room) break
+    room -= row.length + 1
+    shown.push(row)
+  }
+  const more = rows.length - shown.length
+  return [head, ...shown, ...(more ? [`… ${more} more not shown`] : []), foot].join('\n')
+}
+
+/** Run /route: the text the command shows. Never throws; a failure is one fixed line (an HTTP status at most). */
+export async function runRouteCommand($: any, cfg: Cfg, args: unknown): Promise<string> {
+  if (String(args ?? '').trim()) return `usage: /${ROUTE_COMMAND} (no arguments)`
+  const fail = (why: string) => `/${ROUTE_COMMAND}: ${why}`
+  let url = ''
+  let token = ''
+  try { url = await resolveProviderUrl($, cfg.providerUrl) } catch { return fail('no usable provider URL') }
+  try { token = await resolveToken($, cfg) } catch { /* said below */ }
+  if (!token) return fail('no usable provider token')
+  let timer: any
+  let res: any
+  try {
+    const req = Promise.resolve($.http.fetch(url + '/v1/cortados/route-options?band=R3',
+      { method: 'GET', headers: { 'x-api-key': token, Authorization: `Bearer ${token}` } }))
+    req.catch(() => {}) // a late rejection after the timeout must not go unhandled
+    const timeout = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), ROUTE_TIMEOUT_MS) })
+    res = await Promise.race([req, timeout])
+  } catch {
+    return fail('cannot reach the provider')
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+  if (!res) return fail(`the provider did not answer within ${ROUTE_TIMEOUT_MS / 1000} s`)
+  if (!res.ok) return fail(`the provider answered HTTP ${Number(res.status) || 0}`)
+  if (typeof res.text !== 'string' || res.text.length > ROUTE_BODY_MAX) return fail('the provider sent an unreadable route list')
+  try {
+    const text = routeOptionsText(JSON.parse(res.text), token)
+    if (text !== null) return text
+  } catch { /* said below */ }
+  return fail('the provider sent an unreadable route list')
+}
+
 export const register: Register = (on, options) => {
   const cfg: Cfg = { ...FALLBACK, ...(options as Partial<Cfg>) }
   const subagentTimeoutMs = resolveTimeoutMs(cfg.subagentTimeoutMs)
@@ -3282,6 +3402,11 @@ export const register: Register = (on, options) => {
     } catch (err) {
       guardReport($, guard, `/${LOCAL_COMMAND} registration`, err)
     }
+    try {
+      await $.command.register({ name: ROUTE_COMMAND, description: 'CortadOS R3 route options (read-only): models, lanes and quota left. Switches nothing.', immediate: true })
+    } catch (err) {
+      guardReport($, guard, `/${ROUTE_COMMAND} registration`, err)
+    }
     return r
   }).catch(($: any, e: any, next: any) => (next.called ? undefined : next(e)))
 
@@ -3345,6 +3470,9 @@ export const register: Register = (on, options) => {
 
   // /cortados-local: the local-models switch (see runLocalCommand). Independent of orchestratorMode.
   on('command.run', { command: LOCAL_COMMAND }, async ($: any, e: any) => ({ text: await runLocalCommand($, cfg, e?.args) }))
+
+  // /route: the read-only route options (see runRouteCommand). Independent of orchestratorMode.
+  on('command.run', { command: ROUTE_COMMAND }, async ($: any, e: any) => ({ text: await runRouteCommand($, cfg, e?.args) }))
 
   // Security framing is independent of orchestratorMode: turning delegation guidance off must not remove it.
   on('prompt.compose', async ($: any, e: any, next: any) => {

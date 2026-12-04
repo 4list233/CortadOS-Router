@@ -234,7 +234,7 @@ costs per input: §5.
    their checkout is updated (`git pull` on each exec host).
 3. **The pulse mod (each machine):** installed from the marketplace:
    `/plugin marketplace update cortados-router`, then `/plugin update cortados-pulse@cortados-router` (or `/plugin`
-   → cortados-pulse → Update), then `/reload-plugins`. The version reads 0.6.3 (§11; 0.6.0 was #127, §10; 0.5.2 was #118, §9). Loaded with `--plugin-dir`: pull the
+   → cortados-pulse → Update), then `/reload-plugins`. The version reads 0.6.4 (slower polls, #187; 0.6.3 was §11, 0.6.0 was #127, §10; 0.5.2 was #118, §9). Loaded with `--plugin-dir`: pull the
    checkout and restart Claude Code (or `/reload-plugins`). Nothing to configure. The salt file
    `~/.config/cortados/office-salt` is made by the cortados-route MCP server on first start, as before.
 4. **Optional:** a narrow `live:session` token for panes (§5).
@@ -459,8 +459,8 @@ resource-pool config)` and the pool line only over nodes the probe reached.
 
 **"no task started from this session" while a start_task was running.** What the code shows:
 
-- Not turn timing. The pane polls on its own 10 s timer (`$.clock.every`), not at the end of a turn; the local log is
-  read every 30 s. A task running for over a minute is past several polls.
+- Not turn timing. The pane polls on its own 30 s timer (`$.clock.every`; 10 s before #187), not at the end of a turn;
+  the local log is read every 30 s. A task running for over a minute is past several polls.
 - Not the Pro→Air join. The Pro's `start_task` sends the origin; the Air's `--remote` start records it in the Air's own
   log, which the session view reads (`HostTasksTest.test_a_task_started_from_the_pro_onto_the_air_needs_no_stub_on_the_air`;
   `WorkSplitSessionTest` uses the same path).
