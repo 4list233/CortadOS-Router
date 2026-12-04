@@ -302,6 +302,7 @@ _UPSTREAM_REASONS = frozenset(
     "gh_read_binary_invalid gh_read_socket_invalid gh_read_unavailable".split())
 _CALL_REASONS = frozenset(_POLICY_TEXT.values()) | _REQUEST_REFUSALS | _UPSTREAM_REASONS | frozenset(
     "policy_refused unknown_tool approval_mismatch approval_class_mismatch bot_no_connectors start_not_approved "
+    "confirm_always "       # 5.5: a write-or-stronger call on a confirm-always server asks although decide allowed it
     "start_approval_expired band_floor_unset band_unknown too_many_pending result_truncated rule clock_untrusted "
     "secret_state_unknown store_unset store_unavailable broker_unreachable".split())
 _NAMED_REASONS = ("unknown_server", "not-signed-in", "secret_missing")      # <code>:<validated name>
