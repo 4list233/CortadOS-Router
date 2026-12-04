@@ -157,6 +157,9 @@ is the long form.
   Studio, which stopped `git pull`, and the fleet read tables on no branch; a nightly commit-and-push would need push
   credentials on the S1 host. Update the seed only in a reviewed commit, built with `CORTADOS_ROUTER_GENERATED=$PWD/tables`.
   Tests: `tests/test_generated_tables.py`.
+  The Air's nightly refresh is `scripts/band_refresh.py` (installer `scripts/install_band_refresh.sh`): staged build, checks, replay
+  of recent decisions on copies, atomic publish, `rollback`; never restarts the provider. docs/runbooks/BAND-REFRESH.md;
+  tests `tests/test_band_refresh.py`.
 - Ops scripts (dry run unless `--apply`, never run unasked): `scripts/rotate_s1_token.py` (#82, every place the S1 token is
   read; docs/runbooks/S1-TOKEN-ROTATION.md), `scripts/air_housekeeping.py` (#52, log rotation, router.db sync, leftovers
   audit; docs/runbooks/AIR-HOUSEKEEPING.md). `cortados_router/codex_install_check.py` (#53) warns at provider start when the

@@ -21,6 +21,7 @@ Run: python3 fetch_benchmarks.py
 import csv
 import datetime
 import json
+import os
 import re
 import sys
 import urllib.error
@@ -31,11 +32,12 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1]))   # the repo root, for cortados_router.paths (this file runs as a plain script)
 from cortados_router.paths import generated_dir  # noqa: E402
 
-RAW_DIR = HERE / "raw"   # git-ignored downloads
+RAW_DIR = Path(os.environ.get("CORTADOS_BENCH_RAW") or HERE / "raw")   # git-ignored downloads; the nightly job uses its own folder
 # The refreshed scores go to the machine-local generated-tables dir (#80), never into the checkout.
 SCORES_CSV = generated_dir() / "benchmarks" / "scores.csv"
 USER_AGENT = "cortados-router-benchmarks/1.0"
 TIMEOUT = 30
+MAX_BYTES = 64 * 1024 * 1024   # one download; the largest source is a few MB
 TODAY = datetime.date.today().isoformat()
 
 SCORES_HEADER = [
@@ -49,13 +51,20 @@ SCORES_HEADER = [
 ]
 
 
+def read_capped(resp):
+    data = resp.read(MAX_BYTES + 1)
+    if len(data) > MAX_BYTES:
+        raise RuntimeError(f"download larger than {MAX_BYTES} bytes")
+    return data
+
+
 def http_get(url, extra_headers=None):
     headers = {"User-Agent": USER_AGENT}
     if extra_headers:
         headers.update(extra_headers)
     req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
-        return resp.read()
+        return read_capped(resp)
 
 
 def write_raw(source_id, ext, data_bytes):
@@ -411,9 +420,8 @@ def fetch_artificial_analysis(rows_out):
     url = "https://artificialanalysis.ai/api/v2/data/llms/models"
     req = urllib.request.Request(url, headers={"x-api-key": key, "User-Agent": USER_AGENT})
     with urllib.request.urlopen(req, timeout=60) as r:
-        raw = r.read()
-    path = RAW_DIR / "artificial_analysis.json"
-    path.write_bytes(raw)
+        raw = read_capped(r)
+    path = write_raw("artificial_analysis", "json", raw)
     data = json.loads(raw)
     models = data.get("data") if isinstance(data, dict) else data
     today = TODAY
