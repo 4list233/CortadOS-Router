@@ -943,7 +943,8 @@ export default {
       "recovered": 0,
       "last_error_type": null,
       "last_error_at": null,
-      "last_op": null
+      "last_op": null,
+      "read_backoff": null
     }
   },
   "subscriptions": {
