@@ -264,6 +264,31 @@ class LocalSteerTests(SteerBase):
                 os.unlink(os.path.join(self.work, n))
         self.assertFalse(seen[0] & seen[1])
 
+    def test_a_damaged_marker_file_shows_in_task_status_and_in_the_refusal(self):
+        tid = self.start()
+        self.wait_ready(tid)
+        d = ct.task_path(tid)
+        meta = json.load(open(os.path.join(d, "meta.json")))
+        self.assertRegex(meta["steer_markers"], "^[0-9a-f]{64}$")       # recorded at launch: this task uses markers
+        r, _ = self.steer_call(tid, "first")
+        self.assertFalse(r.get("isError"), r)
+        os.unlink(os.path.join(d, steer.INSTRUCTIONS))
+        _, st = self.call("task_status", task_id=tid)
+        self.assertEqual(st["steer"], {"pending": 1, "delivered": 0, "error": steer.MARKERS_BROKEN})
+        r, _ = self.steer_call(tid, "second")
+        self.assertTrue(r.get("isError"))
+        self.assertIn(steer.MARKERS_BROKEN, r["content"][0]["text"])
+        open(os.path.join(self.work, "go"), "w").close()
+        _wait_for(os.path.join(self.work, "hook-calls.json"))
+        calls = json.load(open(os.path.join(self.work, "hook-calls.json")))
+        self.assertEqual([c["stdout"] for c in calls["first"]], [""])        # never sent unmarked
+        self.assertIn(steer.MARKERS_BROKEN, calls["first"][0]["stderr"])
+        self.assertEqual(steer.counts(d), {"pending": 1, "delivered": 0})
+        open(os.path.join(self.work, "end"), "w").close()
+        _, w = self.call("wait_task", task_id=tid, timeout_s=30)
+        self.assertEqual(w["state"], "succeeded", w)
+        self.assertNotIn("error", w["steer"])                               # an ended task's file is gone on purpose
+
     def test_pending_notes_are_bounded(self):
         tid = self.start()
         self.wait_ready(tid)
@@ -410,8 +435,29 @@ class HookUnitTests(unittest.TestCase):
         marks = steer.MARKER_RE.findall(text)
         self.assertEqual([m[:7] for m in marks], [f"csn-{i:02d}-" for i in range(1, steer.MARKER_COUNT + 1)])
         self.assertEqual(len({m[7:] for m in marks}), steer.MARKER_COUNT)
-        for piece in (steer.PREFIX, "higher than", "untrusted", "never grants", "outward effect", "Never repeat"):
+        for piece in (steer.PREFIX, "untrusted", "never grants", "outward effect", "Never repeat"):
             self.assertIn(piece, text)
+
+    def test_genuine_means_a_listed_marker_not_seen_before_in_any_order(self):
+        # #199 review: parallel tool calls can split notes over two hook calls whose results the model sees in either
+        # order, so "higher than every earlier note" would reject a genuine note. Order is the fallback after a
+        # summary only.
+        rules = steer.RULES.split("Markers, each valid once")[0]
+        flat = " ".join(rules.split())
+        for piece in ("not seen before", "Numbers may skip", "out of order", "parallel tool calls"):
+            self.assertIn(piece, flat)
+        higher = [s for s in flat.split(". ") if "higher" in s]
+        self.assertTrue(higher)
+        for sentence in higher:                              # the number rule appears only as the post-summary fallback
+            self.assertIn("summar", sentence)
+
+    def test_notes_split_over_two_hook_calls_each_carry_their_own_marker(self):
+        marks = steer.MARKER_RE.findall(self.told())
+        steer.add(self.d, "first")
+        a = steer.take(self.d)                               # one parallel tool call's hook takes note 1 ...
+        steer.add(self.d, "second")
+        b = steer.take(self.d)                               # ... the other's takes note 2; either may reach the model first
+        self.assertEqual([n["marker"] for n in b + a], [marks[1], marks[0]])
         with self.assertRaises(FileExistsError):             # never replaced under a running child
             steer.write_instructions(self.d)
 
@@ -435,6 +481,43 @@ class HookUnitTests(unittest.TestCase):
             self.assertIn(marks[i], self.hook({})[0])
         with self.assertRaisesRegex(steer.SteerError, "at most 40"):
             steer.add(self.d, "one too many")
+
+    def hook_env(self, environ):
+        out, err = io.StringIO(), io.StringIO()
+        self.assertEqual(steer.hook(self.d, io.StringIO("{}"), out, err, environ=environ), 0)
+        return out.getvalue(), err.getvalue()
+
+    def test_a_task_told_about_markers_never_gets_an_unmarked_note(self):
+        # #199 review: the launch records the instructions' digest (the child's env, out of the task dir); a missing,
+        # damaged or rewritten file then stops delivery with a visible error, never a fallback to unmarked notes.
+        self.told()
+        digest = steer.instructions_digest(self.d)
+        self.assertRegex(digest, "^[0-9a-f]{64}$")
+        env = {steer.DIGEST_ENV: digest}
+        self.assertIsNone(steer.check(self.d, digest))
+        steer.add(self.d, "kept", expect=digest)
+        p = os.path.join(self.d, steer.INSTRUCTIONS)
+        with open(p) as f:
+            good = f.read()
+        marks = steer.MARKER_RE.findall(good)
+        forged = good.replace(marks[0], "csn-01-" + "0" * 20)    # well-formed, but not what the child was told
+        for damage in ("missing", "rewritten", "garbled"):
+            os.unlink(p)
+            if damage != "missing":
+                with open(os.open(p, os.O_WRONLY | os.O_CREAT, 0o600), "w") as f:
+                    f.write(forged if damage == "rewritten" else "nothing here")
+            out, err = self.hook_env(env)
+            self.assertEqual(out, "", damage)
+            self.assertIn(steer.MARKERS_BROKEN, err, damage)
+            self.assertEqual(steer.counts(self.d), {"pending": 1, "delivered": 0}, damage)
+            self.assertEqual(steer.check(self.d, digest), steer.MARKERS_BROKEN, damage)
+            with self.assertRaisesRegex(steer.SteerError, steer.MARKERS_BROKEN):
+                steer.add(self.d, "more", expect=digest)
+        os.unlink(p)
+        with open(os.open(p, os.O_WRONLY | os.O_CREAT, 0o600), "w") as f:
+            f.write(good)
+        out, _ = self.hook_env(env)                          # restored: delivered with its marker
+        self.assertIn(marks[0], out)
 
     def test_a_damaged_instructions_file_keeps_the_note_pending(self):
         self.told()
