@@ -3162,6 +3162,8 @@ class ChildTaskTests(ChildTaskBase):
                   "mcp__playwright", "mcp__puppeteer", "mcp__cortados-route"):
             self.assertIn(t, dis)
         self.assertIn("mcp__claude-in-chrome__", a[a.index("--append-system-prompt") + 1])
+        self.assertEqual(a[a.index("--append-system-prompt-file") + 1],
+                         os.path.join(os.path.dirname(sp), ct.steer_notes.INSTRUCTIONS))     # #199: login mode too
         # crash logs are released when the fingerprints are []: safe only while every launch-token key is forbidden
         self.assertLessEqual(set(ct.LAUNCH_TOKEN_KEYS), set(ct.LOGIN_FORBIDDEN_ENV))
         self.assertIn("SSH_AUTH_SOCK", ct.LOGIN_FORBIDDEN_ENV)

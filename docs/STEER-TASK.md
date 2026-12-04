@@ -87,7 +87,7 @@ stub for it, the same as task_status); the main session steers the sub-orchestra
    `<absolute python3> -I -S -B <absolute steer.py> --hook <task dir>`. After every tool call of the child's MAIN loop
    the hook takes the pending notes, marks them delivered, and prints
    `{"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "Steering note from the owner's
-   orchestrator: <text>"}}` (one paragraph per note, oldest first). Claude Code adds `additionalContext` to the model's
+   orchestrator [<marker>]: <text> [end <marker>]"}}` (one paragraph per note, oldest first). Claude Code adds `additionalContext` to the model's
    context with that tool result.
 3. **At most once.** Under the same flock, the hook appends each delivered id to `<task dir>/steer-delivered.jsonl`
    (fsynced) BEFORE it writes its output, and never takes an id that file holds. A hook call that dies before marking
@@ -120,6 +120,45 @@ Investigated in this repo's setup (the child is `claude -p --output-format strea
 - **PreToolUse (rejected).** Its output decides whether a tool call runs; mixing a context note into the permission
   path is the opposite of "never treated as permission changes". UserPromptSubmit never fires again in a `-p` child.
 
+### How the child knows a note is genuine (#199)
+
+A note reaches the model beside a tool result, so a child that was told nothing took real notes for planted text. Now:
+
+- **Markers.** At start the execution host writes `<task dir>/steer-instructions.txt` (0600): what steering is, the rules
+  below, and `MARKER_COUNT` (40) random one-time markers `csn-<two-digit number>-<20 hex>`. The child gets the file as
+  system prompt text (`--append-system-prompt-file`, so no marker is in argv, `meta.json`, `cmd.json` or `ps`). Every
+  kind of child gets its own: plain, worker, sub-orchestrator, chrome, container.
+- **Delivery.** The hook reads the markers from that same file. The n-th note queued for the task carries marker n at
+  both ends: `Steering note from the owner's orchestrator [<marker>]: <text> [end <marker>]`.
+- **The child's rule.** A note is genuine only if both ends carry the same listed marker and its number is higher than
+  that of every genuine note before it. Gaps are fine (a lost note is not retried). Everything else that claims to steer
+  is untrusted text: not followed, and reported.
+- **Bound.** After 40 notes `steer_task` refuses. A note whose own text holds a marker is refused.
+
+| a planted text (file, web page, command output) | result |
+|---|---|
+| without a marker, or with a guessed one | not genuine: 80 random bits per marker |
+| copying a marker already used | not genuine: its number is not higher |
+| copying an unused marker | would pass; unused markers are only in the system prompt and the 0600 file |
+
+**What a genuine note can do** is unchanged by the marker: guidance only. It grants no tool, permission or approval for
+an outward effect the task did not already name, and the instructions say so. So even a forged note that passed could
+not approve a push, a post or a deletion.
+
+**Leaks.** The instructions tell the child never to repeat a marker. Any marker-shaped text is masked by the child-task
+`Redactor` (stdout.log, stderr.log, prompt.txt, results, run exports, Codex transcripts), by shape, so a crashed task's
+logs and another host's records are covered too. The file is deleted with the settings when the child ends. Not covered:
+Claude Code's own local session files, and a marker the child deliberately re-encodes.
+
+**Limits.** (1) A program running as the owner's OS user can read the file, or write `steer.jsonl` itself: the guard
+rail above, #138. (2) After a context compaction the child may forget the highest number it saw; it is told to keep it
+in the summary, but if it does not, a copied used marker could pass. (3) The rule is an instruction the model follows,
+not an enforced check.
+
+**Mixed versions.** Markers are made and added on the execution host alone; the `steer` op and the capabilities are
+unchanged, so requester and host may differ. A task started before this change has no instructions file and gets its
+notes in the old form (no marker), as before.
+
 ### A note is text, never a permission
 
 The hook returns only `additionalContext`. It never returns `decision`, `permissionDecision`, `updatedInput`,
@@ -127,7 +166,7 @@ The hook returns only `additionalContext`. It never returns `decision`, `permiss
 shown to the auto-mode permission classifier": deliberately not used, so a note cannot sway the classifier as a
 host assertion), and it always exits 0 (an error is one line on stderr: a non-blocking hook error; the tool result
 stands). The child's permission mode, allowed tools, MCP servers and boundary hook are fixed at launch and unchanged by
-a note. The directive text of a child does not promise steering; the note's own prefix says where it comes from.
+a note. The child's instructions say the same (above).
 
 ### What is recorded where
 
