@@ -218,7 +218,11 @@ It can be flipped:
 
 The last two go provider → gate: `GET /v1/cortados/local` and `POST /v1/cortados/local/switch {"node", "on"}` on the
 provider (owner token; `provider/local_switch.py`), which call the node's gate at `GET`/`POST /cortados/local-switch`
-with the node's gate token (`token_file_env` above; a node without one is refused with a 409). On the node the gate
+with the node's gate token (`token_file_env` above; a node without one is refused with a 409). A node that did not
+answer the GET (503: asleep, offline, gate down) is not asked again by every poll (#187: the PC's gate timed out
+3,607 times in three hours on 2026-12-02): `local_switch.NodeBackoff` repeats the last error from memory for 30 s,
+doubling per consecutive failure to 2 min, and the row says so (`error` names the hold; `backoff` {failures,
+retry_in_s, last_failed_at}); the owner's POST always asks, and an answer clears the hold. On the node the gate
 writes or removes the switch file through `local_resources.set_local_switch` (atomic: a private temp file renamed into
 place; off is one unlink), the same function the CLI uses. The status endpoint answers whatever the switch and power
 say (it is how the state is seen); `/api/tags` and `/v1/messages` keep their 503 while off or on battery. The status
