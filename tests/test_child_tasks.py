@@ -2145,7 +2145,11 @@ class ChildTaskTests(ChildTaskBase):
         holders = sorted(str(p.relative_to(root)) for p in root.rglob("*.py")
                          if any(isinstance(n, ast.Constant) and n.value == ct.BOT_ORIGIN
                                 for n in ast.walk(ast.parse(p.read_text()))))
-        self.assertEqual(holders, ["child_tasks.py"])
+        # The standalone broker must not import the router (CONNECTOR-BROKER.md §13).
+        # Its independent refusal constant must agree; no other duplicate is allowed.
+        from cortados_router.broker import tokens
+        self.assertEqual(tokens.BOT_ORIGIN, ct.BOT_ORIGIN)
+        self.assertEqual(holders, ["broker/tokens.py", "child_tasks.py"])
 
     def test_remote_task_records_its_origin_on_the_host(self):
         self._air()
