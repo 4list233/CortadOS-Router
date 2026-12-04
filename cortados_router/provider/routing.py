@@ -1597,6 +1597,13 @@ def choose(core, body: dict[str, Any], *, run_id: str | None = None,
                     "_no_vendor_lanes": True}), safety_claude=True, **kw)
         if not r.get("error") and _base_provider(r.get("provider", "")) not in CLAUDE_PROVIDERS:
             return {"error": "no permitted Claude subscription safety check route"}
+        # A remembered preference is still an initial side query, not a retry.
+        # Keep its ordinary-error fallback, but never arm another attempt on a retry.
+        pick = kwargs.get("route_pick")
+        r["side_query_fallback_allowed"] = bool(run_id and not safety_claude and not side_query_fallback
+            and not r.get("pinned") and not r.get("client_error")
+            and request_sensitivity(body, r, kwargs.get("local")) is None
+            and not (pick is not None and pick.restricts))
         return r
     named = side_query_model(dict(body, tools=[])) if run_id else None
     if not named:
