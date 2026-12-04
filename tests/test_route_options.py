@@ -60,6 +60,18 @@ class OptionsBase(Catalogue):
 
 class CloudSectionTests(OptionsBase):
 
+    def test_face_floor_tracks_generated_scale(self):
+        import copy
+        scores = copy.deepcopy(MS_PLUS)
+        scores["policy_index_scale"] = {"general": .5, "code": .5}
+        for row in scores["models"]:
+            row["index"] = {u: v / 2 for u, v in row["index"].items()}
+        with mock.patch.object(core, "model_scores", return_value=scores):
+            cloud = self.view("R0")["cloud"]
+        self.assertEqual(cloud["face_floor"], 25)
+        opus = next(m for m in cloud["models"] if m["id"] == OPUS)
+        self.assertFalse(opus["below_face_floor"])
+
     def test_cached_readings_only(self):
         v = self.view("R3")
         self.assertEqual(v["errors"], [])

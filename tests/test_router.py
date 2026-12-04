@@ -152,9 +152,9 @@ class ScoredSelection(unittest.TestCase):
         self.assertEqual(core.resolve(dec(steps=3, ambiguity=2, novelty=1, work_kind="code"))["chosen"]["lane"], "codex")
     def test_secondary_source_only_when_native_spent(self):
         ms = {"use_cases": {"code": ""}, "reference_index": ScoredSelection.MS["reference_index"],
-              "models": [{"family": "claude-opus-5", "ceiling": False, "proxy": False, "index": {"general": 80, "code": 85},
+              "models": [{"family": "claude-opus-5", "price_1m_blended_usd": 10, "ceiling": False, "proxy": False, "index": {"general": 80, "code": 85},
                           "reach": [{"lane": "claude", "provider": "claude-cli", "model": "claude-opus-5"}, {"lane": "cursor", "provider": "cursor-cli", "model": "claude-opus-5-thinking-high", "pool": "other-models"}]},
-                         {"family": "kimi-k3", "ceiling": False, "proxy": False, "index": {"general": 64, "code": 68}, "reach": [{"lane": "cursor", "provider": "cursor-cli", "model": "kimi-k3-high", "pool": "other-models"}]}]}
+                         {"family": "kimi-k3", "price_1m_blended_usd": 2, "ceiling": False, "proxy": False, "index": {"general": 64, "code": 68}, "reach": [{"lane": "cursor", "provider": "cursor-cli", "model": "kimi-k3-high", "pool": "other-models"}]}]}
         core.model_scores = lambda: ms
         self._keep = (core.scored_candidates, core.model_scores, core.lane_health)
         healthy = {"claude": {"ok": True, "why": None, "scarcity": 0.9, "expiring_pct": 0, "tightest": {}, "pools": {}}}      # scarce but NOT spent

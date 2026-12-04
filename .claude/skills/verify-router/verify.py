@@ -195,8 +195,9 @@ print(json.dumps({k: r.get(k) for k in ("provider", "model", "band", "degraded",
 """
 
 # Friendly pins (2026-11-08): `sub/<friendly name>` must resolve to the one pool model it means and never guess among
-# several. A pin skips S1, so this runs the same whether S1 is up or down. `GPT 6.1` has exactly one served model
-# (gpt-6.1-sol, codex-cli); `GPT 6` fits three (astra, luna, sol) and must come back as a client error naming them.
+# several. A pin skips S1, so this runs the same whether S1 is up or down. `GPT 6.1 Sol` has exactly one served model
+# (gpt-6.1-sol, codex-cli; plain `GPT 6.1` became ambiguous when Codex added gpt-6.1-terra, 2026-12-04 inventory);
+# `GPT 6` fits three (astra, luna, sol) and must come back as a client error naming them.
 PIN_SCENARIO = """
 import json, sys
 from cortados_router import core
@@ -206,7 +207,7 @@ def pin(name):
     r = routing.choose(core, body, client="verify", conversation_id="verify-pin-" + name, claude_bin=sys.executable,
                        codex_bin=sys.executable)
     return {k: r.get(k) for k in ("provider", "model", "pinned", "client_error", "error")}
-print(json.dumps({"one": pin("sub/GPT 6.1"), "many": pin("sub/GPT 6")}))
+print(json.dumps({"one": pin("sub/GPT 6.1 Sol"), "many": pin("sub/GPT 6")}))
 """
 
 # Batch workload hint (#132, owner 2026-11-22): `x-cortados-workload: batch` caps the band at R1 and routes the call as
@@ -752,7 +753,8 @@ core._scarcity_module()._burn_cache["key"] = None      # re-read the history now
 ahead = collections.Counter(go(light, f"verify-{i}")[0] for i in range(300))
 print(json.dumps({"split": split, "ahead": ahead, "same_key_same_route": same, "no_key": go(light), "outward_api": outward_api,
                   "planning_d7": go(dec(3, 2, 2, 0, "planning"), allowed=served),
-                  "code_d9": go(dec(3, 2, 2, 2, "code"), allowed=served)}))
+                  "code_d9": go(dec(3, 2, 2, 2, "code"), allowed=served),
+                  "r4_code_ref": core.model_scores()["reference_index"]["R4"]["code"]}))
 """
 
 
@@ -864,6 +866,16 @@ def main():
     record("table loads and validates", "PASS" if p.returncode == 0 and p.stdout.strip().endswith("ok") else "FAIL",
            p.stdout.strip() or p.stderr.strip())
 
+    code, j, tail = decide("hello")
+    if not up or (j and j["decision"].get("degraded")):
+        record("trivial face stays on the cheap ladder after index refresh", "BLOCKED", unreachable)
+    else:
+        chosen = (j or {}).get("route", {}).get("chosen") or {}
+        price = chosen.get("price")
+        record("trivial face stays on the cheap ladder after index refresh",
+               "PASS" if isinstance(price, (int, float)) and price <= 1 else "FAIL",
+               f"model={chosen.get('model')} price_1m={price}; synthetic hello must not need a frontier price")
+
     code, j, tail = decide("rename the variable in utils.py")
     if j is None:
         record("decision returns", "FAIL", tail)
@@ -924,7 +936,7 @@ def main():
         ok_many = many.get("client_error") and all(c in (many.get("error") or "") for c in ("gpt-6-astra", "gpt-6-luna", "gpt-6-sol")) \
             and not many.get("model")
         record("friendly pin resolves to one model, ambiguity is refused", "PASS" if ok_one and ok_many else "FAIL",
-               f"sub/GPT 6.1 -> {one.get('provider')}/{one.get('model')} | sub/GPT 6 -> {(many.get('error') or '')[:120]}")
+               f"sub/GPT 6.1 Sol -> {one.get('provider')}/{one.get('model')} | sub/GPT 6 -> {(many.get('error') or '')[:120]}")
 
     p = runner.run(["-c", LOCAL_PICK_SCENARIO], prefix="verify-router-local-pick-")
     try:
@@ -1216,7 +1228,7 @@ def main():
         ok = (sp.get("codex", 0) > 0 and sp.get("claude", 0) > 0 and 120 < sp.get("anthropic-api", 0) < 270
               and ah.get("anthropic-api", 0) == 0 and ah.get("codex", 0) > 0 and ah.get("claude", 0) > 0
               and r["same_key_same_route"] and r["outward_api"] == 0 and r["planning_d7"][2] is True
-              and r["code_d9"][2] is True and r["code_d9"][5] >= 78.5)
+              and r["code_d9"][2] is True and r["code_d9"][5] >= r["r4_code_ref"])   # the R4 code bar of the tables in use (78.5 on the 2026-11-24 tables, 73.2 on the 2026-12-04 refresh)
         record("#143 underused pools split, API grant paced (v22), frontier for hard work (S1-free)", "PASS" if ok else "FAIL",
                f"R1 split over 300 keys, grant lagging its pace {dict(sp)}, ahead of it {dict(ah)} | same key same route "
                f"{r['same_key_same_route']} | no key (the "

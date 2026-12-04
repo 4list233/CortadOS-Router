@@ -15,6 +15,7 @@ import logging
 import time
 from typing import Any, Callable
 
+from cortados_router import index_scale
 from cortados_router.provider import local_lane, routing, usage
 
 logger = logging.getLogger("cortados.provider.route_options")
@@ -109,6 +110,8 @@ def cloud_section(core, band: str, *, now: float | None = None) -> dict[str, Any
         raise ValueError(f"model scores carry no {band} reference index")
     sel = (core.table().get("selection") or {})
     face = _num(sel.get("interactive_min_general_index"))
+    if face is not None:
+        face = index_scale.face_floor(ms, face)
     served = routing.served_routes(core)                  # the provider's own allowlist (claude-cli, codex-cli)
     accounts = core._vendor_accounts("claude", "claude", "claude-cli")
     codex = routing.codex_accounts(core)

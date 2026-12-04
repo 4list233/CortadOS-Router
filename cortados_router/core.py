@@ -13,6 +13,7 @@ if _compat_root not in _compat_sys.path:
 
 from cortados_router.compat import getenv as _env_get
 
+import contextlib
 import contextvars
 import json
 import math
@@ -31,7 +32,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from cortados_router import router_db, s1_breaker
+from cortados_router import router_db, s1_breaker, index_scale
 from cortados_router.paths import generated_table, s1_current, tables_dir
 
 REPO = Path(_env_get("CORTADOS_REPO") or Path.home() / "cortados")   # the CortadOS checkout (fleet roster faces.json); not this repo
@@ -366,23 +367,60 @@ def scores_path() -> Path:
     return generated_table("model-scores.generated.json", seed=TABLES)
 
 
+# One generation per decision: inside resolve() every model_scores() call returns the set its first call read, so a table
+# refresh published mid-decision (scripts/band_refresh.py) never mixes old candidate indexes with new references.
+_scores_pin: contextvars.ContextVar[list | None] = contextvars.ContextVar("cortados_scores_pin", default=None)
+
+
+@contextlib.contextmanager
+def one_generation() -> Any:
+    """Pin one set of model scores for a whole routing decision (the provider's request, execution_routing.select): the
+    first model_scores() read inside it is returned to every later one. Nested pins keep the outermost set."""
+    if _scores_pin.get() is not None:
+        yield
+        return
+    token = _scores_pin.set([])
+    try:
+        yield
+    finally:
+        _scores_pin.reset(token)
+
+
+def _one_generation(fn: Callable[..., Any]) -> Callable[..., Any]:
+    import functools
+
+    @functools.wraps(fn)
+    def pinned(*args: Any, **kw: Any) -> Any:
+        with one_generation():
+            return fn(*args, **kw)
+    return pinned
+
+
 def model_scores() -> dict[str, Any] | None:
     global _scores_cache
+    pin = _scores_pin.get()
+    if pin:
+        return pin[0]
     try:
         p = scores_path()
         m = p.stat().st_mtime
-        if not _scores_cache or _scores_cache[:2] != (str(p), m):
-            _scores_cache = (str(p), m, json.loads(p.read_text()))
-        return _scores_cache[2]
+        cached = _scores_cache                  # read once: another thread may replace the global at any point below
+        if not cached or cached[:2] != (str(p), m):
+            _scores_cache = cached = (str(p), m, json.loads(p.read_text()))
+        if pin is not None:
+            pin.append(cached[2])
+        return cached[2]
     except Exception:
         return None
 
 
-def required_index(t: dict[str, Any], ms: dict[str, Any], use_case: str, D: int | None, band: str) -> float:
+def required_index(t: dict[str, Any], ms: dict[str, Any], use_case: str, D: int | None, band: str, *, best_available: float | None = None) -> float:
     """Continuous requirement: interpolate over D through the knots; never below the reference of the band the hard rules chose."""
     refs = ms["reference_index"]
     by_score = bool((t.get("selection") or {}).get("ceiling_by_score"))
     best = max((m["index"].get(use_case, m["index"]["general"]) for m in ms["models"] if by_score or not m["ceiling"]), default=100.0)
+    if best_available is not None:
+        best = best_available
     val = lambda ref: best if ref in ("best_non_ceiling", "best") else refs[ref].get(use_case, refs[ref]["general"])
     knots = [(k["D"], val(k["ref"])) for k in t["selection"]["knots"]]
     d = knots[0][0] if D is None else max(knots[0][0], min(knots[-1][0], D))
@@ -988,6 +1026,27 @@ def _pool_base_routes(cands: list[dict[str, Any]], qualifies: Callable[[dict[str
     return route_pools, base
 
 
+def split_weighable_routes(cands: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Routes whose remaining request capacity can be measured, from cached state."""
+    from cortados_router import scarcity_v2 as sv2, standard_usage as su
+    pools, got = standard_usage_pools()
+    by_id = {p["pool"]: p for p in pools}
+    sized = {i for i, p in by_id.items() if sv2.eligible(p) and not sv2.is_capacity(p)}
+    route_pools, _ = _pool_base_routes(cands, lambda c: True, sized)
+    costs = got.get("cost_factor") or {}
+    sc = _scarcity_module()
+    out = []
+    for c in cands:
+        p = by_id.get(route_pools[id(c)])
+        if not c.get("price") or route_pools[id(c)] not in sized:
+            continue
+        own = by_id.get(su.pool_key(c["lane"], _v2_sub_pool(sc, c) or "all"))
+        draws = [p] + ([own] if own is not None and own is not p and own.get("K") and not own.get("excluded") else [])
+        if min(su.room_per_h(q, c["price"], costs.get(c["lane"], 1.0), su.stop_line(q)) for q in draws) > 0:
+            out.append(c)
+    return out
+
+
 def standard_usage_split(cands: list[dict[str, Any]], key: str | None, qualifies: Callable[[dict[str, Any]], bool],
                          api_pacing: bool = False, api_pace: dict[str, Any] | None = None
                          ) -> tuple[dict[str, Any] | None, str]:
@@ -1558,6 +1617,7 @@ def band_max_D(t: dict[str, Any], band: str) -> int | None:
     return next((int(k["D"]) for k in (t.get("selection") or {}).get("knots") or [] if k.get("ref") == band), None)
 
 
+@_one_generation
 def resolve(decision: dict[str, Any], unit_kind: str = "interactive", history_chars: int = 0, sticky: dict[str, Any] | None = None,
             escalate: dict[str, Any] | None = None, input_fit: dict[str, Any] | None = None,
             allowed_routes: tuple[tuple[str, str], ...] | None = None,
@@ -1706,7 +1766,9 @@ def resolve(decision: dict[str, Any], unit_kind: str = "interactive", history_ch
     req = None
     if scored:
         pref = []
-        req = required_index(t, model_scores(), scored[0]["use_case"], D, band)
+        policy_scores = model_scores()
+        general_scale = index_scale.factor(policy_scores)
+        req = required_index(t, policy_scores, scored[0]["use_case"], D, band)
         rules.append(f"needs index ≥ {req} for {scored[0]['use_case']} (D={D}, {band}); {sum(c['index'] >= req for c in scored)} of {len(scored)} reachable model routes qualify")
     ch_of = {id(c): candidate_health(c, health) for c in cands}
     api_cfg = (t.get("selection") or {}).get("api_credit_lane") or {}
@@ -1749,6 +1811,15 @@ def resolve(decision: dict[str, Any], unit_kind: str = "interactive", history_ch
     exp_of = lambda c: ch_of[id(c)].get("expiring_pct") or 0
     ok_of = lambda c: ch_of[id(c)].get("ok", True)
     base = {id(c): i for i, c in enumerate(cands)}
+
+    def admits(c: dict[str, Any]) -> bool:
+        # A route used to set the frontier must pass the same host gate as the split.
+        if hold_ok is None:
+            return True
+        try:
+            return bool(hold_ok(c))
+        except Exception:
+            return False
 
     def apply_reserve():
         # reserve accounts (accounts.json "reserve": true): spared only while the SAME model on a non-reserve sibling is
@@ -1802,6 +1873,28 @@ def resolve(decision: dict[str, Any], unit_kind: str = "interactive", history_ch
                              f"(forecast {pace['forecast_pct']:g}% at expiry)" + (
                                  "" if (sel.get("standard_usage_split") or {}).get("enabled") is True
                                  else f" -> {100 * pace['share']:.0f}% of a split"))
+        if (sel.get("standard_usage_split") or {}).get("enabled") is True:
+            # An unknown price cannot be converted to remaining requests. Never let it
+            # win through the fallback ranking, including when it is the sole route.
+            for c in cands:
+                if c["lane"] != "local" and not c.get("price"):
+                    ch_of[id(c)] = {**ch_of[id(c)], "ok": False, "why": "standard usage split: model unpriced",
+                                    "resource_rejected": True}
+            available = [c for c in cands if ok_of(c) and admits(c)]
+            try:
+                weighed = split_weighable_routes(available)
+            except Exception as exc:
+                weighed = []
+                rules.append(f"capacity frontier: unavailable ({type(exc).__name__}); "
+                             "catalog requirement retained; unpriced routes still excluded")
+            if weighed:
+                new_req = required_index(t, policy_scores, scored[0]["use_case"], D, band,
+                                         best_available=max(c["index"] for c in weighed))
+                if new_req != req:
+                    req = new_req
+                    rules[:] = [r for r in rules if not r.startswith("needs index")]
+                    rules.append(f"needs index ≥ {req} for {scored[0]['use_case']} (D={D}, {band}); "
+                                 "best knot uses allowed available routes with standardized room")
         best_avail = max((c["index"] for c in cands if ok_of(c)), default=0)
         target = req if any(ok_of(c) and c["index"] >= req for c in cands) else best_avail       # nothing qualifies → strongest available
         for c in cands:
@@ -1825,7 +1918,7 @@ def resolve(decision: dict[str, Any], unit_kind: str = "interactive", history_ch
             elif c.get("burn") is not None and burn_ref:
                 c["weight"] = round(100.0 * c["burn"] / burn_ref, 1)
             else:
-                c["weight"] = round(100.0 * c["price"] / price_ref, 1) if c.get("price") else (0.0 if c["lane"] == "local" else c["general"])
+                c["weight"] = round(100.0 * c["price"] / price_ref, 1) if c.get("price") else (0.0 if c["lane"] == "local" else c["general"] / general_scale)
         for c in cands:
             sc = sc_of(c)
             # Forest 2026-10-26 (reserve by time-to-reset): a window that resets SOON with credit unspent must beat one
@@ -1863,7 +1956,7 @@ def resolve(decision: dict[str, Any], unit_kind: str = "interactive", history_ch
         # one quota pool, models of the same weight class (general index within 20 points): the better one costs the same, so keep only it
         # context policy: the route must fit the measured turn; local lanes only for fresh context (Hermes Agents Context, 2026-09-24)
         # face turns never drop below a Sonnet-class model, whatever the band (selection.interactive_min_general_index)
-        floor_g = float(sel.get("interactive_min_general_index", 0)) if unit_kind == "interactive" else 0.0
+        floor_g = index_scale.face_floor(policy_scores, sel.get("interactive_min_general_index", 0)) if unit_kind == "interactive" else 0.0
         if floor_g:
             weak = [c for c in cands if c["general"] < floor_g and c["lane"] != "local"]
             if len(weak) < len(cands):
@@ -1888,15 +1981,6 @@ def resolve(decision: dict[str, Any], unit_kind: str = "interactive", history_ch
                     ch_of[id(c)] = {**ch_of[id(c)], "ok": False, "why": f"secondary source; {native} still has {fam}"}
         apply_reserve()      # the expiring-credit term still steers usage onto whichever account's credit is about to reset
 
-        def admits(c: dict[str, Any]) -> bool:
-            # the host's own admission check (the client's quota floor): a rule that moves a route to the front may
-            # only move one the host would then run (#132 for the margin, #143 for the split and the frontier rules)
-            if hold_ok is None:
-                return True
-            try:
-                return bool(hold_ok(c))
-            except Exception:                      # an admission check that cannot answer admits nothing
-                return False
         cw = sel.get("ceiling_work") or {}
         if cw.get("require_frontier") and ceiling_work_applies(cw, scored[0]["use_case"], D):
             # #143: hard planning/research/code needs a frontier (ceiling) model, not merely the R4 reference index,
@@ -1923,9 +2007,12 @@ def resolve(decision: dict[str, Any], unit_kind: str = "interactive", history_ch
                 rules.append(f"ceiling_work: no frontier model available for {scored[0]['use_case']} at D={D}; "
                              "the index rule alone applies")
         keep = []
+        # Scale-aware catalogs distinguish index-estimated weight from a published price:
+        # an unpriced model must not erase a cheap priced one. Legacy catalogs keep their grouping.
         for c in sorted(cands, key=lambda c: -c["index"]):          # same lane+pool and same price class (±25 % when priced) → keep the strongest only
             same = lambda k: (abs(k["price"] - c["price"]) <= 0.25 * max(k["price"], c["price"]) if k.get("price") and c.get("price")
-                              else k["general"] - c["general"] <= sel.get("same_price_band", 20))
+                              else (("policy_index_scale" not in policy_scores or (not k.get("price") and not c.get("price")))
+                                    and k["general"] - c["general"] <= index_scale.points(policy_scores, sel.get("same_price_band", 20))))
             if not any(k["lane"] == c["lane"] and k.get("pool") == c.get("pool") and same(k)
                        and (ok_of(k) or not ok_of(c)) for k in keep):
                 keep.append(c)

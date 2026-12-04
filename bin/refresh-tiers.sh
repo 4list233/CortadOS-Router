@@ -13,7 +13,7 @@ mkdir -p "$GEN/benchmarks" "$GEN/inventory" || { echo "cannot create $GEN"; exit
 newest() { if [ -f "$GEN/$1" ]; then echo "$GEN/$1"; else echo "tables/$1"; fi; }   # refreshed copy, else the committed seed
 lines() { { wc -l < "$1"; } 2>/dev/null || echo 0; }
 echo "generated tables: $GEN"
-bin/refresh-inventory.sh
+[ "${CORTADOS_REFRESH_INVENTORY:-on}" = off ] || bin/refresh-inventory.sh   # off: a dry run that may open no vendor CLI
 cp "$(newest benchmarks/scores.csv)" "$GEN/benchmarks/scores.prev.csv" 2>/dev/null
 ( cd tables/benchmarks && python3 fetch_benchmarks.py ) || echo "fetch failed: keeping previous scores"
 [ "$(lines "$GEN/benchmarks/scores.csv")" -gt 1000 ] || { cp "$GEN/benchmarks/scores.prev.csv" "$GEN/benchmarks/scores.csv"; echo "scores.csv looked truncated: restored previous"; }

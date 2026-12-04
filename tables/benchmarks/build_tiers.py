@@ -36,6 +36,7 @@ HERE = Path(__file__).resolve().parent
 ROUTER = HERE.parent                         # the tables directory: hand-written inputs (routing-table.json, use-cases.json)
 sys.path.insert(0, str(ROUTER.parent))       # the repo root, for cortados_router.paths (this file runs as a plain script)
 from cortados_router.paths import generated_dir, generated_table  # noqa: E402
+from cortados_router import index_scale
 # Refreshed inputs (scores.csv, inventory/*) are read from the generated-tables dir when present, else the committed seed; the
 # outputs go only to the generated-tables dir, so a refresh never dirties the checkout (#80, AGENTS.md "tables/").
 
@@ -54,7 +55,26 @@ WORK_KIND_SKILLS = {"code": {"code": 0.6, "agentic": 0.4}, "ops": {"agentic": 0.
                     "capture/log": {"chat": 0.5, "agentic": 0.5}}
 
 
+def _load_aliases() -> dict[str, str]:
+    """routing-table.json tiering.family_aliases: {normalised family: canonical family}. One model published or offered under two
+    spellings (Cursor's "claude-4.6-sonnet" vs every benchmark's "claude-sonnet-4-6") must be ONE family, or its scores split and
+    its reach misses them. Unreadable table → no aliases (the build itself then fails on the table read in main())."""
+    try:
+        raw = (json.loads((ROUTER / "routing-table.json").read_text()).get("tiering") or {}).get("family_aliases") or {}
+    except (OSError, ValueError):
+        return {}
+    return {str(k): str(v) for k, v in raw.items() if not str(k).startswith("_")}
+
+
+FAMILY_ALIASES = _load_aliases()
+
+
 def family(name: str) -> str:
+    n = _normalise(name)
+    return FAMILY_ALIASES.get(n, n)
+
+
+def _normalise(name: str) -> str:
     n = name.lower().strip()
     n = re.sub(r"\([^)]*\)", " ", n)                       # "(Max)", "(codex-harness)"
     n = n.split("/")[-1]                                   # "chutes/Qwen3-8B"
@@ -99,7 +119,14 @@ def price_and_speed() -> dict[str, dict[str, float]]:
                 continue
             if v > 0:
                 acc[family(r["model_name_as_published"])][r["benchmark"]].append(v)
-    return {f: {k: round(statistics.median(v), 3) for k, v in d.items()} for f, d in acc.items()}
+    out = {f: {k: round(statistics.median(v), 3) for k, v in d.items()} for f, d in acc.items()}
+    # Reviewed primary-source Standard rates supersede carried AA prices.
+    published = json.loads((Path(__file__).parent / "published-prices.json").read_text())
+    for f, row in published["models"].items():
+        inp, output = index_scale._positive(row["input"]), index_scale._positive(row["output"])
+        out.setdefault(f, {}).update(price_1m_blended_3_to_1_usd=(3 * inp + output) / 4,
+                                     price_source=published["source"], price_checked=published["checked"])
+    return out
 
 
 def fit(benchmarks: dict, ridge: float = 1.5, with_difficulty: bool = False):
@@ -142,11 +169,15 @@ def reach() -> dict[str, list[dict]]:
         out[re.sub(r"^cursor-", "", f) if f.startswith("cursor-grok") else f].append(
             {"lane": "cursor", "provider": "cursor-cli", "model": mid, "pool": pool, **({"proxy_for": f} if f.startswith("cursor-grok") else {})})
     seen = set()
-    for line in inv_file("agy.txt").read_text().splitlines():
+    agy_text = inv_file("agy.txt").read_text()
+    for line in agy_text.splitlines():
         if "\t" in line:
             mid, name = line.split("\t")[:2]
             f = family(mid)
-            if f not in seen and (mid.endswith("-medium") or not re.search(r"-(low|high)$", mid) or f + "-medium" not in inv_file("agy.txt").read_text()):
+            # The -medium variant when the family has one; xhigh/max count as efforts too (Gemini 4, agy 1.5.16), else
+            # gemini-4-neon-xhigh, listed before -medium, became the family's antigravity route (2026-12-04 refresh).
+            if f not in seen and (mid.endswith("-medium") or not re.search(AGY_EFFORT, mid)
+                                  or not re.search(rf"^{re.escape(mid[:mid.rindex('-')])}-medium\t", agy_text, re.M)):
                 seen.add(f)
                 out[f].append({"lane": "antigravity", "provider": "agy-cli", "model": mid.strip(), "display": name.strip(), "pool": "gemini" if "gemini" in mid else "claude-gpt"})
     # Forest 2026-09-28: local models are OUT of routing (if a route cannot use the local models, leave them out); the 8B serves only
@@ -154,6 +185,7 @@ def reach() -> dict[str, list[dict]]:
     return out
 
 
+AGY_EFFORT = r"-(minimal|low|medium|high|xhigh|max)$"
 LOCAL_THINKING = ("off", "on")
 
 
@@ -223,6 +255,11 @@ def main(argv: list[str] | None = None) -> int:
             ability[u][f] = num / den
             evidence[u][f] = n
     top = {u: max(v.values()) for u, v in ability.items()}
+    try:
+        policy_scale = index_scale.calibrate(cfg["policy_index_anchor"], ability, top)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     # community sentiment (tables/community/SPEC.md): a bounded nudge per (family, use case), applied to the use-case index only
     if keep_sentiment:
         try:
@@ -240,7 +277,7 @@ def main(argv: list[str] | None = None) -> int:
     def index(u, f):
         raw = 100.0 * ability[u][f] / top[u]
         nudge = ((sentiment.get(f) or {}).get(u) or {}).get("points", 0.0) if u != "general" else 0.0
-        return round(min(100.0, max(0.0, raw + nudge)), 1)                     # 100 = the best model anyone has published results for, on this use case
+        return round(min(100.0, max(0.0, raw + nudge * policy_scale[u])), 1)                     # 100 = the best model anyone has published results for, on this use case
     skills = {s: fit({k: v for k, v in bm.items() if k[1] == s}, cfg.get("ridge", 1.5))[0] for s in ("code", "agentic", "reasoning", "chat")}
     missing = [m for ms in refs.values() for m in ms if family(m) not in overall]
     if missing:
@@ -295,7 +332,8 @@ def main(argv: list[str] | None = None) -> int:
             continue
         pf = ps.get(f) or {}
         scored.append({"family": f, "benchmarks": n_obs[f], "proxy": x.get("proxy", False), "ceiling": overall[f] >= ceiling_floor,
-                       "price_1m_blended_usd": pf.get("price_1m_blended_3_to_1_usd"), "tokens_per_s": pf.get("output_tokens_per_second"), "ttft_s": pf.get("time_to_first_token_s"),
+                       "price_1m_blended_usd": pf.get("price_1m_blended_3_to_1_usd"),
+                       **({k: pf[k] for k in ("price_source", "price_checked")} if pf.get("price_source") else {}), "tokens_per_s": pf.get("output_tokens_per_second"), "ttft_s": pf.get("time_to_first_token_s"),
                        "index": {u: index(u, f) for u in ability}, "use_case_benchmarks": {u: evidence[u][f] for u in evidence}, "reach": x["reach"]})
     scored.sort(key=lambda m: -m["index"]["general"])
     refs_index = {b: {u: min(index(u, family(m)) for m in ms) for u in ability} for b, ms in refs.items()}
@@ -303,7 +341,9 @@ def main(argv: list[str] | None = None) -> int:
     _write_atomic(generated_dir() / "model-scores.generated.json", json.dumps({
         "generated": time.strftime("%Y-%m-%d %H:%M"), "scale": "index 100 = best published model on that use case (any vendor, reachable or not); from public benchmarks only",
         "use_cases": {u: v["what"] for u, v in uc["use_cases"].items()}, "use_case_benchmarks_missing_from_data": unknown,
-        "reference_index": refs_index, "models": scored, "unranked": [{"family": x["family"], "reach": x["reach"]} for x in fams if x.get("band") is None],
+        "policy_face_cohort": [{"family": f, "baseline": v, "current": index("general", f)}
+                               for f, v in cfg.get("policy_face_cohort", {}).items() if f in ability["general"]],
+        "policy_index_scale": policy_scale, "reference_index": refs_index, "models": scored, "unranked": [{"family": x["family"], "reach": x["reach"]} for x in fams if x.get("band") is None],
         "local_models": local_ranked, "local_unranked": local_unranked}, indent=1))
     cols = ["general", *uc["use_cases"]]
     print("index per use case (100 = best published model) · price $/1M blended · tok/s:\n  " + "family".ljust(24) + "".join(c[:8].rjust(9) for c in cols) + "    $/1M   tok/s   lanes")

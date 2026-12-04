@@ -5,6 +5,8 @@ Model vendor is distinct from the subscription selling access to that model.
 """
 from __future__ import annotations
 
+from cortados_router import index_scale
+
 import contextlib
 import hashlib
 import json
@@ -48,8 +50,9 @@ def plan(core, author: dict, use_case: str, *, health=None, history_chars=0,
     if use_case not in {"general", *ms.get("use_cases", {})}:
         raise ValueError("Unknown review use case")
     cfg = table.get("review_policy", {})
-    gap = float(cfg.get("comparable_index_gap", 20))
-    floor = float(cfg.get("minimum_general_index", 50))
+    gap = index_scale.points(ms, cfg.get("comparable_index_gap", 20), use_case)
+    floor = index_scale.points(ms, cfg.get("minimum_general_index", 50))
+    tie_width = index_scale.points(ms, 5, use_case)
     strong = bool(row["ceiling"])
     score = row["index"].get(use_case, row["index"]["general"])
     health = core.lane_health() if health is None else health
@@ -86,7 +89,7 @@ def plan(core, author: dict, use_case: str, *, health=None, history_chars=0,
             # Relationship first. Scarcity breaks near capability ties, never changes the role.
             distance = abs(c["index"] - score) if role == "samantha" else -c["index"]
             return (0 if not partner or c["vendor"] == partner else 1,
-                    round(distance / 5), c["scarcity"], distance,
+                    round(distance / tie_width), c["scarcity"], distance,
                     c.get("price") or 0, c["model"], c["lane"])
         locked = (locked_routes or {}).get(role)
         if locked:
