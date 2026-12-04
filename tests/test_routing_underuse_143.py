@@ -103,6 +103,7 @@ def table_with_pacing(on: bool) -> dict:
     """The checked-in routing table with selection.api_pacing (scarcity v2 §9 step 4, table v22) set on or off."""
     t = copy.deepcopy(_TABLE)
     t["selection"]["api_pacing"] = {**t["selection"]["api_pacing"], "enabled": on}
+    t["selection"]["standard_usage_split"] = {"enabled": False}      # the rules tested here are the ones it replaces
     return t
 
 

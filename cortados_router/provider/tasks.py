@@ -81,6 +81,7 @@ _RULES = (
     ("deployment provider/model allowlist applied", "deployment allowlist"),
     ("needs index ≥ ", "index requirement"),
     ("turn ≈", "input-size exclusion"),
+    ("standard usage split: ", "standard usage split"),
     ("sticky: session stays on ", "sticky session"),
     ("session moves off ", "session moved"),
     ("no available model reaches ", "strongest available taken"),

@@ -4,6 +4,8 @@ delivers to it; nothing reaches api.anthropic.com), a throwaway ledger and grant
 rule itself (routing.prefer_api_credit) and the live view's section."""
 import json
 import os
+import socket
+import ssl
 import sys
 import tempfile
 import threading
@@ -343,6 +345,64 @@ class PinnedTurnTests(LaneHarness):
         self.assertEqual(reserved, 0)
         self.assertGreaterEqual(spent, est)
         self.assertAlmostEqual(spent, est, places=5)
+
+    def faulty_tls(self, *, send=None, recv=None):
+        """The lane's real transport over a socket that fails while the body is sent (`send`) or once the whole request
+        was sent and the answer is read (`recv`)."""
+        class Faulty(socket.socket):
+            sends = 0
+
+            def sendall(self, data, *a):
+                Faulty.sends += 1
+                if send is not None and Faulty.sends == 2:       # 1: the headers, 2: the body
+                    raise send
+                return super().sendall(data, *a)
+
+            def recv_into(self, *a):
+                if recv is not None:
+                    raise recv
+                return super().recv_into(*a)
+
+        def wrap(sock, host):
+            timeout = sock.gettimeout()
+            out = Faulty(sock.family, sock.type, sock.proto, fileno=sock.detach())
+            out.settimeout(timeout)
+            return out
+        self.api.handle_error = lambda *a: None                  # the fake API sees a broken request: no traceback
+        patch = mock.patch.object(anthropic_proxy, "_tls_wrap", wrap)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    @staticmethod
+    def tls_alert(reason):
+        exc = ssl.SSLError(1, f"[SSL: {reason}] {reason.lower()} (_ssl.c:1129)")
+        exc.reason = reason
+        return exc
+
+    def test_a_request_whose_body_was_never_fully_sent_settles_zero(self):
+        # 2026-12-02: connections to the API broke ~0.2 s after the reservation, while the body was being written. The
+        # API cannot run a request it never received, yet each failed attempt kept its whole upper bound ($4-5) as spend.
+        for exc in (ConnectionResetError(54, "reset"), self.tls_alert("SSLV3_ALERT_BAD_RECORD_MAC")):
+            with self.subTest(type(exc).__name__):
+                self.faulty_tls(send=exc)
+                self.assertEqual(self.error_of(self.BODY)[0], 502)
+                self.assertEqual(self.ledger_totals(), (0.0, 0))
+
+    def test_a_request_the_api_could_not_decrypt_settles_zero(self):
+        # The kernel took every byte, then the API's fatal alert said a record of ours failed its integrity check:
+        # the request never arrived whole, so it was never run.
+        self.faulty_tls(recv=self.tls_alert("SSLV3_ALERT_BAD_RECORD_MAC"))
+        self.assertEqual(self.error_of(self.BODY)[0], 502)
+        self.assertEqual(self.ledger_totals(), (0.0, 0))
+
+    def test_a_failure_after_the_whole_request_was_sent_keeps_the_reservation(self):
+        # No proof the API did not run it: a reset, or an answer WE could not decrypt, stays at the upper bound.
+        est = api_credits.estimate_max_cost(self.BODY, "claude-sonnet-5")
+        for n, exc in enumerate((ConnectionResetError(54, "reset"), self.tls_alert("DECRYPTION_FAILED_OR_BAD_RECORD_MAC")), 1):
+            with self.subTest(type(exc).__name__):
+                self.faulty_tls(recv=exc)
+                self.assertEqual(self.error_of(self.BODY)[0], 502)
+                self.assertAlmostEqual(self.ledger_totals()[0], n * est, places=5)
 
     def test_a_turn_whose_lookup_outlasts_its_cap_is_never_sent_and_settles_zero(self):
         # #114 review round 2, finding 1, end to end: the DNS lookup is held past the turn's cap and released after.
@@ -1064,14 +1124,22 @@ class LiveSectionTests(unittest.TestCase):
         st = {"on": True, "reason": None, "alert_level": 50, "pct_used": 52.5, "headroom_usd": 85.0,
               "reserved_usd": 1.0, "open_reservations": 1, "expiring_soon": True, "prefer_within_days": 3.0,
               "grant": {"amount_usd": 200.0, "used_usd": 105.0, "left_usd": 95.0, "stop_line_usd": 190.0,
-                        "expires_at": now + 7200},
+                        "expires_at": now + 7200, "spend_by": now + 3600},
               "month": {"limit_usd": 200.0, "used_usd": 105.0, "stop_line_usd": 190.0, "resets_at": now + DAY},
               "grants": [{"name": "g", "amount_usd": 200.0, "expires_at": now + 7200, "counting": True}]}
         sec = live.api_credit_section(st, now)
         self.assertEqual((sec["status"], sec["on"], sec["alert_level"], sec["grant"]["expires_in_h"]),
                          ("ok", True, 50, 2.0))
         self.assertTrue(sec["expiring_soon"])
+        self.assertEqual(sec["grant"]["spend_by"], now + 3600)
         self.assertEqual(live.api_credit_section(None, now)["status"], "error")
+
+    def test_the_dashboard_calls_the_preference_deadline_a_pacing_target_and_shows_it(self):
+        html = (Path(live.__file__).parent / "dashboard.html").read_text()
+        line = html[html.index("if (s.expiring_soon)"):].split(";", 1)[0]
+        self.assertIn("grant pacing target", line)      # spend_by is not an expiry
+        self.assertIn("g.spend_by", line)
+        self.assertNotIn("grant expiring", html)
 
     def test_collect_publishes_it_and_a_failure_is_its_own_error(self):
         args = dict(now=time.time(), child_events=lambda: [], office_view=lambda ev: {}, tasks_view=lambda: {},

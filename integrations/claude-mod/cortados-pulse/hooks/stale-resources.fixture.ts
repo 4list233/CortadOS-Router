@@ -17,6 +17,8 @@ export default {
     "codex": {
       "fetched_at": 1699974800,
       "failed": true,
+      "manual_reset_state": {},
+      "vendor_exhausted": false,
       "state": null,
       "windows": [
         {

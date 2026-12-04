@@ -17,10 +17,12 @@ plus the organisation's monthly spend limit (UTC month). They are configured by 
     ledger (amount - remaining_usd, when a grant states its remaining as of a date) + every dollar this ledger committed
     (spent + reserved) since the earliest counting grant's start (its remaining_as_of, else its granted time; the whole
     UTC day, so earlier spend that day is counted too). A newer audited Console baseline in the ledger replaces the
-    config baseline only for the exact same set of counting grants; the whole baseline UTC day still counts.
+    config baseline only for the exact same set of counting grants; the baseline UTC day still counts, less what
+    the ledger is stated to have held for it at the reading (day_spent_usd).
     Spend on a grant that has since expired stays counted: that can only make the remaining smaller, never larger.
   * Month budget M = the org monthly limit. Month use U_M = this ledger's committed dollars from the last UTC day of the
-    previous month on (a turn reserved just before midnight on the 1st may be billed in the new month).
+    previous month on (a turn reserved just before midnight on the 1st may be billed in the new month). A Console
+    month-to-date figure in this month's baseline (month_spent_usd) replaces the days it covers.
   * STOP LINE (hard stop, owner rule): a request is admitted only when, after reserving it, U_G <= 95% of G AND
     U_M <= 95% of M. headroom = min(0.95 G - U_G, 0.95 M - U_M). headroom <= 0 turns the lane off by itself.
   * Alerts at 50 / 80 / 95 % of the binding budget: pct_used = max(U_G / G, U_M / M).
@@ -65,6 +67,7 @@ LANE = "anthropic-api"
 
 STOP_FRACTION = 0.95                           # owner 2026-11-14: hard stop at 95% of the budget; a config may lower it
 ALERT_LEVELS = (50, 80, 95)                    # owner 2026-11-14: dashboard alerts
+HOUR_FRACTION = 0.5                            # owner 2026-12-03: a burst never spends the day's money in an hour
 EXPIRY_MARGIN_S = 3600.0                       # a grant stops counting an hour before it expires
 # #114 review round 1: the hard WALL-CLOCK cap of one upstream turn (anthropic_proxy aborts the turn there, whatever the
 # socket does), strictly below the margin, so a turn admitted while its grant counts has ended before the grant expires.
@@ -604,6 +607,10 @@ def _day(ts: float) -> str:
     return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d")
 
 
+def _hour(ts: float) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%H")
+
+
 def _valid_day(s: Any) -> bool:
     if not isinstance(s, str) or len(s) != 10:
         return False
@@ -641,6 +648,9 @@ def _validate(data: Any) -> dict[str, Any]:
                 or not _finite_nonneg(baseline.get("as_of")) or not isinstance(baseline.get("grants"), list) \
                 or not baseline["grants"] or any(not isinstance(g, str) for g in baseline["grants"]):
             raise LedgerError("api-credit ledger has an invalid Console baseline")
+        if any(k in baseline and not _finite_nonneg(baseline[k]) for k in ("month_spent_usd", "day_spent_usd")) \
+                or not isinstance(baseline.get("source", ""), str):
+            raise LedgerError("api-credit ledger has an invalid Console baseline")
     audits = data.get("reconciliations", [])
     if not isinstance(audits, list):
         raise LedgerError("api-credit ledger has an invalid reconciliation history")
@@ -665,6 +675,9 @@ def _validate(data: Any) -> dict[str, Any]:
         if not isinstance(times, dict) or any(rid not in led["reserved"] or not _timestamp_on_day(t, day)
                                              for rid, t in times.items()):
             raise LedgerError("api-credit ledger has invalid reservation times")
+        hours = led.get("hours", {})
+        if not isinstance(hours, dict) or not all(_finite_nonneg(v) for v in hours.values()):
+            raise LedgerError("api-credit ledger has invalid hourly spend")
         for rid, amt in led["reserved"].items():
             if not isinstance(rid, str) or not rid.startswith(day + ":") or not _finite_nonneg(amt):
                 raise LedgerError("api-credit ledger has an invalid reservation")
@@ -730,6 +743,13 @@ def _sum_since(data: dict[str, Any], first_day: str) -> float:
     return sum(_committed(led) for day, led in data["days"].items() if day >= first_day)
 
 
+def _since_baseline(data: dict[str, Any], baseline: dict[str, Any]) -> float:
+    """Committed dollars since the Console reading: its whole UTC day on, less what the ledger held for that day then."""
+    day = _day(baseline["as_of"])
+    counted = min(float(baseline.get("day_spent_usd") or 0.0), _committed(data["days"].get(day) or {}))
+    return _sum_since(data, day) - counted
+
+
 def _month_first_day(now: float) -> str:
     dt = datetime.fromtimestamp(now, timezone.utc)
     start = datetime(dt.year, dt.month, 1, tzinfo=timezone.utc) - timedelta(days=MONTH_SPILL_DAYS)
@@ -747,6 +767,41 @@ def counting(cfg: dict[str, Any], now: float) -> list[dict[str, Any]]:
     return [g for g in cfg["grants"] if g["granted"] <= now < g["expires"] - EXPIRY_MARGIN_S]
 
 
+def _hour_spent(data: dict[str, Any], now: float) -> float:
+    """Settled spend of turns reserved in this UTC clock hour and the one before: never less than any last 60 minutes."""
+    total = 0.0
+    for t in (now, now - 3600.0):
+        hours = (data["days"].get(_day(t)) or {}).get("hours") or {}
+        total += float(hours.get(_hour(t)) or 0.0)
+    return total
+
+
+def _plan(data: dict[str, Any], now: float, headroom: float, spend_by: float) -> dict[str, Any] | None:
+    """The spend-by plan's limits (owner 2026-12-03), None once the date has passed (the rest is then urgent):
+      day_limit_usd    what was left under the stop line when this UTC day began ÷ the days from then to `spend_by`
+                       (at least one), so the day's own spending never moves it and an unspent day raises the next;
+      routed_room_usd  what a ROUTED turn may still reserve: within the day, and within HOUR_FRACTION of the day's money
+                       for any hour (settled spend of the last hour plus every open reservation).
+    An explicit api/ pin is held to the day's limit only: its upper-bound cost can exceed the hour's part by itself."""
+    if now >= spend_by:
+        return None
+    today = data["days"].get(_day(now))
+    used = _committed(today) if today else 0.0
+    day_start = now - now % 86400.0
+    limit = max(0.0, headroom + used) / max(1.0, (spend_by - day_start) / 86400.0)
+    hour = _hour_spent(data, now) + sum(sum(led["reserved"].values()) for led in data["days"].values())
+    room = min(headroom, limit - used)
+    return {"day_limit_usd": round(limit, 6), "day_used_usd": round(used, 6), "hour_used_usd": round(hour, 6),
+            "room_usd": round(room, 6), "routed_room_usd": round(min(room, limit * HOUR_FRACTION - hour), 6)}
+
+
+def turn_room_usd(st: dict[str, Any]) -> float:
+    """What a routed turn may still reserve now, from state(): under the stop line and within the spend-by plan."""
+    room = float(st.get("headroom_usd") or 0.0)
+    plan = st.get("plan")
+    return min(room, float(plan["routed_room_usd"])) if plan else room
+
+
 def _numbers(cfg: dict[str, Any], data: dict[str, Any], now: float) -> dict[str, Any]:
     """The budget arithmetic of the module doc, on a validated config and ledger. Raises LedgerError when the ledger
     no longer holds a window it must sum (pruned)."""
@@ -757,13 +812,18 @@ def _numbers(cfg: dict[str, Any], data: dict[str, Any], now: float) -> dict[str,
     if cursor and month_from <= cursor:
         raise LedgerError("the ledger no longer holds this month's days (pruned); refusing")
     month_used = _sum_since(data, month_from)
+    baseline = data.get("console_baseline")
+    if baseline and "month_spent_usd" in baseline and _day(baseline["as_of"])[:7] == _day(now)[:7]:
+        if baseline["as_of"] > now:
+            raise LedgerError("Console baseline is in the future")
+        month_used = baseline["month_spent_usd"] + _since_baseline(data, baseline)
     month_limit = cfg["org_monthly_limit_usd"]
     out: dict[str, Any] = {
         "month": {"limit_usd": month_limit, "used_usd": round(month_used, 6),
                   "stop_line_usd": round(stop * month_limit, 6), "resets_at": _month_end(now)},
         "grants": [{"name": g["name"], "amount_usd": g["amount_usd"], "expires_at": g["expires"],
                     "spend_by": g["spend_by"], "counting": g in grants} for g in cfg["grants"]],
-        "stop_fraction": stop,
+        "stop_fraction": stop, "plan": None,
     }
     if not grants:
         out.update(grant=None, headroom_usd=0.0, pct_used=None)
@@ -771,16 +831,17 @@ def _numbers(cfg: dict[str, Any], data: dict[str, Any], now: float) -> dict[str,
     first = min(_day(g["counted_from"]) for g in grants)
     amount = sum(g["amount_usd"] for g in grants)
     outside = sum(g["used_outside_usd"] for g in grants)
-    baseline = data.get("console_baseline")
+    since = None
     if baseline and baseline["grants"] == _grant_ids(grants):
         if baseline["as_of"] > now or baseline["remaining_usd"] > amount:
             raise LedgerError("Console baseline is in the future or exceeds the counting grants")
         if baseline["as_of"] > max(g["counted_from"] for g in grants):
             first = _day(baseline["as_of"])
             outside = amount - baseline["remaining_usd"]
+            since = _since_baseline(data, baseline)
     if cursor and first <= cursor:
         raise LedgerError("the ledger no longer holds a counting grant's window (pruned); refusing")
-    grant_used = outside + _sum_since(data, first)
+    grant_used = outside + (_sum_since(data, first) if since is None else since)
     headroom = min(stop * amount - grant_used, stop * month_limit - month_used)
     pct = 100.0 * max(grant_used / amount, month_used / month_limit)
     out.update(grant={"amount_usd": amount, "used_usd": round(grant_used, 6), "stop_line_usd": round(stop * amount, 6),
@@ -790,6 +851,9 @@ def _numbers(cfg: dict[str, Any], data: dict[str, Any], now: float) -> dict[str,
                       "spend_by": min(g["spend_by"] for g in grants),
                       "granted_at": min(g["granted"] for g in grants)},
                headroom_usd=round(headroom, 6), pct_used=round(pct, 2))
+    by = [g["spend_by"] for g in grants if g["spend_by"] < g["expires"]]
+    if by:
+        out["plan"] = _plan(data, now, headroom, min(by))
     return out
 
 
@@ -865,9 +929,10 @@ def turn_fits_before_expiry(cfg: dict[str, Any], now: float, duration_s: float) 
 
 
 def reserve(max_cost: float, now: float, path: Path | None = None, *, config: Path | None = None,
-            duration_s: float = MAX_TURN_S) -> str | None:
+            duration_s: float = MAX_TURN_S, routed: bool = False) -> str | None:
     """Reserve `max_cost` against the credit, atomically with every other reservation: returns a reservation id to
-    settle later, or None when the lane is off, the cost does not fit under the stop line (state() says why), or the
+    settle later, or None when the lane is off, the cost does not fit under the stop line (state() says why) or the
+    spend-by plan's limits (_plan; `routed`: a turn routing put here, held to the hour's limit too), or the
     turn's hard time cap `duration_s` would end after the grants' cutoff (turn_fits_before_expiry).
     Raises LedgerError (or ConfigError) when accounting is unavailable: the caller refuses (fail closed)."""
     cost = float(max_cost)
@@ -890,6 +955,9 @@ def reserve(max_cost: float, now: float, path: Path | None = None, *, config: Pa
             raise LedgerError("the clock is inside the ledger's pruned days; refusing")
         nums = _numbers(cfg, data, now)          # everything spent and reserved, read under this lock
         if nums.get("grant") is None or cost > nums["headroom_usd"] or not turn_fits_before_expiry(cfg, now, dur):
+            return None
+        plan = nums["plan"]
+        if plan is not None and cost > plan["routed_room_usd" if routed else "room_usd"]:
             return None
         _prune(data, now)
         led = data["days"].setdefault(today, {"spent_usd": 0.0, "reserved": {}})
@@ -926,8 +994,11 @@ def settle(res_id: str, actual_cost: float, now: float | None = None, path: Path
         if not isinstance(led, dict) or res_id not in led["reserved"]:
             return                               # already settled (or never reserved): a no-op, never a second charge
         led["reserved"].pop(res_id)
-        led.get("reservation_times", {}).pop(res_id, None)
+        at = led.get("reservation_times", {}).pop(res_id, None)
         led["spent_usd"] = _up(float(led["spent_usd"]) + actual)
+        if at is not None:                       # what the plan's hourly limit counts (_hour_spent)
+            hours = led.setdefault("hours", {})
+            hours[_hour(at)] = _up(float(hours.get(_hour(at)) or 0.0) + actual)
 
     _locked(p, fn)
 
@@ -976,16 +1047,22 @@ def _grant_ids(grants: list[dict[str, Any]]) -> list[str]:
 
 def reconcile(now: float, *, path: Path | None = None, config: Path | None = None,
               dry_run: bool = True, release_stale: bool = False,
-              console_remaining: float | None = None, as_of: str | None = None) -> dict[str, Any]:
+              console_remaining: float | None = None, as_of: str | None = None,
+              console_month_spent: float | None = None, day_spent: float | None = None,
+              source: str | None = None) -> dict[str, Any]:
     """Inspect/preview by default. Explicit mutations are locked, validated and audited.
     A legacy day-only reservation gets a conservative LOWER bound on its age.
-    Releasing an unknown cost at zero is an explicit owner reconciliation, never automatic."""
+    Releasing an unknown cost at zero is an explicit owner reconciliation, never automatic.
+    With a Console balance: `console_month_spent` is the Console's month-to-date cost at `as_of`, `day_spent` what this
+    ledger had committed for the as-of UTC day by then (0: the whole day is counted again), `source` where it was read."""
     p = path or ledger_path()
     cfg = load_config(config)
     if not _finite_nonneg(now):
         raise LedgerError("reconciliation time must be finite and non-negative")
     if (console_remaining is None) != (as_of is None):
         raise ConfigError("--console-remaining and --as-of must be supplied together")
+    if console_remaining is None and any(v is not None for v in (console_month_spent, day_spent, source)):
+        raise ConfigError("--console-month-spent, --day-spent and --source need --console-remaining")
     baseline = None
     if console_remaining is not None:
         remaining = _money(console_remaining, "Console remaining", positive=False)
@@ -1005,12 +1082,23 @@ def reconcile(now: float, *, path: Path | None = None, config: Path | None = Non
         if stamp <= max(g["counted_from"] for g in grants):
             raise ConfigError("--as-of must be newer than every counting grant's remaining_as_of")
         baseline = {"remaining_usd": remaining, "as_of": stamp, "grants": _grant_ids(grants)}
+        if console_month_spent is not None:
+            baseline["month_spent_usd"] = _money(console_month_spent, "Console month to date", positive=False)
+        if day_spent is not None:
+            baseline["day_spent_usd"] = _money(day_spent, "--day-spent", positive=False)
+        if source is not None:
+            if not source.strip() or len(source) > 200 or not source.isprintable():
+                raise ConfigError("--source must be 1-200 printable characters")
+            baseline["source"] = source
 
     def apply(data: dict[str, Any]) -> dict[str, Any]:
         before = _numbers(cfg, data, now)
         old = data.get("console_baseline")
         if baseline and old and baseline["as_of"] <= old["as_of"]:
             raise ConfigError("--as-of must be newer than the existing ledger Console baseline")
+        if baseline and baseline.get("day_spent_usd", 0.0) > \
+                _committed(data["days"].get(_day(baseline["as_of"])) or {}) + 1e-9:
+            raise ConfigError("--day-spent is more than the ledger holds for the --as-of UTC day")
         reservations = []
         changes = []
         for day, led in sorted(data["days"].items()):
@@ -1040,7 +1128,8 @@ def reconcile(now: float, *, path: Path | None = None, config: Path | None = Non
                                       "as_of": g["counted_from"]} for g in cfg["grants"]],
                 "console_baseline": data.get("console_baseline"), "changes": changes,
                 "before": before, "resulting_state": _numbers(cfg, data, now),
-                "warning": "Whole UTC baseline day is counted again; monthly spend is unchanged. "
+                "warning": "The UTC baseline day is counted again except --day-spent; monthly spend changes only with "
+                           "--console-month-spent. "
                            "An organization balance cannot establish an individual grant's balance."}
 
     # A dry-run creates neither a ledger nor a lock file. Atomic replacement makes this a consistent snapshot.
@@ -1058,17 +1147,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--release-stale", action="store_true")
     parser.add_argument("--console-remaining", type=float)
     parser.add_argument("--as-of")
+    parser.add_argument("--console-month-spent", type=float, help="the Console's month-to-date cost at --as-of")
+    parser.add_argument("--day-spent", type=float, help="what this ledger held for the --as-of UTC day at that time")
+    parser.add_argument("--source", help="where the Console figure was read (audit trail)")
     args = parser.parse_args(argv)
     try:
         if args.command == "status":
-            if args.release_stale or args.console_remaining is not None or args.as_of or args.dry_run:
+            if args.release_stale or args.console_remaining is not None or args.as_of or args.dry_run \
+                    or args.console_month_spent is not None or args.day_spent is not None or args.source is not None:
                 parser.error("mutation/dry-run options require reconcile")
             out = state(time.time(), path=args.path, config=args.config)
         else:
             dry = args.dry_run or not (args.release_stale or args.console_remaining is not None)
             out = reconcile(time.time(), path=args.path, config=args.config, dry_run=dry,
                             release_stale=args.release_stale, console_remaining=args.console_remaining,
-                            as_of=args.as_of)
+                            as_of=args.as_of, console_month_spent=args.console_month_spent,
+                            day_spent=args.day_spent, source=args.source)
     except LedgerError as exc:
         print(json.dumps({"error": str(exc)}, sort_keys=True))
         return 2

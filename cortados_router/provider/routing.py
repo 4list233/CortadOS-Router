@@ -1588,7 +1588,19 @@ def choose(core, body: dict[str, Any], *, run_id: str | None = None,
     return r
 
 
-def _choose(core, body: dict[str, Any], *, client: str, conversation_id: str, claude_bin: str = "claude",
+def _choose(core, body: dict[str, Any], **kwargs) -> dict[str, Any]:
+    """_choose_route, and the burst cool-down's probe given back unless this decision really took the probed model."""
+    from cortados_router.provider import cooldown
+    token, r = object(), {}
+    try:
+        r = _choose_route(core, body, probe=token, **kwargs)
+        return r
+    finally:
+        lane = ((r.get("route") or {}).get("chosen") or {}).get("lane")
+        cooldown.release(token, None if r.get("error") else (str(lane), str(r.get("model"))))
+
+
+def _choose_route(core, body: dict[str, Any], *, probe: object, client: str, conversation_id: str, claude_bin: str = "claude",
            codex_bin: str = "codex", exclude_model: str | None = None,
            min_left_pct: float | None = None, codex_home: str | None = None,
            local: str | None = None, workload: str | None = None,
@@ -1693,6 +1705,15 @@ def _choose(core, body: dict[str, Any], *, client: str, conversation_id: str, cl
                     "error": f"internal: sub/{shown_pin(pinned)} resolved to the excluded model {shown_pin(r.get('model'))}; refused "
                              "(x-cortados-exclude-model)"}
         return r
+    # The burst cool-down (provider/cooldown.py, docs/CODEX-BURST-LIMIT.md): a model a vendor rate-limited minutes ago
+    # is avoided exactly as an avoid_model is, the soft form: left out while another route clears the band, and taken
+    # (recorded as exclude_relaxed) when every qualifying route is cooling, never a refusal. A model whose window is over
+    # takes one probe at a time (`probe`, released by _choose). After the pin branches
+    # above on purpose: a pinned request is the person's choice and is neither moved nor refused for a cool-down.
+    from cortados_router.provider import cooldown
+    cooling_models = [m for m in cooldown.avoid(probe) if not hit(m) and not hit_avoided(m)]
+    if cooling_models:
+        avoided_keys |= {canonical_model(m) for m in cooling_models} | {model_key(m) for m in cooling_models}
     named = side_query_model(body)
     if named and not (route_pick is not None and route_pick.restricts):
         sensitive = request_sensitivity(body, {}, local)
@@ -1733,19 +1754,25 @@ def _choose(core, body: dict[str, Any], *, client: str, conversation_id: str, cl
             constraints["excluded_routes"] += [r for r in routes if r not in constraints["excluded_routes"]]
         constraints["notes"] = list(constraints.get("notes") or []) + [f"excluded by client: {names}"]   # select logs it with the route
     strict_routes = list(constraints.get("excluded_routes") or [])
+    all_avoided = avoided_models + cooling_models
     avoid_routes = [[p, r] for p, r in constraints["allowed_routes"]
-                    if any(model_key(r) == model_key(m) for m in avoided_models) and [p, r] not in strict_routes]
+                    if any(model_key(r) == model_key(m) for m in all_avoided) and [p, r] not in strict_routes]
     relaxed: dict[str, Any] | None = None       # set when the avoidance was given up (recorded on the routes row)
     if avoid_routes:
         constraints["excluded_routes"] = strict_routes + avoid_routes
-        constraints["notes"] = list(constraints.get("notes") or []) + [
-            "avoided (built the work under review): " + ", ".join(shown_pin(m) for m in avoided_models)]
+        notes = list(constraints.get("notes") or [])
+        if avoided_models:
+            notes.append("avoided (built the work under review): " + ", ".join(shown_pin(m) for m in avoided_models))
+        if cooling_models:
+            notes.append("avoided (cooling down after a vendor rate limit, capacity error or stall): "
+                         + ", ".join(shown_pin(m) for m in cooling_models))
+        constraints["notes"] = notes
 
     def relax(reason: str) -> None:
         nonlocal relaxed
         constraints["excluded_routes"] = list(strict_routes)
         constraints["notes"] = list(constraints.get("notes") or []) + [f"avoidance relaxed: {reason}"]
-        relaxed = {"avoided": [shown_pin(m) for m in avoided_models], "reason": reason}
+        relaxed = {"avoided": [shown_pin(m) for m in all_avoided], "reason": reason}
     restrict = route_pick is not None and route_pick.restricts
     full_allowed = list(constraints["allowed_routes"])
     pick_models: tuple[str, ...] = ()
@@ -2134,7 +2161,7 @@ def api_lane_pairs(core, body: dict[str, Any], served, *, local: str | None,
         st = api_credits.state(time.time() if now is None else now)
         if not st.get("on"):
             return []
-        headroom = float(st.get("headroom_usd") or 0.0)
+        headroom = api_credits.turn_room_usd(st)       # the stop line, and the spend-by plan's day and hour
         out: list[tuple[str, str]] = []
         for model in sorted({m for p, m in served if _base_provider(p) in CLAUDE_PROVIDERS}):
             try:
@@ -2274,6 +2301,15 @@ def api_continuation_admission(body: dict[str, Any], route: dict[str, Any] | Non
         return False, "no counting grant expires within the preference window any more"
     if recheck is None:
         return False, "this endpoint has no continuation re-check"
+    if st.get("plan"):
+        # The plan's limits last hours, not a retry: the conversation moves on instead of being refused at the reservation.
+        room = api_credits.turn_room_usd(st)
+        try:
+            fits = room > 0 and api_credits.estimate_max_cost(body, str(route.get("model") or "")) <= room
+        except api_credits.Unbounded:
+            fits = True                                # the relay's own terminal refusal answers it, as before
+        if not fits:
+            return False, f"the turn does not fit the credit's spend-by plan now (${max(0.0, room):.2f} left this hour)"
     ok, why = recheck(body, route)
     if ok is not True:
         return False, f"S1 did not admit the turn for local-eligible work: {why}"

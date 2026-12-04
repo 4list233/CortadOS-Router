@@ -1,6 +1,7 @@
-"""Scarcity v2 step 1 (docs/SCARCITY-V2.md §2, issue #147): one standardized usage figure per pool. SHADOW ONLY.
+"""Scarcity v2 step 1 (docs/SCARCITY-V2.md §2, issue #147): one standardized usage figure per pool.
 
-Nothing here routes. core.resolve and the controller (scarcity_v2.py) read it; `python3 -B cortados_router/core.py
+The live split (selection.standard_usage_split: core.standard_usage_split, room_per_h) and the v2 controller in shadow
+(scarcity_v2.py) read it; `python3 -B cortados_router/core.py
 standard` prints it. Pure functions take their inputs as arguments; the `inputs()` reader is cache-only (it never opens
 a vendor CLI, never writes, and reads router.db / usage.db through read-only connections).
 
@@ -30,7 +31,11 @@ Windows: every long window (week, month, the grant) enters only through H. A 5-h
 (owner item 8): at >= 95 % used the pool takes no new conversation until it rolls.
 A stale, failed or other-login reading takes the pool out (`excluded` says why); it never gets a guessed figure. A
 HELD reading (a failed try within the hold of its last good reading, the reading_state contract) is planned on that
-reading's figures and marked `held` (#170: a failed probe never makes an account look better).
+reading's figures and marked `held` (#170: a failed probe never makes an account look better). Every reading is
+charged for the work the provider's ledger shows sent since it (`sent_pct`: ledger_index / sent_since, ÷ K), fresh
+ones too (polls are 30-65 minutes apart), and the live split's room is measured over the reading's own horizon
+(room_per_h), so an old reading never gains room as its reset nears. The live split weighs room to the router's own
+stop lines (stop_line: manual_resets.spent's 99 %, 100 % with a held manual reset credit; the grant's 100 %).
 
 Equal pace (#170, docs/SCARCITY-V2.md "Equal pace"): Cursor's included month is the lane's main pool `cursor`, sized by
 the plan's included dollars; Antigravity's two groups are planned as two pools when the lane has no main window, each
@@ -38,6 +43,7 @@ behind its own 5-hour gate; a local node is a CAPACITY pool (capacity_pool), the
 """
 from __future__ import annotations
 
+import bisect
 import json
 import os
 import sqlite3
@@ -49,6 +55,8 @@ from typing import Any, Callable
 FIVE_HOUR_GATE_PCT = 95.0          # owner item 8: a 5-hour window at or above this takes no new conversation
 STOP_HOURS_BEFORE_RESET = 1.0      # = provider/floor.py STOP_HOURS_BEFORE_RESET (tests pin the two equal)
 MIN_PLANNING_H = 0.25              # never divide by a vanishing horizon: a pool at its reset plans over 15 minutes
+COST_HOURS = 72.0                  # trailing window of cost_factors
+COST_MIN_ROWS = 20                 # conversations a vendor needs before its own cost per conversation is used
 DEMAND_HOURS = 24.0                # trailing window of the demand and absorption forecasts (§3.1)
 OWNER_MAX_SPAN_H = 7 * 24.0        # the owner's direct-use rate is measured over the window so far, at most a week
 SPEND_DOWN_LANES = ("anthropic-api",)   # budgets.json lanes.anthropic-api.spend_down: the grant never refills
@@ -189,15 +197,19 @@ def pool_size(lane: str, sub: str, reading: dict[str, Any], unit_costs: dict[str
             return {"K": None, "source": "none", "confidence": "none"}
         return {"K": float(stop) / 100.0, "source": "grant", "confidence": "exact"}
     plan_usd = (cfg.get("k_plan_included_usd") or {}).get(base_lane(lane)) if sub == "all" else None
-    if isinstance(plan_usd, (int, float)) and not isinstance(plan_usd, bool) and plan_usd > 0:
-        # #170 E2: a plan that includes API-priced dollars a month (Cursor Pro: $20) is sized by them, 1 % = $/100.
-        return {"K": float(plan_usd) / 100.0, "source": "plan", "confidence": "plan"}
+    # #170 E2: a plan that includes API-priced dollars a month (Cursor Pro: $20) is sized by them, 1 % = $/100. The plan
+    # is that pool's PRIOR (review round 1 of the live split, finding 4): its measured size (unitcost: cursor:all, the
+    # included month both model sub-pools draw on) replaces it on the same terms as an owner prior below — a confident
+    # value that is not a lower bound, or a lower bound above the plan that is not weak; otherwise the plan stands.
+    plan = (float(plan_usd) / 100.0 if isinstance(plan_usd, (int, float)) and not isinstance(plan_usd, bool)
+            and plan_usd > 0 else None)
     priors ={**DEFAULT_K_PRIOR, **(cfg.get("k_prior_eq_per_pct") or {})}
     derive = (cfg.get("k_from_pool") or {"claude:fable": {"of": "all", "ratio": 0.5}})
     own, base = _unit_key(lane, sub)
     rec = (unit_costs.get(own) or unit_costs.get(base) or {}) if isinstance(unit_costs, dict) else {}
     learned = rec.get("eq_per_pct") if isinstance(rec.get("eq_per_pct"), (int, float)) and rec.get("eq_per_pct") > 0 else None
-    prior = priors.get(base)
+    prior = plan if plan is not None else priors.get(base)
+    prior_source, prior_confidence = ("plan", "plan") if plan is not None else ("prior", "owner prior")
     if prior is None and base in derive:
         d = derive[base]
         parent = pool_size(lane, d["of"], reading, unit_costs, cfg)
@@ -209,9 +221,9 @@ def pool_size(lane: str, sub: str, reading: dict[str, Any], unit_costs: dict[str
     if learned is not None and not rec.get("lower_bound") and rec.get("confidence") in LONG_CONFIDENT:
         return {"K": float(learned), "source": "learned", "confidence": rec.get("confidence")}
     if prior is not None:
-        if learned is not None and rec.get("lower_bound") and learned > prior:
-            return {"K": float(learned), "source": "learned", "confidence": "lower-bound above prior"}
-        return {"K": float(prior), "source": "prior", "confidence": "owner prior"}
+        if learned is not None and rec.get("lower_bound") and learned > prior and rec.get("confidence") != "weak":
+            return {"K": float(learned), "source": "learned", "confidence": f"lower-bound above {prior_source}"}
+        return {"K": float(prior), "source": prior_source, "confidence": prior_confidence}
     if learned is not None:
         return {"K": float(learned), "source": "learned", "confidence": rec.get("confidence") or "weak"}
     return {"K": None, "source": "none", "confidence": "none"}
@@ -224,7 +236,8 @@ def pools_from_reading(reading: dict[str, Any], now: float, *, unit_costs: dict[
                        flex_absorbing_eq_h: dict[str, float] | None = None,
                        state: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
                        other_login: set[str] | frozenset[str] = frozenset(),
-                       local: Callable[[], list[dict[str, Any]]] | None = None) -> list[dict[str, Any]]:
+                       local: Callable[[], list[dict[str, Any]]] | None = None,
+                       ledger_eq: dict[str, tuple[list[float], list[float]]] | None = None) -> list[dict[str, Any]]:
     """Every pool of a scarcity reading (scarcity.current()'s shape) as one standardized record, in lane order.
 
     owner_pct_h      per pool id, the owner's DIRECT use in % of the window per hour (owner_direct_rates);
@@ -242,7 +255,10 @@ def pools_from_reading(reading: dict[str, Any], now: float, *, unit_costs: dict[
                      from the lane's own fetched_at (tests, and the replay);
     other_login      lanes whose cached reading was sampled from a different login than the configured account;
     local            a callable returning the local nodes' gate reports (core.local_gate_reports; capacity_pool's
-                     input), injected so this function stays pure. None: no capacity pools.
+                     input), injected so this function stays pure. None: no capacity pools;
+    ledger_eq        ledger_index of the provider's ledger: each sized pool's record gets `sent_pct`, the $-eq the
+                     ledger shows sent to it after the reading's own sample time ÷ K (sent_since), what the reading
+                     cannot show yet. None or no rows: 0.
     Every record carries `plannable` (a pool the controller may plan: a main pool, a sub-pool of a lane with no main
     window such as Antigravity's two groups, a capacity pool), `age_s` (None without a reading) and `held`."""
     cfg = cfg or {}
@@ -257,6 +273,8 @@ def pools_from_reading(reading: dict[str, Any], now: float, *, unit_costs: dict[
         v = lanes[lane]
         if not isinstance(v, dict) or lane == "local":
             continue
+        from cortados_router.manual_resets import project, stop_pct
+        v = project(lane, v, now)
         wins = [w for w in (v.get("windows") or []) if isinstance(w, dict)]
         if base_lane(lane) in MAIN_INFO_LANES:
             wins = [{**w, "pool": "all"} if w.get("pool") == "info" else w for w in wins]
@@ -294,14 +312,16 @@ def pools_from_reading(reading: dict[str, Any], now: float, *, unit_costs: dict[
             # A pool's 5-hour gate: the highest of the lane's general 5-hour window and its own group's (E-H).
             five = [w for w in wins if is_five_hour(w) and w.get("pool", "all") in ("all", sub)
                     and w.get("used_pct") is not None]
-            gate = max(five, key=lambda w: float(w["used_pct"]), default=None)
+            # a window the vendor refused gates whatever its last meter says
+            gate = max(five, key=lambda w: (bool(w.get("manual_reset_blocked")), float(w["used_pct"])), default=None)
             rec: dict[str, Any] = {"pool": pid, "lane": lane, "sub": sub, "excluded": excluded,
                                    "spend_down": base_lane(lane) in SPEND_DOWN_LANES and sub == "all",
                                    "plannable": sub == "all" or not has_main, "age_s": age_s,
                                    "fetched_at": fetched_at, "held": held}
             if gate is not None:
                 rec["gate"] = {"window": gate.get("window"), "used_pct": float(gate["used_pct"]),
-                               "gated": float(gate["used_pct"]) >= FIVE_HOUR_GATE_PCT,
+                               "gated": float(gate["used_pct"]) >= stop_pct(gate, FIVE_HOUR_GATE_PCT)
+                               or bool(gate.get("manual_reset_blocked")),
                                "reset_epoch": (float(gate["reset_epoch"]) if gate.get("reset_epoch") is not None
                                                else None)}
             if bw is None:
@@ -311,14 +331,21 @@ def pools_from_reading(reading: dict[str, Any], now: float, *, unit_costs: dict[
             if bw.get("stale") and rec["excluded"] is None:
                 rec["excluded"] = "window carried forward from an earlier read"
             size = pool_size(lane, sub, v, unit_costs, cfg)
-            used = min(100.0, max(0.0, float(bw["used_pct"])))
+            factor = bw.get("capacity_factor", 1)
+            used = min(100.0, max(0.0, float(bw.get("pacing_used_pct", bw["used_pct"]))))
+            if bw.get("manual_reset_blocked") and rec["excluded"] is None:
+                rec["excluded"] = bw.get("manual_reset_status") or "vendor limit reached"
+            if "manual_resets_remaining" in bw:
+                rec.update(manual_resets_remaining=bw["manual_resets_remaining"],
+                           manual_reset_status=bw.get("manual_reset_status"), capacity_factor=factor)
             hours_left = (float(bw["reset_epoch"]) - now) / 3600.0
             H = max(MIN_PLANNING_H, hours_left - STOP_HOURS_BEFORE_RESET)
-            K = size["K"]
+            K = size["K"] * factor if size["K"] is not None else None
+            sent = sent_since(ledger_eq, pid, fetched_at) if ledger_eq and fetched_at is not None else 0.0
             rec.update(window=bw.get("window"), kind=window_kind(bw), used_pct=round(used, 2),
                        elapsed_pct=bw.get("elapsed_pct"), reset_epoch=float(bw["reset_epoch"]),
                        hours_left=round(hours_left, 2), H=round(H, 3), K=K, K_source=size["source"],
-                       K_confidence=size["confidence"])
+                       K_confidence=size["confidence"], sent_pct=round(sent / K, 3) if K else 0.0)
             if hours_left <= 0 and rec["excluded"] is None:
                 rec["excluded"] = "reading is from before the reset"
             out.append(rec)
@@ -335,7 +362,7 @@ def pools_from_reading(reading: dict[str, Any], now: float, *, unit_costs: dict[
         if r["spend_down"]:
             o = 0.0                                      # the grant is self-metered: no use outside the provider
         else:
-            o = max(0.0, float(owner_pct_h.get(r["pool"], 0.0))) * H
+            o = max(0.0, float(owner_pct_h.get(r["pool"], 0.0))) * H / r.get("capacity_factor", 1)
             if r["pool"] in band_ids:
                 o += band_pct_h * H
         g = max(0.0, float(forced_eq_h.get(r["pool"], 0.0))) * H / K
@@ -443,9 +470,128 @@ def owner_direct_rates(history: list[tuple[float, str, str, float]], ledger: lis
         if span_h < min_span_h:
             continue
         moved = max(0.0, seg[-1][1] - seg[0][1])
-        explained = sum(e for ts, p, e in ledger if p == pid and seg[0][0] < ts <= seg[-1][0]) / K
+        explained = sum(row[2] for row in ledger if row[1] == pid and seg[0][0] < row[0] <= seg[-1][0]) / K
         out[pid] = round(max(0.0, moved - explained) / span_h, 4)
     return out
+
+
+def ledger_index(rows: list[tuple]) -> dict[str, tuple[list[float], list[float]]]:
+    """{pool id: (timestamps ascending, running $-eq totals)} of ledger rows (ts, lane, $-eq[, model]): a row counts
+    against its lane's main pool, and a Fable row against the account's Fable week too (that work moves both meters).
+    sent_since reads it in O(log n) per decision."""
+    by: dict[str, list[tuple[float, float]]] = {}
+    for row in rows:
+        ts, lane, e = float(row[0]), str(row[1]), float(row[2])
+        model = str(row[3]) if len(row) > 3 and row[3] is not None else ""
+        for pid in [pool_key(lane, "all")] + ([f"{lane}:fable"] if "fable" in model.lower() else []):
+            by.setdefault(pid, []).append((ts, e))
+    out: dict[str, tuple[list[float], list[float]]] = {}
+    for pid, pts in by.items():
+        pts.sort()
+        total, cum = 0.0, [0.0]
+        for _ts, e in pts:
+            total += e
+            cum.append(total)
+        out[pid] = ([ts for ts, _e in pts], cum)
+    return out
+
+
+def sent_since(index: dict[str, tuple[list[float], list[float]]] | None, pid: str, since: float) -> float:
+    """$-eq of pool `pid`'s ledger rows sent AFTER `since` (a reading's fetched_at), from ledger_index. 0 for a pool the
+    ledger has no rows for (Cursor: a stateless vendor lane writes none; it is sized from its routes rows instead)."""
+    got = (index or {}).get(pid)
+    if not got:
+        return 0.0
+    ts, cum = got
+    k = bisect.bisect_right(ts, float(since))
+    return max(0.0, cum[-1] - cum[k])
+
+
+def stop_line(p: dict[str, Any]) -> float:
+    """The router's own stop line for a pool, in % of its window, the one the live split weighs room to (review round
+    1 of the split: never a line of its own, so the pools it leaves without room are exactly the ones the router's
+    availability rules refuse). A spend-down pool's reading makes 100 % its stop line (api_credits.window_numbers);
+    every other pool stops where manual_resets.spent does: SURELY_FULL (99 %), or 100 % while the owner holds a manual
+    reset credit for it (owner 2026-12-02, manual_resets.stop_pct)."""
+    if p.get("spend_down"):
+        return 100.0
+    from cortados_router.manual_resets import SURELY_FULL, stop_pct
+    return stop_pct({"manual_resets_remaining": p.get("manual_resets_remaining")}, SURELY_FULL)
+
+
+def _row_weight(r: dict[str, Any]) -> float:
+    return weighted_tokens(r.get("tok_input"), r.get("tok_output"), r.get("tok_cache_read"), r.get("tok_cache_write"))
+
+
+def cost_factors(rows: list[dict[str, Any]]) -> dict[str, float]:
+    """{lane: weighted tokens one conversation takes there ÷ the average pool's} from flexible routes rows. Compared
+    within the same band and shape (one turn or more), over the same mix for every vendor, because harder work goes to
+    some pools only; a thin cell is drawn to its average. Accounts of one vendor share a figure. A vendor with under
+    COST_MIN_ROWS conversations is left out (its list price stands)."""
+    cells: dict[tuple[Any, bool], dict[str, list[float]]] = {}
+    lanes: dict[str, set[str]] = {}
+    for r in rows:
+        v = base_lane(r["lane"])
+        lanes.setdefault(v, set()).add(r["lane"])
+        c = cells.setdefault((r.get("band"), (r.get("tok_turns") or 1) > 1), {}).setdefault(v, [0.0, 0.0])
+        c[0] += 1
+        c[1] += _row_weight(r)
+    total = sum(w for by in cells.values() for _n, w in by.values())
+    out: dict[str, float] = {}
+    for v, ids in lanes.items():
+        if total <= 0 or sum(by[v][0] for by in cells.values() if v in by) < COST_MIN_ROWS:
+            continue
+        expected = 0.0
+        for by in cells.values():
+            n = sum(c[0] for c in by.values())
+            mean = sum(c[1] for c in by.values()) / n
+            mine = by.get(v, [0.0, 0.0])
+            expected += n * (mine[1] + COST_MIN_ROWS * mean) / (mine[0] + COST_MIN_ROWS)
+        for lane in ids:
+            out[lane] = round(min(4.0, max(0.25, expected / total)), 4)
+    return out
+
+
+def _routed_freely(r: dict[str, Any]) -> bool:
+    """A subscription row the router chose the pool of (not a pin, not degraded, not local) and that has tokens."""
+    return bool(r.get("lane") and not r["lane"].startswith("local") and not r.get("degraded")
+                and r.get("band") != "pin" and r.get("engine") != "pin" and _row_weight(r) > 0)
+
+
+def room_per_h(p: dict[str, Any], price: float, cost_factor: float, stop_pct: float) -> float:
+    """How many average requests a pool can still afford per hour until its reset (owner 2026-12-03):
+        share = % of the pool one request uses = its $-eq on the model this pool would run it on ÷ K
+        room  = (stop line − used %) ÷ share ÷ hours to reset
+    `p` is a pools_from_reading record. Only the ratio between pools matters, so the request is one million weighted
+    tokens on the average pool, `cost_factor` times that here. 0 past the stop line or behind a 5-hour gate.
+    The used % is the reading's plus what the ledger shows sent since it (`sent_pct`), and the hours are the reading's
+    OWN horizon (its reset minus its sample time, less the stop hour; never shorter than the current one): the room a
+    reading proves is the room at its time less what we sent since, so a held or old reading never gains room as its
+    reset nears (review round 1 of the split, finding 2)."""
+    if (p.get("gate") or {}).get("gated"):
+        return 0.0
+    share = (eq_usd(price, 1e6) or 0.0) * cost_factor / p["K"]
+    if share <= 0:
+        return 0.0
+    used = float(p["used_pct"]) + float(p.get("sent_pct") or 0.0)
+    hours = float(p["H"])
+    fetched, reset = p.get("fetched_at"), p.get("reset_epoch")
+    if isinstance(fetched, (int, float)) and not isinstance(fetched, bool) and reset is not None:
+        hours = max(hours, MIN_PLANNING_H, (float(reset) - float(fetched)) / 3600.0 - STOP_HOURS_BEFORE_RESET)
+    return max(0.0, stop_pct - used) / share / hours
+
+
+def paced_share(lane: str, needed_eq_h: float, demand: dict[str, Any]) -> float | None:
+    """The share of the flexible conversations `lane` needs to absorb `needed_eq_h` (owner 2026-12-03: the API grant's
+    plan), None when no work was measured. With COST_MIN_ROWS conversations there in the last 24 h: the share it had,
+    scaled by how far its $-eq fell short (what lands there can cost a tenth of the average conversation, so the average
+    would never catch up). Before that: the plan's $-eq over all the flexible $-eq."""
+    rows = demand.get("flex_rows") or {}
+    mine, got = rows.get(lane, 0), float((demand.get("flex_absorbing_eq_h") or {}).get(lane) or 0.0)
+    if mine >= COST_MIN_ROWS and got > 0:
+        return mine / sum(rows.values()) * needed_eq_h / got
+    total = float(demand.get("flex_eq_h") or 0.0)
+    return needed_eq_h / total if total > 0 else None
 
 
 def demand_from_routes(rows: list[dict[str, Any]], prices: dict[str, float], now: float,
@@ -458,6 +604,7 @@ def demand_from_routes(rows: list[dict[str, Any]], prices: dict[str, float], now
       absorbing_eq_h   per pool, everything actually routed onto it;
       flex_absorbing_eq_h  per pool, the flexible part of it (the rows counted in flex_eq_h): what projected_pct adds,
                        since owner_band and forced are already in the baseline;
+      flex_rows        per pool, how many conversations those were (paced_share);
       rows / unpriced  counts (an unpriced model's tokens are left out and counted, never priced by a guess).
     Priced at the chosen model (the shadow log does not keep the base model of every call yet; §8.5 caveat)."""
     since = now - hours * 3600
@@ -466,6 +613,7 @@ def demand_from_routes(rows: list[dict[str, Any]], prices: dict[str, float], now
     forced: dict[str, float] = {}
     absorbing: dict[str, float] = {}
     flex_abs: dict[str, float] = {}
+    flex_rows: dict[str, int] = {}
     n = unpriced = 0
     for r in rows:
         ts = r.get("ts")
@@ -502,10 +650,11 @@ def demand_from_routes(rows: list[dict[str, Any]], prices: dict[str, float], now
         else:
             flex += e
             flex_abs[lane] = flex_abs.get(lane, 0.0) + e
+            flex_rows[lane] = flex_rows.get(lane, 0) + 1
     return {"flex_eq_h": round(flex / span, 4), "owner_band_eq_h": round(owner / span, 4),
             "forced_eq_h": {k: round(v / span, 4) for k, v in forced.items()},
             "absorbing_eq_h": {k: round(v / span, 4) for k, v in absorbing.items()},
-            "flex_absorbing_eq_h": {k: round(v / span, 4) for k, v in flex_abs.items()},
+            "flex_absorbing_eq_h": {k: round(v / span, 4) for k, v in flex_abs.items()}, "flex_rows": flex_rows,
             "rows": n, "unpriced": unpriced, "hours": hours}
 
 
@@ -530,7 +679,7 @@ def _routes_rows(db: Path, since: float) -> list[dict[str, Any]]:
         if not cols:
             return []
         want = ["ts", "lane", "model", "band", "degraded", "engine", "band_window", "office_run",
-                "tok_input", "tok_output", "tok_cache_read", "tok_cache_write"]
+                "tok_input", "tok_output", "tok_cache_read", "tok_cache_write", "tok_turns"]
         sel = ", ".join(k if k in cols else f"NULL AS {k}" for k in want)
         c.row_factory = sqlite3.Row
         return [dict(r) for r in c.execute(f"SELECT {sel} FROM routes WHERE ts >= ?", (since,))]
@@ -538,7 +687,8 @@ def _routes_rows(db: Path, since: float) -> list[dict[str, Any]]:
         c.close()
 
 
-def _ledger_rows(db: Path, since: float, prices: dict[str, float]) -> list[tuple[float, str, float]]:
+def _ledger_rows(db: Path, since: float, prices: dict[str, float]) -> list[tuple[float, str, float, str]]:
+    """(ts, lane, $-eq, model) of the provider's ledger rows after `since` that have a priced model."""
     if not db.exists():
         return []
     c = _ro(db)
@@ -553,7 +703,7 @@ def _ledger_rows(db: Path, since: float, prices: dict[str, float]) -> list[tuple
                 "FROM usage WHERE ts > ?", (since,)):
             e = eq_usd(prices.get(str(model or "")), weighted_tokens(i, o, cr, cw))
             if e is not None and ln:
-                out.append((float(ts), str(ln), e))
+                out.append((float(ts), str(ln), e, str(model or "")))
         return out
     finally:
         c.close()
@@ -614,24 +764,36 @@ def inputs(home: Path, reading: dict[str, Any], prices: dict[str, float], unit_c
 def _read_inputs(files: tuple[Path, Path, Path], reading: dict[str, Any], prices: dict[str, float],
                  unit_costs: dict[str, Any], cfg: dict[str, Any], now: float) -> dict[str, Any]:
     errors: list[str] = []
+    costs: dict[str, float] = {}
+    rows: list[dict[str, Any]] = []
     try:
-        demand = demand_from_routes(_routes_rows(files[0], now - DEMAND_HOURS * 3600), prices, now)
+        rows = _routes_rows(files[0], now - COST_HOURS * 3600)
+        demand = demand_from_routes(rows, prices, now)
+        costs = cost_factors([r for r in rows if _routed_freely(r)])
     except Exception as exc:
         errors.append(f"routes: {type(exc).__name__}")
         demand = demand_from_routes([], prices, now)
     owner: dict[str, float] = {}
+    ledger_eq: dict[str, tuple[list[float], list[float]]] = {}
     try:
         since = now - OWNER_MAX_SPAN_H * 3600
+        ledger = _ledger_rows(files[1], since, prices)
+        # What each pool was sent after its reading (pools_from_reading). Cursor writes no ledger row (a stateless vendor
+        # lane): its routes rows are the record, as in unitcost.
+        from cortados_router.unitcost import ROUTES_TOKEN_LANES
+        sent = [(r["ts"], r["lane"], eq_usd(prices.get(str(r["model"] or "")), _row_weight(r)), r["model"])
+                for r in rows if base_lane(r["lane"] or "") in ROUTES_TOKEN_LANES]
+        ledger_eq = ledger_index(ledger + [x for x in sent if x[2]])
         sizes = {}
         for lane, v in ((reading or {}).get("lanes") or {}).items():
             if isinstance(v, dict) and base_lane(lane) not in SPEND_DOWN_LANES:
                 k = pool_size(lane, "all", v, unit_costs, cfg)["K"]
                 if k:
                     sizes[lane] = k
-        owner = owner_direct_rates(_history_rows(files[2], since), _ledger_rows(files[1], since, prices), sizes, now)
+        owner = owner_direct_rates(_history_rows(files[2], since), ledger, sizes, now)
     except Exception as exc:
         errors.append(f"owner: {type(exc).__name__}")
-    return {"demand": demand, "owner_pct_h": owner, "errors": errors}
+    return {"demand": demand, "owner_pct_h": owner, "errors": errors, "cost_factor": costs, "ledger_eq": ledger_eq}
 
 
 def table_lines(pools: list[dict[str, Any]]) -> list[str]:

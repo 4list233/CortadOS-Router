@@ -1,4 +1,6 @@
 """Provider-owned timeout resolution; standalone shims receive these resolved values explicitly."""
+import math
+
 from cortados_router.compat import getenv
 
 
@@ -16,6 +18,14 @@ CALL_SLACK_S = positive("CORTADOS_PROVIDER_CALL_SLACK_S", 120)
 ABORT_TIMEOUT_S = 120.0
 # The CLI starts its timer before the shim: cover process startup/scheduling as well as abort completion.
 CLI_SLACK_S = 120.0
+
+
+def client_wait_s(tokens):
+    """How long Claude Code waits for one attempt of a safety check of `tokens` input tokens, the one place this is
+    derived: 60 s up to 50k tokens, 10 s more for each further 50k begun, at most 120 s (read from 2.1.336,
+    docs/CODEX-BURST-LIMIT.md "What the client waits"). A moved one-shot's replacement is not kept past it: nobody is
+    left to read its answer."""
+    return min(120.0, 60.0 + 10.0 * max(0, math.ceil((tokens - 50_000) / 50_000)))
 
 
 def effective_tool_wait(idle_s, tool_wait_s):

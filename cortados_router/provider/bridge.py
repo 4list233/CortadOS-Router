@@ -14,6 +14,7 @@ import logging
 import queue
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
+from cortados_router import paths
+from cortados_router.provider import run_procs
 from cortados_router.provider.anthropic_wire import log_ids, log_safe, log_text, shown_name
 from cortados_router.provider.child_env import backend_env
 from cortados_router.provider.timeouts import (
@@ -47,6 +50,7 @@ SETTLE_S = 0.3
 # orchestrator_usage recognises by this prefix so a routed turn is not counted again as orchestrator work.
 SCRATCH_PREFIX = "cortados-bridge-"
 SCRATCH_WORK = "work"
+CLOSE_WAIT_S = 5                # how long close() lets the CLI exit on stdin EOF before SIGKILL
 logger = logging.getLogger(__name__)
 
 # The headless backend runs in an empty scratch dir on the provider's machine, and its CLI tells the model so: Claude
@@ -73,6 +77,48 @@ SCRATCH_REFUSED = ("cortados: not run. This call names {name}, the relay backend
 # not retry it on a fallback model; the CLI's own detector also reads an assistant frame with stop_reason "refusal",
 # which run_turn checks as well. This bridge passes no --fallback-model, so a refusal always reaches it.
 REFUSAL_EVENT = "model_refusal_no_fallback"
+
+# What the CLI names the API errors that no retry can help, the ONE classification both error paths read. A used-up quota
+# (QUOTA_ERRORS, an assistant frame's `error`) is raised with the message quota_move.exhausted matches, so the server's
+# quota fallback can move the turn to another subscription. Every limit (LIMIT_ERRORS, or the result's HTTP status) and
+# the API's own policy blocks (`api_error`) are a BridgeError, never a TurnError, so the cache-marker retry
+# (Registry.run_unmarked) never repeats one. Seen on 2.1.336 with a local stub.
+QUOTA_ERRORS = ("rate_limit", "rate_limit_error", "usage_limit")
+LIMIT_ERRORS = QUOTA_ERRORS + ("billing_error",)
+LIMIT_STATUSES = (402, 429)
+POLICY_ERRORS = ("safety_monitor_blocked", "dlp_request_denied")
+
+# Accounts (config_dir; None = the default login) whose last turn with a provider-owned cache marker
+# (anthropic_wire.classifier_prompt) failed and then worked without it, and until when no marker is sent on them. The
+# CLI's own markers leave no spare one (the API allows four), so a CLI update can cause this. 15 minutes: a lasting
+# refusal then costs one extra rejected call per account each time, a passing error at most 15 minutes of cache savings.
+MARKER_PAUSE_S = 15 * 60
+_marker_refused: dict[str | None, float] = {}
+
+
+def marker_allowed(config_dir: str | None) -> bool:
+    return time.monotonic() >= _marker_refused.get(config_dir, 0.0)
+
+
+def pause_marker(config_dir: str | None) -> None:
+    _marker_refused[config_dir] = time.monotonic() + MARKER_PAUSE_S
+    logger.warning("cortados bridge: a side query failed with its cache marker and worked without it; none is sent on "
+                   "Claude account %s for %d minutes", log_safe(Path(config_dir).name if config_dir else "default"),
+                   MARKER_PAUSE_S // 60)
+
+
+def exit_text(code: Any) -> str:
+    """A backend's returncode for a log line: which signal ended it, when one did."""
+    if code is None:
+        return "running"
+    if not isinstance(code, int):
+        return "unknown"
+    if code >= 0:
+        return f"code {code}"
+    try:
+        return f"signal {-code} ({signal.Signals(-code).name})"
+    except ValueError:
+        return f"signal {-code}"
 
 
 def names_scratch(args: Any, scratch: Path) -> bool:
@@ -110,14 +156,30 @@ class BridgeError(RuntimeError):
     """The CLI died, timed out or reported an error; the server answers 502 (or 409 for a lost session)."""
 
 
+class TurnError(BridgeError):
+    """The backend answered a turn with an error, or exited during it. Never a refusal, a rate limit or a used-up quota."""
+
+
 class ToolWaitExpired(BridgeError):
     """The client did not return a tool result inside its post-reply window."""
 
 
-def write_line(proc: subprocess.Popen, line: str, timeout: float, who: str) -> None:
+class ThrottledTurn(BridgeError):
+    """A tool-less one-shot the backend's vendor rate-limited (`kind` "rate_limit"), had no capacity for ("capacity") or
+    left without any event for too long ("stall"), given up on by the bridge instead of waiting out the CLI's own
+    retries. Never a refusal, a used-up quota or a TurnError: the server's quota fallback (quota_move) serves the turn
+    once on another route that qualifies, with the refused `model` kept out. Raised today by codex_bridge only."""
+
+    def __init__(self, kind: str, model: str, message: str):
+        super().__init__(message)
+        self.kind, self.model = kind, model
+
+
+def write_line(proc: subprocess.Popen, line: str, timeout: float, who: str, *, conversation_id: str) -> None:
     """Write one line to a child's stdin under a deadline. A child that stops reading stdin would block the write
     forever once the pipe buffer fills, so the write runs on its own thread and the child is killed if it misses the
     deadline. The one owner of that rule for both bridges (the Claude CLI and the Codex app-server)."""
+    started = time.monotonic()
     failed: list[BaseException] = []
 
     def write():
@@ -131,6 +193,8 @@ def write_line(proc: subprocess.Popen, line: str, timeout: float, who: str) -> N
     writer.start()
     writer.join(max(timeout, 0))
     if writer.is_alive():
+        logger.warning("conversation %s: backend SIGKILL reason=input-write-timeout elapsed=%.3fs",
+                       conversation_id[:8], time.monotonic() - started)
         proc.kill()
         raise BridgeError(f"{who} did not read its input within {timeout:.0f}s; killed")
     if failed:
@@ -166,16 +230,24 @@ class BridgeSession:
         # independent of the shim's abort, which may never be sent if the shim dies with its owner.
         self._exited = False
         self._closing = False
+        self._exit_logged = False
         self._exit_handler: Callable[[Any], None] | None = None
         self.dir = Path(tempfile.mkdtemp(prefix=SCRATCH_PREFIX, dir=scratch_root))
         self._stderr = None
         prefix = [claude_bin] if isinstance(claude_bin, str) else list(claude_bin)   # a list lets tests run a fake CLI
         try:
             (self.dir / SCRATCH_WORK).mkdir()
+            # A tool-less session is one call on its own CLI, so it can only reuse a cache another CLI wrote: its system
+            # prompt must not name this CLI's random directory (docs/SIDE-QUERY-CACHE.md). With tools it must: the model
+            # can aim a call at that path.
+            named = self.dir if tools else self.dir.with_name(SCRATCH_PREFIX + "<random>")
+            # The marker of anthropic_wire.classifier_prompt lasts 5 minutes and the API refuses a longer one after it.
+            # The CLI's own last 5 minutes by default; this keeps them so if that default changes.
+            settings = {"disableAllHooks": True, **({} if tools else {"promptCacheTtl": "5m"})}
             args = prefix + ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-                    "--tools", "", "--setting-sources", "", "--settings", json.dumps({"disableAllHooks": True}),
+                    "--tools", "", "--setting-sources", "", "--settings", json.dumps(settings),
                     "--system-prompt", (system or "You are a helpful assistant.") + "\n\n"
-                    + SCRATCH_NOTE.format(work=self.dir / SCRATCH_WORK)]
+                    + SCRATCH_NOTE.format(work=named / SCRATCH_WORK)]
             if tools:
                 (self.dir / "tools.json").write_text(json.dumps(tools))
                 (self.dir / "mcp.json").write_text(json.dumps({"mcpServers": {BRIDGE_SERVER: {
@@ -186,6 +258,8 @@ class BridgeSession:
                             "CORTADOS_PROVIDER_TURN_TIMEOUT_S": str(TURN_TIMEOUT_S),
                             "CORTADOS_PROVIDER_CALL_SLACK_S": str(CALL_SLACK_S),
                             "CORTADOS_PROVIDER_ABORT_TIMEOUT_S": str(ABORT_TIMEOUT_S),
+                            # Outside the scratch dir, which close() deletes: why the shim killed its CLI must outlive it.
+                            "CORTADOS_PROVIDER_SHIM_LOG": str(paths.state_dir() / "logs" / "mcp-shim.log"),
                             # The shim's deadline, verbatim from timeouts.py (the same constant MCP_TOOL_TIMEOUT
                             # below is derived from), so the two can never drift apart.
                             "CORTADOS_PROVIDER_CALL_TIMEOUT_S": repr(CALL_TIMEOUT_S)}}}}))
@@ -207,6 +281,7 @@ class BridgeSession:
                 self._stderr.close()
             shutil.rmtree(self.dir, ignore_errors=True)
             raise BridgeError(f"cannot start {prefix[0]!r} as the headless Claude CLI: {exc}") from exc
+        run_procs.track(self.proc, "claude")            # ended with its run, published or not (docs/RUN-ENDED.md)
         threading.Thread(target=self._read_stdout, daemon=True, name=f"cortados-bridge-{self.id[:8]}").start()
 
     # ------------------------------------------------------------------ CLI side
@@ -244,7 +319,7 @@ class BridgeSession:
         """Write one user message, under write_line's deadline rule."""
         self.last_used = time.time()
         write_line(self.proc, json.dumps({"type": "user", "message": {"role": "user", "content": content}}) + "\n",
-                   timeout, "the headless CLI")
+                   timeout, "the headless CLI", conversation_id=self.id)
 
     # ------------------------------------------------------------------ shim side
     def wait_result(self, tool_use_id: str, timeout: float) -> dict[str, Any]:
@@ -304,6 +379,8 @@ class BridgeSession:
         "refusal"), so the server can apply its refusal fallback; otherwise "end_turn" or "tool_use"."""
         blocks: list[dict[str, Any]] = []
         refused = False
+        quota_refused = False                            # QUOTA_ERRORS: the server's quota fallback may move the turn
+        limited = False                                  # LIMIT_ERRORS / LIMIT_STATUSES / POLICY_ERRORS: no retry helps
         usage: dict[str, int] = {}
         pending: set[str] = set()                        # tool_use ids of this turn, not yet answered
         blocked_on: str | None = None
@@ -318,7 +395,8 @@ class BridgeSession:
                     return blocks, "tool_use", usage
                 raise BridgeError(f"the headless CLI produced nothing for {timeout:.0f}s")
             if kind == "exit":
-                raise BridgeError(f"the headless CLI exited with code {item}; see {self.dir / 'stderr.log'}")
+                raise (BridgeError if refused or limited else TurnError)(
+                    f"the headless CLI exited with code {item}; see {self.dir / 'stderr.log'}")
             if kind == "call":
                 if item in pending:
                     blocked_on = item
@@ -333,8 +411,10 @@ class BridgeSession:
             if ev.get("type") == "system" and ev.get("subtype") == REFUSAL_EVENT:
                 refused = True
             if ev.get("type") == "assistant":
+                quota_refused = quota_refused or ev.get("error") in QUOTA_ERRORS
                 msg = ev.get("message") or {}
                 usage = msg.get("usage") or usage
+                limited = limited or ev.get("error") in LIMIT_ERRORS
                 if msg.get("stop_reason") == "refusal":
                     refused = True
                 for b in msg.get("content") or []:
@@ -392,9 +472,13 @@ class BridgeSession:
                     # A refusal is the model's answer, not a backend failure, even when the CLI marks the result an
                     # error: the conversation stays usable and the server decides what the client sees.
                     return blocks, "refusal", usage or ev.get("usage") or {}
+                if quota_refused:                       # a BridgeError, never a TurnError: quota_move.exhausted reads it
+                    raise BridgeError("the headless CLI reported an error: usage_limit_reached")
                 if ev.get("is_error"):
-                    raise BridgeError("the headless CLI reported an error: "
-                                      f"{log_text(ev.get('result') or ev.get('subtype'))}")
+                    limited = (limited or ev.get("api_error_status") in LIMIT_STATUSES
+                               or ev.get("api_error") in POLICY_ERRORS)
+                    raise (BridgeError if limited else TurnError)(
+                        f"the headless CLI reported an error: {log_text(ev.get('result') or ev.get('subtype'))}")
                 return blocks, "end_turn", usage or ev.get("usage") or {}
 
     # ------------------------------------------------------------------ lifecycle
@@ -402,15 +486,24 @@ class BridgeSession:
         self.bridge_token = None                        # revoked: the shim's calls are refused from here on
         with self._cv:
             self._closing = True                        # an exit we caused is not an unexpected exit
+        killed = ""
         try:
             if self.proc.poll() is None:
                 self.proc.stdin.close()
                 try:
-                    self.proc.wait(timeout=5)
+                    self.proc.wait(timeout=CLOSE_WAIT_S)
                 except subprocess.TimeoutExpired:
+                    logger.warning("cortados bridge %s: the CLI did not exit %ss after its stdin closed; "
+                                   "close() sent SIGKILL", self.id[:8], CLOSE_WAIT_S)
+                    killed = ", killed by close()"
                     self.proc.kill()
                     self.proc.wait(timeout=5)
         finally:
+            with self._cv:
+                first, self._exit_logged = not self._exit_logged, True
+            if first:                                   # close() can run twice (an abort, then the failed turn)
+                logger.info("cortados bridge %s: backend closed (exit=%s%s)", self.id[:8],
+                            exit_text(self.proc.poll()), killed)
             for pipe in (self.proc.stdin, self.proc.stdout):
                 try:
                     if pipe:
