@@ -15,11 +15,12 @@ from pathlib import Path
 from unittest import mock
 
 from cortados_router import core
-from cortados_router.provider import codex_bridge, cooldown, routing
+from cortados_router.provider import bridge, codex_bridge, cooldown, routing, timeouts
 from cortados_router.provider import server as provider_server
 from cortados_router.provider.server import ProviderServer, Registry
 from tests.provider_fakes import setUpModule, tearDownModule  # noqa: F401  (FAKE_* reach the fake CLIs, #106)
 from tests.test_codex_burst_limit import CLAUDE_ROUTE, CODEX_ROUTE, EASY, FAKE_CLAUDE, FAKE_CODEX, READ_TOOL, TOKEN
+from tests.test_side_query_cache import classifier
 
 OUTAGE = {"account/read": {"code": -32603, "message": "workspace routing discovery timed out"}}
 RUN = "t20261204000000-aaaaaaaa"
@@ -262,10 +263,181 @@ class StartFailoverTests(unittest.TestCase):
         self.assertEqual([g[0] for g in got], [200] * 7)
         self.assertEqual(len(starts), 1)                                 # the outage was discovered once
 
+    # --- #198 review, blocker 1: one attempt budget for the whole request
+    def second_start(self, then):
+        """Codex's first start meets an outage; its second start does `then` (None: starts). Returns the start count."""
+        real, starts = codex_bridge.CodexSession._handshake, []
+
+        def handshake(s, *a):
+            starts.append(s)
+            if len(starts) == 1:
+                raise bridge.BackendUnavailable("internal_error", "synthetic start outage")
+            if then is not None:
+                raise then
+            return real(s, *a)
+        p = mock.patch.object(codex_bridge.CodexSession, "_handshake", handshake)
+        p.start()
+        self.addCleanup(p.stop)
+        return starts
+
+    def three_routes(self, **extra):
+        """First Codex, then Codex account b, then Claude: a third router call would reach Claude."""
+        def router(body, client, **kw):
+            self.calls.append((body, kw))
+            return dict({1: self.first, 2: self.account_b()}.get(len(self.calls), CLAUDE_ROUTE), **extra)
+        self.reg.router = router
+
+    def assert_no_third_attempt(self, starts):
+        status, header, text = self.send({"messages": [{"role": "user", "content": "throttle: summarise"}]})
+        self.assertGreaterEqual(status, 400, text)
+        self.assertEqual((len(self.calls), len(starts)), (2, 2))
+        self.assertNotIn("claude-cli", header or "")
+        self.settled(0)
+
+    def test_a_429_on_the_lane_moved_to_is_the_answer(self):
+        # Reviewer reproduction (review198_adversarial2.py, burst): no third attempt.
+        self.three_routes()
+        self.assert_no_third_attempt(self.second_start(None))
+
+    def test_a_429_after_the_app_servers_own_outage_is_the_answer(self):
+        # Reviewer reproduction (review198_adversarial.py): the outage as the app-server itself reports it (the fake
+        # reads FAKE_CODEX_START_FAIL when its process starts, so the first backend is started under it).
+        self.three_routes()
+        starts, real = [], codex_bridge.CodexSession.__init__
+
+        def init(s, *a, **kw):
+            starts.append(s)
+            with mock.patch.dict(os.environ, {"FAKE_CODEX_START_FAIL": json.dumps(OUTAGE if len(starts) == 1 else {})}):
+                return real(s, *a, **kw)
+        with mock.patch.object(codex_bridge.CodexSession, "__init__", init):
+            self.assert_no_third_attempt(starts)
+        self.assertIn(("r-codex", "backend_start: internal_error on codex/gpt-test; moved to codex#b/gpt-test (route r-b)"),
+                      self.notes)
+
+    def test_a_login_refusal_on_the_lane_moved_to_stays_visible(self):
+        # Reviewer reproduction (review198_adversarial2.py, login): a child's side query gets no third lane either.
+        self.three_routes(side_query_fallback_allowed=True)
+        starts = self.second_start(bridge.BridgeError("synthetic login refusal"))
+        status, _, text = self.send({"model": "claude-opus-5-5", "messages": [{"role": "user", "content": "x"}]},
+                                    {provider_server.RUN_ID_HEADER: RUN})
+        self.assertEqual((status, len(self.calls), len(starts)), (502, 2, 2), text)
+        self.assertIn("synthetic login refusal", text)
+        self.settled(0)
+
+    def test_a_turn_failure_on_the_lane_moved_to_gets_no_side_query_fallback(self):
+        self.three_routes(side_query_fallback_allowed=True)
+        self.second_start(None)
+        status, _, text = self.send({"model": "claude-opus-5-5", "messages": [{"role": "user", "content": "fail"}]},
+                                    {provider_server.RUN_ID_HEADER: RUN})
+        self.assertGreaterEqual(status, 400, text)
+        self.assertEqual(len(self.calls), 2)
+
+    def test_a_safety_check_filtered_on_the_lane_moved_to_is_an_error_never_an_approval(self):
+        self.three_routes()
+        self.second_start(None)
+        status, header, text = self.send(classifier(["filter-check: may ls run?"], claude_md=False),
+                                         {provider_server.RUN_ID_HEADER: RUN})
+        self.assertGreaterEqual(status, 500, text)
+        self.assertEqual(len(self.calls), 2)
+        self.assertNotIn("echo:", text)
+        self.settled(0)
+
+    def test_without_a_start_outage_the_burst_move_is_unchanged(self):
+        status, header, text = self.send({"messages": [{"role": "user", "content": "throttle: summarise"}]})
+        self.assertEqual((status, header), (200, "claude-cli/claude-test band=R2 id=r-claude"), text)
+        self.assertEqual(len(self.calls), 2)
+
+    # --- #198 review: the start-up is bounded as a whole
+    def test_a_slow_start_moves_within_the_whole_start_bound(self):
+        self.failing({"account/read": "hang"})
+        with mock.patch.object(timeouts, "START_TOTAL_S", 1.5):
+            began = time.monotonic()
+            got = self.send(self.body())
+        self.assertLess(time.monotonic() - began, 10)
+        self.assert_moved("timeout", got)
+
+    def test_a_one_shots_first_start_leaves_part_of_its_clients_wait_for_the_move(self):
+        self.failing({"account/read": "hang"})
+        with mock.patch.object(provider_server, "ONE_SHOT_WAIT_S", 6.0), \
+                mock.patch.object(timeouts, "START_MIN_S", 0.5):
+            began = time.monotonic()
+            got = self.send({"messages": [{"role": "user", "content": "summarise"}]})
+        self.assertLess(time.monotonic() - began, 6)
+        self.assert_moved("timeout", got)
+        self.assertEqual(timeouts.first_start_s(60.0), 20.0)            # a safety check's shortest wait: 40 s left
+        self.assertEqual(timeouts.first_start_s(10_000.0), timeouts.START_TOTAL_S)
+
     def test_a_backend_that_starts_ends_the_lanes_cool_down(self):
         cooldown.note("codex", cooldown.LANE, "start")
         self.assertEqual(self.send(self.body())[0], 200)
         self.assertFalse(cooldown.cooling("codex", "gpt-test"))
+
+
+class LaneProbeTests(unittest.TestCase):
+    """#198 review, blocker 2: a lane's probe is its start-up's for as long as that runs; never two testers.
+    Times are offsets from this process's monotonic clock, which `starting` reads."""
+
+    def setUp(self):
+        cooldown.reset()
+        self.addCleanup(cooldown.reset)
+        self.t0 = time.monotonic() - 60                                        # the lane failed a minute ago
+        cooldown.note("codex", cooldown.LANE, "start", now=self.t0)
+        self.tester = object()
+        self.assertEqual(cooldown.avoid(self.tester, now=self.t0 + 60), [])    # the window is over: one probe
+        cooldown.release(self.tester, ("codex", "gpt-test"))
+
+    def others(self, after):
+        return cooldown.avoid(object(), now=self.t0 + after)
+
+    def test_the_reviewers_reproduction_admits_no_second_tester(self):
+        cooldown.reset()
+        cooldown.note("codex", cooldown.LANE, "start", now=0)
+        a, b = object(), object()
+        self.assertEqual(cooldown.avoid(a, now=60), [])
+        cooldown.release(a, ("codex", "test"))
+        self.assertEqual(cooldown.avoid(b, now=121), [("codex", cooldown.LANE)])
+
+    def test_a_running_start_keeps_the_probe_however_long_it_takes(self):
+        with mock.patch.object(cooldown, "START_PROBE_LEASE_S", 1.0):
+            cooldown.reset()
+            cooldown.note("codex", cooldown.LANE, "start", now=self.t0)
+            cooldown.avoid(self.tester, now=self.t0 + 60)
+            cooldown.release(self.tester, ("codex", "gpt-test"))
+            with cooldown.starting("codex"):
+                self.assertEqual(self.others(60 + 30), [("codex", cooldown.LANE)])    # the lease is long over
+            self.assertEqual(self.others(60 + 30), [])                                # given back at its end
+
+    def test_every_end_of_the_start_settles_the_probe(self):
+        with self.assertRaises(RuntimeError), cooldown.starting("codex"):              # a refusal: given back
+            raise RuntimeError("login refused")
+        second = object()
+        self.assertEqual(cooldown.avoid(second, now=self.t0 + 61), [])
+        cooldown.release(second, ("codex", "gpt-test"))
+        with self.assertRaises(bridge.BackendUnavailable), cooldown.starting("codex"):   # an outage: a new window
+            cooldown.note("codex", cooldown.LANE, "start", now=self.t0 + 62)
+            raise bridge.BackendUnavailable("timeout", "x")
+        self.assertEqual(self.others(70), [("codex", cooldown.LANE)])
+        with cooldown.starting("codex"):                                               # a start: the record goes
+            self.assertTrue(cooldown.clear("codex", cooldown.LANE))
+        self.assertEqual(self.others(70), [])
+
+    def test_a_decision_that_never_starts_gives_its_probe_back(self):
+        self.assertEqual(self.others(61), [("codex", cooldown.LANE)])
+        cooldown.drop_claims()
+        self.assertEqual(self.others(61), [])
+
+    def test_a_start_whose_owner_died_is_outlived(self):
+        with cooldown.starting("codex"):
+            self.assertEqual(self.others(60 + cooldown.START_HOLD_S - 5), [("codex", cooldown.LANE)])
+            self.assertEqual(cooldown.avoid(object(), now=time.monotonic() + max(cooldown.START_HOLD_S, cooldown.START_PROBE_LEASE_S) + 1), [])
+
+    def test_another_requests_start_does_not_give_the_testers_probe_back(self):
+        claims = dict(cooldown._thread_claims())
+        cooldown._thread_claims().clear()                                       # a start on another request's thread
+        with cooldown.starting("codex"):
+            pass
+        cooldown._thread_claims().update(claims)
+        self.assertEqual(self.others(61), [("codex", cooldown.LANE)])
 
 
 class LaneCooldownRoutingTests(unittest.TestCase):
@@ -307,6 +479,34 @@ class LaneCooldownRoutingTests(unittest.TestCase):
     def test_the_retrys_lane_is_avoided_without_a_cool_down(self):
         lane = self.lane(self.choose("free"))
         self.assertNotEqual(self.lane(self.choose("retry", **{routing.AVOID_LANE_KEY: lane})), lane)
+
+    def test_the_retry_keeps_off_the_services_other_accounts_while_another_service_qualifies(self):
+        cheapest = [("codex-cli", "gpt-test"), ("codex-cli#b", "gpt-test"), ("claude-cli", "claude-test")]
+        weak = set()                                    # routes whose model does not reach S1's band
+
+        def select(core_, **kw):                        # the cheapest allowed, not excluded route
+            cons = kw["constraints"]
+            off = [list(x) for x in cons.get("excluded_routes") or []]
+            for p, m in cheapest:
+                if [p, m] in [list(x) for x in cons["allowed_routes"]] and [p, m] not in off:
+                    chosen = {"lane": routing.provider_lane(p), "provider": p, "model": m,
+                              "index": 10 if (p, m) in weak else 60}
+                    return {"provider": p, "model": m, "band": "R1", "route_id": kw.get("route_id") or "r",
+                            "route": {"chosen": chosen, "required_index": 50}}
+            return {"router": "test", "error": "no route"}
+        retry = {routing.AVOID_LANE_KEY: "codex"}
+        for served, slow, want in ((cheapest, (), "claude-cli"),                      # another service qualifies
+                                   (cheapest[:2], (), "codex-cli#b"),                 # Codex is the only service
+                                   (cheapest, (cheapest[2],), "codex-cli#b")):        # Claude does not reach the band
+            with self.subTest(want=want, served=len(served), weak=slow), \
+                    mock.patch.object(routing, "served_routes", return_value=tuple(served)), \
+                    mock.patch.object(routing.execution_routing, "select", select):
+                weak.clear()
+                weak.update(slow)
+                self.assertEqual(self.choose("first")["provider"], "codex-cli")
+                r = self.choose("retry", **retry)
+                self.assertEqual(r["provider"], want)
+                self.assertNotIn("exclude_relaxed", r)
 
     def test_the_only_lane_is_still_used_and_a_pin_still_runs(self):
         free = self.choose("free")
