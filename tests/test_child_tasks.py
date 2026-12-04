@@ -11,6 +11,7 @@ import tempfile
 import textwrap
 import io
 import shutil
+import threading
 import signal
 import time
 import unittest
@@ -3295,6 +3296,179 @@ class ChildTaskTests(ChildTaskBase):
         self._only_probes(calls)
         self.assertEqual(_load(os.path.join(d, "result.json"))["child_cleanup"],
                          "pgid reused by another user's process; not signalled")
+
+    def test_killpg_refuses_a_group_id_that_is_not_a_child_group(self):
+        """#110: 0 is the caller's own process group to killpg(2) (the session that started the runner and everything
+        in it, e.g. a whole test suite), 1 is launchd, a negative is a group: none is a group we made. A planted
+        record with such a pgid must not reach os.killpg at all."""
+        with mock.patch.object(ct.os, "killpg", side_effect=AssertionError("must not signal")):
+            for pgid in (0, 1, -1, -os.getpgrp(), True, None, "0"):
+                self.assertFalse(ct._killpg(pgid, signal.SIGTERM), pgid)
+                self.assertFalse(ct._killpg(pgid, 0), pgid)
+                self.assertFalse(ct._killpg(pgid, signal.SIGKILL), pgid)
+        self.assertEqual(ct._killpg(os.getpgrp(), 0), True)        # a real id, probe only: the normal path still works
+
+    def test_stop_group_ends_when_the_group_signal_is_refused(self):
+        """#110 review: with a group id _killpg refuses (or EPERM), the child was never signalled and proc.wait() then
+        blocked the runner forever. The child itself (our unreaped Popen) is stopped instead."""
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], start_new_session=True)
+        self.addCleanup(lambda: (proc.poll() is None and proc.kill(), proc.wait()))
+        done = []
+        t = threading.Thread(target=lambda: done.append(ct._stop_group(proc, 0, 0.3)), daemon=True)
+        t.start()
+        t.join(15)
+        self.assertFalse(t.is_alive(), "_stop_group must not block when the group signal is refused")
+        self.assertEqual(done, [True])
+        self.assertIsNotNone(proc.returncode)
+
+    def test_unreaped_child_is_not_finalized_or_settled(self):
+        tid, d = self._manual_task("ok")
+        old = signal.getsignal(signal.SIGTERM)
+        self.addCleanup(signal.signal, signal.SIGTERM, old)
+        proc = mock.Mock(pid=123456, returncode=None)
+        proc.poll.return_value = None
+        attempts = []
+
+        def stop(*args):
+            attempts.append(True)
+            if len(attempts) == 1:
+                return False
+            self.assertFalse(os.path.exists(os.path.join(d, "result.json")))
+            ended.assert_not_called()
+            settle.assert_not_called()
+            removed.assert_not_called()
+            self.assertEqual(_load(os.path.join(d, "unreaped.json"))["reason"], "unreaped")
+            self.assertEqual(ct.status(tid)["phase"], "unreaped")
+            proc.returncode = -9
+            proc.poll.return_value = -9
+            return True
+
+        with mock.patch.object(ct, "_note_child", side_effect=OSError("record failed")), \
+                mock.patch.object(ct.subprocess, "Popen", return_value=proc), \
+                mock.patch.object(ct, "_stop_group", side_effect=stop), \
+                mock.patch.object(ct, "_run_ended_begin", return_value="pending") as ended, \
+                mock.patch.object(ct, "_run_ended_retry", return_value="pending"), \
+                mock.patch.object(ct.run_ended, "linger"), \
+                mock.patch.object(ct, "_settle_workspace", return_value=None) as settle, \
+                mock.patch.object(ct, "_remove_settings", return_value=True) as removed:
+            ct._run(d)
+        self.assertGreaterEqual(len(attempts), 2, "the runner must retain ownership until reaped")
+        res = _load(os.path.join(d, "result.json"))
+        self.assertTrue(res["unreaped"])
+        self.assertEqual(ct.classify(res), "failed")
+        self.assertEqual(res["exit_code"], -9)
+
+    def _run_unreaped(self, tid, d, stops, write=None):
+        """ct._run with a child whose stop attempts answer `stops` in turn (an exception is raised); until the last one
+        nothing of the run may be finalized. Returns (stop attempts, _settle_workspace mock)."""
+        old = signal.getsignal(signal.SIGTERM)
+        self.addCleanup(signal.signal, signal.SIGTERM, old)
+        proc = mock.Mock(pid=123456, returncode=None)
+        proc.poll.return_value = None
+        attempts = []
+
+        def stop(*args):
+            self.assertFalse(os.path.exists(os.path.join(d, "result.json")))
+            for m in (ended, settle, removed):
+                m.assert_not_called()
+            answer = stops[len(attempts)]
+            attempts.append(answer)
+            if isinstance(answer, Exception):
+                raise answer
+            if answer:
+                proc.returncode = -9
+                proc.poll.return_value = -9
+            return answer
+
+        with mock.patch.object(ct, "_note_child", side_effect=OSError("record failed")), \
+                mock.patch.object(ct.subprocess, "Popen", return_value=proc), \
+                mock.patch.object(ct, "_stop_group", side_effect=stop), \
+                mock.patch.object(ct, "_write_json", side_effect=write or ct._write_json), \
+                mock.patch.object(ct, "_run_ended_begin", return_value="pending") as ended, \
+                mock.patch.object(ct, "_run_ended_retry", return_value="pending"), \
+                mock.patch.object(ct.run_ended, "linger"), \
+                mock.patch.object(ct, "_settle_workspace", return_value=None) as settle, \
+                mock.patch.object(ct, "_remove_settings", return_value=True) as removed:
+            ct._run(d)
+        return attempts, settle
+
+    def test_a_failed_unreaped_marker_write_does_not_end_supervision(self):
+        tid, d = self._manual_task("ok")
+        real, fails = ct._write_json, []
+
+        def write(path, obj):
+            if os.path.basename(path) == "unreaped.json":
+                fails.append(path)
+                raise OSError(28, "No space left on device")
+            return real(path, obj)
+        attempts, settle = self._run_unreaped(tid, d, [False, False, True], write)
+        self.assertEqual(attempts, [False, False, True])
+        self.assertGreaterEqual(len(fails), 2, "the marker is tried again while the child is unreaped")
+        res = _load(os.path.join(d, "result.json"))
+        self.assertTrue(res["unreaped"])
+        self.assertIn("No space left", res["unreaped_marker_error"])
+        self.assertEqual((ct.classify(res), res["exit_code"]), ("failed", -9))
+        self.assertIs(settle.call_args.kwargs["unreaped"], True)        # held without the marker too
+        with open(str(ct.paths.state_dir() / ct.EVENT_LOG)) as f:
+            logged = [json.loads(line) for line in f]
+        self.assertEqual([e["task_id"] for e in logged if e["event"] == "task_unreaped_marker_failed"], [tid])
+
+    def test_a_marker_write_that_recovers_is_kept(self):
+        tid, d = self._manual_task("ok")
+        real, fails = ct._write_json, []
+
+        def write(path, obj):
+            if os.path.basename(path) == "unreaped.json" and not fails:
+                fails.append(path)
+                raise OSError(28, "No space left on device")
+            return real(path, obj)
+        self._run_unreaped(tid, d, [False, False, True], write)
+        self.assertEqual(_load(os.path.join(d, "unreaped.json"))["reason"], "unreaped")
+
+    def test_a_failing_stop_attempt_does_not_end_supervision(self):
+        tid, d = self._manual_task("ok")
+        attempts, _ = self._run_unreaped(tid, d, [OSError("kill failed"), OSError("kill failed"), True])
+        self.assertEqual(len(attempts), 3)
+        self.assertTrue(_load(os.path.join(d, "result.json"))["unreaped"])
+
+    def test_an_unreaped_incident_without_its_marker_is_held(self):
+        tid, d = self._manual_task("ok")
+        spec = _load(os.path.join(d, "cmd.json"))
+        spec["workspace_root"] = self.work
+        ct._write_json(os.path.join(d, "cmd.json"), spec)
+        ct._write_json(os.path.join(d, "workspace.json"), {"state": "active", "path": self.work})
+        with mock.patch.object(ct, "_stack_push") as push, \
+                mock.patch.object(ct.workspaces, "settle", return_value={"state": "held"}) as settle, \
+                mock.patch.object(ct.workspaces, "update_index"):
+            ct._settle_workspace(d, unreaped=True)
+        push.assert_not_called()
+        self.assertTrue(settle.call_args.kwargs["writers_alive"]())
+
+    def test_unreaped_incident_never_auto_pushes_or_archives(self):
+        tid, d = self._manual_task("ok")
+        spec = _load(os.path.join(d, "cmd.json"))
+        spec["workspace_root"] = self.work
+        ct._write_json(os.path.join(d, "cmd.json"), spec)
+        ct._write_json(os.path.join(d, "workspace.json"), {"state": "active", "path": self.work})
+        ct._write_json(os.path.join(d, "unreaped.json"), {"reason": "unreaped"})
+        with mock.patch.object(ct, "_stack_push") as push, \
+                mock.patch.object(ct.workspaces, "settle", return_value={"state": "held"}) as settle, \
+                mock.patch.object(ct.workspaces, "update_index"):
+            self.assertEqual(ct._settle_workspace(d)["state"], "held")
+        push.assert_not_called()
+        self.assertTrue(settle.call_args.kwargs["writers_alive"]())
+
+    def test_stop_group_wait_is_bounded_when_the_child_cannot_be_reaped(self):
+        class Stuck:
+            pid, returncode = 0, None
+            def poll(self): return None
+            def terminate(self): pass
+            def kill(self): pass
+            def wait(self, timeout=None):
+                if timeout is None:
+                    raise AssertionError("an unbounded wait")
+                raise subprocess.TimeoutExpired("claude", timeout)
+        self.assertIs(ct._stop_group(Stuck(), 0, 0.1), False)
 
     def test_ps_by_absolute_path(self):
         self.assertTrue(os.path.isabs(ct.PS))

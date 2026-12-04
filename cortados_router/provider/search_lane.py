@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import sys
 import math
 import os
 import selectors
@@ -23,7 +24,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from cortados_router.provider import bridge
+from cortados_router.provider import bridge, run_procs
 
 # The one-shot search CLI's scratch dir prefix (tempfile adds a random suffix). Its transcript, on the default login,
 # lands under ~/.claude/projects/<slug of that dir>/; orchestrator_usage skips it by this prefix (provider work).
@@ -211,7 +212,9 @@ def _run_cli(cmd: list[str], *, cwd: str, env: dict[str, str], timeout: float) -
                              stderr=subprocess.PIPE, start_new_session=True)
     except OSError as exc:
         raise SearchFailed("start_failed", str(exc)) from None
-    deadline = time.monotonic() + timeout
+    run_procs.track(p, "search")                    # ended with its run (docs/RUN-ENDED.md)
+    started = time.monotonic()
+    deadline = started + timeout
     bufs = {"stdout": bytearray(), "stderr": bytearray()}
     caps = {"stdout": STDOUT_CAP, "stderr": STDERR_CAP}
     failure = None
@@ -242,6 +245,11 @@ def _run_cli(cmd: list[str], *, cwd: str, env: dict[str, str], timeout: float) -
             if failure is not None:
                 break
     finally:
+        # Stateless children have no conversation id; the owned pid correlates signals without exposing argv.
+        reason = ("deadline" if failure == "deadline" else "output-too-large" if failure is not None
+                  else "exception-cleanup" if sys.exc_info()[0] is not None else "cleanup")
+        logger.warning("search backend pid=%s: SIGKILL reason=%s elapsed=%.3fs",
+                       p.pid, reason, time.monotonic() - started)
         # Each step is guarded on its own, so one failing (a selector close error, an interrupted wait) can neither
         # skip the kill and reap nor leave either pipe open.
         for step in ((sel.close if sel is not None else None), lambda: _kill_group(p), p.wait,

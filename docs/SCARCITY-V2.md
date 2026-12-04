@@ -24,6 +24,8 @@ turn-cost sensitivity and the distinction between budget share and routing share
 Design 2026-11-24 (branch `scarcity-v2-design`, on top of #143). The replay script is `scripts/scarcity_v2_replay.py`;
 it runs offline on a read-only copy of the router's state.
 
+Manual-reset credits (2026-12-02): [MANUAL-RESETS.md](MANUAL-RESETS.md) documents the live per-pool config, remaining enlarged capacity, observed consumption, raw vendor stop line and unapplied Air config draft. Both static pacing and this controller use the same projection; the controller flag remains off.
+
 **Build status (2026-11-29, branch `scarcity-v2-controller`, routing table v24; equal-pace stage 3 built 2026-12-01,
 branch `sv2-equal-pace-controller`, routing table v25, flag still off: see "Equal pace" → "What changes in the
 controller").** Step 4 shipped earlier. Steps 1–3:

@@ -99,11 +99,11 @@ class ParsingTests(unittest.TestCase):
 
     def test_mentions_is_whole_token(self):
         self.assertTrue(tc.mentions("see `foo-bar` here", "foo-bar"))
-        self.assertFalse(tc.mentions("branch foo-bar, then", "foo-bar"))
+        self.assertTrue(tc.mentions("branch foo-bar, then", "foo-bar"))
         self.assertFalse(tc.mentions("see foo-bar-baz", "foo-bar"))
         self.assertFalse(tc.mentions("see foo", "foo-bar"))
         self.assertFalse(tc.mentions("fix/teacher-identity-two", "fix/teacher-identity"))
-        self.assertFalse(tc.mentions("tag fix/teacher-identity.", "fix/teacher-identity"))
+        self.assertTrue(tc.mentions("tag fix/teacher-identity.", "fix/teacher-identity"))
         for suffix in ("+bar", "@bar", "=bar", "$bar"):
             self.assertFalse(tc.mentions("see foo" + suffix, "foo"))
             self.assertTrue(tc.mentions("see foo" + suffix, "foo" + suffix))
@@ -118,10 +118,12 @@ class ParsingTests(unittest.TestCase):
                 self.assertFalse(tc.mentions("bar" + char + "foo", "foo"))
                 self.assertTrue(tc.mentions(longer, longer))
 
-    def test_mentions_sentence_punctuation_is_conservative(self):
-        for text in ("foo.", "foo,", "foo, then", "foo!"):
+    def test_mentions_sentence_punctuation(self):
+        for text in ("foo.", "foo,", "foo, then", "foo;", "foo)", "foo:"):
             with self.subTest(text=text):
-                self.assertFalse(tc.mentions(text, "foo"))
+                self.assertTrue(tc.mentions(text, "foo"))
+        self.assertTrue(tc.mentions("a, b, c", "b"))
+        self.assertFalse(tc.mentions("foo!", "foo"))
         self.assertTrue(tc.mentions("Use `foo`, then continue.", "foo"))
         self.assertFalse(tc.mentions("Use `foo,bar`.", "foo"))
 
@@ -204,7 +206,33 @@ class ReportTests(unittest.TestCase):
         self.assertTrue(r.clean)
 
 
+class GateModeTests(unittest.TestCase):
+    def test_gate_scope_and_global_warnings(self):
+        for branch, expected in (("in-progress", 0), ("forgotten-branch", 1), (None, 1), ("", 1)):
+            with self.subTest(branch=branch), mock.patch.dict(tc.os.environ):
+                tc.os.environ.pop("CSTACK_GATE_BRANCH", None)
+                if branch is not None:
+                    tc.os.environ["CSTACK_GATE_BRANCH"] = branch
+                out, err = io.StringIO(), io.StringIO()
+                rc = tc.main(["--today", "2026-11-12"], gh=fake_gh_factory(), git=fake_git,
+                             read_index=lambda path: None, out=out, err=err)
+                self.assertEqual(rc, expected, out.getvalue())
+                self.assertEqual(err.getvalue(), "")
+                if branch == "in-progress":
+                    self.assertNotIn("    forgotten-branch", out.getvalue())
+                    self.assertIn("#10 [provider] Done thing", out.getvalue())
+                    self.assertIn("WARNING (a)", out.getvalue())
+                    self.assertIn("WARNING (c)", out.getvalue())
+                else:
+                    self.assertIn("    forgotten-branch", out.getvalue())
+
+
 class MainTests(unittest.TestCase):
+    def setUp(self):
+        patch = mock.patch.dict(tc.os.environ, {"CSTACK_GATE_BRANCH": ""})
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def run_main(self, argv, gh, git):
         out, err = io.StringIO(), io.StringIO()
         rc = tc.main(argv, gh=gh, git=git, out=out, err=err)
@@ -314,6 +342,11 @@ def index_lines(clone_dir, other_clone="/elsewhere/repos/CortadOS-Router"):
 
 
 class TaskRunnerCloneTests(unittest.TestCase):
+    def setUp(self):
+        patch = mock.patch.dict(tc.os.environ, {"CSTACK_GATE_BRANCH": ""})
+        patch.start()
+        self.addCleanup(patch.stop)
+
     CLONE = "/Users/runner/CortadOS/repos/CortadOS-Router"
 
     def run_main(self, git, read_index=None, issues=TRACKER_ONLY, today="2026-11-09"):
