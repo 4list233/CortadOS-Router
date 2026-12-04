@@ -242,7 +242,6 @@ def pools_from_reading(reading: dict[str, Any], now: float, *, unit_costs: dict[
                        other_login: set[str] | frozenset[str] = frozenset(),
                        local: Callable[[], list[dict[str, Any]]] | None = None,
                        ledger_eq: dict[str, tuple[list[float], list[float]]] | None = None,
-
                        api_eq_h: float | None = None, cost_factor: dict[str, float] | None = None
                        ) -> list[dict[str, Any]]:
     """Every pool of a scarcity reading (scarcity.current()'s shape) as one standardized record, in lane order.
@@ -646,6 +645,7 @@ def paced_share(lane: str, needed_eq_h: float, demand: dict[str, Any]) -> float 
     mine, got = rows.get(lane, 0), float((demand.get("flex_absorbing_eq_h") or {}).get(lane) or 0.0)
     if mine >= COST_MIN_ROWS and got > 0:
         return mine / sum(rows.values()) * needed_eq_h / got
+    # Base-price demand belongs to v2 only; the live split paces against work actually served.
     total = float(demand.get("served_flex_eq_h", demand.get("flex_eq_h")) or 0.0)
     return needed_eq_h / total if total > 0 else None
 
@@ -719,7 +719,8 @@ def demand_from_routes(rows: list[dict[str, Any]], prices: dict[str, float], now
                 if api_takes is not None and api_takes(r):
                     api += base
     return {"flex_eq_h": round(flex / span, 4), "owner_band_eq_h": round(owner / span, 4),
-            "served_flex_eq_h": round(sum(flex_abs.values()) / span, 4),
+            **({"served_flex_eq_h": round(sum(flex_abs.values()) / span, 4)}
+               if round(sum(flex_abs.values()) / span, 4) != round(flex / span, 4) else {}),
             "api_eq_h": round(api / span, 4) if api_takes is not None else None, "cost_factor": cost_factors(routed),
             "forced_eq_h": {k: round(v / span, 4) for k, v in forced.items()},
             "absorbing_eq_h": {k: round(v / span, 4) for k, v in absorbing.items()},
