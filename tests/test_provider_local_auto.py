@@ -316,7 +316,8 @@ class AutoRouteConfigTests(unittest.TestCase):
             os.environ.pop("CORTADOS_LOCAL_PRO_OLLAMA_URL", None)
             os.environ.pop("CORTADOS_LOCAL_PRO_GATE_TOKEN_FILE", None)
         self.assertEqual([n["node"] for n in ns], ["pro"])   # the Studio runs S1 only (owner, 2026-11-13)
-        self.assertIsNone(ns[0]["auto_route"])               # off until the owner names the bands
+        self.assertEqual(ns[0]["auto_route"]["model"]["alias"], "qwen4-35b")
+        self.assertEqual(ns[0]["auto_route"]["bands"], ["R0"])  # owner #183
 
 
 class AutoLocalEndToEndTests(LocalHarness):

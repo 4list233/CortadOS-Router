@@ -1,3 +1,5 @@
+> **2026-12-04 #183:** Pro ordinary R0 work moves to Ollama `qwen4-35b-64k:latest` (`qwen4-35b`); sensitive stays installed Heretic `qwen-27b`. Context starts at a provisional 65536, not native 1M or the historical MLX 128k. No published Qwen4 proxy index yet. See [migration spec and exact switch-over/rollback](QWEN4-183.md). Historical MLX instructions below are not the new Pro deployment.
+
 # Local resources and the home cluster
 
 Use the home Mac Studio as the stable coordinator. The RTX 3060 worker connects
@@ -168,7 +170,7 @@ in selection (Local models in selection, below). The provider reads the same fil
 | `index_route` | `true` (default) or `false`: whether this node's models with a published proxy index are offered in selection (Local models in selection, below); anything else is refused |
 | `max_inflight` | positive integer, default 1: how many turns this provider is relaying to the node at once make it busy; a busy node is not offered by the index route (pins and the manual `auto_route` are unaffected) |
 | `probe_timeout_s` / `connect_timeout_s` / `read_timeout_s` | `/api/tags` probe (2), connect (3), wait per response chunk (300; a first model load can take a minute); each must be positive |
-| `models[]` | `id` (the Ollama tag, required), `alias` (the short pin name), `name` (display name), `context_length` (a positive integer of tokens; default 32768 when absent, the input-fit gate; set it to the node's Ollama context; the owner's decision is 128k, 131072, on the Pro); `thinking` (`"off-unless-asked"`, the default, or `"passthrough"`; anything else is refused: Thinking models, below); `efforts` (optional: the reasoning-effort levels the node accepts, a non-empty list from `low`, `medium`, `high`, `xhigh`, `max`; absent, the client's effort is dropped: Reasoning effort, below) |
+| `models[]` | `id` (the Ollama tag, required), `alias` (the short pin name), `name` (display name), `context_length` (a positive integer of tokens; default 32768 when absent, the input-fit gate; set it to the node's Ollama context; the owner's decision is 128k, 131072, on the Pro); `thinking` (`"off-unless-asked"`, the default, `"passthrough"`, or `"low-unless-asked"` (#183: requires efforts including low, injects low only when no explicit thinking/effort); anything else is refused: Thinking models, below); `efforts` (optional: the reasoning-effort levels the node accepts, a non-empty list from `low`, `medium`, `high`, `xhigh`, `max`; absent, the client's effort is dropped: Reasoning effort, below) |
 
 Pin names (aliases and tags, case-insensitive) must be unique across nodes. Behaviour:
 

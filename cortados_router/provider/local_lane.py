@@ -416,7 +416,9 @@ def _context_length(m: dict[str, Any], nid: str, mid: str) -> int:
 #   off-unless-asked  (default) a request without `thinking` is sent with {"type": "disabled"}, which Ollama honours
 #                     (observed on 0.40.16: text only, end_turn); a client's own `thinking` is passed through.
 #   passthrough       the request is relayed as the client sent it: for a model or node that rejects the field.
-THINKING_MODES = ("off-unless-asked", "passthrough")
+# #183: Qwen4 needs low reasoning for reliable tool calls at longer context (owner measurement).
+# No thinking field + output_config.effort low selects that level on Ollama >=0.40.21.
+THINKING_MODES = ("off-unless-asked", "passthrough", "low-unless-asked")
 THINKING_DEFAULT = "off-unless-asked"
 
 
@@ -425,6 +427,8 @@ def _thinking_mode(m: dict[str, Any], nid: str, mid: str) -> str:
     v = m.get("thinking")
     if v is None:
         return THINKING_DEFAULT
+    if v == "low-unless-asked" and (not isinstance(m.get("efforts"), list) or "low" not in m["efforts"]):
+        raise LocalConfigError(f"node {nid}: model {mid}: low-unless-asked requires efforts containing low", nid)
     if v not in THINKING_MODES:
         raise LocalConfigError(f"node {nid}: model {mid}: thinking must be one of {', '.join(THINKING_MODES)}, "
                                f"got {v!r}", nid)
@@ -767,6 +771,15 @@ def _node_body(body: dict[str, Any], model: dict[str, Any]) -> dict[str, Any]:
     _with_effort(out, model.get("efforts"))
     if model.get("thinking_forced_off"):
         out["thinking"] = {"type": "disabled"}
+        return out
+    if model.get("thinking") == "low-unless-asked" and not model.get("variant_thinking"):
+        # Explicit disabled/enabled/adaptive remains authoritative. With no thinking field,
+        # preserve a supported requested effort, otherwise select low (enabled would force high).
+        if "thinking" not in body:
+            oc = out.get("output_config")
+            oc = dict(oc) if isinstance(oc, dict) else {}
+            oc.setdefault("effort", "low")
+            out["output_config"] = oc
         return out
     if client_asked_thinking(body):
         return out

@@ -573,9 +573,10 @@
   },
   "local": {
    "plan": "free (the Pro, M5 Max, 48 GB; only on AC power with the manual switch on). The Studio runs S1 only, no chat models (Forest 2026-11-13, #75)",
-   "source": "ollama list on the Pro, 2026-11-13, after the owner renamed them with ollama cp (the pinnable and auto-routable set is the local-resources config, docs/LOCAL-RESOURCES.md; nothing else is downloaded: the owner uses these four)",
+   "source": "Historical Pro inventory plus owner-measured Qwen4 64K deployment (#183, 2026-12-04). The pinnable and auto-routable served set is the local-resources config, not this inventory; docs/LOCAL-RESOURCES.md. No downloads are performed by the router.",
    "models": [
     "Qwen27b_heretic",
+    "qwen4-35b-64k:latest",
     "Huihui_Qwen_9b",
     "Huihui_Qwen3.8",
     "Phi_4"
