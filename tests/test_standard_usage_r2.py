@@ -91,7 +91,7 @@ class StopLines(Base):
 
     def test_every_qualifying_pool_known_exhausted_serves_as_the_parent_did(self):
         # every pool behind its gate: the parent served (a 5-hour window is spent at 99 %), the fallback never refuses
-        self.state({"codex": 30, "claude": 30}, gated=("codex", "claude"))
+        self.state({"codex": 30, "claude": 30, "claude#b": 30}, gated=("codex", "claude", "claude#b"))
         r = self.resolve(live.R3_CODE, allowed=u143.SERVED, split_key="k1")
         self.assertIsNotNone(r["chosen"])
         self.assertIn("the old ranking stands", self.rule())
@@ -106,7 +106,7 @@ class StopLines(Base):
 # ------------------------------------------------------------------------------------ 2. work sent since the reading
 class WorkSinceTheReading(Base):
     def test_work_the_ledger_shows_since_the_reading_counts_as_used(self):
-        self.state({"claude": 30, "claude#b": 30})
+        self.state({"claude": 30, "claude#b": 30}, fetched={"claude": 1.0, "claude#b": 1.0})
         self.assertAlmostEqual(self.shares(allowed=CLAUDE_ONLY)["claude"], 0.5, delta=0.08)
         # $250 of Opus on B since its reading: at K 12.5 that is 20 points more used than the reading shows
         self.inputs["ledger_eq"] = su.ledger_index([(self.now - 600, "claude#b", 250.0, "claude-opus-5-5")])
@@ -124,7 +124,7 @@ class WorkSinceTheReading(Base):
         self.state({"claude": 30, "claude#b": 30}, fetched={"claude#b": 20.0}, held=("claude#b",))
         base = self.shares(allowed=CLAUDE_ONLY)
         self.assertLess(base["claude#b"], 0.5)
-        self.inputs["ledger_eq"] = su.ledger_index([(self.now - 10 * H, "claude#b", 250.0, "claude-opus-5-5")])
+        self.inputs["ledger_eq"] = su.ledger_index([(self.now - 10 * H, "claude#b", 500.0, "claude-opus-5-5")])
         s = self.shares(allowed=CLAUDE_ONLY)
         self.assertLess(s["claude#b"], base["claude#b"] - 0.1)
 
@@ -148,6 +148,8 @@ class WorkSinceTheReading(Base):
         self.assertEqual(su.sent_since(idx, "cursor", n - 60), 0.0)
         self.assertEqual(su.sent_since({}, "claude", n), 0.0)
 
+
+class LedgerInputs(unittest.TestCase):
     def test_inputs_carry_the_ledger_index(self):
         home = Path(tempfile.mkdtemp(prefix="su-r2-home-"))
         n = (time.time() // 300) * 300 + 10
@@ -157,10 +159,19 @@ class WorkSinceTheReading(Base):
         u.execute("INSERT INTO usage VALUES (?, 'claude', 'claude-opus-5-5', 1000000, 0, 0, 0, 'claude#b')", (n - 60,))
         u.execute("INSERT INTO usage VALUES (?, 'claude', 'claude-opus-5-5', 1000000, 0, 0, 0, 'claude#b')", (n - 3 * H,))
         u.commit(); u.close()
+        # Cursor writes no ledger row: the work since its reading is in its routes rows
+        r = sqlite3.connect(home / "router.db")
+        r.execute("CREATE TABLE routes (ts REAL, lane TEXT, model TEXT, tok_input INTEGER, tok_output INTEGER, "
+                  "tok_cache_read INTEGER, tok_cache_write INTEGER)")
+        r.execute("INSERT INTO routes VALUES (?, 'cursor', 'claude-opus-5-5', 1000000, 0, 0, 0)", (n - 60,))
+        r.execute("INSERT INTO routes VALUES (?, 'codex', 'claude-opus-5-5', 1000000, 0, 0, 0)", (n - 60,))
+        r.commit(); r.close()
         got = su.inputs(home, {"lanes": {}}, {"claude-opus-5-5": 8.0}, {}, {}, n)
         self.assertEqual(got["errors"], [])
         self.assertEqual(su.sent_since(got["ledger_eq"], "claude#b", n - H), 4.0)
         self.assertEqual(su.sent_since(got["ledger_eq"], "claude#b", n - 4 * H), 8.0)
+        self.assertEqual(su.sent_since(got["ledger_eq"], "cursor", n - H), 4.0)
+        self.assertEqual(su.sent_since(got["ledger_eq"], "codex", n - H), 0.0)        # the ledger's own lanes: never twice
 
 
 # ---------------------------------------------------------------------------------- 3. and 4. the measured size

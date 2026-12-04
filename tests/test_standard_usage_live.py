@@ -84,7 +84,7 @@ class SplitByRoom(Base):
         self.assertGreater(s["claude"], 0.2)
 
     def test_a_pool_past_its_stop_line_gets_none(self):
-        self.state({"codex": 96, "claude": 30, "claude#b": 30})
+        self.state({"codex": 99.5, "claude": 30, "claude#b": 30})          # the router's own line: 99 % (fix round 2)
         self.assertEqual(self.shares(n=100)["codex"], 0.0)
 
     def test_the_sooner_reset_gets_more(self):
@@ -160,7 +160,27 @@ class ApiGrantPaced(Base):
         # 40 % used, 100 h left: needs 0.6 %/h, absorbing 0.1 -> share 0.6 / 0.7 (by room it would get under 1 %)
         s = self.paced(40.0, 100.0, 0.1)
         self.assertAlmostEqual(s[API], 0.6 / 0.7, delta=0.06)
-        self.assertIn(f"{API} 86%, paced", self.rule(LIGHT, allowed=u143.WITH_API))
+        self.assertIn(f"{API} 85.7%, paced", self.rule(LIGHT, allowed=u143.WITH_API))
+
+    def test_the_share_is_the_plans_dollars_over_the_days_work(self):
+        # 40 % used, 100 h left: 0.6 %/h of a $190 stop line is $1.14/h. With $11.40/h of work to share that is 10 % of
+        # it, not the 86 % the two paces alone suggest (they say how far behind it is, never how much work there is).
+        self.inputs["demand"] = {**self.inputs["demand"], "flex_eq_h": 11.4}
+        self.assertAlmostEqual(self.paced(40.0, 100.0, 0.1, n=900)[API], 0.10, delta=0.04)
+        self.assertIn(f"{API} 10.0%, paced", self.rule(LIGHT, allowed=u143.WITH_API))
+
+    def test_unreadable_demand_gives_no_paced_share(self):
+        self.inputs["errors"] = ["routes: OperationalError"]
+        self.assertEqual(self.paced(40.0, 100.0, 0.1, n=200)[API], 0.0)
+        self.assertIn(f"left out: {API} (demand unknown", self.rule(LIGHT, allowed=u143.WITH_API))
+
+    def test_a_grant_on_its_pace_is_not_an_unknown_pool_for_the_fallback(self):
+        # every subscription behind its 5-hour gate, the grant on pace: the old ranking stands, the split adds nothing
+        self.audit_state(api_used=40.0, api_h_left=100.0, burns={(API, "grant"): 0.7})
+        with mock.patch.object(su, "room_per_h", return_value=0.0):
+            rule = self.rule(LIGHT, allowed=u143.WITH_API)
+        self.assertIn("no room", rule)
+        self.assertIn("the old ranking stands", rule)
 
     def test_the_subscriptions_share_the_rest_by_room(self):
         on = self.paced(40.0, 100.0, 0.1, n=900)
