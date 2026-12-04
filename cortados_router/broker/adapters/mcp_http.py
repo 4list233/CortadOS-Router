@@ -156,16 +156,20 @@ class HTTPAdapter:
             parts = set(self.oauth.stored_parts(self.server))
             access = self.oauth.access(self.server)
             parts |= secret_parts(access)
+            if self._closed:        # revoked while this call read the credential: nothing is sent
+                raise AdapterError("task_revoked")
             status, result = self._once(message, access)
             if status == 401:
                 access = self.oauth.renew(self.server, access)
                 parts |= secret_parts(access) | self.oauth.stored_parts(self.server)
+                if self._closed:
+                    raise AdapterError("task_revoked")
                 status, result = self._once(message, access)
                 if status == 401:
                     raise AdapterError("not-signed-in:" + self.server)
             return refuse_credentials(result, frozenset(parts))
 
     def revoke(self):
-        with self._lock:
-            self._closed = True
-            self._session = None
+        # Do not wait for the request lock: the one call already sent ends by its own deadline, every queued one refuses.
+        self._closed = True
+        self._session = None

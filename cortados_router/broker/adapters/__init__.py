@@ -66,54 +66,92 @@ def refuse_credentials(result, parts=()):
     return result
 
 
+class _Slot:
+    """One (server, task) place in the pool. `upstream` is set once made (a revocation can then close it), `ready` once
+    its start finished (only then is it handed out)."""
+    __slots__ = ("upstream", "ready")
+
+    def __init__(self):
+        self.upstream, self.ready = None, False
+
+
 class UpstreamPool:
-    """At most §7's sixteen (server, task) upstreams; no shared task session."""
+    """At most §7's sixteen (server, task) upstreams; no shared task session.
+
+    The lock guards the table only. Nothing of an upstream (making, starting, closing) runs under it, so a hung one holds
+    up its own task. The fence decides every race: a task is fenced under the lock before its upstreams are collected,
+    and an upstream is published under the same lock only while its task is not fenced, so each one is either closed
+    by `revoke` or closed by the thread that made it, and never handed out.
+    """
     def __init__(self, max_upstreams=16, wait_s=10):
         self.max_upstreams = max_upstreams
         self.wait_s = wait_s
         self._entries = {}
-        self._revoked = set()
+        self._revoked = set()       # task ids only, kept for the boot: a fence is never lifted
         self._lock = threading.Condition(threading.RLock())
 
-    def get(self, server, task_id, factory):
-        """Return/create one upstream. factory() is trusted, runs under the lock."""
+    def get(self, server, task_id, factory, start=None):
+        """Return/create one upstream. factory() makes it; start(upstream), its handshake, can be cut off by revoke."""
+        key = (server, task_id)
+        deadline = time.monotonic() + self.wait_s
         with self._lock:
-            if task_id in self._revoked:
-                raise AdapterError("task_revoked")
-            key = (server, task_id)
-            if key not in self._entries:
-                deadline = time.monotonic() + self.wait_s
-                while len(self._entries) >= self.max_upstreams:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise AdapterError("busy")
-                    self._lock.wait(remaining)
-                    if task_id in self._revoked:
-                        raise AdapterError("task_revoked")
-                    if key in self._entries:
-                        return self._entries[key]
-                try:
-                    self._entries[key] = factory()
-                except Exception:
-                    raise AdapterError("upstream_unavailable") from None
-            return self._entries[key]
+            while True:
+                if task_id in self._revoked:
+                    raise AdapterError("task_revoked")
+                slot = self._entries.get(key)
+                if slot is not None and slot.ready:
+                    return slot.upstream
+                if slot is None and len(self._entries) < self.max_upstreams:
+                    slot = self._entries[key] = _Slot()
+                    break
+                remaining = deadline - time.monotonic()     # the pool is full, or another call is making this one
+                if remaining <= 0:
+                    raise AdapterError("busy")
+                self._lock.wait(remaining)
+        upstream = None
+        try:
+            upstream = factory()
+            with self._lock:
+                if task_id in self._revoked:
+                    raise AdapterError("task_revoked")
+                slot.upstream = upstream
+            if start is not None:
+                start(upstream)
+            with self._lock:
+                if task_id in self._revoked:
+                    raise AdapterError("task_revoked")
+                slot.ready = True
+                self._lock.notify_all()
+            return upstream
+        except Exception:
+            self._close(key, slot, upstream)
+            with self._lock:
+                fenced = task_id in self._revoked
+            raise AdapterError("task_revoked" if fenced else "upstream_unavailable") from None
+
+    def _close(self, key, slot, upstream) -> bool:
+        """Close one upstream and free its place; one that will not close keeps the place and is never handed out."""
+        try:
+            if upstream is not None:
+                upstream.revoke()
+        except Exception:   # noqa: BLE001 - never the upstream's text
+            return False
+        with self._lock:
+            if self._entries.get(key) is slot:
+                del self._entries[key]
+            self._lock.notify_all()
+        return True
+
+    def fence(self, task_id):
+        """From here on the task gets no upstream, old or new. Never waits for one."""
+        with self._lock:
+            self._revoked.add(task_id)
+            self._lock.notify_all()
 
     def revoke(self, task_id):
         """Permanently fence a task, close all its upstreams, even if one fails."""
-        with self._lock:
-            self._revoked.add(task_id)
-            entries = [(key, entry) for key, entry in self._entries.items() if key[1] == task_id]
-        failed = False
-        for key, entry in entries:
-            try:
-                entry.revoke()
-            except Exception:
-                failed = True
-            else:
-                # A still-closing upstream continues occupying its resource slot.
-                with self._lock:
-                    if self._entries.get(key) is entry:
-                        self._entries.pop(key)
-                    self._lock.notify_all()
-        if failed:
+        self.fence(task_id)
+        with self._lock:        # a slot with no upstream yet belongs to the thread making it, which sees the fence
+            mine = [(key, slot) for key, slot in self._entries.items() if key[1] == task_id and slot.upstream is not None]
+        if not all([self._close(key, slot, slot.upstream) for key, slot in mine]):
             raise AdapterError("upstream_cleanup_failed")
