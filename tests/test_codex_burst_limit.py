@@ -143,7 +143,7 @@ class BurstEndpointTests(unittest.TestCase):
         self.assertTrue(reply["content"][0]["text"].startswith("echo:"), reply)       # the replacement's own answer
         self.assertTrue(Path(self.claude_argv_file).exists())                          # the Claude CLI really ran
         self.assertEqual(len(self.calls), 2)
-        self.assertIn("gpt-test", self.calls[1].get("exclude_model") or "")           # never the model that refused
+        self.assertEqual(self.calls[1].get("exclude_route"), ("codex-cli", "gpt-test"))  # only the refused route
         self.assertEqual(self.calls[1].get("band_window"), ("R2", "R2"))               # the S1 band is kept
         self.assertTrue(codex._closed and claude._closed)                              # both backends closed
         self.assertTrue(self.exited(codex) and self.exited(claude))                    # and both processes gone
@@ -251,7 +251,7 @@ class BurstEndpointTests(unittest.TestCase):
                                           routing.AVOID_MODEL_HEADER: "claude-sonnet-5"})
         self.assert_served_elsewhere("rate_limit", header, reply)
         excluded = set((self.calls[1].get("exclude_model") or "").split(","))
-        self.assertEqual(excluded, {"claude-opus-5-5", "gpt-test"})
+        self.assertEqual(excluded, {"claude-opus-5-5"})
         self.assertEqual(self.calls[1].get("avoid_model"), "claude-sonnet-5")
 
     def test_a_pinned_one_shot_is_not_moved(self):
@@ -453,6 +453,29 @@ class RerouteThreadTests(unittest.TestCase):
                     self.assertFalse(t.is_alive())
 
 
+class AccountMoveTests(unittest.TestCase):
+    def test_same_model_on_another_account_is_a_valid_burst_replacement(self):
+        import contextlib
+        old = SimpleNamespace(route=CODEX_ROUTE, history=[], close=mock.Mock())
+        replacement_route = dict(CODEX_ROUTE, provider="codex-cli#b",
+                                 route={"chosen": {"lane": "codex#b", "provider": "codex-cli#b",
+                                                    "model": "gpt-test"}})
+        new = SimpleNamespace(lock=threading.Lock(), close=mock.Mock(), rebuild_budget=None,
+                              send_user=mock.Mock(), run_turn=mock.Mock(return_value="answer"))
+        reg = SimpleNamespace(moving=lambda *a, **kw: contextlib.nullcontext(None),
+                              _new=mock.Mock(return_value=new))
+        choose = mock.Mock(return_value=replacement_route)
+        body = {"messages": [{"role": "user", "content": "hello"}]}
+        turn = anthropic_wire.parse_request(body)
+        with mock.patch.object(quota_move, "_record_burst"):
+            got = quota_move.move(reg, old, turn, body, provider_server.ANTHROPIC,
+                                  codex_bridge.CodexThrottled("rate_limit", "gpt-test"), choose=choose,
+                                  timeout=10, one_shot=True)
+        self.assertEqual(got, (new, "answer"))
+        new.lock.release()
+        choose.assert_called_once_with(exclude_route=("codex-cli", "gpt-test"), band="R2")
+
+
 class ThrottleKindTests(unittest.TestCase):
     def test_the_live_shapes_are_classified(self):
         self.assertEqual(codex_bridge.throttle_kind(LIVE_429), "rate_limit")
@@ -539,13 +562,13 @@ class CooldownTests(unittest.TestCase):
     def test_after_the_window_one_probe_at_a_time_returns(self):
         cooldown.note("codex", "m", "stall", now=1000.0)
         first, second = object(), object()
-        self.assertEqual(cooldown.avoid(first, now=1030.0), ["m"])       # cooling: nobody
+        self.assertEqual(cooldown.avoid(first, now=1030.0), [("codex", "m")])       # cooling: nobody
         self.assertEqual(cooldown.avoid(first, now=1060.0), [])          # over: one caller probes
-        self.assertEqual(cooldown.avoid(second, now=1060.0), ["m"])      # the rest stay off it
+        self.assertEqual(cooldown.avoid(second, now=1060.0), [("codex", "m")])      # the rest stay off it
         cooldown.release(first, None)                                    # it was routed elsewhere: the probe is free
         self.assertEqual(cooldown.avoid(second, now=1061.0), [])
         cooldown.release(second, ("codex", "m"))                         # it took the model: the probe stays out
-        self.assertEqual(cooldown.avoid(first, now=1062.0), ["m"])
+        self.assertEqual(cooldown.avoid(first, now=1062.0), [("codex", "m")])
         self.assertEqual(cooldown.avoid(first, now=1061.0 + cooldown.PROBE_LEASE_S), [])   # a lost probe is replaced
         cooldown.clear("codex", "m")
         self.assertEqual(cooldown.avoid(second, now=1130.0), [])         # a clean probe lets everyone back
@@ -556,7 +579,7 @@ class CooldownTests(unittest.TestCase):
         self.assertEqual(cooldown.avoid(probe, now=1060.0), [])
         cooldown.release(probe, ("codex", "m"))
         self.assertEqual(cooldown.note("codex", "m", "stall", now=1085.0), 120.0)
-        self.assertEqual(cooldown.avoid(object(), now=1200.0), ["m"])
+        self.assertEqual(cooldown.avoid(object(), now=1200.0), [("codex", "m")])
         self.assertEqual(cooldown.avoid(object(), now=1205.0), [])
 
     def test_an_unused_record_is_forgotten(self):
@@ -574,7 +597,7 @@ class CooldownTests(unittest.TestCase):
         ts = [threading.Thread(target=ask) for _ in range(8)]
         [t.start() for t in ts]
         [t.join() for t in ts]
-        self.assertEqual(sorted(got), [[]] + [["m"]] * 7)
+        self.assertEqual(sorted(got), [[]] + [[("codex", "m")]] * 7)
 
     def test_entries_describe_the_state_for_the_record(self):
         cooldown.note("codex", "m", "capacity", now=1000.0)

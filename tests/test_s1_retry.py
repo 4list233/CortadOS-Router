@@ -76,7 +76,7 @@ class S1RetryTests(unittest.TestCase):
                 clock[0] += 0.08
                 raise ConnectionResetError("reset")
             return _Resp(GOOD)
-        token = core.S1_UNTIL.set(100.15)
+        token = core.S1_UNTIL.set(100.085)  # the retry has only 5 ms: no 10 ms minimum may overrun it
         self.addCleanup(core.S1_UNTIL.reset, token)
         with mock.patch.object(core.time, "monotonic", lambda: clock[0]), \
                 mock.patch.object(core.urllib.request, "urlopen", opened):
@@ -85,7 +85,7 @@ class S1RetryTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         for timeout, header in calls:
             self.assertAlmostEqual(timeout, header)
-        self.assertAlmostEqual(calls[1][0], 0.07)
+        self.assertAlmostEqual(calls[1][0], 0.005)
 
     def test_expired_deadline_starts_no_s1_attempt(self):
         token = core.S1_UNTIL.set(0.0)

@@ -242,8 +242,8 @@ def _ask_s1(text: str, unit_kind: str, call: s1_breaker.Call, *, task_context=No
                 raise ValueError('task context unavailable')
             digest = context_digest(task_context)
             payload['task_context'] = task_context
-        timeout = max(0.01, min(S1_TIMEOUT_S, S1_UNTIL.get() - time.monotonic()))
-        headers = {"Content-Type": "application/json", "X-Request-Timeout-S": str(timeout)}
+        until = S1_UNTIL.get()
+        headers = {"Content-Type": "application/json"}
         if S1_TOKEN:
             headers["Authorization"] = f"Bearer {S1_TOKEN}"
         req = urllib.request.Request(f"{S1_URL}/score", data=json.dumps(payload).encode(),
@@ -259,12 +259,21 @@ def _ask_s1(text: str, unit_kind: str, call: s1_breaker.Call, *, task_context=No
     d = None
     for _attempt in range(S1_RETRIES + 1):
         try:
+            # Each retry shares the caller's absolute deadline, including its backoff. No minimum timeout:
+            # even a 10 ms floor would spend time the caller no longer has.
+            timeout = (max(0.01, S1_TIMEOUT_S) if until == math.inf
+                       else min(S1_TIMEOUT_S, until - time.monotonic()))
+            if timeout <= 0:
+                raise TimeoutError("S1 caller deadline expired")
+            req.add_header("X-Request-Timeout-S", str(timeout))
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 d = json.loads(r.read())
             break
         except Exception as exc:
             if _s1_unreached(exc) and _attempt < S1_RETRIES:
-                time.sleep(S1_RETRY_BACKOFF_S)
+                remaining = until - time.monotonic()
+                if remaining > 0:
+                    time.sleep(min(S1_RETRY_BACKOFF_S, remaining))
                 continue
             if _s1_spent_deadline(exc):
                 S1_BREAKER.timed_out(sent, S1_TIMEOUT_S)
