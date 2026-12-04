@@ -86,6 +86,10 @@ class StartFailoverTests(unittest.TestCase):
             time.sleep(0.05)
         self.assertEqual((len(self.reg.sessions), self.reg._opening, len(self.reg._backends)), (sessions, 0, sessions))
 
+    def account_b(self):
+        return dict(CODEX_ROUTE, provider="codex-cli#b", account="b", config_dir=self.reg.codex_home, route_id="r-b",
+                    route={"chosen": {"lane": "codex#b", "provider": "codex-cli#b", "model": "gpt-test"}})
+
     def assert_moved(self, cause, got):
         status, header, text = got
         self.assertEqual((status, header), (200, "claude-cli/claude-test band=R2 id=r-claude"), text)
@@ -110,14 +114,16 @@ class StartFailoverTests(unittest.TestCase):
     # --- an outage at the start moves the turn once
     def test_an_internal_error_moves_the_conversation_and_it_continues_there(self):
         self.failing()
-        got = self.send(self.body())
+        who = {"x-claude-code-session-id": "3f1c2d7e-0000-4000-8000-000000000001"}
+        got = self.send(self.body(), who)
         self.assert_moved("internal_error", got)
         self.settled(1)
+        held = list(self.reg.sessions)
         reply = json.loads(got[2])["content"]
         status, header, text = self.send(dict(self.body(), messages=[
-            {"role": "user", "content": "hi"}, {"role": "assistant", "content": reply}, {"role": "user", "content": "more"}]))
+            {"role": "user", "content": "hi"}, {"role": "assistant", "content": reply}, {"role": "user", "content": "more"}]), who)
         self.assertEqual((status, header), (200, "claude-cli/claude-test band=R2 id=r-claude"), text)
-        self.assertEqual((len(self.calls), len(self.reg.sessions)), (2, 1))          # the same conversation, not re-routed
+        self.assertEqual((len(self.calls), list(self.reg.sessions)), (2, held))      # the same conversation, not re-routed
 
     def test_a_start_timeout_moves_the_turn(self):
         self.failing({"account/read": "hang"})
@@ -127,10 +133,6 @@ class StartFailoverTests(unittest.TestCase):
     def test_a_backend_that_dies_in_its_start_moves_the_turn(self):
         self.failing({"account/read": "exit"})
         self.assert_moved("exited", self.send(self.body()))
-
-    def test_a_binary_that_cannot_run_moves_the_turn(self):
-        self.reg.codex_bin = os.path.join(self.scratch, "no-such-codex")
-        self.assert_moved("spawn", self.send(self.body()))
 
     def test_a_one_shot_moves_and_leaves_nothing_behind(self):
         self.failing()
@@ -169,6 +171,10 @@ class StartFailoverTests(unittest.TestCase):
                 self.calls.clear()
                 self.assert_not_moved(self.send(self.body()), cooled=False)
 
+    def test_a_process_this_host_cannot_launch_is_not_a_lane_outage(self):
+        self.reg.codex_bin = os.path.join(self.scratch, "no-such-codex")
+        self.assert_not_moved(self.send(self.body()), cooled=False, text="cannot start")
+
     def test_a_pin_gets_a_clear_error(self):
         self.first.update(pinned=True, band="pin")
         self.failing()
@@ -187,12 +193,12 @@ class StartFailoverTests(unittest.TestCase):
     # --- bounded
     def test_both_lanes_failing_is_one_error_after_two_attempts(self):
         self.failing()
-        self.reg.claude_bin = os.path.join(self.scratch, "no-such-claude")
+        self.second = self.account_b()
         status, _, text = self.send(self.body())
         self.assertEqual((status, len(self.calls)), (502, 2), text)
-        self.assertIn("workspace routing discovery timed out", text)
-        self.assertIn("no-such-claude", text)
-        self.assertTrue(cooldown.cooling("codex", "x") and cooldown.cooling("claude", "x"))
+        self.assertEqual(text.count("workspace routing discovery timed out"), 2)      # both causes
+        self.assertTrue(cooldown.cooling("codex", "x") and cooldown.cooling("codex#b", "x"))
+        self.assertIn(("r-b", "backend_start: internal_error on codex#b/gpt-test; not moved"), self.notes)
         self.assertEqual(self.executed, [])
         self.settled(0)
 
@@ -211,7 +217,7 @@ class StartFailoverTests(unittest.TestCase):
     def test_a_child_side_query_gets_no_third_start(self):
         self.failing()
         self.first["side_query_fallback_allowed"] = self.second["side_query_fallback_allowed"] = True
-        self.reg.claude_bin = os.path.join(self.scratch, "no-such-claude")
+        self.second.update(self.account_b())
         status, _, _ = self.send({"model": "claude-opus-5-5", "messages": [{"role": "user", "content": "x"}]},
                                  {provider_server.RUN_ID_HEADER: RUN})
         self.assertEqual((status, len(self.calls)), (502, 2))

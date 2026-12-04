@@ -156,6 +156,18 @@ class BridgeError(RuntimeError):
     """The CLI died, timed out or reported an error; the server answers 502 (or 409 for a lost session)."""
 
 
+class BackendUnavailable(BridgeError):
+    """An outage: the started backend did not answer (`cause` "timeout"), died ("exited") or answered a request with its
+    own internal error ("internal_error"). Raised by a session's constructor it means no turn began, and the server may
+    open the conversation once on another lane (#198). Never a login, isolation, version, model or tool refusal, and never
+    a process this host could not launch (no such binary, too many open files: every lane here would meet it): those stay
+    a plain BridgeError, so the type alone tells them apart. Raised today by codex_bridge only."""
+
+    def __init__(self, cause: str, message: str):
+        super().__init__(message)
+        self.cause = cause
+
+
 class TurnError(BridgeError):
     """The backend answered a turn with an error, or exited during it. Never a refusal, a rate limit or a used-up quota."""
 

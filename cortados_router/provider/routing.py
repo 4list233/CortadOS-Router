@@ -1786,8 +1786,12 @@ def _choose_route(core, body: dict[str, Any], *, probe: object, client: str, con
     # takes one probe at a time (`probe`, released by _choose). After the pin branches
     # above on purpose: a pinned request is the person's choice and is neither moved nor refused for a cool-down.
     from cortados_router.provider import cooldown
-    cooling_routes = [(lane, m) for lane, m in cooldown.avoid(probe) if not hit(m) and not hit_avoided(m)]
+    cooling = cooldown.avoid(probe)
+    cooling_routes = [(lane, m) for lane, m in cooling if m != cooldown.LANE and not hit(m) and not hit_avoided(m)]
     cooling_models = sorted({m for lane, m in cooling_routes})
+    # #198: a lane whose backend failed to start, all its models; AVOID_LANE_KEY names the one this very request met.
+    down_lanes = sorted({lane for lane, m in cooling if m == cooldown.LANE}
+                        | ({body[AVOID_LANE_KEY]} if isinstance(body.get(AVOID_LANE_KEY), str) else set()))
     named = side_query_model(body)
     if named and not (route_pick is not None and route_pick.restricts):
         sensitive = request_sensitivity(body, {}, local)
@@ -1836,11 +1840,12 @@ def _choose_route(core, body: dict[str, Any], *, probe: object, client: str, con
         constraints["notes"] = list(constraints.get("notes") or []) + [
             "safety_content_filter: safety checks require Claude subscription"]
     strict_routes = list(constraints.get("excluded_routes") or [])
-    all_avoided = avoided_models + cooling_models
+    all_avoided = avoided_models + cooling_models + [f"lane {lane}" for lane in down_lanes]
     # The lane comes from the provider's name, never from accounts.json: reading the accounts here let a broken Claude
     # section fail a Codex request during a Codex cool-down (review of 589bc8d, docs/CODEX-BURST-FIX-HANDBACK.md).
     def cooling_pair(provider, model):
-        return (provider_lane(provider), model) in cooling_routes
+        lane = provider_lane(provider)
+        return lane in down_lanes or (lane, model) in cooling_routes
     avoid_routes = [[p, r] for p, r in constraints["allowed_routes"]
                     if (any(model_key(r) == model_key(m) for m in avoided_models) or cooling_pair(p, r))
                     and [p, r] not in strict_routes]
@@ -1853,6 +1858,8 @@ def _choose_route(core, body: dict[str, Any], *, probe: object, client: str, con
         if cooling_models:
             notes.append("avoided (cooling down after a vendor rate limit, capacity error or stall): "
                          + ", ".join(shown_pin(m) for m in cooling_models))
+        if down_lanes:
+            notes.append("avoided (a backend failed to start): lane " + ", ".join(shown_pin(x) for x in down_lanes))
         constraints["notes"] = notes
 
     def relax(reason: str) -> None:
@@ -2109,6 +2116,9 @@ def _choose_route(core, body: dict[str, Any], *, probe: object, client: str, con
 # A routing body carrying this key came from a wire the local relay cannot serve (/v1/responses: local_lane relays the
 # Anthropic Messages shape only), so auto_local leaves its route alone. Set by server.RESPONSES.routing_body.
 NO_LOCAL_KEY = "_cortados_no_local"
+# The routing body of a request whose backend just failed to start (#198): the lane to stay off, softly, as a cooling one.
+# Not left to the cool-down alone: another request's successful start may have ended it meanwhile.
+AVOID_LANE_KEY = "_cortados_avoid_lane"
 # How long a node that failed its probe is not probed again for auto-routing. Reason: an asleep or off-tailnet Pro costs
 # a full probe_timeout_s per probe, and without this every new S1-routed conversation would wait for it. A node refusing
 # on battery or with the switch off answers at once, so this only bounds the slow case; turning the switch back on

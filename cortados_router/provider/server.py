@@ -65,11 +65,11 @@ from cortados_router import http_body
 from cortados_router.compat import getenv
 from cortados_router.safe_text import install_log_sanitizer
 from cortados_router.compaction import prune as compaction_prune, store as compaction_store
-from cortados_router.provider import (admission, anthropic_wire, clients, dashboard_auth, effect_boundary, live,
-                                      local_lane, local_switch, office, responses_wire, route_options, routing, run_procs,
+from cortados_router.provider import (admission, anthropic_wire, clients, cooldown, dashboard_auth, effect_boundary,
+                                      live, local_lane, local_switch, office, responses_wire, route_options, routing, run_procs,
                                       search_lane, sensitive_notice, work_split)
-from cortados_router.provider.bridge import (BridgeError, BridgeSession, ToolWaitExpired, TurnError, claude_env,
-                                             exit_text, marker_allowed, pause_marker)
+from cortados_router.provider.bridge import (BackendUnavailable, BridgeError, BridgeSession, ToolWaitExpired, TurnError,
+                                             claude_env, exit_text, marker_allowed, pause_marker)
 from cortados_router.provider.codex_bridge import CodexSession
 from cortados_router.provider import transcripts
 from cortados_router.provider.timeouts import (IDLE_S, ONE_SHOT_WAIT_S, TOOL_WAIT_S, TURN_TIMEOUT_S, client_wait_s,
@@ -816,6 +816,12 @@ def _route_lane(route: dict) -> str | None:
     if chosen.get("lane"):
         return chosen["lane"]
     return routing.provider_lane(route.get("provider") or "")
+
+
+def _one_shot_until(arrived: float, turn, body: dict[str, Any], wire: "Wire") -> float:
+    """When (monotonic) a one-shot's client stops waiting: a safety check by its own formula, any other ONE_SHOT_WAIT_S."""
+    return arrived + (client_wait_s(routing.request_fit(wire.routing_body(body))["input_tokens"])
+                      if turn.safety_check else ONE_SHOT_WAIT_S)
 
 
 def _ledger_turn(session: Any, usage: dict | None) -> None:
@@ -1579,7 +1585,10 @@ class Registry:
             home = home or self.codex_home or getenv("CODEX_HOME") or "~/.codex"
             codex_login = os.path.realpath(os.path.abspath(os.path.expanduser(home)))
             kw["codex_home"] = codex_login
+        t0 = time.monotonic()
         s = factory(self, **kw)
+        if route and not isinstance(s, LocalSession):   # the lane starts backends again (#198)
+            cooldown.clear(str(_route_lane(route)), cooldown.LANE, since=t0)
         s.codex_login = codex_login
         s.safety_check = turn.safety_check          # codex_bridge's silence limit
         s.route, s.route_logged, s.system = route, False, turn.system
@@ -4205,18 +4214,19 @@ class Handler(BaseHTTPRequestHandler):
 
     def _open_conversation(self, turn, body: dict[str, Any], wire: Wire, *, one_shot: bool, floor: float | None,
                            scope: str | None, pick: "routing.Pick | None" = None, also_exclude: str | None = None,
-                           seed: list | None = None):
+                           seed: list | None = None, failed: "tuple[dict, BackendUnavailable] | None" = None):
         """Route and open a new conversation (or a one-shot) for `turn`: the session, or None when the request was
         refused (the answer is sent). `pick`: the request's route pick or band window (routing.route_pick), already
         validated by _messages: its window clamps S1's band, a model set restricts the candidates.
         `seed`: a fork's inherited history as a transcript (Fork; Registry.new).
         `also_exclude`: a model to keep the route off on top of the client's x-cortados-exclude-model (a local model
-        whose node cannot hold the request: the caller's re-route)."""
+        whose node cannot hold the request: the caller's re-route).
+        `failed`: the route whose backend did not start, and why: this call is its one further attempt (#198)."""
         reg = self.server.registry
         route = backend = None
         if one_shot:                                    # before routing, as a conversation's: no quota reserved yet
             try:
-                backend = self._reserve_transient(side=self._side_lane(body), memory=seed is None)
+                backend = self._reserve_transient(side=self._side_lane(body), memory=seed is None and failed is None)
             except AdmissionRefused as exc:
                 return self._admission_refused(exc, wire)
         if floor is not None and not reg.router:
@@ -4254,13 +4264,19 @@ class Handler(BaseHTTPRequestHandler):
                                  **({"band_window": pick.window} if pick is not None and pick.window else {}),
                                  **({"route_pick": pick} if pick is not None and pick.restricts else {}),
                                  **({"min_left_pct": floor} if floor is not None else {}),
-                                 **({"continuation": True} if seed is not None and not one_shot else {}))
+                                 **({"continuation": True} if (seed is not None or failed) and not one_shot else {}))
             except AdmissionRefused as exc:
                 return self._admission_refused(exc, wire)
             except Exception as exc:                # scorer, tables or route log failed: a dependency, not the client
                 logger.exception("routing failed")
                 return self._error(503, "overloaded_error", f"cortados: routing failed: {type(exc).__name__}: {exc}", wire,
                                    reason="routing failed")
+            if failed is not None:
+                if not self._start_moved_to(route, *failed):
+                    if not route.get("error") and not one_shot:
+                        reg.release_opening()           # route_new's reservation: nothing is opened on this route
+                    return self._start_refused(*failed, wire, "no other lane qualifies for this request"
+                                               + (f" ({route['error']})" if route.get("error") else ""))
             self._side_query_fallback_allowed = route.get("side_query_fallback_allowed", False)
             if route.get("error"):
                 if route.get("client_error"):       # a bad pin or exclusion (unserved model, emptied pool): the client's to fix
@@ -4307,9 +4323,67 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(503, "overloaded_error", f"cortados: {exc}", wire)
         except RunEnded:
             return self._run_ended_refusal(wire)
+        except BackendUnavailable as exc:           # an outage: no turn began and nothing was sent (#198)
+            logger.warning("backend start failed: %s", exc)
+            if reg.run_is_ended(self._run_id()[0]):     # its backend was stopped with the run: says nothing about the lane
+                return self._run_ended_refusal(wire)
+            if route is None:                           # a fixed-model endpoint
+                return self._error(502, "api_error", str(exc), wire, reason=failure_diagnostic(exc))
+            cooldown.note(str(_route_lane(route)), cooldown.LANE, "start")
+            if failed is not None:
+                self._side_query_fallback_allowed = False   # two lanes did not start: no third for a child's side query
+                return self._start_refused(route, exc, wire, f"the request was moved here because {failed[1]}")
+            if route.get("pinned"):
+                return self._start_refused(route, exc, wire, "the model is pinned, so no other lane was tried")
+            if self._start_retried or getattr(self, "_side_query_fallback", False):
+                return self._start_refused(route, exc, wire, "this request was already moved once")
+            if one_shot and time.monotonic() >= _one_shot_until(self._arrived, turn, body, wire):
+                return self._start_refused(route, exc, wire, "its client's wait is over, so no other lane was tried")
+            self._start_retried = True
+            if backend is not None:
+                reg.release_transient(backend)          # the next attempt reserves its own
+            return self._open_conversation(
+                turn, dict(body, _no_vendor_lanes=True, **{routing.AVOID_LANE_KEY: _route_lane(route)}), wire,
+                one_shot=one_shot, floor=floor, scope=scope, pick=pick, also_exclude=also_exclude, seed=seed,
+                failed=(route, exc))
         except BridgeError as exc:                  # the backend refused to start (version pin, isolation, login)
             logger.warning("backend start failed: %s", exc)
             return self._error(502, "api_error", str(exc), wire, reason=failure_diagnostic(exc))
+
+    def _start_note(self, route: dict, exc: BackendUnavailable, what: str, rid: Any = None) -> None:
+        """One routes row's record of a backend that did not start: fixed text, the typed cause and ids only."""
+        reg, rid = self.server.registry, rid or route.get("route_id")
+        if not rid or reg.route_note is None:
+            return
+        try:
+            if not reg.route_note(str(rid), _route_note_line(
+                    f"backend_start: {exc.cause} on {_route_lane(route)}/{route.get('model')}", f"; {what}")):
+                logger.warning("route %s: the failed backend start was not recorded", rid)
+        except Exception as err:
+            logger.warning("route %s: recording the failed backend start failed: %s", rid, type(err).__name__)
+
+    def _start_moved_to(self, new: dict, old: dict, exc: BackendUnavailable) -> bool:
+        """Whether `new`, the second choice, is another lane than `old`, whose backend did not start; the move is then on
+        both routes rows. Recorded before the new backend starts: no I/O may sit between a conversation's publication
+        and its caller dropping the one it replaces (#169)."""
+        if new.get("error"):
+            return False
+        if _route_lane(new) == _route_lane(old):
+            self._start_note(old, exc, "chosen again as the only lane that qualifies; not started", new.get("route_id"))
+            return False
+        logger.warning("backend_start: %s on %s/%s (route %s): the turn is opened once on %s/%s (route %s)", exc.cause,
+                       _route_lane(old), old.get("model"), old.get("route_id"), new.get("provider"), new.get("model"),
+                       new.get("route_id"))
+        self._start_note(old, exc, f"moved to {_route_lane(new)}/{new.get('model')} (route {new.get('route_id')})")
+        self._start_note(old, exc, f"moved here (was route {old.get('route_id')})", new.get("route_id"))
+        return True
+
+    def _start_refused(self, route: dict, exc: BackendUnavailable, wire: Wire, why: str) -> None:
+        """The 502 of a backend that did not start and is not replaced: the cause, and why no other lane answers."""
+        self._start_note(route, exc, "not moved")
+        return self._error(502, "api_error", f"cortados: the {_route_lane(route)} backend for {route.get('model')} could "
+                           f"not start: {exc}; {why}", wire,
+                           reason=f"backend_start_failed: the backend could not be started ({exc.cause})")
 
     def _relay_local(self, session: "LocalSession", turn, body: dict[str, Any], *, created: bool, one_shot: bool,
                      wire: Wire, reroute: bool | None = None, findable: bool = False) -> str | None:
@@ -4626,8 +4700,7 @@ class Handler(BaseHTTPRequestHandler):
                 safety_filter.prefers_claude(run_id, remember=True)
         until = None
         if one_shot and not (getattr(session, "route", None) or {}).get("pinned"):
-            until = self._arrived + (client_wait_s(routing.request_fit(wire.routing_body(body))["input_tokens"])
-                                     if turn.safety_check else ONE_SHOT_WAIT_S)
+            until = _one_shot_until(self._arrived, turn, body, wire)
         def choose(exclude_route: tuple[str, str] | None = None, band: str | None = None):
             if reg.router is None:
                 return {"error": "no router"}
@@ -5015,6 +5088,7 @@ class Handler(BaseHTTPRequestHandler):
         `fork_hold` holds a Fork's join gate (Registry.fork_gate) from the gated lookup until the conversation is
         opened; it is released there, and on every other way out of the request here."""
         self._transients = []
+        self._start_retried = False                     # one further attempt per request after a failed start (#198)
         try:
             with contextlib.ExitStack() as fork_hold:
                 return self._messages_held(body, wire, fork_hold)
@@ -5843,6 +5917,9 @@ class Handler(BaseHTTPRequestHandler):
             self._run_ended_refusal(wire)
         except BridgeError as exc:                      # the rebuilt backend refused to start; the old one is untouched
             logger.warning("rebuilt backend start failed: %s", exc)
+            if isinstance(exc, BackendUnavailable) and rb.session.route and not reg.run_is_ended(self._run_id()[0]):
+                # The conversation keeps its route (it ran there); only new routing avoids the lane.
+                cooldown.note(str(_route_lane(rb.session.route)), cooldown.LANE, "start")
             self._error(502, "api_error", str(exc), wire, reason=failure_diagnostic(exc))
         return None
 

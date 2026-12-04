@@ -46,7 +46,7 @@ from cortados_router.codex_cli_version import check as check_cli_version
 from cortados_router.provider import run_procs
 from cortados_router.provider.anthropic_wire import log_ids, log_safe, log_text, shown_id, shown_name
 from cortados_router.provider import cooldown
-from cortados_router.provider.bridge import (SCRATCH_NOTE, SCRATCH_REFUSED, BridgeError, ThrottledTurn, names_scratch,
+from cortados_router.provider.bridge import (SCRATCH_NOTE, SCRATCH_REFUSED, BackendUnavailable, BridgeError, ThrottledTurn, names_scratch,
                                              write_line)
 from cortados_router.provider.codex_isolation import (BENIGN_MCP_TOOLS, DEFAULT_EXEC_YIELD_MS, LEAKED_ITEMS,
                                                        REFUSED_EFFORTS, V1_APPROVALS, V2_APPROVALS, check_account,
@@ -107,6 +107,10 @@ ONE_SHOT_STALL_S = 90.0
 # so one slow answer never cuts siblings that are about to finish.
 COOLING_STALL_S = 15.0
 logger = logging.getLogger(__name__)
+
+# JSON-RPC's "internal error": the app-server failed, it did not refuse. Not read as an outage on config/read, whose
+# failure is the home's own config, which the isolation check must be able to read.
+INTERNAL_ERROR = -32603
 
 
 class CodexThrottled(ThrottledTurn):
@@ -232,6 +236,7 @@ class CodexSession:
     _turn_throttled = False
     _turn_began = 0.0
     _model: str | None = None
+    _initialized = False                                # the app-server answered `initialize`: it accepted its home
 
     def __init__(self, *, system: str, tools: list[dict[str, Any]], model: str | None = None,
                  codex_bin: str | list[str] = "codex", codex_home: str | None = None, scratch_root: str | None = None,
@@ -308,6 +313,7 @@ class CodexSession:
     def _handshake(self, system: str, tools: list[dict[str, Any]], model: str | None) -> None:
         info = self._call("initialize", {"clientInfo": {"name": "cortados-provider", "version": "0"},
                                          "capabilities": {"experimentalApi": True}}, HANDSHAKE_S)
+        self._initialized = True
         self._notify("initialized")
         # Both checks run before thread/start: that is when Codex starts MCP servers and binds the provider, so a
         # refusal here means nothing ran. refreshToken=false: a refresh would spend the home's single-use token.
@@ -421,7 +427,13 @@ class CodexSession:
             raise self._fatal
 
     def _write(self, line: str, timeout: float) -> None:
-        write_line(self.proc, line, timeout, "codex app-server", conversation_id=self.id)
+        try:
+            write_line(self.proc, line, timeout, "codex app-server", conversation_id=self.id)
+        except BridgeError as exc:
+            self._check_fatal()                         # an isolation failure is never reported as an outage
+            if not self._initialized:
+                raise
+            raise BackendUnavailable("exited", str(exc)) from exc
 
     def _notify(self, method: str, params: dict[str, Any] | None = None) -> None:
         msg: dict[str, Any] = {"method": method}
@@ -467,15 +479,19 @@ class CodexSession:
         self._check_fatal()
         if reply is None:
             if self._exited is not None:
-                raise BridgeError(f"codex app-server exited with code {self._exited} before answering {method}; "
-                                  f"see {self.dir / 'stderr.log'}")
+                gone = BridgeError(f"codex app-server exited with code {self._exited} before answering {method}; "
+                                   f"see {self.dir / 'stderr.log'}")
+                # An exit by its own choice before `initialize` is how Codex refuses its home or config, not an outage.
+                raise BackendUnavailable("exited", str(gone)) if self._initialized or self._exited < 0 else gone
             if self._closed:
                 raise BridgeError("the session was closed")
-            raise BridgeError(f"codex app-server did not answer {method} within {timeout:.0f}s")
+            raise BackendUnavailable("timeout", f"codex app-server did not answer {method} within {timeout:.0f}s")
         if "error" in reply:
             err = reply.get("error") or {}
             refused = BridgeError(f"codex app-server refused {method}: {log_safe(err.get('message'), 300)} "
                                   f"(code {log_safe(err.get('code'))})")
+            if err.get("code") == INTERNAL_ERROR and method != "config/read":
+                refused = BackendUnavailable("internal_error", str(refused))
             # The raw text, for _tool_refusal's parser only (it never goes into a message or log line as it is).
             refused.codex_message = err.get("message") if isinstance(err.get("message"), str) else ""
             raise refused
