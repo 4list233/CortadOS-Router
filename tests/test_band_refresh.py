@@ -92,8 +92,13 @@ class Tables(unittest.TestCase):
         self.assertEqual(br.sole_unpriced(s, set()), [])          # not served: carries no traffic
 
 
-def picks(codex, claude, cost=1.0):
-    return [{"lane": "codex" if i < codex else "claude", "family": "f", "cost": cost} for i in range(codex + claude)]
+def picks(codex, claude, cost=1.0, family="f"):
+    return [{"lane": "codex" if i < codex else "claude", "family": family, "use": "code", "cost": cost} for i in range(codex + claude)]
+
+
+def scored(**families):
+    """A model-scores table: family -> code index (general = code)."""
+    return {"models": [{"family": f, "index": {"general": v, "code": v}} for f, v in families.items()]}
 
 
 class Replay(unittest.TestCase):
@@ -133,14 +138,98 @@ class Replay(unittest.TestCase):
                            "model": "m", "hard_rules": "[]", "skipped": "[]", "tok_input": 100, **over}
                     c.execute(f"INSERT INTO routes VALUES ({','.join('?' * len(cols))})", [row[k] for k in cols])
                 c.commit()
-            before = (home / "router.db").read_bytes()
-            cases = br.snapshot(home, work, now)
+            with contextlib.closing(sqlite3.connect(home / "usage.db")) as u:   # a live WAL database, not checkpointed
+                u.execute("PRAGMA journal_mode=WAL")
+                u.execute("PRAGMA wal_autocheckpoint=0")
+                u.execute("CREATE TABLE t (x)")
+                u.execute("INSERT INTO t VALUES (42)")
+                u.commit()
+                self.assertTrue((home / "usage.db-wal").stat().st_size)
+                before = (home / "router.db").read_bytes()
+                cases = br.snapshot(home, work, now)
+            self.assertFalse((work / "home" / "usage.db-wal").exists())          # one consistent copy, not two files
+            with contextlib.closing(sqlite3.connect(work / "home" / "usage.db")) as u:
+                self.assertEqual(u.execute("SELECT x FROM t").fetchall(), [(42,)])   # the WAL's rows came along
             self.assertEqual([c["key"] for c in cases], ["s0", "s5"])
             self.assertEqual([c["vendor"] for c in cases], [False, True])
             self.assertEqual((home / "router.db").read_bytes(), before)
             for f in work.rglob("*"):
                 if f.is_file():
                     self.assertNotIn(b"SECRET-TEXT", f.read_bytes(), f)
+
+
+class ModelGuard(unittest.TestCase):
+    """Blocker 2: quality collapse inside a lane, invisible to lane shares and prices, keeps the current tables."""
+    OLD = scored(f=80, g=78, weak=40, other=60)
+
+    def test_reviewers_case_every_pick_moves_to_a_weaker_cheaper_family_in_the_same_lane(self):
+        base, worse = picks(600, 400), picks(600, 400, cost=0.5, family="weak")
+        self.assertEqual(br.compare(base, worse)[0], [])                        # lanes and cost alone see nothing
+        new = scored(f=80, g=78, weak=85, other=60)                             # a source inflated the weak family
+        problems = " ".join(br.guard(self.OLD, new, base, worse)[0])
+        for want in ("on average", "change model family", "weak/code moves", "decisions lose more than"):
+            self.assertIn(want, problems)
+
+    def test_small_quality_drop_and_few_changes_pass(self):
+        base = picks(600, 400)
+        new = base[:]
+        new[:100] = [dict(p, family="g") for p in new[:100]]                    # 10 % to a family 2 points weaker
+        problems, numbers = br.guard(self.OLD, scored(f=81, g=79, weak=41, other=61), base, new)
+        self.assertEqual(problems, [])
+        self.assertEqual((numbers["family_changes"], numbers["median_move"]["code"]), (100, 1.0))
+
+    def test_a_drop_in_a_few_decisions_is_refused(self):
+        base = picks(600, 400)
+        new = [dict(p, family="other") if i < 60 else p for i, p in enumerate(base)]   # 6 % lose 20 points
+        self.assertIn("lose more than", " ".join(br.guard(self.OLD, self.OLD, base, new)[0]))
+
+    def test_a_new_family_enters_within_its_share_and_beyond_it_only_when_accepted(self):
+        base = picks(600, 400)
+        new_scores = dict(scored(f=80, g=78, weak=40, other=60, fresh=95))
+        some = [dict(p, family="fresh") if i < 150 else p for i, p in enumerate(base)]  # 15 %: the nightly share
+        self.assertEqual(br.guard(self.OLD, new_scores, base, some)[0], [])
+        more = [dict(p, family="fresh") if i < 200 else p for i, p in enumerate(base)]
+        self.assertIn("new family fresh", " ".join(br.guard(self.OLD, new_scores, base, more)[0]))
+        self.assertEqual(br.guard(self.OLD, new_scores, base, more, accepted={"fresh"})[0], [])
+        weak_new = dict(scored(f=80, g=78, weak=40, other=60, fresh=50))      # accepted, but weaker: quality still refuses
+        self.assertTrue(br.guard(self.OLD, weak_new, base, more, accepted={"fresh"})[0])
+
+    def test_a_uniform_rescale_is_not_a_jump(self):
+        base = picks(600, 400)
+        self.assertEqual(br.guard(self.OLD, scored(f=60, g=58, weak=20, other=40), base, base)[0], [])
+        self.assertIn("f/code moves", " ".join(br.guard(self.OLD, scored(f=95, g=78, weak=40, other=60), base, base)[0]))
+
+
+class Baseline(unittest.TestCase):
+    """Follow-up: small nightly moves cannot add up without limit."""
+
+    def setUp(self):
+        self.home = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.home, True)
+        env = mock.patch.dict(os.environ, {"CORTADOS_HOME": str(self.home)})
+        env.start()
+        self.addCleanup(env.stop)
+        self.current = self.home / "cur"
+        self.current.mkdir()
+        (self.current / br.SCORES).write_text("one")
+
+    def take(self, today, dry=False):
+        work = Path(tempfile.mkdtemp(dir=self.home))
+        folder, since = br.take_baseline(work, self.current, today, dry)
+        return (folder / br.SCORES).read_text(), since
+
+    def test_kept_for_its_window_then_taken_again_and_never_written_by_a_dry_run(self):
+        self.assertEqual(self.take(TODAY, dry=True), ("one", "none yet: the tables in use"))
+        self.assertFalse((br.state() / "baseline").exists())
+        self.assertEqual(self.take(TODAY), ("one", "2026-12-04"))
+        (self.current / br.SCORES).write_text("two")
+        self.assertEqual(self.take(TODAY + datetime.timedelta(days=27)), ("one", "2026-12-04"))
+        self.assertEqual(self.take(TODAY + datetime.timedelta(days=28)), ("two", "2027-01-01"))
+
+    def test_drift_against_the_baseline_is_refused_when_each_night_passed(self):
+        base, cur, new = picks(450, 550), picks(580, 420), picks(660, 340)
+        self.assertEqual(br.compare(cur, new)[0], [])                              # 8 points tonight
+        self.assertIn("drift", br.compare(base, new, br.DRIFT, "drift since the baseline")[0][0])   # 21 since the baseline
 
 
 class Publish(unittest.TestCase):
@@ -189,8 +278,56 @@ class Publish(unittest.TestCase):
             raise OSError("crash")
         with mock.patch.object(br, "swap", then_crash), self.assertRaises(OSError):
             br.publish(self.stage, self.live)
-        br.recover(self.live)
-        self.assertEqual((self.read(), self.read(self.dir / "tables.previous")), ("new", "old"))
+        self.assertEqual(self.read(), "new")
+        br.recover(self.live)                                     # swapped but never confirmed: swapped back
+        self.assertEqual((self.read(), self.read(self.dir / "tables.previous")), ("old", "older"))
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["stage", "tables", "tables.previous"])
+
+    def test_confirmation_failure_undoes_the_swap(self):
+        """Blocker 4: a deploy seen right after the swap puts the old set back and keeps the previous one."""
+        self.put(self.live, "old")
+        self.put(self.dir / "tables.previous", "older")
+        self.put(self.stage, "new")
+        seen = []
+        why = br.publish(self.stage, self.live, lambda: seen.append(self.read()) or "the checkout moved")
+        self.assertEqual((why, seen), ("the checkout moved", ["new"]))
+        self.assertEqual((self.read(), self.read(self.dir / "tables.previous")), ("old", "older"))
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["stage", "tables", "tables.previous"])
+        self.assertFalse((self.live / br.PENDING).exists())
+
+    def test_publication_is_flushed_to_disk(self):
+        self.put(self.stage, "new")
+        with mock.patch.object(br, "sync", wraps=br.sync) as sync:
+            br.publish(self.stage, self.live)
+        synced = {Path(c.args[0]).name for c in sync.call_args_list}
+        self.assertTrue({"model-scores.generated.json", "tables.building", self.dir.name, "tables"} <= synced, synced)
+
+    def test_refuses_a_folder_with_other_files_and_changes_nothing(self):
+        """Blocker 3: accounts.json, budgets.json or anything else in the live folder would leave the live path."""
+        for extra in ("accounts.json", "budgets.json", "benchmarks/raw/x", "inventory/mine.txt", ".DS_Store"):
+            with self.subTest(extra):
+                shutil.rmtree(self.dir)
+                self.dir.mkdir()
+                self.put(self.live, "old")
+                self.put(self.stage, "new")
+                (self.live / extra).parent.mkdir(parents=True, exist_ok=True)
+                (self.live / extra).write_text("keep me")
+                with self.assertRaisesRegex(br.Refused, "only a folder of generated tables"):
+                    br.publish(self.stage, self.live)
+                self.assertEqual(((self.live / extra).read_text(), self.read()), ("keep me", "old"))
+                self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["stage", "tables"])
+        shutil.rmtree(self.live)
+        self.put(self.dir / "elsewhere", "x")
+        self.live.symlink_to(self.dir / "elsewhere")
+        with self.assertRaises(br.Refused):
+            br.publish(self.stage, self.live)
+
+    def test_generated_files_in_their_folders_are_expected(self):
+        self.put(self.live, "old")
+        for rel in ("benchmarks/scores.csv", "inventory/codex.txt"):
+            (self.live / rel).parent.mkdir(exist_ok=True)
+            (self.live / rel).write_text("x")
+        self.assertEqual(br.unexpected(self.live), [])
 
     def test_refuses_a_folder_with_hand_written_tables_and_a_rollback_without_previous(self):
         self.put(self.live, "old")
@@ -204,14 +341,21 @@ class Publish(unittest.TestCase):
 
 
 class ProviderCode(unittest.TestCase):
-    LINE = "Fri Dec  4 08:54:27 2026     python -B -m cortados_router.provider.server --port 8432\n"
+    LINE = "  4242 Fri Dec  4 08:54:27 2026     python -B -m cortados_router.provider.server --port 8432\n"
 
     def test_older_running_code_blocks_publishing(self):
         start = time.mktime(time.strptime("2026-12-04 08:54:27", "%Y-%m-%d %H:%M:%S"))
         self.assertIsNone(br.provider_problem(self.LINE, start + .5))          # same second: the deploy's own restart
         self.assertIn("older code", br.provider_problem(self.LINE, start + 60))
         self.assertIsNone(br.provider_problem("", start))                      # no provider here
-        self.assertIn("cannot tell", br.provider_problem("?? cortados_router.provider.server", start))
+        self.assertIn("cannot tell", br.provider_problem("1 ?? cortados_router.provider.server", start))
+
+    def test_the_provider_must_run_from_the_checkout(self):
+        start = time.mktime(time.strptime("2026-12-04 08:54:27", "%Y-%m-%d %H:%M:%S"))
+        where = {"4242": "/srv/a"}
+        self.assertIsNone(br.provider_problem(self.LINE, start, where.get, "/srv/a"))
+        self.assertIn("runs from /srv/a", br.provider_problem(self.LINE, start, where.get, "/srv/b"))
+        self.assertIn("cannot tell which", br.provider_problem(self.LINE, start, {}.get, "/srv/a"))
 
 
 class Run(unittest.TestCase):
@@ -229,8 +373,20 @@ class Run(unittest.TestCase):
 
         def build(work, stage, deadline, skip_inventory):
             (stage / "tiers.prev.json").write_text("new")
-        self.fakes = {"build": build, "evaluate": lambda *a: ([], {"lanes": {}}), "slot_busy": lambda: False,
-                      "provider_state": lambda: None, "in_quiet_hours": lambda *a: True}
+
+        def evaluate(work, current, stage, today, deadline, baseline):
+            for name in ("home", "cases.json"):                            # what the real one leaves: private copies
+                (work / name).mkdir() if name == "home" else (work / name).write_text("x")
+            return [], {"lanes": {}}
+
+        def export(checkout, rev, dest):
+            dest.mkdir()
+            (dest / "tables").mkdir()
+            return dest
+        self.fakes = {"build": build, "evaluate": evaluate, "slot_busy": lambda: False,
+                      "deploy_problem": lambda *a: None, "in_quiet_hours": lambda *a: True,
+                      "checkout_revision": lambda c: "c0ffee", "export": export,
+                      "relaunch": lambda code, work, dry, skip, rev: br._run(work, dry, skip, REPO, rev)}
 
     def run_job(self, dry=False, **over):
         with contextlib.ExitStack() as s:
@@ -253,9 +409,13 @@ class Run(unittest.TestCase):
     def test_any_problem_keeps_current_tables_and_records_why(self):
         def boom(*a):
             raise RuntimeError("build failed")
+        def dirty(c):
+            raise br.Refused("uncommitted changes")
         for over, why in (({"evaluate": lambda *a: (["lane codex moved"], {})}, "lane codex moved"),
-                          ({"provider_state": lambda: "older code"}, "older code"), ({"build": boom}, "build failed"),
-                          ({"in_quiet_hours": lambda *a: False}, "quiet hours")):
+                          ({"deploy_problem": lambda *a: "older code"}, "older code"), ({"build": boom}, "build failed"),
+                          ({"in_quiet_hours": lambda *a: False}, "quiet hours"),
+                          ({"checkout_revision": dirty}, "uncommitted changes"),
+                          ({"relaunch": lambda *a: 1}, "without a decision")):
             with self.subTest(why):
                 self.run_job(**over)
                 self.assertEqual(self.text(), "old")
@@ -267,6 +427,27 @@ class Run(unittest.TestCase):
         self.assertEqual(self.text(), "old")
         self.assertEqual(sorted(p.name for p in self.home.iterdir()), ["dry", "tables"])
         self.assertEqual(json.loads((self.home / "dry" / "report.json").read_text())["decision"], "publish")
+
+    def test_working_copies_are_removed_however_the_run_ends(self):
+        """Follow-up: copied accounting state, decisions and the code export never outlive the run, dry run included."""
+        def boom(*a):
+            raise RuntimeError("build failed")
+        for dry, over in ((True, {}), (False, {}), (False, {"build": boom}), (True, {"relaunch": lambda *a: 1})):
+            with self.subTest(dry=dry, over=sorted(over)):
+                shutil.rmtree(self.home / "dry", ignore_errors=True)
+                self.run_job(dry=dry, **over)
+                work = self.home / "dry" if dry else br.state() / "last-run"
+                self.assertTrue((work / "report.json").exists())
+                self.assertEqual([n for n in br.WORKING if (work / n).exists()], [])
+
+    def test_a_deploy_during_publication_undoes_it(self):
+        """Blocker 4: the revision and the provider are checked again around the swap."""
+        answers = iter([None, "the checkout moved from c0ffee to beef"])        # decide's check, then the confirmation
+        self.assertEqual(self.run_job(deploy_problem=lambda *a: next(answers)), 0)
+        self.assertEqual(self.text(), "old")
+        self.assertEqual(self.last()["decision"], "keep")
+        self.assertIn("swap was undone", self.last()["reasons"][0])
+        self.assertEqual(self.last()["revision"], "c0ffee")
 
     def test_second_run_is_refused_while_one_runs(self):
         with br.lock():
@@ -308,6 +489,119 @@ class Changes(unittest.TestCase):
         self.assertEqual(got["band_moves"], {"a": "R2 -> R3"})
         self.assertEqual(got["new_reachable"], {"n": "R4", "u": "unranked: gets no traffic"})
         self.assertEqual(got["new_published"], ["m1"])
+
+
+@unittest.skipUnless(shutil.which("git"), "needs git")
+class Revision(unittest.TestCase):
+    """Blocker 4: the run executes from a private export of one commit, whatever happens to the checkout meanwhile."""
+
+    def setUp(self):
+        self.dir = Path(os.path.realpath(tempfile.mkdtemp()))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.repo = self.dir / "checkout"
+        (self.repo / "tables").mkdir(parents=True)
+        (self.repo / "code.py").write_text("v1")
+        (self.repo / ".gitignore").write_text("tables/accounts.json\n")
+        (self.repo / "tables" / "accounts.json").write_text("local")
+        self.git("init", "-q")
+        self.git("add", "-A")
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "one")
+
+    def git(self, *args):
+        subprocess.run(["git", "-C", str(self.repo), *args], check=True, capture_output=True)
+
+    def test_export_is_the_commit_and_never_follows_the_checkout(self):
+        rev = br.checkout_revision(self.repo)
+        code = br.export(self.repo, rev, self.dir / "work-code")
+        (self.repo / "code.py").write_text("v2")                                # a deploy in the middle of the run
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qam", "two")
+        self.assertEqual((code / "code.py").read_text(), "v1")
+        self.assertEqual((code / "tables" / "accounts.json").read_text(), "local")   # the machine's own config came along
+        self.assertFalse((code / ".git").exists() or (self.dir / "work-code.tar").exists())
+        self.assertEqual(oct((self.dir / "work-code").stat().st_mode & 0o777), "0o700")
+        with mock.patch.object(br, "provider_state", return_value=None):
+            self.assertIsNone(br.deploy_problem(self.repo, br.checkout_revision(self.repo)))
+            self.assertIn("moved from", br.deploy_problem(self.repo, rev))
+
+    def test_a_checkout_with_uncommitted_code_is_refused(self):
+        (self.repo / "code.py").write_text("edited")
+        with self.assertRaisesRegex(br.Refused, "uncommitted"):
+            br.checkout_revision(self.repo)
+        with mock.patch.object(br, "provider_state", return_value=None):
+            self.assertIn("uncommitted", br.deploy_problem(self.repo, "x"))
+
+    def test_steps_load_no_code_from_outside_the_export(self):
+        with mock.patch.dict(os.environ, {"PYTHONPATH": str(self.repo), "PYTHONSTARTUP": "x"}):
+            env = br.env_for(self.dir)
+        self.assertEqual(sorted(k for k in env if k.startswith("PYTHON")), ["PYTHONDONTWRITEBYTECODE"])
+        self.assertTrue(str(br.REPO / "scripts" / "band_refresh.py").endswith("scripts/band_refresh.py"))
+
+    def test_relaunch_runs_the_exported_copy(self):
+        code = self.dir / "code"
+        (code / "scripts").mkdir(parents=True)
+        (code / "scripts" / "band_refresh.py").write_text(
+            "import sys, pathlib; pathlib.Path(sys.argv[sys.argv.index('--work') + 1], 'ran').write_text(' '.join(sys.argv[1:]))")
+        work = self.dir / "w"
+        work.mkdir()
+        self.assertEqual(br.relaunch(code, work, True, True, "abc"), 0)
+        args = (work / "ran").read_text()
+        self.assertIn(f"_exported --work {work} --checkout {br.REPO} --rev abc --dry-run --skip-inventory", args)
+
+
+class Evaluate(unittest.TestCase):
+    """The checks wired together: the baseline replay is compared with the new set too."""
+
+    def test_drift_from_the_baseline_and_quality_guard_are_both_applied(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        sets = {}
+        for name, version in (("current", "c"), ("stage", "n"), ("baseline", "b")):
+            sets[name] = d / name
+            (d / name / "benchmarks").mkdir(parents=True)
+            (d / name / "benchmarks" / "scores.csv").write_text("source_id,model_name_as_published,date_fetched\n")
+            (d / name / br.SCORES).write_text(json.dumps(dict(scored(f=80, g=78), v=version)))
+            (d / name / br.TIERS).write_text(json.dumps({"families": [{"family": "f", "band": "R2"}]}))
+        replays = {"c": picks(580, 420), "n": picks(660, 340), "b": picks(450, 550)}
+
+        def step(cmd, env, log, deadline, **kw):
+            if "_replay" in cmd:
+                version = json.loads((Path(env["CORTADOS_ROUTER_GENERATED"]) / br.SCORES).read_text())["v"]
+                Path(cmd[-1]).write_text(json.dumps({"picks": replays[version], "errors": [], "sole_unpriced": []}))
+        with mock.patch.multiple(br, step=step, snapshot=lambda *a: [], check_sources=lambda *a: ([], {}),
+                                 check_tables=lambda *a: []):
+            problems, report = br.evaluate(d, sets["current"], sets["stage"], TODAY, 0, sets["baseline"])
+        self.assertEqual(problems, ["drift since the baseline: lane claude moves from 55.0 % to 34.0 % (limit 20 points)",
+                                    "drift since the baseline: lane codex moves from 45.0 % to 66.0 % (limit 20 points)"])
+        self.assertEqual((report["models"]["family_changes"], report["drift"]["decisions"]), (0, 1000))
+
+
+class OneGeneration(unittest.TestCase):
+    """Blocker 1: a decision reads one generation of model scores, even when a refresh is published in the middle of it."""
+
+    def test_resolve_reads_one_generation(self):
+        from cortados_router import core
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        seed = json.loads((REPO / "tables" / br.SCORES).read_text())
+        a, b = d / "a.json", d / "b.json"
+        a.write_text(json.dumps(dict(seed, generated="A")))
+        b.write_text(json.dumps(dict(seed, generated="B")))
+        real, seen = core.model_scores, []
+
+        def spy():
+            got = real()
+            seen.append(got and got.get("generated"))
+            return got
+        answers = {"steps": 3, "ambiguity": 2, "blast_radius": 0, "context_size": 0, "novelty": 1, "parallelizability": 0,
+                   "outward": False, "work_kind": "code", "urgency": "now", "needs_clarification": False, "parts": 0, "diversity": False}
+        with mock.patch.object(core, "model_scores", spy), mock.patch.object(core, "lane_health", lambda: {}), \
+                mock.patch.object(core, "scores_path", side_effect=[a] + [b] * 100):    # the swap lands after the first read
+            r = core.resolve({"answers": answers, "degraded": False, "engine": "test", "engine_ms": 1})
+        self.assertGreater(len(seen), 1)
+        self.assertEqual(set(seen), {"A"})
+        self.assertTrue(any(x.startswith("needs index") for x in r["hard_rules"]))
+        with mock.patch.object(core, "scores_path", return_value=b):
+            self.assertEqual(core.model_scores()["generated"], "B")              # outside a decision: the newest set again
 
 
 @unittest.skipUnless(os.path.exists("/usr/bin/python3"), "needs /usr/bin/python3")

@@ -365,13 +365,38 @@ def scores_path() -> Path:
     return generated_table("model-scores.generated.json", seed=TABLES)
 
 
+# One generation per decision: inside resolve() every model_scores() call returns the set its first call read, so a table
+# refresh published mid-decision (scripts/band_refresh.py) never mixes old candidate indexes with new references.
+_scores_pin: contextvars.ContextVar[list | None] = contextvars.ContextVar("cortados_scores_pin", default=None)
+
+
+def _one_generation(fn: Callable[..., Any]) -> Callable[..., Any]:
+    import functools
+
+    @functools.wraps(fn)
+    def pinned(*args: Any, **kw: Any) -> Any:
+        if _scores_pin.get() is not None:
+            return fn(*args, **kw)
+        token = _scores_pin.set([])
+        try:
+            return fn(*args, **kw)
+        finally:
+            _scores_pin.reset(token)
+    return pinned
+
+
 def model_scores() -> dict[str, Any] | None:
     global _scores_cache
+    pin = _scores_pin.get()
+    if pin:
+        return pin[0]
     try:
         p = scores_path()
         m = p.stat().st_mtime
         if not _scores_cache or _scores_cache[:2] != (str(p), m):
             _scores_cache = (str(p), m, json.loads(p.read_text()))
+        if pin is not None:
+            pin.append(_scores_cache[2])
         return _scores_cache[2]
     except Exception:
         return None
@@ -1580,6 +1605,7 @@ def band_max_D(t: dict[str, Any], band: str) -> int | None:
     return next((int(k["D"]) for k in (t.get("selection") or {}).get("knots") or [] if k.get("ref") == band), None)
 
 
+@_one_generation
 def resolve(decision: dict[str, Any], unit_kind: str = "interactive", history_chars: int = 0, sticky: dict[str, Any] | None = None,
             escalate: dict[str, Any] | None = None, input_fit: dict[str, Any] | None = None,
             allowed_routes: tuple[tuple[str, str], ...] | None = None,
