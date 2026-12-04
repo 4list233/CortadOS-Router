@@ -7,6 +7,7 @@ from .. import paths
 from ..sockets import check_directory, decode_json
 from ..gh_read_executor import OP_FIELDS, validate_request, ExecutorError
 from . import AdapterError, refuse_credentials
+from . import gate as gates
 
 MAX_RESPONSE = 256 * 1024
 
@@ -17,7 +18,8 @@ class GitHubAdapter:
         self.socket_path, self.owner_uid, self.group_gid = socket_path, owner_uid, group_gid
         self.timeout_s = timeout_s
         self.request_fn = request_fn or self._request
-        self._closed = False
+        self._gate = gates.Gate()
+        self.fence = self._gate.close
 
     def _request(self, path, request):
         import os
@@ -29,12 +31,11 @@ class GitHubAdapter:
                 or item.st_gid != self.group_gid or stat.S_IMODE(item.st_mode) != 0o660):
             raise AdapterError("gh_read_socket_invalid")
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-            conn.settimeout(self.timeout_s)
-            conn.connect(path)
-            conn.sendall(json.dumps(request, allow_nan=False).encode() + b"\n")
+            deadline = time.monotonic() + self.timeout_s
+            gates.connect(self._gate, conn, path, deadline)
+            gates.send_all(self._gate, conn, json.dumps(request, allow_nan=False).encode() + b"\n", deadline)
             conn.shutdown(socket.SHUT_WR)
             chunks, size = [], 0
-            deadline = time.monotonic() + self.timeout_s
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -50,8 +51,7 @@ class GitHubAdapter:
             return decode_json(b"".join(chunks), MAX_RESPONSE)
 
     def call(self, tool, arguments):
-        if self._closed:
-            raise AdapterError("task_revoked")
+        self._gate.step()
         try:
             if type(arguments) is not dict or "op" in arguments:
                 raise AdapterError("gh_read_request_invalid")
@@ -114,4 +114,4 @@ class GitHubAdapter:
         raise AdapterError("method_refused")
 
     def revoke(self):
-        self._closed = True
+        self._gate.close()

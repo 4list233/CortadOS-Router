@@ -255,7 +255,11 @@ whose switch is on, §15).
   the runner principal at task end, on cancel, and by its daily sweep for any final task; a dead runner's token expires.
   **One token per task, ever**: after it ended, a mint for the same task id is refused `task_revoked` (its upstreams are
   fenced for good; a fresh start has a fresh task id). A broker restart forgets which tasks ended; the runner never
-  re-mints after one (§6.2).
+  re-mints after one (§6.2). Tokens, policy and the upstream pool share one record of ended tasks (`broker/ended.py`),
+  kept 54 h 15 min by the date in the task id. Older ids all count as ended, seen or not, and that limit never moves back,
+  so a dropped id cannot return whatever the clock does. A mint for an id over 48 h old is refused `task_revoked` (24 h
+  start approval plus the id's time zone), so no live token (6 h 15 min at most) belongs to a dropped id. Past 16,384
+  remembered ids a mint is refused `busy`.
 - **Verification**: digest compare; expired, revoked or unknown → 401 without `WWW-Authenticate` (no OAuth flow against
   the broker); other server → 404.
 - **Binding** (defence in depth; the task identity is **always** the mint record's `task_id`, never a header):
@@ -872,7 +876,8 @@ guesses; everything else), because every task on the relay listener shares one p
 another's. A spent budget stays closed until it is full again. Meanwhile refusals are counted into the chain as
 `refusals_suppressed` `{listener, peer_ip, reason, count, decision}`: `closed` (the first), `counting` (per reason, every 20 s
 when the sweep or a request comes by, and at a graceful stop) and `reopened` (the total). A crash loses the counts not yet
-written; a `closed` without its `reopened` shows that. Duplicate headers and bad framing (400, 411), an oversized body
+written; a `closed` without its `reopened` shows that. Records are appended in the order of the state changes, by one
+writer at a time, and a refusal is answered only after its own record is durable. Duplicate headers and bad framing (400, 411), an oversized body
 (413) and a wrong method (405) are refusals like any other. A refusal that left the body unread closes the connection.
 
 The same `Host` rule applies on the relay listener (`127.0.0.1:8435`, which the relay sets), and `/health` there keeps
@@ -890,9 +895,26 @@ and tested in stage 2, the remote runner that would place such a token on anothe
 ## 7. Adapters
 
 One upstream per (server, task), created on first call, ended at revoke; `max_upstreams = 16` (2 × the default sandbox
-slots; a new task's first call waits as in §6). Making, starting and closing an upstream holds no lock another task needs. A
-revocation fences the task first (no upstream is handed out or used for a new call), then closes; its answer waits at most
-2 s for that. A call already sent to an HTTP upstream ends by its own deadline and is audited.
+slots; a new task's first call waits as in §6). Making, starting and closing an upstream holds no lock another task needs.
+
+**What a revocation guarantees.** Once `revoke` has answered ok for a task:
+
+- no upstream process group of the task is running, and none starts;
+- no connection is opened and no byte of a request is handed to the operating system for it, on any adapter, including the
+  rest of a half-sent request;
+- no OAuth refresh runs or starts on its behalf.
+
+Two things can still happen. A request handed over **in full** before the revocation may still travel and be carried out
+by the upstream (for GitHub: by the executor); its call ends by its own deadline and is audited. A host name may still be
+looked up; that carries no request.
+
+How: every connect, handshake and send is one non-blocking system call under the lock that closes the adapter
+(`adapters/gate.py`), so closing never waits for a slow upstream. Two effects cannot be cut up that way, a process start
+and an OAuth refresh (aborting one could lose a rotated refresh token and sign the owner out). Revocation waits for those,
+and for processes to stop, for at most 1 s. If that is not enough it answers `upstream_cleanup_failed`: **not confirmed**.
+The token is already refused and the broker sends nothing more, but a local server being stopped may still act on what it was
+given until it is killed (5 s), and a process that still starts gets no request and is killed at once. The runner keeps the revoke pending and repeats it (§6.2); it is answered ok once all of the above
+holds. Token expiry does the same, but has nobody to tell.
 
 ### 7.1 Remote MCP over HTTP (`adapters/mcp_http.py`): centralized OAuth
 
@@ -1343,7 +1365,7 @@ the live evidence of §13 stage 4.
 | `too_many_pending` / `ask_too_large` | 21st pending ask / a call that needs the owner but is over 64 KiB as `pending` shows it (§5.2) | denied |
 | `confirm_always` | a `write`-or-stronger call on a `confirm: always` server that `decide` allowed (§5.5; stage 2c) | ask; the `call_decision` reason |
 | `ask_not_found` / `approval_class_mismatch` / `approval_mismatch` | `approve`/`deny` of an unknown, expired or already answered ask; a destructive/spend approval without its `--class` typed back, or any other class than the ask's; a grant whose task, server, tool, hash or class differs from the call (§5.2; stage 2c) | refused, nothing granted / the call denied, nothing consumed |
-| `invalid_call` / `busy` | `tools/call` arguments outside the exact-call encoding (non-JSON values, surrogates); a 9th concurrent call of a task after 10 s (§6) | denied, nothing dispatched / JSON-RPC `-32000` |
+| `invalid_call` / `busy` | `tools/call` arguments outside the exact-call encoding (non-JSON values, surrogates); a 9th concurrent call of a task after 10 s (§6); a mint while 16,384 ended tasks are remembered (§4.2) | denied, nothing dispatched / JSON-RPC `-32000` |
 | `upstream_timeout` / `upstream_error` / `result_truncated` | adapter | tool error / marked result |
 | `token_expired` / `token_revoked` / `relay_stamp_mismatch` | token after its life / missing or wrong stamp | 401 / 403 |
 | `audit_write_failed:<phase>` | a write, short write, `fsync` or rename error other than `ENOSPC`; phase `append`, `checkpoint`, `rotate`, `prune`, `repair` or `init` (§6.3) | refuse the action, acknowledge nothing; the daemon closes every listener and exits, the next start re-classifies (L20–L22); `init` removes what it created and refuses (L23); fixed health/stderr reason |
@@ -1362,8 +1384,8 @@ the live evidence of §13 stage 4.
 | `request_invalid` / `invalid_json` / `request_incomplete` / `request_timeout` / `request_too_large` / `response_too_large` / `op_unavailable` / `handler_failed` | a socket request (or, for the first and `request_too_large`, an HTTP request: 400 / 411 / 413) that is malformed, missing a field, slow or too large; an op with no handler in this daemon; a handler error (§4.3) | refused with the code only; nothing of the request is repeated |
 | `socket_bind_failed` / `socket_accept_failed` | the socket cannot be bound (another live daemon holds the directory's lock) or the listener failed | the owning daemon does not serve |
 | `manifest_invalid` / `manifest_projection_invalid` / `secret_reference_invalid` / `upstream_url_invalid` | a manifest outside the closed v2 schema (incl. `kind`), a secret reference outside §8.1's pattern, a non-HTTPS or credentialed URL | manifest refused at load |
-| `task_revoked` (also: a mint for a task whose token ended, §4.2) / `method_refused` (also: HTTP 405) / `oauth_refresh_failed` / `stdio_command_invalid` / `stdio_start_failed` | adapter (§7): the task's token has ended; a method outside the surface; the one refresh failed; a server program that fails its owner/mode check or does not start | tool error |
-| `upstream_unavailable` / `upstream_closed` / `upstream_too_large` / `upstream_cleanup_failed` / `upstream_invalid_json` / `upstream_invalid_response` / `upstream_invalid_session` / `upstream_redirect_refused` | adapter (§7): what the upstream did; never its text | tool error |
+| `task_revoked` (also: a mint for a task whose token ended or whose id is over 48 h old, §4.2) / `method_refused` (also: HTTP 405) / `oauth_refresh_failed` / `stdio_command_invalid` / `stdio_start_failed` | adapter (§7): the task's token has ended; a method outside the surface; the one refresh failed; a server program that fails its owner/mode check or does not start | tool error |
+| `upstream_unavailable` / `upstream_closed` / `upstream_too_large` / `upstream_cleanup_failed` / `upstream_invalid_json` / `upstream_invalid_response` / `upstream_invalid_session` / `upstream_redirect_refused` | adapter (§7): what the upstream did; never its text. `upstream_cleanup_failed` also answers a `revoke` that is not confirmed yet (§7) | tool error / the runner repeats the revoke |
 | `gh_read_request_invalid` / `gh_read_busy` / `gh_read_timeout` / `gh_read_invalid_json` / `gh_read_binary_invalid` / `gh_read_socket_invalid` / `gh_read_unavailable` / `gh_read_owner_uid_refused` | executor or its client (§7.3) | tool error |
 | `checkpoint_invalid` / `checkpoint_unreadable` / `checkpoint_transition_refused` / `helper_failed` | the checkpoint helper's refusal (§6.1), or no usable answer from it | the daemon fails closed with `audit_write_failed:<phase>` |
 | `audit_record_invalid` / `audit_closed` | a record outside the closed schema / a call after the log closed | refused before any write |
@@ -1564,6 +1586,8 @@ the full suite and future test modules are not claimed as executed here.
 | D-B45 | Credentials in upstream answers (integration, 2026-12-03) | Refuse the whole result, `credential_pattern_in_output` | Mask the value and pass the rest | A mask hides one spelling and passes the next; a server that repeats its key is one the owner should look at |
 | D-B46 | Narrow rules on confirm-always servers (security review, 2026-12-04) | The full call hash, as the strict default until OD-1 is decided | Declared target fields only | Target fields let an added `cc`, body or attachment out unasked |
 | D-B47 | Refusals past the audit budget (security review, 2026-12-04) | Counted into the chain per caller and reason | A counter in memory; one budget per peer | Unauthenticated noise hid token guessing from the log for every task |
+| D-B48 | Revocation against work under way (re-review, 2026-12-04) | Sends are admitted one system call at a time; process starts and OAuth refreshes are waited for, 1 s, then `upstream_cleanup_failed` and the runner repeats | Wait without a bound; answer ok and clean up later; abort a refresh | A hung start must not hold the runner, and an ok that is not true is worse than a retry |
+| D-B49 | Ended task ids (re-review, 2026-12-04) | One shared record, dropped by the date in the id; older ids are refused as a class | Keep every id until restart; drop the oldest by count | Bounded, and no dropped id can be minted again |
 
 ### 14.1 Open owner decisions (each needs an issue with `needs-owner`; reported here, filed by the orchestrator)
 

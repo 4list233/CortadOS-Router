@@ -15,7 +15,7 @@ not do: every task on the relay listener comes from 127.0.0.1.
 Counts not yet written are lost when the daemon crashes; the `closed` record without a `reopened` shows that gap.
 """
 import threading
-from collections import Counter
+from collections import Counter, deque
 
 from cortados_router.broker import audit
 
@@ -36,6 +36,8 @@ class Refusals:
     def __init__(self, log, clock):
         self._log, self._clock = log, clock
         self._mu = threading.Lock()     # never held over an append: a failing log closes the daemon from inside it
+        self._queue = deque()           # (event, fields) in the order of the state changes: filled under _mu
+        self._writer = threading.RLock()    # one thread appends at a time, so the chain keeps that order
         self._budgets = {}
         self.unaudited = 0
 
@@ -45,32 +47,29 @@ class Refusals:
         ids = {k: v for k, v in (("token_id", token_id), ("task_id", task_id)) if v is not None}
         with self._mu:
             key, budget = self._budget(listener, peer, token_id or ("guess" if guess else "anonymous"), ids, now)
-            out = self._refill(key, budget, now)
-            audited = budget.open and budget.left >= 1
-            if audited:
+            self._refill(key, budget, now)
+            if budget.open and budget.left >= 1:
                 budget.left -= 1
+                extra = {} if server is None else {"server": server}
+                self._queue.append(("call_decision", dict(ids, call_id=audit.new_id(), decision="denied", reason=reason,
+                                                          peer_ip=peer, **extra)))
             else:
                 self.unaudited += 1
                 budget.total += 1
                 if budget.open:
                     budget.open, budget.written = False, now
-                    out.append(self._line(key, budget, "closed", 1, reason))
+                    self._line(key, budget, "closed", 1, reason)
                 else:
                     budget.counts[reason] += 1
-        self._write(out)
-        if audited:
-            extra = {} if server is None else {"server": server}
-            self._log.append("call_decision", call_id=audit.new_id(), decision="denied", reason=reason, peer_ip=peer,
-                             **dict(ids, **extra))
+        self._write()
 
     def sweep(self, final=False):
         """Write what is due although nobody asks again; `final` (a graceful stop): everything counted so far."""
         now = self._clock.monotonic()
         with self._mu:
-            out = []
             for key, budget in self._budgets.items():
-                out += self._refill(key, budget, now, final)
-        self._write(out)
+                self._refill(key, budget, now, final)
+        self._write()
 
     # -- under _mu
     def _budget(self, listener, peer, group, ids, now):
@@ -86,22 +85,36 @@ class Refusals:
         budget.left = min(float(BURST), budget.left + max(0.0, now - budget.at) * PER_S)
         budget.at = now
         if budget.open:
-            return []
+            return
         reopen = budget.left >= BURST       # full again, not at the first free unit: a flood would flap every second
-        out = []
         if reopen or final or now - budget.written >= PERIOD_S:
-            out = [self._line(key, budget, "counting", n, reason) for reason, n in sorted(budget.counts.items())]
+            for reason, n in sorted(budget.counts.items()):
+                self._line(key, budget, "counting", n, reason)
             budget.counts.clear()
             budget.written = now
         if reopen:
-            out.append(self._line(key, budget, "reopened", budget.total))
+            self._line(key, budget, "reopened", budget.total)
             budget.open, budget.total = True, 0
-        return out
 
-    @staticmethod
-    def _line(key, budget, state, count, reason=None):
-        return dict(budget.ids, listener=key[0], peer_ip=key[1], decision=state, count=count, reason=reason)
+    def _line(self, key, budget, state, count, reason=None):
+        self._queue.append(("refusals_suppressed", dict(budget.ids, listener=key[0], peer_ip=key[1], decision=state,
+                                                        count=count, reason=reason)))
 
-    def _write(self, lines):
-        for line in lines:
-            self._log.append("refusals_suppressed", **line)
+    # -- not under _mu
+    def _write(self):
+        """Returns once everything queued before the call is durable, whoever appended it.
+
+        A failing log runs the daemon's fatal hook inside the append, with the writer held: nobody waits past that."""
+        while not self._writer.acquire(timeout=0.1):
+            self._check()
+        try:
+            while self._queue:
+                event, fields = self._queue.popleft()
+                self._log.append(event, **fields)
+        finally:
+            self._writer.release()
+        self._check()       # the thread that failed may have taken this one's record
+
+    def _check(self):
+        if self._log.failed is not None:
+            raise audit.AuditError(self._log.failed)

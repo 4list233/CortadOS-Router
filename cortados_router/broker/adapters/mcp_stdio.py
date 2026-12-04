@@ -13,6 +13,7 @@ import time
 from ..manifest import validate_manifest, secret_name, ManifestError
 from ..sockets import decode_json, SocketError
 from . import AdapterError, GITHUB_TOKEN, refuse_credentials, secret_parts
+from .gate import Gate
 
 MAX_RESPONSE = 256 * 1024  # §6 result cap; bounds even a newline-free child.
 TIMEOUT_S = 120  # §6 whole request deadline.
@@ -50,7 +51,8 @@ class StdioAdapter:
         self._lock = threading.Lock()
         self._cleanup_lock = threading.Lock()
         self._cleaned = False
-        self._closed = False
+        self._gate = Gate()
+        self.fence = self._gate.close
         self.timeout_s, self.kill_grace_s = timeout_s, kill_grace_s
         self.process = None
         self.cwd = None
@@ -134,7 +136,7 @@ class StdioAdapter:
                 if remaining <= 0 or not selector.select(remaining):
                     raise AdapterError("upstream_timeout")
                 try:
-                    sent += os.write(self.process.stdin.fileno(), raw[sent:])
+                    sent += self._gate.step(lambda: os.write(self.process.stdin.fileno(), raw[sent:]))
                 except BlockingIOError:
                     continue
             selector.unregister(self.process.stdin)
@@ -147,7 +149,9 @@ class StdioAdapter:
                 if remaining <= 0 or not selector.select(remaining):
                     raise AdapterError("upstream_timeout")
                 try:
-                    chunk = os.read(self.process.stdout.fileno(), min(16384, MAX_RESPONSE + 1 - len(data)))
+                    # Under the gate too: after a revocation closed the pipe, its number may be another task's.
+                    chunk = self._gate.step(lambda: os.read(self.process.stdout.fileno(),
+                                                            min(16384, MAX_RESPONSE + 1 - len(data))))
                 except BlockingIOError:
                     continue
                 if not chunk:
@@ -169,13 +173,12 @@ class StdioAdapter:
 
     def request(self, message):
         with self._lock:
-            if self._closed:
-                raise AdapterError("task_revoked")
+            self._gate.step()
             try:
                 result = self._exchange(message)
             except Exception as exc:
                 reason = str(exc) if isinstance(exc, AdapterError) else "upstream_error"
-                self._closed = True
+                self._gate.close()
                 self._kill()
                 shutil.rmtree(self.cwd, ignore_errors=True)
                 raise AdapterError(reason) from None
@@ -183,7 +186,7 @@ class StdioAdapter:
 
     def revoke(self):
         # Do not wait for the request lock: revoke must interrupt a hung child.
-        self._closed = True
+        self._gate.close()
         self._kill()
         if self.cwd and os.path.exists(self.cwd):
             try:

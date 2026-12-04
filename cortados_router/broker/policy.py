@@ -30,6 +30,7 @@ from typing import Optional
 
 from cortados_router import connectors
 from cortados_router.broker import audit, manifest as broker_manifest, rules as broker_rules
+from cortados_router.broker.ended import Ended
 
 BANDS = ("R0", "R1", "R2", "R3")
 OUTWARD = ("outward", "destructive", "spend", "unknown")    # 5.1: everything `decide` sees as outward
@@ -123,7 +124,7 @@ def clear_ask_files(state_dir):
 
 class Policy:
     def __init__(self, manifest_value, log, clock, *, rules, band_floor=None, band_source=None, state_dir,
-                 ask_ttl_s=ASK_TTL_S, max_pending=MAX_PENDING):
+                 ask_ttl_s=ASK_TTL_S, max_pending=MAX_PENDING, ended=None):
         manifest_value = broker_manifest.validate_manifest(manifest_value)     # confirm_required:<server> etc.
         self._v1 = broker_manifest.project_v1(manifest_value)
         if band_floor is not None and (not isinstance(band_floor, str) or band_floor not in BANDS):
@@ -141,8 +142,8 @@ class Policy:
         self._changed = threading.Condition(self._mu)
         self._asks = {}             # ask_id -> _Ask
         self._grants = {}           # (task_id, call_hash) -> _Grant
-        self._tainted = set()       # task ids (5.3: never cleared)
-        self._ended = set()         # task ids whose token ended: never decided again (ids only, kept for the boot)
+        self._tainted = set()       # task ids (5.3: never cleared while the task can still call)
+        self._ended = Ended() if ended is None else ended       # tasks whose token ended: never decided again
 
     @property
     def band_floor(self):
@@ -153,7 +154,8 @@ class Policy:
         """After a result from a server whose `content` is `external` (the default) the run is tainted for good."""
         if self._servers.get(server, (False, True))[1]:
             with self._mu:
-                self._tainted.add(task_id)
+                if task_id not in self._ended:
+                    self._tainted.add(task_id)
 
     def tainted(self, task_id) -> bool:
         with self._mu:
@@ -394,6 +396,7 @@ class Policy:
         why = "expiry" if reason == "expiry" else "task_end"
         with self._mu:
             self._ended.add(task_id)
+            self._tainted.discard(task_id)
             for ask in [a for a in self._asks.values() if a.task_id == task_id]:
                 self._expire_ask(ask, why)
             for key in [k for k in self._grants if k[0] == task_id]:

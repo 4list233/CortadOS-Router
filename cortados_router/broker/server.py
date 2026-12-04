@@ -30,6 +30,7 @@ from collections import Counter, namedtuple
 from cortados_router.broker import audit, manifest as broker_manifest, policy as broker_policy, rules as broker_rules
 from cortados_router.broker import refusals as broker_refusals, sockets, tokens as broker_tokens
 from cortados_router.broker.adapters import AdapterError, UpstreamPool
+from cortados_router.broker.ended import Ended, oldest_id
 
 MAX_BODY = 1024 * 1024              # 6: 413 over it
 RESULT_MAX = 256 * 1024             # 6: results over it are truncated and marked
@@ -39,7 +40,6 @@ BUSY_WAIT_S = 10
 SWEEP_S = 30
 MAX_SESSIONS = 32                   # per token: 4 per concurrent call; past it the oldest session ends (404, re-initialize)
 MAX_SUMMARIES = 256                 # ended tasks whose counts stay for the runner's `summary`, read right after its revoke
-CLOSE_WAIT_S = 2                    # a revocation's answer waits this long for upstreams to close; a hung one closes later
 PROTOCOLS = ("2025-06-18", "2025-03-26")
 _STRIP = ("x-cortados-task", "x-forwarded-for", "forwarded", "x-real-ip")
 _ROUTE = re.compile(r"/mcp/([A-Za-z0-9][A-Za-z0-9_.-]{0,127})\Z")
@@ -148,17 +148,18 @@ class Broker:
         self._entries = {s["name"]: s for s in self.manifest["servers"]}
         self.runner = {"role": "runner", "uid": runner_uid}
         self.admin = {"role": "owner", "uid": admin_uid}
+        self.ended = Ended()            # one record for tokens, policy and upstreams (4.2)
         try:
             self.rules = broker_rules.Rules(log, clock, self.manifest, config.rules)
             self.policy = broker_policy.Policy(self.manifest, log, clock, rules=self.rules,
                                                band_floor=config.band_floor, band_source=band_source,
-                                               state_dir=state_dir)
+                                               state_dir=state_dir, ended=self.ended)
         except (broker_rules.RuleError, broker_policy.PolicyError) as exc:
             raise BrokerError(exc.reason) from None
         self.tokens = broker_tokens.Tokens(log, clock, servers=self._entries, tailnet_enabled=config.tailnet_enabled,
                                            broker_principal={"role": "broker", "uid": broker_uid},
-                                           on_revoke=self._task_ended)
-        self.pool = UpstreamPool(max_upstreams)
+                                           on_revoke=self._task_ended, ended=self.ended)
+        self.pool = UpstreamPool(max_upstreams, ended=self.ended)
         self._adapter_factory = adapter_factory
         self._signed_in = signed_in
         self._hold = ask_hold_s
@@ -201,19 +202,15 @@ class Broker:
     def _task_ended(self, task_id, reason):
         """A task's token ended: upstreams fenced, then closed; asks and grants expire; sessions go (5.2, 7).
 
-        Closing runs on its own thread: an upstream that hangs would otherwise hold the runner's socket or the sweep."""
+        The runner's revoke is answered ok only when the pool confirms the end; otherwise the runner retries it."""
         self.pool.fence(task_id)
-        closing = threading.Thread(target=self._close_upstreams, args=(task_id,), daemon=True, name="broker-close")
-        closing.start()
         self.policy.end_task(task_id, reason)
         self._forget_ended()
-        closing.join(CLOSE_WAIT_S)
-
-    def _close_upstreams(self, task_id):
         try:
             self.pool.revoke(task_id)
         except AdapterError:
-            pass        # the task is fenced already; a stuck upstream keeps only its slot
+            if reason != "expiry":      # an expiry has nobody to tell; a stuck upstream keeps only its slot
+                raise broker_tokens.TokenError("upstream_cleanup_failed") from None
 
     def _forget_ended(self):
         """Per-task state of ended tasks goes, also what a call still in flight left after the end (the sweep)."""
@@ -233,6 +230,8 @@ class Broker:
                 self.policy.sweep()
                 self.refusals.sweep()
                 self._forget_ended()
+                if self.log.clock_trusted():        # a wrong jump forward must not make new tasks look old
+                    self.ended.forget_before(oldest_id(self.clock.wall() - broker_tokens.KEEP_S))
             except audit.AuditError as exc:
                 try:
                     self._fail(exc)

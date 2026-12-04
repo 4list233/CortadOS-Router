@@ -106,8 +106,22 @@ read outside content never counts, so such rules will be rare. File uploads over
 
 Left as is:
 - A broker restart forgets which tasks ended; the runner must not re-mint after one (6.2 already says so).
-- Ids of ended tasks (about 100 bytes each) stay in memory until restart: they are the fence.
 - The band source (stage 4) is called under the policy lock, so it needs a short timeout there.
+
+### Re-review of the fixes (task `t20261204070756-3f183f76`, 2026-12-04, worker; not yet verified or reviewed)
+
+All three findings reproduced. The "test: activity after a revocation" commit fails without the fixes.
+
+| Finding | Now |
+|---|---|
+| 1. Upstream activity after a revocation | `adapters/gate.py` decides admission at each send, in all three adapters; process starts and OAuth refreshes are waited for. The exact guarantee is in the design, §7 |
+| 2. Refusal records out of order | One queue, filled with the state change; one writer at a time. Nobody waits for a failing log |
+| 3. Ended tasks kept forever | `ended.py`: one shared record, dropped after 54 h 15 min; older ids are refused by their date. The taint of an ended task goes too |
+
+**For stage 4:** the runner's `revoke` can now answer `upstream_cleanup_failed`. The token is dead, but the runner must repeat
+the revoke until it answers ok. **For stage 3:** the OAuth refresh needs its own timeout, because a revocation waits for it.
+
+Left as is: an upstream that fails to close after a token *expired* keeps its pool place until a revoke for that task.
 
 ## What remains (as written before stage 2c)
 

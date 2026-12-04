@@ -98,6 +98,14 @@ class Mint(TokenBase):
         self.refused("task_revoked", self.mint, task=TASK2)
         self.assertEqual(len(self.events_of("token_minted")), 2)
 
+    def test_ended_ids_have_a_hard_bound(self):
+        """Re-review 3: past it nothing is minted; no ended id is dropped early to make room."""
+        with mock.patch.object(tokens, "MAX_ENDED", 1):
+            self.mint()
+            self.tokens.revoke(TASK, "task_end", RUNNER)
+            self.refused("busy", self.mint, task=TASK2)
+            self.refused("task_revoked", self.mint)
+
     def test_untrusted_clock_refuses(self):
         self.mint()
         self.clock.wall_t -= 3600      # wall rollback below the last audit time

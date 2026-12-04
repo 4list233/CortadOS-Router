@@ -210,13 +210,12 @@ class AdapterTests(unittest.TestCase):
         creating = threading.Thread(target=create, daemon=True)
         creating.start()
         self.assertTrue(entered.wait(5))
-        others = [threading.Thread(target=pool.get, args=("mail", "other", Fake), daemon=True),
-                  threading.Thread(target=pool.revoke, args=("slow",), daemon=True)]
-        for thread in others:
-            thread.start()
-        for thread in others:
-            thread.join(2)
+        other, _ = self.in_thread(lambda: pool.get("mail", "other", Fake))
+        revoking, answer = self.in_thread(lambda: pool.revoke("slow"))
+        for thread in (other, revoking):
+            thread.join(5)
             self.assertFalse(thread.is_alive())
+        self.assertEqual(answer, ["upstream_cleanup_failed"])       # bounded, and not a confirmation
         release.set()
         creating.join(5)
         self.assertEqual(got, ["task_revoked"])
@@ -338,6 +337,73 @@ class AdapterTests(unittest.TestCase):
         release.set()
         calling.join(10)
         self.assertEqual((got, seen), (["task_revoked"], []))
+
+    def test_a_half_sent_request_is_never_finished_after_revoke(self):
+        """Re-review 1: the gate closes between two pieces of one request; the rest stays here."""
+        from cortados_router.broker.adapters import gate as gates
+        ours, theirs = socket.socketpair()
+        self.addCleanup(ours.close)
+        self.addCleanup(theirs.close)
+        gate, size = gates.Gate(), 8 * 1024 * 1024
+        with mock.patch.object(gates, "wait_ready", lambda *a: gate.close()):       # the buffer is full: revoked now
+            with self.assertRaisesRegex(AdapterError, "task_revoked"):
+                gates.send_all(gate, ours, b"x" * size, time.monotonic() + 5)
+        ours.close()
+        got = 0
+        while True:
+            chunk = theirs.recv(65536)
+            if not chunk:
+                break
+            got += len(chunk)
+        self.assertTrue(0 < got < size)
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/openssl"), "makes a throwaway certificate with openssl")
+    def test_https_still_verifies_the_server(self):
+        """The gated connection does its own TLS handshake: right certificate and name, or nothing is sent."""
+        import ssl
+        import subprocess
+        with tempfile.TemporaryDirectory() as root:
+            conf, key, cert = (os.path.join(root, n) for n in ("conf", "key", "cert"))
+            with open(conf, "w") as out:
+                out.write("[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=localhost\n"
+                          "[ext]\nsubjectAltName=DNS:localhost\nbasicConstraints=critical,CA:TRUE\n")
+            subprocess.run(["/usr/bin/openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-config",
+                            conf, "-keyout", key, "-out", cert], check=True, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL)
+            seen = []
+
+            class Handler(http.server.BaseHTTPRequestHandler):
+                def do_POST(self):
+                    seen.append(len(self.rfile.read(int(self.headers["Content-Length"]))))
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b'{"id":1,"result":{}}')
+
+                def log_message(self, *args):
+                    pass
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            server.handle_error = lambda *a: None
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(cert, key)
+            server.socket = context.wrap_socket(server.socket, server_side=True)
+            serving = threading.Thread(target=server.serve_forever, daemon=True)
+            serving.start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+
+            def ask(host):
+                adapter = HTTPAdapter("mail", "https://%s:%d/mcp" % (host, server.server_port),
+                                      OAuthRefresh(Store(), lambda t: t), timeout_s=10)
+                return adapter.request({"id": 1, "pad": "x" * 500000})
+            with self.assertRaisesRegex(AdapterError, "upstream_unavailable"):      # not a trusted issuer
+                ask("localhost")
+            trusting = ssl.create_default_context(cafile=cert)
+            with mock.patch.object(ssl, "create_default_context", lambda: trusting):
+                with self.assertRaisesRegex(AdapterError, "upstream_unavailable"):  # not this name's certificate
+                    ask("127.0.0.1")
+                self.assertEqual(seen, [])
+                self.assertEqual(ask("localhost"), {"id": 1, "result": {}})
+            self.assertEqual(len(seen), 1)
 
     def test_no_oauth_refresh_starts_after_revoke(self):
         """Re-review 1: a refresh is a request too. One under way is waited for, never cut off (it may rotate a token)."""
