@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import json
+import sys
 import time
 from collections import defaultdict
 from pathlib import Path
 from urllib.parse import urlparse
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parents[1]))   # the repo root, for cortados_router.paths (this file also runs as a plain script)
+from cortados_router.paths import generated_dir  # noqa: E402
 EVIDENCE = {"anecdote": 1.0, "comparison": 2.0, "measured": 3.0}
 KIND = {"vendor": 0.5, "social": 0.7, "forum": 1.0, "blog": 1.0, "benchmark-thread": 1.5}
 
@@ -40,7 +43,11 @@ def fold(max_points: float = 8.0, min_sources: int = 3, window_days: int = 30) -
         net = num / den if den else 0.0
         out["adjustments"].setdefault(fam, {})[uc] = {"points": round(max_points * net, 1), "net": round(net, 2), "sources": len(domains), "claims": len(cs),
                                                        "examples": [c["claim"] for c in cs[:3]]}
-    (HERE.parent / "community-sentiment.json").write_text(json.dumps(out, indent=1))
+    dest = generated_dir() / "community-sentiment.json"   # machine-local, never the checkout (#80)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(dest.name + ".tmp")
+    tmp.write_text(json.dumps(out, indent=1))
+    tmp.replace(dest)
     return out
 
 

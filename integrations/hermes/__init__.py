@@ -880,7 +880,7 @@ def _pre_gateway_dispatch(event=None, gateway=None, **_):
         if not decision or decision["degraded"]:
             # scorer down: route by SCARCITY alone in the fallback band (Forest 2026-09-29: a down scorer must not default to Claude)
             logger.info("router live: scorer degraded (%s); routing by scarcity in the fallback band", (decision or {}).get("error"))
-            decision = {**(decision or {}), "answers": None, "degraded": True, "engine": "s1", "engine_ms": (decision or {}).get('engine_ms', 0)}
+            decision = {**(decision or {}), "answers": None, "degraded": True, "engine": "s1", "engine_ms": (decision or {}).get('engine_ms')}   # null when unmeasured, never 0 (#132)
         with _lock:
             sc_ = dict(_session_ctx.get(fit['session_id'], {}))
             prev = _live_by_session.get(key) or {}

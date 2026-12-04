@@ -27,8 +27,12 @@ import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-RAW_DIR = HERE / "raw"
-SCORES_CSV = HERE / "scores.csv"
+sys.path.insert(0, str(HERE.parents[1]))   # the repo root, for cortados_router.paths (this file runs as a plain script)
+from cortados_router.paths import generated_dir  # noqa: E402
+
+RAW_DIR = HERE / "raw"   # git-ignored downloads
+# The refreshed scores go to the machine-local generated-tables dir (#80), never into the checkout.
+SCORES_CSV = generated_dir() / "benchmarks" / "scores.csv"
 USER_AGENT = "cortados-router-benchmarks/1.0"
 TIMEOUT = 30
 TODAY = datetime.date.today().isoformat()
@@ -462,11 +466,14 @@ def main():
             summary.append((source_id, "FAILED", 0, f"{type(e).__name__}: {e}"))
             print(f"[{source_id}] FAILED ({type(e).__name__}): {e}")
 
-    with SCORES_CSV.open("w", newline="", encoding="utf-8") as f:
+    SCORES_CSV.parent.mkdir(parents=True, exist_ok=True)
+    tmp = SCORES_CSV.with_name(SCORES_CSV.name + ".tmp")
+    with tmp.open("w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
         writer.writerow(SCORES_HEADER)
         for row in all_rows:
             writer.writerow(row)
+    tmp.replace(SCORES_CSV)
 
     distinct_models = {r[3] for r in all_rows}
     print("\n=== Summary ===")

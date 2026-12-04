@@ -9,13 +9,16 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from cortados_router import child_tasks as ct
-from tests.test_child_tasks import ChildTaskBase, _wait_file
+from tests.fixtures import fake_output
+from tests.test_child_tasks import ChildTaskBase, _pid_alive, _wait_file
 
 
 class WatchTests(ChildTaskBase):
@@ -31,8 +34,98 @@ class WatchTests(ChildTaskBase):
     def start_sleeping(self, **kw):
         os.environ["FAKE_CLAUDE_MODE"] = "sleep"
         tid = self.start(**kw)
-        self.assertTrue(_wait_file(os.path.join(kw.get("cwd", self.work), "fake-argv.json")))
+        self.wait_ready(tid)
         return tid
+
+    def hold_startup(self):
+        """Hold the next fake before its startup at a FIFO; (the FIFO, what lets the fake go)."""
+        gate = os.path.join(self.tmp, "startup.fifo")
+        os.mkfifo(gate)
+        os.environ["FAKE_START_GATE"] = gate
+        # Both ends open here, so nothing on this side waits for the fake to open its own: the fake waits for the one
+        # byte (kept in the FIFO if it opens late), and gets end of file when a failed test closes this.
+        fd = os.open(gate, os.O_RDWR | os.O_NONBLOCK)
+        self.addCleanup(os.close, fd)
+        return gate, lambda: os.write(fd, b"x")
+
+    def polls_until_ready(self, tid, release):
+        """wait_ready(tid) with its fake held until the second poll; how many polls it took."""
+        ticks = {"n": 0}
+        real_sleep = time.sleep
+
+        def poll(_):
+            ticks["n"] += 1
+            if ticks["n"] == 2:
+                release()
+            real_sleep(0.05)
+
+        with mock.patch("time.time", side_effect=lambda: 1000 + ticks["n"] * 20), \
+             mock.patch("time.sleep", side_effect=poll):
+            self.wait_ready(tid)
+        return ticks["n"]
+
+    def test_startup_time_is_not_a_readiness_deadline(self):
+        # Delay the real fake at a FIFO; the parent clock advances beyond the old
+        # startup budget before its second poll releases the fake.
+        _, release = self.hold_startup()
+        self.assertGreaterEqual(self.polls_until_ready(self.start(), release), 2)
+
+    def test_readiness_of_another_child_in_the_same_directory_is_not_accepted(self):
+        self.start_sleeping()                                   # child A is ready in self.work
+        _, release = self.hold_startup()
+        tid = self.start()                                      # child B, same directory, has not started
+        self.assertGreaterEqual(self.polls_until_ready(tid, release), 2, "child A's readiness satisfied child B's wait")
+
+    def test_releasing_a_child_that_died_before_the_gate_blocks_nothing(self):
+        dead = os.path.join(self.tmp, "dead-claude")
+        with open(dead, "w") as f:
+            f.write("#!/bin/sh\necho died before the gate >&2\nexit 3\n")
+        os.chmod(dead, 0o755)
+        os.environ["CORTADOS_CHILD_CLAUDE_BIN"] = dead
+        gate, release = self.hold_startup()
+        tid = self.start()
+        with self.assertRaisesRegex(AssertionError, "died before the gate"):
+            self.wait_ready(tid)
+        before = set(threading.enumerate())
+        release()
+        blocked = set(threading.enumerate()) - before
+        fd = os.open(gate, os.O_RDWR | os.O_NONBLOCK)           # frees a blocked writer: a regression fails, not hangs
+        for t in blocked:
+            t.join(5)
+        os.close(fd)
+        self.assertEqual(blocked, set())
+
+    def test_a_live_child_that_never_becomes_ready_fails_the_wait_and_is_ended(self):
+        fixtures = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures")
+        stuck = os.path.join(self.tmp, "stuck-claude")
+        with open(stuck, "w") as f:
+            f.write(f"#!{sys.executable}\nimport os, sys, time\nsys.path.insert(0, {fixtures!r})\n"
+                    "from fake_output import atomic_output\n"
+                    "sys.stderr.write('stuck in startup')\nsys.stderr.flush()\n"
+                    "with atomic_output('stuck.pid') as f:\n    f.write(str(os.getpid()))\n"
+                    "time.sleep(120)\n")
+        os.chmod(stuck, 0o755)
+        os.environ["CORTADOS_CHILD_CLAUDE_BIN"] = stuck
+        tid = self.start()
+        pidfile = os.path.join(self.work, "stuck.pid")
+        self.wait_started(pidfile, tid)
+        with open(pidfile) as f:
+            pid = int(f.read())
+        ticks = {"n": 0}
+
+        def poll(_):
+            ticks["n"] += 1
+            if ticks["n"] > 5:
+                raise RuntimeError("the startup wait has no bound")
+
+        # the fixture's clock only: each poll is an hour, so the bound passes without waiting for it
+        clock = types.SimpleNamespace(monotonic=lambda: ticks["n"] * 3600.0, sleep=poll)
+        with mock.patch.object(fake_output, "time", clock), \
+             self.assertRaisesRegex(AssertionError, "(?s)'state': 'running'.*stuck in startup"):
+            self.wait_ready(tid)
+        self.assertFalse(_pid_alive(pid), "the child this test started outlived the failed wait")
+        _, st = self.call("task_status", task_id=tid)
+        self.assertEqual(st["state"], "cancelled")
 
     # ---- outcomes
     def test_success_exits_0_with_one_metadata_line_and_no_result_text(self):

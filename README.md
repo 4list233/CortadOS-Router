@@ -20,6 +20,17 @@ The session's `--provider-url` and the Claude mod's explicit `providerUrl` remai
 overrides; leave them unset to use the shared file. Restart long-running clients
 after editing it. HTTPS uses each client's normal certificate verification.
 
+## Container image spike (stage 1)
+
+`cortados_router/container_images.py` owns the pure pin-table and `cortados.pins`
+label contract consumed by stage 2. The [image kit](integrations/container/README.md)
+contains the pinned Dockerfile, build/verify commands and synthetic containment spike;
+[owner setup](docs/runbooks/CONTAINER-HOST-SETUP.md) and the
+[measurement/evidence report](docs/runbooks/CONTAINER-SPIKE-REPORT.md) distinguish
+offline checks, the Air pilot's measurements (2026-12-03) and what is still pending. Docker is an owner prerequisite,
+not installed by this kit. This stage changes no task launcher: container routing stays
+off and the default stays host; no GitHub credentials or `gh` enter an image.
+
 ## Stateless vendor lanes
 
 Cursor (`cursor-cli`) **auto is ON on the Air** (owner decision 2026-12-02); Antigravity
@@ -321,7 +332,7 @@ Codex as a client uses `/v1/responses`; its provider config is in `docs/PROVIDER
 |---|---|---|
 | `cortados` | the cheapest capable route S1 and the tables pick, fixed for the conversation | scores the first user message |
 | `sub/<claude-model>` (or `sub/opus`, `sub/sonnet`, `sub/haiku`, `sub/fable`; bare `sub` = Opus) | that model on a Claude **subscription** account: the least-scarce configured account whose quota is not spent | skipped |
-| `sub/<codex-model>` (e.g. `sub/gpt-6.1-sol`; any model the tables serve on codex-cli) | that model on the Codex backend (`codex app-server`, the provider's one Codex login), if its lane has capacity | skipped |
+| `sub/<codex-model>` (e.g. `sub/gpt-6.1-sol`; any model the tables serve on codex-cli) | that model on the Codex backend (`codex app-server`, the least-scarce configured Codex account, else the provider's one Codex login), if its lane has capacity | skipped |
 | `sub/<friendly name>` (e.g. `sub/gpt-6.1`, `sub/sonnet-5`, `sub/ollama-27b-q3km`; spaces or dashes) | the one pool model whose name carries every word (see **Friendly model names**); an ambiguous name is refused with its candidates, never guessed | skipped |
 | `api/<claude-model>` (bare `api` = Opus) | that model on the Anthropic **API credit** lane (promotional credit only, see **API credit lane**) | skipped |
 
@@ -341,15 +352,16 @@ The `sub/` and `api/` pins are for Claude Code clients (`/v1/messages`); Codex c
 |---|---|---|
 | `CORTADOS_HOME` | `~/.cortados` | state: `router.db`, `scarcity.json`, `unit-cost.json`, `reviews.db` |
 | `CORTADOS_ROUTER_TABLES` | `tables/` | tables directory |
+| `CORTADOS_ROUTER_GENERATED` | `~/.cortados/tables` | where the benchmark/tier refresh writes; read before the committed `tables/` seed (AGENTS.md, #80) |
 | `CORTADOS_S1_URL` | resolved | the scorer URL; wins over the endpoints file |
 | `CORTADOS_S1_ENDPOINT` | — | a device name in `tables/s1-endpoints.json` (`CORTADOS_S1_ENDPOINTS` relocates that file); else its `default`, else loopback `127.0.0.1:8431` |
 | `CORTADOS_S1_TOKEN` | unset | bearer sent by clients and required by a token-guarded scorer |
 | `CORTADOS_S1_BIND` | `127.0.0.1` | interface `s1/serve.py` listens on |
-| `tables/accounts.json` | absent | multiple accounts per vendor (git-ignored; copy `accounts.example.json`). Each Claude account is its own lane/pool metered from its own `CLAUDE_CONFIG_DIR`; routing steers to the account with unused expiring credit, and a `reserve` account is spared while another has room |
+| `tables/accounts.json` | absent | multiple accounts per vendor (git-ignored; copy `accounts.example.json`). Each Claude account is its own lane/pool metered from its own `CLAUDE_CONFIG_DIR`; routing steers to the account with unused expiring credit, and a `reserve` account is spared while another has room. Codex accounts work the same way, each on its own `CODEX_HOME` (`docs/CODEX-ACCOUNTS.md`) |
 | `CORTADOS_ROUTER_DB_EXTRA` | unset | extra `router.db` files to feed S1 training, `os.pathsep`-separated — e.g. one rsynced from the provider host, so the whole fleet's daily usage is labelled, not just this machine's |
 | `CORTADOS_PROVIDER_TOKEN` | generated | the `cortados` endpoint's bearer token |
 | `CORTADOS_PROVIDER_CLAUDE_BIN` / `CORTADOS_PROVIDER_CODEX_BIN` | `claude` / `codex` | backend CLIs the provider drives |
-| `CORTADOS_PROVIDER_CODEX_HOME` | unset | a dedicated logged-in `CODEX_HOME` for the Codex backend |
+| `CORTADOS_PROVIDER_CODEX_HOME` | unset | a dedicated logged-in `CODEX_HOME` for the Codex backend and its usage sampler; Codex accounts in `tables/accounts.json` take precedence (`docs/CODEX-ACCOUNTS.md`) |
 | `CORTADOS_PROVIDER_FIXED_MODEL` | unset | pin one Claude model, no routing |
 
 Legacy `WANGCAI_*` names still work and log a deprecation warning.
@@ -833,6 +845,13 @@ the provider answers the switch with the 502 above; the CLI on the Pro keeps wor
 
 ## Delegating whole tasks from the Claude app
 
+**Container preparation (#138, disabled by default):** `start_task` accepts `isolation: "host"|"container"`.
+The offline lifecycle uses `container_runner.py` → `isolation.py` / `container_capacity.py`; both launch kinds share
+`task_admission.guard` (example Air 8 / Pro 2 / Studio 1). Explicit containers fail closed, never host fallback.
+This is **not live-ready**: network/provider relay, scoped credentials and Linux Stack seams remain blocked/later-stage.
+See [container contract and remaining scope](docs/CONTAINER-PER-TASK.md) and
+[stage 2 handback](docs/CONTAINER-STAGE2-HANDBACK.md). No live config or isolation default was flipped.
+
 **No model pins unless the owner names the model (#170).** Otherwise S1 chooses the difficulty band and scarcity
 chooses across all vendors. `orchestrator` pins are permitted only at depth 0; a sub-orchestrator's workers use
 unset/`cortados`. The same restriction applies to `route_task.model`. Use `review_of`/`exclude_models` for reviewer
@@ -972,7 +991,8 @@ older checkout that does not confirm it adds a warning to the result; `docs/LOCA
 - Archive cleanup: `python3 cortados_router/child_tasks.py --cleanup-archive [--root <dir>]` deletes `archive/<task_id>`
   entries whose index record says archived more than 3 days ago, and nothing else: not a name that is not a task id,
   not a symlink (never followed), not a non-directory, not an entry resolving outside `archive/`, not one without an
-  archive record, never anything in `held/`, `repos/`, `services/`. It has per-run deletion and elapsed-time limits;
+  archive record, never anything in `held/`, `repos/`, `services/`. Last, it moves a `held/` worktree that now passes
+  the whole settle proof, and that no live task or process uses, to `archive/` and frees its branch (#100; `released`). It has per-run deletion and elapsed-time limits;
   reassessed work moved to `held/` and errors consume the same time budget, and the time left in the budget is every
   git call's subprocess timeout, so one hung fetch cannot hold `cleanup.lock` past it (#93). An entry whose
   reassessment times out is left exactly as it is (reported under `timed_out`, counted as kept, retried by the next
@@ -1575,14 +1595,22 @@ view"), which is where the dashboard's Usage and Live tabs read hardware; nothin
 
 ## Status
 
+Current source summary (2026-12-02; not a deployment claim):
+
+- No child-task model pins unless the owner names the model; ordinary launches and side queries route by S1 band and scarcity across vendors.
+- Automatically cost-bound local conversations can move to cloud on effect turns; this does not grant permission to execute an effect. Sensitive boundaries remain distinct.
+- The API credit lane uses expiring grants, reservations, billed-rate settlement and audited reconciliation, not a monthly refill (see [operations](docs/API-CREDIT-170.md)).
+- Scarcity polling is independent of decisions. The v2 controller remains shadow-only unless `selection.scarcity_v2.enabled` is on; [controller status](docs/SCARCITY-V2.md) documents weighted conversation-hash selection, room-under-cap fallback and hash ties, never configured-order ties.
+- S1 continuous cycles keep the scorer serving; see [operator settings, rotation and cutover](docs/S1-CONTINUOUS-OPERATIONS.md).
+
 - Live per-turn routing, with mandatory routing for agent, cron, delegation and auxiliary calls when enabled.
 - The `cortados` provider endpoint with Claude and Codex backends (text), the Codex `/status` scarcity parser, local-hardware metering, and the S1 outcome loop.
 - Shadow logging of every decision, and a `GET /resources` snapshot (usage, subscription scarcity, local devices, model-fit).
 - The `cortados-routed-subagents` Claude Code mod, `sub/`/`api/` pins, independent reviews via `x-cortados-exclude-model`, and the run record behind `x-cortados-reveal`/`x-cortados-run-id`.
 
-**Known limits:** pointing a whole session at the provider (`cortados`, `sub/`, `api/`) needs the Claude Code CLI, not the desktop app (the routed-subagents mod runs under both); a routed subagent has built-in tools only (no MCP, no browser) and runs under a 10-minute cap; worktree-isolated, remote, forked and named subagents pass through unrouted, not through the provider; and a Codex client on `/v1/responses` cannot use a `sub/`/`api/` pin (refused with 400) — it always routes through `cortados`.
+**Known limits:** pointing a whole session at the provider (`cortados`, `sub/`, `api/`) needs the Claude Code CLI, not the desktop app (the routed-subagents mod runs under both); a routed subagent has built-in tools only (no MCP, no browser) and has a foreground cap of 10 minutes (background default 2 hours, maximum 3 hours); worktree-isolated, remote, forked and named subagents pass through unrouted, not through the provider; and a Codex client on `/v1/responses` cannot use a `sub/`/`api/` pin (refused with 400) — it always routes through `cortados`.
 
-**Tests:** `python3 -B scripts/suite_slot.py run -- python3 -B -m unittest discover -s tests -t .` runs **2069 tests, OK, 7 skipped** (2026-11-08) (the Hermes integration suite, which needs an importable Hermes). The tests pin a benchmark catalog (`tests/fixtures/`), so the nightly table refresh cannot break them.
+**Tests:** `python3 -B scripts/suite_slot.py run -- python3 -B -m unittest discover -s tests -t .` has an **owner-reported baseline of 5733 run, OK, 13 skipped on the Pro (2026-12-02)**, not a local verification run. Use a throwaway `CORTADOS_HOME` and `CORTADOS_SCARCITY_REFRESH=off` (AGENTS.md); counts and optional skips depend on the host. The tests pin a benchmark catalog (`tests/fixtures/`), so the nightly table refresh cannot break them.
 
 ## License
 

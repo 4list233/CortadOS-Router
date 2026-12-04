@@ -809,7 +809,7 @@ function renderS1(c, x) {
 function s1RoutingText(s1) {
   const r = (s1 && s1.routing) || {};
   return join((r.windows || []).filter(w => isNum(w.calls) && w.calls > 0).map(w =>
-    w.window + ": " + (isNum(w.degraded_pct) ? w.degraded_pct + "% degraded" : "?") + " of " + w.calls +
+    w.window + ": " + (isNum(w.degraded_pct) ? w.degraded_pct + "% degraded" : "?") + " of " + w.calls + (w.skipped ? ", " + w.skipped + " skipped by the breaker" : "") +
     (isNum(w.s1_ms_p50) ? ", S1 " + (w.s1_ms_p50 / 1000).toFixed(1) + " s / p90 " + (isNum(w.s1_ms_p90) ? (w.s1_ms_p90 / 1000).toFixed(1) : "?") + " s" : "")));
 }
 function s1Pill(s1) {
@@ -1214,9 +1214,10 @@ function render(d) {
   if (typeof s1.latency_ms === "number") add(s1c, el("div", "sub", "latency " + Math.round(s1.latency_ms) + " ms"));
   // #132: the share of routed calls S1 did not score, per 5 / 60 min, from the route log (a fast /health is not enough)
   const s1r = d.s1_routes || {};
+  if (s1r.breaker && s1r.breaker !== "closed") add(s1c, el("div", "sub err", "breaker " + s1r.breaker));
   (s1r.windows || []).forEach(w => { if (!isNum(w.calls) || !w.calls) return;
     const hot = w.calls >= (s1r.min_calls || 3) && isNum(w.degraded_pct) && w.degraded_pct > (isNum(s1r.warn_above_pct) ? s1r.warn_above_pct : 20);
-    add(s1c, el("div", "sub" + (hot ? " err" : ""), w.window + ": " + w.degraded + " of " + w.calls + " degraded (" + w.degraded_pct + "%)" +
+    add(s1c, el("div", "sub" + (hot ? " err" : ""), w.window + ": " + w.degraded + " of " + w.calls + " degraded (" + w.degraded_pct + "%)" + (w.skipped ? ", " + w.skipped + " skipped by the breaker" : "") +
       (isNum(w.s1_ms_p50) ? ", S1 " + ms(w.s1_ms_p50) + " / p90 " + ms(w.s1_ms_p90) : ""))); });
   add(h, s1c);
   add(m, h);

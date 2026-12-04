@@ -29,7 +29,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from cortados_router import core
+from cortados_router import core, s1_breaker
 from cortados_router.provider import office, routing, sensitive_notice, usage, work_split
 
 # 200 decisions gives a useful recent task table without shipping history on each 30 s dashboard
@@ -173,10 +173,10 @@ def _rule_label(rule: Any, ids: "frozenset[str] | None" = None) -> str | None:
     return None
 
 
-def _reason(row: dict, pinned: bool, ids: "frozenset[str] | None" = None) -> str:
+def _reason(row: dict, pinned: bool, ids: "frozenset[str] | None" = None, s1_skipped: bool = False) -> str:
     """The S1 reason as fixed vocabulary: who decided, the band, the typed answers, the rule categories."""
     bits = ["client pin; S1 not asked" if pinned else
-            "scorer degraded" if row["degraded"] else "S1 decision"]
+            "scorer degraded" + (": S1 skipped (breaker open)" if s1_skipped else "") if row["degraded"] else "S1 decision"]
     band = row["band"]
     bits.append("band " + band if band else "band not recorded")
     answers, state = _json(row.pop("answers"), dict)
@@ -267,9 +267,9 @@ def collect(state_dir: Path, now: float | None = None) -> dict[str, Any]:
             pick_sql = "substr(route_pick,1,?) AS route_pick" if "route_pick" in cols else "? AS route_pick"
             rows = conn.execute(
                 "SELECT turn_id, ts, session_id, lane, model, actual_model, band, engine, degraded, turn_ms, engine_ms, "
-                "request_chars, response_chars, substr(answers,1,?) AS answers, substr(hard_rules,1,?) AS hard_rules, "
+                "request_chars, response_chars, substr(engine_error,1,?) = ? AS s1_skipped, substr(answers,1,?) AS answers, substr(hard_rules,1,?) AS hard_rules, "
                 f"{tok_sql}, {sens_sql}, {pick_sql} FROM routes ORDER BY ts DESC LIMIT ?",
-                (ANSWERS_MAX, RULES_MAX, SENS_MAX if has_sens else None,
+                (len(s1_breaker.SKIPPED), s1_breaker.SKIPPED, ANSWERS_MAX, RULES_MAX, SENS_MAX if has_sens else None,
                  core.ROUTE_PICK_MAX + 1 if "route_pick" in cols else None, ROW_LIMIT + 1),
             ).fetchall()
             view["token_totals"] = work_split.routed_tokens(conn, now if now is not None else time.time())
@@ -301,7 +301,7 @@ def collect(state_dir: Path, now: float | None = None) -> dict[str, Any]:
         row["band"] = row["band"] if row["band"] in _BANDS else None
         pinned = row.pop("engine") == "pin" or row["band"] == "pin"
         row["degraded"] = bool(row["degraded"])
-        row["s1_reason"] = _reason(row, pinned, ids)     # consumes answers and hard_rules
+        row["s1_reason"] = _reason(row, pinned, ids, bool(row.pop("s1_skipped")))   # consumes answers and hard_rules
         # the route pick the conversation was opened under (routing.choose → core.log_route_pick), re-checked
         row["pick"] = routing.view_pick_label(row.pop("route_pick"), ids)
         row["ts"] = _number(row["ts"])
@@ -315,9 +315,10 @@ def collect(state_dir: Path, now: float | None = None) -> dict[str, Any]:
         row["end_to_end_ms"] = (turn + (0 if pinned else (s1_ms or 0))) if turn and (pinned or s1_ms is not None) else None
         # actual_model is the execution record "provider/model" (core.log_execution), kept as is; its two parts are
         # also given separately so a report compares the model with `model` directly (#132).
-        prov, _, name = (row["actual_model"] or "").partition("/")
-        row["executed_provider"] = prov if row["actual_model"] and name else None
-        row["executed_model"] = name if row["actual_model"] and name else None
+        # A record without a provider part (Hermes observes a bare model name) is the model itself.
+        prov, slash, name = (row["actual_model"] or "").partition("/")
+        row["executed_provider"] = prov or None if name else None
+        row["executed_model"] = (name if slash else prov) or None
         row["request_chars"] = _number(row["request_chars"])
         row["response_chars"] = _number(row["response_chars"])
         tok = {k: _number(row.pop("tok_" + k)) for k in work_split.TOKEN_FIELDS}

@@ -1,0 +1,68 @@
+Container stage 1 spike — Thu Dec  3 22:48:45 UTC 2026
+Client: Docker Engine - Community
+ Version:           29.10.1
+ API version:       1.57
+ Go version:        go1.27.4
+ Git commit:        c48360f
+ Built:             Tue Nov 24 19:50:07 2026
+ OS/Arch:           darwin/arm64
+ Context:           default
+
+Server: Docker Desktop 4.101.0 (247714)
+ Engine:
+  Version:          29.10.1
+  API version:      1.57 (minimum version 1.40)
+  Go version:       go1.27.4
+  Git commit:       54cd494
+  Built:            Tue Nov 24 19:44:25 2026
+  OS/Arch:          linux/arm64
+  Experimental:     false
+ containerd:
+  Version:          v2.4.2
+  GitCommit:        b7a25261e029d68978bbf290df0a62fc819b3c51
+ runc:
+  Version:          1.5.3
+  GitCommit:        v1.5.3-0-g46365c62
+ docker-init:
+  Version:          0.19.0
+  GitCommit:        de40ad0
+cortados-task verified: cortados.pins=e0405247f26a688561211b8210e37920765e0d93146ade759477309b075cc0f2
+id=sha256:735db724f3c0dc6c4ece0d75a09dcf663c429af45e08cd4136b223fac6fdffd2 digests=["cortados-task@sha256:735db724f3c0dc6c4ece0d75a09dcf663c429af45e08cd4136b223fac6fdffd2"]
+13e7e172ce00a4b5dcac84a7fbdf50915b92362500c13e2d77c22f21147afa7f
+164a0136bc07042becc0bb9509cc1da1dabb6032778902d21440f29f8ff59437
+boot_seconds=0.14588022232055664
+fake-child stdout
+curl: (6) Could not resolve host: example.com
+curl: (7) Failed to connect to 1.1.1.1 port 443 after 0 ms: Couldn't connect to server
+mount-check=PASS
+uid=1000(cortados) gid=1000(cortados) groups=1000(cortados)
+tmpfs /tmp tmpfs rw,nosuid,nodev,noexec,relatime 0 0
+network https://example.com curl-exit=6
+network https://1.1.1.1 curl-exit=7
+network-check=PASS
+orphan-started
+ready_seconds=0.18820929527282715
+Includes both network checks (up to 5s each); boot measured separately from StartedAt below.
+created=2026-12-03T22:48:45.494276171Z started=2026-12-03T22:48:45.52702438Z
+[{"Type":"bind","Source":"/Users/4list/CortadOS/active/container-spike.VEFm6C/task","Destination":"/Users/4list/CortadOS/active/container-spike.VEFm6C/task","Mode":"","RW":true,"Propagation":"rprivate"},{"Type":"bind","Source":"/Users/4list/CortadOS/active/container-spike.VEFm6C/workspace","Destination":"/Users/4list/CortadOS/active/container-spike.VEFm6C/workspace","Mode":"","RW":true,"Propagation":"rprivate"}]
+named-bind-mounts=PASS
+mount_file_uid=501 gid=20
+CONTAINER ID   NAME                          CPU %     MEM USAGE / LIMIT   MEM %     NET I/O      BLOCK I/O   PIDS
+164a0136bc07   cortados-spike-VEFm6C-93390   0.00%     1.668MiB / 768MiB   0.22%     790B / 84B   0B / 0B     2
+8962048
+detached-orphan-alive=PASS
+internal-network=PASS
+cortados-spike-VEFm6C-93390
+state after kill (running pid exit): false 0 137
+killed-state=PASS
+cortados-spike-VEFm6C-93390
+Host ORPHAN scan (must be empty):
+
+All remaining containers (empty required on dedicated spike host):
+CONTAINER ID   IMAGE     COMMAND   CREATED   STATUS    PORTS     NAMES
+ORPHAN=PASS
+Results file: docs/runbooks/container-spike-results/20261203-attempt-7.txt
+
+cleanup remaining spike containers (any run; must be empty):
+CONTAINER ID   IMAGE     COMMAND   CREATED   STATUS    PORTS     NAMES
+spike_exit=0; synthetic artifacts retained at /Users/4list/CortadOS/active/container-spike.VEFm6C

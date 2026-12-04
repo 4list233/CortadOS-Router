@@ -305,7 +305,8 @@ model has no published scores of its own, so it borrows its **published base mod
   case-insensitively, `:latest` optional), `thinking` (`off` / `on`), `published` (the base model's name exactly as in
   `tables/benchmarks/scores.csv`) and `deduct` (a fraction). `not_mapped` records why the other models have none.
 - **Built** by `tables/benchmarks/build_tiers.py` (nightly, or by hand; never hand-edit the generated file) into
-  `tables/model-scores.generated.json` → `local_models`: per use case `index = base family index × (1 − deduct)`, with
+  `model-scores.generated.json` (in `paths.generated_dir()`; `CORTADOS_ROUTER_GENERATED=$PWD/tables` rebuilds the committed
+  seed, #80) → `local_models`: per use case `index = base family index × (1 − deduct)`, with
   `base_index`, `published`, `published_family`, `proxy: true` and `provenance` ("proxy: published base model, −10%").
   A base the data does not know (or with fewer than `tiering.min_benchmarks` benchmarks), or a malformed entry, is never
   given an index: it is listed in `local_unranked` with the reason and printed, and the cloud build goes on. Local
@@ -843,6 +844,24 @@ prompts, 512 output tokens:
 | 16 | 64.8 | worse | | |
 
 Peak footprint 31 GB at 8; no swap growth.
+
+### Provider catalog after the Pro's MLX move (#129)
+
+The checked-in `tables/resources.example.json` offers only `qwen-27b` on the Pro,
+using the gate's public `Qwen27b_heretic:latest` tag. Ollama's installed inventory is
+not the MLX server's serving catalog: `qwythos-9b`, `qwen-abliterated` and `phi-4`
+are not served by this backend and must not be offered in that node's `ollama.models`.
+The legacy block name remains `ollama` for both backends.
+
+For an existing deployment, an authorized operator must remove those three entries
+from the provider's private resources config (not the node's model files). Keep
+`qwen-27b` and any references to it. No download or deletion is required. This repo
+change does not modify that live config. Status lists configured pins; it does not
+infer serving support from installed files or equate unloaded Ollama models with
+unavailable ones. After the operator applies the catalog correction, verify
+`GET /v1/cortados/local` lists only `qwen-27b` for the Pro and attempts to pin each
+removed alias/tag return a clear unsupported-model error before any generation.
+Adding MLX copies is a separate owner-approved download, not part of this repair.
 
 ### How it fits
 

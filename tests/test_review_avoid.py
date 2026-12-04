@@ -462,6 +462,8 @@ class ReviewStartTests(ChildTaskBase):
         # The host admission lock is durable host metadata, not another task.
         self.assertEqual(sorted(n for n in os.listdir(air_tasks) if ct.TASK_ID_RE.fullmatch(n)), [tid])
         self.assertTrue(os.path.isfile(os.path.join(air_tasks, "host-task-admission.lock")))
+        # Selective host-admission dependency: only its durable lock plus the original task.
+        self.assertEqual(sorted(os.listdir(air_tasks)), ["host-task-admission.lock", tid])
         # a fresh id with the same unreadable builder is still refused (the check did not go away)
         fresh = json.loads(ct.exec_hosts.TRANSPORT(argv, json.dumps(
             {**req, "args": {**req["args"], "task_id": "t20261129120001-cafef00d"}}).encode(), 60)[1])

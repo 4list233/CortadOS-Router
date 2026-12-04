@@ -161,6 +161,10 @@ class GatewayTest(unittest.TestCase):
         self.assertIn("result", self.tcall("route_task", task="q"))
         self.assertIsNone(self.routes[-1]["model"])
 
+    def test_container_isolation_is_forwarded_not_silently_dropped(self):
+        self.assertIn("result", self.start(isolation="container"))
+        self.assertEqual(self.child.calls[-1][1]["isolation"], "container")
+
     def test_unknown_arguments_are_dropped(self):
         self.start(bogus="x", allowed_tools=["Read"])
         self.assertNotIn("bogus", self.child.calls[-1][1])

@@ -68,7 +68,7 @@ def executing_login(cand: dict[str, Any]) -> str | None:
     """The login the CLI for this candidate EXECUTES on, stated the way its backend builds the child's env.
     Claude: the effective login of bridge.claude_env, so an inherited CLAUDE_CONFIG_DIR or OAuth token is never mistaken
     for the sampler's login (the same expression as server._route_pct_left, the reveal).
-    Codex: the home codex_bridge resolves (the provider's --codex-home, else CODEX_HOME, else ~/.codex) under
+    Codex: the named account's home (#38), else the one codex_bridge resolves (the provider's --codex-home, else CODEX_HOME, else ~/.codex) under
     codex_isolation.child_env, an allowlist holding no key/token override (#106), so the login is that home's auth.json."""
     from cortados_router import core
     if str(cand.get("provider") or "").split("#", 1)[0] == "codex-cli":
@@ -79,7 +79,8 @@ def executing_login(cand: dict[str, Any]) -> str | None:
             return cand["codex_login"]
         import os
         from cortados_router.provider.codex_isolation import child_env
-        home = os.path.abspath(os.path.expanduser(cand.get("codex_home") or os.environ.get("CODEX_HOME") or "~/.codex"))
+        account_home = cand.get("config_dir") if cand.get("account") else None    # a named account's own home (#38)
+        home = os.path.abspath(os.path.expanduser(account_home or cand.get("codex_home") or os.environ.get("CODEX_HOME") or "~/.codex"))
         return core.codex_login_identity(child_env(home))
     from cortados_router.provider.bridge import claude_env
     # Registry.new applies a config_dir only when the route names an account; otherwise the default login runs.

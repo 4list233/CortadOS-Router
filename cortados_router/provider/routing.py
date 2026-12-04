@@ -44,6 +44,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import threading
 from collections import OrderedDict
@@ -445,12 +446,27 @@ def pick_notice(escalated: Any, model: Any) -> dict[str, Any] | None:
                                     f"conversation runs on {shown}."}
 
 
+def codex_accounts(core) -> list[dict[str, Any]]:
+    """The configured Codex accounts (core.codex_accounts, #38); [] when none is configured or the config is broken
+    (served_routes then drops Codex). A core without the registry has none."""
+    rows = getattr(core, "codex_accounts", None)
+    try:
+        return [a for a in (rows() if rows else []) if a.get("account")]
+    except core.AccountsConfigError:
+        return []
+
+
+def _accounts_by_provider(core) -> dict[str, dict[str, Any]]:
+    """Every configured account row, Claude's and Codex's, by its provider name. Raises on a broken Claude config."""
+    return {a["provider"]: a for a in core._vendor_accounts("claude", "claude", "claude-cli") + codex_accounts(core)}
+
+
 def _pair_lane(core, provider: str, model: str, row_of: dict, accounts: dict) -> dict[str, Any] | None:
     """A served (provider, model) pair as a core candidate (lane, account, pool), as _excluded_route_usable builds it."""
     if provider == API_PROVIDER:
         return {"lane": getattr(core, "API_LANE", API_PROVIDER), "provider": provider, "model": model}
     row = row_of.get((_base_provider(provider), model)) or {}
-    acct = accounts.get(provider) if _base_provider(provider) == "claude-cli" else None
+    acct = accounts.get(provider)
     lane = acct["lane"] if acct else row.get("lane")
     if not lane:
         return None
@@ -501,7 +517,7 @@ def pick_refusal(core, pick: "Pick", pairs: list, r: dict[str, Any], body: dict[
         row_of: dict[tuple[str, str], dict[str, Any]] = {}
         for x in rows:
             row_of.setdefault((CLONED_PROVIDERS.get(x["provider"], x["provider"]), x["model"]), x)
-        accounts = {a["provider"]: a for a in core._vendor_accounts("claude", "claude", "claude-cli")}
+        accounts = _accounts_by_provider(core)
         health = core.lane_health()
         readings = core.subscription_readings() if min_left_pct is not None else None
     except Exception as exc:                       # the refusal must still be a refusal, never a crash
@@ -663,6 +679,13 @@ def served_routes(core) -> tuple[tuple[str, str], ...]:
     enabled = {vendor_lanes_config.PROVIDERS[k]: v for k, v in configs.items() if v["auto"]}
     served = {p for p in pairs if p[0] in SERVED_PROVIDERS or
               (p[0] in enabled and ("models" not in enabled[p[0]] or p[1] in enabled[p[0]]["models"]))}
+    # The same rule per Codex account (#38): a broken "codex" list drops Codex, never Claude.
+    try:
+        rows = getattr(core, "codex_accounts", None)
+        served |= {(a["provider"], model) for (prov, model) in set(served) if prov == "codex-cli"
+                   for a in (rows() if rows else [])}
+    except core.AccountsConfigError:
+        served = {p for p in served if _base_provider(p[0]) != "codex-cli"}
     # Expand each Claude pair across configured accounts (claude-cli, claude-cli#b, …) so a second-account candidate
     # survives the allowlist filter in execution_routing.select; one account leaves this unchanged. A broken accounts
     # config refuses Claude (drops its pairs) rather than serving it on an ambient login.
@@ -741,6 +764,11 @@ def _credentials(claude_bin: str, codex_bin: str) -> Callable[..., None]:
             raise execution_routing.CredentialsUnavailable(f"{requested} is not served by this endpoint")
         if not shutil.which(binaries[base]):
             raise execution_routing.CredentialsUnavailable(f"{binaries[base]} is not on PATH")
+        if base == "codex-cli":                 # an account's home that does not exist has no login to run on (#38)
+            from cortados_router import core
+            acct = next((a for a in codex_accounts(core) if a["provider"] == requested), None)
+            if acct and not os.path.isdir(acct["config_dir"]):
+                raise execution_routing.CredentialsUnavailable(f"{requested}: its Codex home does not exist")
     return check
 
 
@@ -1015,8 +1043,8 @@ def choose_pinned(core, body: dict[str, Any], model: str, *, client: str, conver
     is not spent (ranked by core's static account ranking: reserves spared, expiring credit first, scarce last), a
     request that fits the lane's context ceiling, the binary on PATH, and a routes row so the usage is on record
     (engine `pin`, no answers: S1's drift check skips it, and the dataset only harvests the request text for
-    labelling). A Codex pin runs on the provider's one Codex login (codex_bridge on --codex-home): this endpoint
-    has no per-account Codex backend yet (server._codex_session), so it is a single candidate on the `codex` lane."""
+    labelling). A Codex pin is ranked over the configured Codex accounts the same way (#38); with none configured it is
+    a single candidate on the `codex` lane, the provider's one Codex login (codex_bridge on --codex-home)."""
     try:
         clashes = local_clashes(core)
         local = local_lane.find(model)
@@ -1038,6 +1066,14 @@ def choose_pinned(core, body: dict[str, Any], model: str, *, client: str, conver
         if model.startswith("claude"):
             return {"router": execution_routing.ROUTER, "error": f"sub/{model}: {exc}"}
         claude_accounts = []
+    try:
+        codex_rows = core.codex_accounts()
+    except core.AccountsConfigError as exc:         # the same for a broken Codex list: only a Codex model is refused
+        if any(m == model for rows in ([r for x in (core.model_scores() or {}).get("models", []) for r in x.get("reach", [])],
+                                       *core.table()["candidates"].values())
+               for m in (r["model"] for r in rows if CLONED_PROVIDERS.get(r["provider"], r["provider"]) == "codex-cli")):
+            return {"router": execution_routing.ROUTER, "error": f"sub/{model}: {exc}"}
+        codex_rows = []
     pinnable = pinnable_models(core)
     provider = next((p for p, m in pinnable if m == model), None)
     if provider is None:
@@ -1052,12 +1088,17 @@ def choose_pinned(core, body: dict[str, Any], model: str, *, client: str, conver
     if provider == "claude-cli":
         accounts = claude_accounts
     else:
-        # One candidate, the default login: the same shape core._vendor_accounts gives a vendor with no accounts entry.
-        accounts = [{"lane": vendor["lane"], "provider": provider, "account": None, "reserve": False, "config_dir": None}]
-    try:
-        _credentials(claude_bin, codex_bin)(requested=provider, target_model=model)
-    except execution_routing.CredentialsUnavailable as exc:
-        return {"router": execution_routing.ROUTER, "error": f"sub/{model}: {exc}"}
+        accounts = codex_rows                       # one row, the default login, when no account is configured
+    check, usable, why_not = _credentials(claude_bin, codex_bin), [], None
+    for a in accounts:                              # an account that cannot run at all (no CLI, no home) is not ranked
+        try:
+            check(requested=a["provider"], target_model=model)
+            usable.append(a)
+        except execution_routing.CredentialsUnavailable as exc:
+            why_not = why_not or exc
+    if not usable:
+        return {"router": execution_routing.ROUTER, "error": f"sub/{model}: {why_not}"}
+    accounts = usable
     # The same input-fit gate core.resolve applies in execution mode: an assembled request's estimate must fit the
     # chosen lane's ceiling, or the CLI would truncate or reject the conversation after quota was committed to it.
     fit = request_fit(body)
@@ -1425,14 +1466,14 @@ def _excluded_route_usable(core, routes, body: dict[str, Any], claude_bin: str, 
         row_of: dict[tuple[str, str], dict[str, Any]] = {}
         for r in rows:
             row_of.setdefault((CLONED_PROVIDERS.get(r["provider"], r["provider"]), r["model"]), r)
-        accounts = {a["provider"]: a for a in core._vendor_accounts("claude", "claude", "claude-cli")}
+        accounts = _accounts_by_provider(core)
         health = core.lane_health()
         check = _credentials(claude_bin, codex_bin)
         need = int(request_fit(body)["input_tokens"])
         usable = False
         for p, m in routes:
             row = row_of.get((_base_provider(p), m)) or {}
-            acct = accounts.get(p) if _base_provider(p) == "claude-cli" else None
+            acct = accounts.get(p)
             lane = acct["lane"] if acct else row.get("lane")
             if not lane:
                 return None
