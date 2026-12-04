@@ -7,15 +7,20 @@ the mount points); nothing here reads the host.
 Modes (one per container):
   stage  --work W --base SHA                stdin: a tar stream holding repo.bundle and prompt.txt
   token  --login L --home H --agent-bin B   refresh the login, write the access token only into H
-  agent  --work W --home H --base SHA --model M --max-s N --agent-bin B [--http1]
-  export --work W                           stdout: W/out/result.bundle, raw
-  gate   --work W --base SHA --result SHA --accept CMD --max-s N [--protected P ...]
+  agent  --work W --home H --base SHA --model M --max-s N --max-volume-bytes V --agent-bin B [--http1]
+  export --work W --max-bytes M             stdout: W/out/result.bundle, raw; nothing at all when over M bytes
+  gate   --work W --base SHA --result SHA --accept CMD --max-s N --max-volume-bytes V [--protected P ...]
                                             stdin: a tar stream holding repo.bundle and result.bundle
 
 Output: lines `I <json>` are the init's own; every line the agent or the acceptance command prints is passed on as
 `A <line>`, so neither can forge an init line. Nothing the init reports is trusted by the host for a verdict: the host
 checks the result from git data and takes the gate's verdict from the container's exit code.
-Exit codes: 0 done; 3 init error; gate: 0 pass, 1 fail, 124 timeout.
+Exit codes: 0 done; 3 init error; 5 a size limit passed (agent, export, gate); gate: 0 pass, 1 fail, 124 timeout.
+
+Volume watch (agent and gate): Docker Desktop's named volumes have no quota, so while the agent or the acceptance command
+runs, a thread of this init (PID 1, non-dumpable) measures the writable volumes every few seconds and kills every other
+process once they pass --max-volume-bytes, hold more than MAX_ENTRIES entries, or hold a directory it cannot read.
+Between two measurements a fast writer can overshoot (docs/HYBRID-HARNESS.md §4).
 """
 import argparse
 import base64
@@ -33,6 +38,9 @@ import time
 INIT_ERROR = 3
 GATE_FAIL = 1
 GATE_TIMEOUT = 124
+LIMIT_EXCEEDED = 5
+MAX_ENTRIES = 1_000_000             # files + directories on the watched volumes; more counts as over the limit
+WATCH_INTERVAL_S = 2.0              # the pause between two measurements (longer when a walk itself takes long)
 MAX_BUNDLE = 4 * 1024 ** 3          # a whole repository's history
 MAX_PROMPT = 200_000                # the host's own limit on the task file
 MAX_LINE = 1024 * 1024              # one stream-json line; longer lines are cut
@@ -116,12 +124,75 @@ def kill_rest(proc):
                     pass
 
 
-def run_bounded(argv, cwd, env, stdin, max_s, stream):
-    """Run argv in its own session, passing its output on as `A` lines; (returncode, timed_out)."""
+def volume_usage(roots):
+    """Bytes allocated under `roots` (each inode once), or None: more than MAX_ENTRIES entries, or a directory that
+    cannot be read (a hidden directory would hide its size, so it counts as over)."""
+    seen, total, entries = set(), 0, 0
+    stack = list(roots)
+    while stack:
+        top = stack.pop()
+        try:
+            it = os.scandir(top)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return None
+        with it:
+            for entry in it:
+                entries += 1
+                if entries > MAX_ENTRIES:
+                    return None
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    return None
+                if (st.st_dev, st.st_ino) not in seen:
+                    seen.add((st.st_dev, st.st_ino))
+                    total += max(getattr(st, "st_blocks", 0) * 512, 0) or st.st_size
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append(entry.path)
+    return total
+
+
+def _stop_all(proc):
+    try:
+        if os.getpid() == 1:
+            os.kill(-1, signal.SIGKILL)
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def _watch(proc, roots, max_bytes, over):
+    """Measure until proc ends; past the limit, record it in `over` and kill every other process."""
+    while proc.poll() is None:
+        started = time.monotonic()
+        used = volume_usage(roots)
+        if used is None or used > max_bytes:
+            over.append(used)
+            _stop_all(proc)
+            return
+        took = time.monotonic() - started
+        deadline = time.monotonic() + max(WATCH_INTERVAL_S, 2 * took)
+        while proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.1)
+
+
+def run_bounded(argv, cwd, env, stdin, max_s, stream, watch=None):
+    """Run argv in its own session, passing its output on as `A` lines; (returncode, timed_out, over_limit).
+    watch: (roots, max_bytes) to stop it when the volumes under roots pass max_bytes."""
     proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             start_new_session=True)
     reader = threading.Thread(target=_passthrough, args=(proc.stdout, stream), daemon=True)
     reader.start()
+    over = []
+    watcher = None
+    if watch:
+        watcher = threading.Thread(target=_watch, args=(proc, watch[0], watch[1], over), daemon=True)
+        watcher.start()
     timed_out = False
     try:
         proc.wait(timeout=max_s)
@@ -142,7 +213,9 @@ def run_bounded(argv, cwd, env, stdin, max_s, stream):
         pass
     reader.join(timeout=KILL_GRACE_S)
     proc.stdout.close()
-    return proc.returncode, timed_out
+    if watcher:
+        watcher.join(timeout=KILL_GRACE_S)
+    return proc.returncode, timed_out, bool(over)
 
 
 def _fresh_dir(path):
@@ -266,10 +339,15 @@ def agent(args):
     started = time.time()
     with open(os.path.join(work, "prompt.txt"), "rb") as prompt:
         try:
-            rc, timed_out = run_bounded(argv, repo, env, prompt, args.max_s, sys.stdout)
+            rc, timed_out, over = run_bounded(argv, repo, env, prompt, args.max_s, sys.stdout,
+                                              watch=([work, home], args.max_volume_bytes))
         except OSError:
             emit({"ok": False, "reason": "harness_unavailable"})
             return INIT_ERROR
+    if over:        # nothing is committed or bundled from a run stopped at the limit
+        emit({"ok": False, "reason": "volume_limit", "exit": rc, "timed_out": timed_out,
+              "elapsed_s": round(time.time() - started, 1)})
+        return LIMIT_EXCEEDED
     leftovers = False
     if git(repo, "status", "--porcelain", "--untracked-files=all"):
         git(repo, "add", "-A")
@@ -296,7 +374,17 @@ def export(args):
     except OSError:
         return 4
     with os.fdopen(fd, "rb") as f:
-        shutil.copyfileobj(f, sys.stdout.buffer, 1024 * 1024)
+        if os.fstat(f.fileno()).st_size > args.max_bytes:     # the volume is read-only here: the size cannot change
+            return LIMIT_EXCEEDED
+        left = args.max_bytes
+        while True:
+            chunk = f.read(min(1024 * 1024, left + 1))
+            if not chunk:
+                break
+            left -= len(chunk)
+            if left < 0:
+                return LIMIT_EXCEEDED
+            sys.stdout.buffer.write(chunk)
     sys.stdout.buffer.flush()
     return 0
 
@@ -311,6 +399,7 @@ def gate(args, stream_in):
     if git(repo, "rev-parse", "--verify", args.result + "^{commit}") != args.result:
         raise InitError("result commit missing")
     git(repo, "checkout", "-q", "--detach", args.result)
+    # Extra protection only: the enforcement point is the host's audit_changes, which fails a result touching these.
     for path in args.protected:
         present = subprocess.run(GIT + ["cat-file", "-e", f"{args.base}:{path}"], cwd=repo, env=GIT_ENV,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
@@ -320,7 +409,10 @@ def gate(args, stream_in):
     os.makedirs(home, exist_ok=True)
     env = {"PATH": PATH, "HOME": home, "LANG": "C.UTF-8", "TMPDIR": "/tmp"}
     emit({"ok": True, "gate": "running", "head": args.result})
-    rc, timed_out = run_bounded(["sh", "-c", args.accept], repo, env, subprocess.DEVNULL, args.max_s, sys.stdout)
+    rc, timed_out, over = run_bounded(["sh", "-c", args.accept], repo, env, subprocess.DEVNULL, args.max_s,
+                                      sys.stdout, watch=([work], args.max_volume_bytes))
+    if over:
+        return LIMIT_EXCEEDED
     if timed_out:
         return GATE_TIMEOUT
     return 0 if rc == 0 else GATE_FAIL
@@ -342,16 +434,19 @@ def build_parser():
     a.add_argument("--base", required=True)
     a.add_argument("--model", required=True)
     a.add_argument("--max-s", type=float, required=True)
+    a.add_argument("--max-volume-bytes", type=int, required=True)
     a.add_argument("--agent-bin", required=True)
     a.add_argument("--http1", action="store_true")
     e = sub.add_parser("export")
     e.add_argument("--work", required=True)
+    e.add_argument("--max-bytes", type=int, required=True)
     g = sub.add_parser("gate")
     g.add_argument("--work", required=True)
     g.add_argument("--base", required=True)
     g.add_argument("--result", required=True)
     g.add_argument("--accept", required=True)
     g.add_argument("--max-s", type=float, required=True)
+    g.add_argument("--max-volume-bytes", type=int, required=True)
     g.add_argument("--protected", action="append", default=[])
     return ap
 

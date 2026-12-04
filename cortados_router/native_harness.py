@@ -69,6 +69,8 @@ DELIVERY_FAILED = "delivery_failed"
 GATE_ERROR = "gate_error"
 SETUP_FAILED = "setup_failed"
 PASS = "PASS"
+VOLUME_LIMIT = "FAIL:volume_limit"
+RESULT_TOO_LARGE = "FAIL:result_too_large"
 
 EXIT_PASS, EXIT_FAIL, EXIT_REFUSED, EXIT_ERROR = 0, 1, 2, 3
 
@@ -97,6 +99,17 @@ TMPFS = "/tmp:rw,size=1g"   # as isolation.TMP_TMPFS; Docker's tmpfs default kee
 HARDEN = ["--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only", "--tmpfs", TMPFS,
           "--user", "1000:1000"]
 MAX_TASK_BYTES = 200_000    # the init's prompt limit
+# Size limits (docs/HYBRID-HARNESS.md §4). Docker Desktop's named volumes have no quota: the init watches them.
+VOLUME_MAX_BYTES = 8 * 1024 ** 3     # agent step: work + home volumes together; gate step: the gate volume
+RESULT_MAX_BYTES = 512 * 1024 ** 2   # the exported result bundle (base..result only)
+BUNDLE_HEADER_MAX = 64 * 1024        # the result bundle's text header: one ref and its prerequisites
+LIMIT_EXCEEDED = 5                   # the init's exit code for a size limit
+ZERO_SHA = "0" * 40
+# Every git call that reads the agent's bundle into the clone: no hooks, no submodules, no tags, no FETCH_HEAD, no
+# auto maintenance, objects checked (fetch does not check a bundle's objects itself: _check_pack does).
+SAFE_FETCH_CONFIG = ["-c", "core.hooksPath=/dev/null", "-c", "submodule.recurse=false",
+                     "-c", "fetch.recurseSubmodules=false", "-c", "fetch.fsckObjects=true",
+                     "-c", "transfer.fsckObjects=true", "-c", "fetch.writeCommitGraph=false"]
 DEFAULT_MAX_S = 3600
 MAX_MAX_S = 3 * 3600        # a plain child's cap (AGENTS.md)
 TOKEN_MARGIN_S = 300        # the token must outlive the run by 5 minutes
@@ -326,10 +339,13 @@ def _covers(prefix: str, path: str) -> bool:
     return path == prefix or path.startswith(prefix + "/")
 
 
+def _git_env() -> dict:
+    return {**{k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LANG", "TMPDIR")},
+            "GIT_TERMINAL_PROMPT": "0"}
+
+
 def host_git(repo: str, *args, check: bool = True, input_bytes: bytes | None = None) -> str:
-    p = subprocess.run(["git", "-C", repo] + list(args), input=input_bytes, capture_output=True,
-                       env={**{k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LANG", "TMPDIR")},
-                            "GIT_TERMINAL_PROMPT": "0"})
+    p = subprocess.run(["git", "-C", repo] + list(args), input=input_bytes, capture_output=True, env=_git_env())
     if check and p.returncode != 0:
         raise Refusal(BAD_INPUT, f"git {args[0]} failed in {repo}")
     return p.stdout.decode("utf-8", "replace").strip() if p.returncode == 0 else ""
@@ -574,6 +590,9 @@ class Run:
         self.summary: dict[str, Any] = {"run": self.id, "harness": "cursor", "verdict": None, "base": inputs["base"],
                                         "branch": None, "commit": None, "model": None}
         self.base_ref = f"refs/cortados-native/{self.id}/base"
+        # The result waits here, outside refs/heads and refs/tags, until the audit and the gate pass.
+        self.quarantine_ref = f"refs/cortados-native/{self.id}/result"
+        self.keep_bundle = False
 
     # names
     def n(self, part: str) -> str:
@@ -694,7 +713,7 @@ class Run:
         log = str(self.dir / "stream.log")
         cmd = self.init_cmd("agent", "--work", WORK, "--home", HOME, "--base", self.i["base"],
                             "--model", self.summary["model"], "--max-s", str(int(self.i["max_s"])),
-                            "--agent-bin", AGENT_BIN) + (["--http1"] if self.i["http1"] else [])
+                            "--max-volume-bytes", str(VOLUME_MAX_BYTES), "--agent-bin", AGENT_BIN) + (["--http1"] if self.i["http1"] else [])
         rc, _out, _err = self._step("task", self.n("int"), [(self.n("work"), WORK, "rw"), (self.n("home"), HOME, "rw")],
                                     cmd, env=PROXY_ENV, stdout_path=log, timeout=self.i["max_s"] + AGENT_GRACE_S,
                                     memory=TASK_MEMORY_MIB, workdir=WORK)
@@ -704,34 +723,111 @@ class Run:
         return parsed
 
     def export(self) -> str:
+        """The result bundle on the host, at most RESULT_MAX_BYTES (the init refuses to stream a larger one)."""
         path = str(self.dir / "result.bundle")
         rc, _o, _e = self._step("export", "none", [(self.n("work"), WORK, "ro")],
-                                self.init_cmd("export", "--work", WORK), stdout_path=path)
-        if rc != 0 or not os.path.getsize(path):
+                                self.init_cmd("export", "--work", WORK, "--max-bytes", str(RESULT_MAX_BYTES)),
+                                stdout_path=path)
+        size = os.path.getsize(path) if os.path.exists(path) else 0
+        if rc == LIMIT_EXCEEDED or size > RESULT_MAX_BYTES:
+            os.unlink(path)
+            raise Refusal(RESULT_TOO_LARGE, f"the result bundle is over {RESULT_MAX_BYTES} bytes")
+        self.keep_bundle = True                       # from here on a failure keeps the inert file for inspection
+        if rc != 0 or not size:
             raise Refusal(DELIVERY_FAILED, "the result bundle could not be read from the work volume")
         return path
 
-    def deliver(self, bundle: str) -> str:
-        branch = f"cursor/{self.id}"
-        p = subprocess.run(["git", "-C", self.i["repo"], "fetch", "-q", "--no-tags", bundle,
-                            f"+refs/cortados/result:refs/heads/{branch}"], capture_output=True)
-        sha = host_git(self.i["repo"], "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", check=False)
-        if p.returncode != 0 or not SHA_RE.fullmatch(sha):
+    def _bundle_head(self, bundle: str) -> tuple[str, int]:
+        """(result sha, offset of the pack) from the bundle's own header: v2/v3, exactly one ref named
+        refs/cortados/result, sha1 only. Read as bytes; the agent wrote this file."""
+        with open(bundle, "rb") as f:
+            head = f.read(BUNDLE_HEADER_MAX + 1)
+        end = head.find(b"\n\n")
+        if end < 0 or end > BUNDLE_HEADER_MAX:
+            raise Refusal(DELIVERY_FAILED, "the result bundle has no readable header")
+        lines = head[:end].split(b"\n")
+        if lines[0] not in (b"# v2 git bundle", b"# v3 git bundle"):
+            raise Refusal(DELIVERY_FAILED, "not a git bundle")
+        refs = []
+        for line in lines[1:]:
+            text = line.decode("ascii", "replace")
+            if text.startswith("@"):
+                if text != "@object-format=sha1":
+                    raise Refusal(DELIVERY_FAILED, "the result bundle names an unsupported capability")
+            elif text.startswith("-"):
+                if not SHA_RE.fullmatch(text[1:41]):
+                    raise Refusal(DELIVERY_FAILED, "the result bundle has a malformed prerequisite")
+            else:
+                refs.append(text)
+        if len(refs) != 1 or not SHA_RE.fullmatch(refs[0][:40]) or refs[0][40:] != " refs/cortados/result":
+            raise Refusal(DELIVERY_FAILED, "the result bundle must hold exactly refs/cortados/result")
+        if head[end + 2:end + 6] != b"PACK":
+            raise Refusal(DELIVERY_FAILED, "the result bundle holds no pack")
+        return refs[0][:40], end + 2
+
+    def _check_pack(self, bundle: str, offset: int) -> None:
+        """index-pack --strict the bundle's pack in a throwaway repository that borrows the clone's objects
+        (alternates): every new object passes fsck and links only to objects that exist, before the clone sees it."""
+        check = self.dir / "check.git"
+        shutil.rmtree(check, ignore_errors=True)
+        try:
+            common = host_git(self.i["repo"], "rev-parse", "--path-format=absolute", "--git-common-dir")
+            subprocess.run(["git", "init", "-q", "--bare", str(check)], capture_output=True, check=True,
+                           env=_git_env())
+            (check / "objects" / "info" / "alternates").write_text(os.path.join(common, "objects") + "\n")
+            with open(bundle, "rb") as f:
+                f.seek(offset)
+                p = subprocess.run(["git", "-C", str(check)] + SAFE_FETCH_CONFIG
+                                   + ["index-pack", "--stdin", "--fix-thin", "--strict",
+                                      f"--max-input-size={RESULT_MAX_BYTES}"],
+                                   stdin=f, capture_output=True, env=_git_env())
+            if p.returncode != 0:
+                raise Refusal(DELIVERY_FAILED, "the result bundle failed the object check: "
+                              + _text(p.stderr).strip()[-200:])
+        except subprocess.CalledProcessError:
+            raise Refusal(DELIVERY_FAILED, "the object check could not run") from None
+        finally:
+            shutil.rmtree(check, ignore_errors=True)
+
+    def quarantine(self, bundle: str) -> str:
+        """Fetch the checked result into the quarantine ref only; returns its commit. No branch is made here."""
+        if os.path.getsize(bundle) > RESULT_MAX_BYTES:
+            raise Refusal(RESULT_TOO_LARGE, f"the result bundle is over {RESULT_MAX_BYTES} bytes")
+        sha, offset = self._bundle_head(bundle)
+        self._check_pack(bundle, offset)
+        p = subprocess.run(["git", "-C", self.i["repo"]] + SAFE_FETCH_CONFIG
+                           + ["fetch", "-q", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head",
+                              "--no-auto-maintenance", "--no-show-forced-updates", bundle,
+                              f"refs/cortados/result:{self.quarantine_ref}"], capture_output=True, env=_git_env())
+        got = host_git(self.i["repo"], "rev-parse", "--verify", "--quiet", self.quarantine_ref, check=False)
+        if p.returncode != 0 or got != sha:
             raise Refusal(DELIVERY_FAILED, "fetching the result into the clone failed")
-        self.summary.update({"branch": branch, "commit": sha})
+        self.summary["result_commit"] = sha
         return sha
+
+    def promote(self, result: str) -> None:
+        """Audit and gate passed: create cursor/<run> at the result (only if no such branch exists)."""
+        branch = f"cursor/{self.id}"
+        try:
+            host_git(self.i["repo"], "update-ref", f"refs/heads/{branch}", result, ZERO_SHA)
+        except Refusal:
+            raise Refusal(DELIVERY_FAILED, f"could not create {branch}") from None
+        self.summary.update({"branch": branch, "commit": result})
+        self.keep_bundle = False
 
     def gate(self, result: str, bundle: str) -> str:
         tar = str(self.dir / "gate.tar")
         _tar(tar, {"repo.bundle": str(self.dir / "repo.bundle"), "result.bundle": bundle})
         cmd = self.init_cmd("gate", "--work", WORK, "--base", self.i["base"], "--result", result,
-                            "--accept", self.i["accept"], "--max-s", str(GATE_MAX_S))
+                            "--accept", self.i["accept"], "--max-s", str(GATE_MAX_S),
+                            "--max-volume-bytes", str(VOLUME_MAX_BYTES))
         for p in self.i["protected"]:
             cmd += ["--protected", p]
         rc, _o, _e = self._step("gate", "none", [(self.n("gate"), WORK, "rw")], cmd, stdin_path=tar,
                                 stdout_path=str(self.dir / "gate.log"), timeout=GATE_MAX_S + AGENT_GRACE_S)
         os.unlink(tar)
-        return {0: PASS, 1: "FAIL:acceptance", 124: "FAIL:acceptance_timeout"}.get(rc, GATE_ERROR)
+        return {0: PASS, 1: "FAIL:acceptance", 124: "FAIL:acceptance_timeout",
+                LIMIT_EXCEEDED: VOLUME_LIMIT}.get(rc, GATE_ERROR)
 
     def collect_proxy_log(self) -> None:
         if self.n("proxy") not in self.created["containers"]:
@@ -769,12 +865,16 @@ class Run:
             left += [f"{kind}:{n}" for n in _text(out).split() if n and n != self.kept_volume]
         self.summary["leftovers"] = left
         self.summary["kept_volume"] = self.kept_volume
-        for f in ("repo.bundle", "result.bundle", "stage.tar", "gate.tar"):
+        for f in ("repo.bundle", "stage.tar", "gate.tar") + (() if self.keep_bundle else ("result.bundle",)):
             try:
                 (self.dir / f).unlink()
             except FileNotFoundError:
                 pass
-        host_git(self.i["repo"], "update-ref", "-d", self.base_ref, check=False)
+        if self.keep_bundle and (self.dir / "result.bundle").is_file():
+            self.summary["result_bundle"] = str(self.dir / "result.bundle")      # inert: never fetched into a branch
+        shutil.rmtree(self.dir / "check.git", ignore_errors=True)
+        for ref in (self.base_ref, self.quarantine_ref):
+            host_git(self.i["repo"], "update-ref", "-d", ref, check=False)
 
     # ---- the whole run
     def execute(self) -> int:
@@ -809,6 +909,9 @@ class Run:
             self.summary.update({"usage": ag["usage"], "session_id": ag["session_id"], "tool_calls": ag["tool_calls"],
                                  "agent_exit": init.get("exit"), "timed_out": init.get("timed_out"),
                                  "committed_leftovers": init.get("committed_leftovers")})
+            if init.get("reason") == "volume_limit":
+                code, verdict = EXIT_FAIL, VOLUME_LIMIT
+                return code
             if init.get("ok") is not True:
                 raise Refusal(HARNESS_AUTH if ag["auth_refused"] else HARNESS_ERROR, "the agent step failed")
             if ag["auth_refused"] and ag["result"] is None:
@@ -816,12 +919,19 @@ class Run:
             if not init.get("bundle"):
                 code, verdict = EXIT_FAIL, "FAIL:no_changes"
                 return code
-            bundle = self.export()
             try:
-                result = self.deliver(bundle)
-            except Refusal:
-                self.kept_volume = self.n("work")      # the work stays on the volume, named in the summary
-                raise
+                bundle = self.export()
+                try:
+                    result = self.quarantine(bundle)
+                except Refusal as r:
+                    if r.reason != RESULT_TOO_LARGE:
+                        self.kept_volume = self.n("work")      # the work stays on the volume, named in the summary
+                    raise
+            except Refusal as r:
+                if r.reason != RESULT_TOO_LARGE:
+                    raise
+                code, verdict, detail = EXIT_FAIL, r.reason, r.detail
+                return code
             failure, changed = audit_changes(self.i["repo"], self.i["base"], result, self.i["owned"],
                                              self.i["protected"])
             self.summary["changed"] = changed[:100]
@@ -829,6 +939,8 @@ class Run:
                 code, verdict = EXIT_FAIL, failure
                 return code
             verdict = self.gate(result, bundle)
+            if verdict == PASS:
+                self.promote(result)
             code = EXIT_PASS if verdict == PASS else (EXIT_ERROR if verdict == GATE_ERROR else EXIT_FAIL)
             return code
         except Refusal as r:

@@ -65,21 +65,39 @@ python3 -B -m cortados_router.native_harness run --harness cursor \
     `cursor-agent -p --output-format stream-json --force --trust --sandbox disabled --model <id>` with the prompt on
     stdin, under `max_s`. After the agent ends the init (PID 1) kills every other process in the container, commits
     leftovers (`cursor: uncommitted work`, hooks and fsmonitor off) and writes `result.bundle` = `base..HEAD`.
-12. **Export.** A fresh container (`--network none`, `work` read-only) streams `result.bundle` to the host.
-13. **Deliver.** The host fetches the bundle into the clone as branch `cursor/<run>`. **Nothing is pushed.** A failed
-    fetch keeps the `work` volume (named in the report) and ends `delivery_failed`.
+    While the agent runs, the init's volume watch (§4 "Size limits") stops it once `work` + `home` pass
+    8 GiB: `FAIL:volume_limit`, nothing committed, bundled or delivered.
+12. **Export.** A fresh container (`--network none`, `work` read-only) streams `result.bundle` to the host, only if it
+    is at most 512 MiB (`RESULT_MAX_BYTES`); a larger one is not streamed at all and the run ends
+    `FAIL:result_too_large` (the host checks the file's size again before anything reads it).
+13. **Quarantine.** The host checks the bundle before the clone sees it: its size; its header (v2/v3, sha1, exactly
+    one ref, `refs/cortados/result`; no tags, no other refs); its objects, by `git index-pack --strict --fix-thin
+    --max-input-size` in a throwaway bare repository that borrows the clone's objects through `alternates` (git does
+    not fsck a bundle's objects on `fetch`, even with `fetch.fsckObjects`; checked with git 2.50). Then it fetches
+    with hooks off, no submodule recursion, `--no-tags`, no `FETCH_HEAD`, no auto maintenance, and only into the
+    quarantine ref `refs/cortados-native/<run>/result` (not forced, not under `refs/heads` or `refs/tags`). A failed
+    check or fetch keeps the `work` volume (named in the report) and ends `delivery_failed`.
 14. **Owned-path audit, on the host** from git data only (`git diff --raw -z base result`): every changed path is
     owned (`FAIL:owned_paths`), none is protected (`FAIL:protected_paths`), no symlink or submodule is added or changed
-    (`FAIL:special_file`), and the result descends from the base (`FAIL:not_descendant`).
+    (`FAIL:special_file`), and the result descends from the base (`FAIL:not_descendant`). This audit is the
+    enforcement point for protected paths.
 15. **Acceptance**, in a fresh container with `--network none`, no credentials and the `gate` volume: clone base, fetch
-    the result, check out the exact result commit, restore the protected paths from the base commit, run the
-    acceptance command with `sh -c`. Exit 0 → `PASS`, otherwise `FAIL:acceptance` (124: `FAIL:acceptance_timeout`).
+    the result, check out the exact result commit, restore the protected paths from the base commit (extra protection
+    only; step 14 already failed any result that touched them), run the acceptance command with `sh -c` under the
+    same volume watch (the `gate` volume, 8 GiB). Exit 0 → `PASS`, otherwise `FAIL:acceptance` (124:
+    `FAIL:acceptance_timeout`; over the volume limit: `FAIL:volume_limit`).
     `/tmp` there is Docker's default tmpfs (`noexec`); the acceptance is not moved to another `TMPDIR`.
-16. **Cleanup**, always: every container, network and volume of the run is removed (the `home` volume with the token
-    in every case), then listed by label again; anything left is reported (`leftovers`), never hidden.
+16. **Deliver**, only after `PASS`: the host creates branch `cursor/<run>` at the result (`update-ref` with the zero
+    old value: never over an existing branch). **Nothing is pushed.** On every other outcome no branch is made; the
+    inert `result.bundle` stays in the run's directory for inspection (`result_bundle` and `result_commit` in the
+    summary; read it with `git bundle list-heads`, or fetch it by hand into a scratch clone).
+17. **Cleanup**, always: every container, network and volume of the run is removed (the `home` volume with the token
+    in every case), then listed by label again; anything left is reported (`leftovers`), never hidden. The quarantine
+    and base refs are deleted in every case. Objects of a failed result stay in the clone's object store, unreachable
+    and unreferenced, until git's own gc prunes them.
 
 Output: one JSON summary line (also `$CORTADOS_HOME/native-harness/runs/<run>/summary.json`) with `verdict`,
-`commit`, `branch`, `model`, `band`, `usage` (from the stream's final `result`), `token_exp`, `leftovers`,
+`commit`, `branch` (both set only on `PASS`), `result_commit`, `result_bundle` (kept on a failure), `model`, `band`, `usage` (from the stream's final `result`), `token_exp`, `leftovers`,
 `kept_volume`. Exit: 0 `PASS`; 1 a `FAIL:*`; 2 refused before any model turn (input, switch, pins, score, busy,
 token lifetime); 3 an error, `harness_auth` or `delivery_failed`.
 
@@ -106,11 +124,14 @@ every scoring refusal and the model choice, the busy lock; the proxy's allow-lis
 that point inward, plain HTTP and redirects, oversized requests; the `docker` argv of every step (no host path, no
 socket, no privileged flag, no token in any argument, caps and network as specified); the init's modes run for real
 against temporary directories with a fake `cursor-agent`; owned paths, protected paths, special files, a failed
-acceptance command, a failed delivery (work volume kept), and cleanup of every labelled resource on success and on
+acceptance command, a failed delivery (work volume kept), the quarantine (no branch before audit and gate pass; a
+malformed object, extra or wrong refs, a non-bundle and an oversize bundle refused before the clone gets anything;
+the fetch's flags), the size limits (export, the agent's and the gate's volume watch), and cleanup of every labelled resource on success and on
 every failure path; the owner's `login` command's argv. An optional smoke test (`CORTADOS_NATIVE_SMOKE=1` and
 `CORTADOS_NATIVE_SMOKE_DOCKER=<docker binary>`, skipped by default) runs the init's stage, agent (a fake agent committed
-in the test repo) and export modes in the local `cortados-task:latest` image, hardened and with `--network none`, fetches
-the exported bundle on the host, and removes its volume. It passed on the Air on 2026-12-04 (Docker 29.10.1, arm64).
+in the test repo) and export modes in the local `cortados-task:latest` image, hardened and with `--network none`, checks
+the export limit, takes the exported bundle through the host's quarantine, checks that the volume watch stops a fake
+agent writing past a 4 MiB limit, and removes its volumes. It passed on the Air on 2026-12-04 (Docker 29.10.1, arm64).
 
 ## 4. Security limits (what the task container gets and does not get)
 
@@ -123,6 +144,22 @@ the exported bundle on the host, and removes its volume. It passed on the Air on
 
 Residual risk (owner decision 1 in the plan): the agent can read its own access token and send it to the allow-listed
 Cursor hosts, which issued it.
+
+**Size limits.** Docker Desktop's named volumes (local driver on the VM's ext4 disk) take no size quota (`--opt size`
+needs xfs with project quotas; a tmpfs volume does not outlive one container), and `--storage-opt size` limits only
+the read-only root. So the limit is a watcher: a thread of the init, PID 1 of the agent and gate containers (the agent
+cannot signal or ptrace it: same container, non-dumpable, no capabilities), walks the writable volumes every 2 s
+(longer if a walk is slow), counts allocated blocks per inode, and kills every other process in the container when
+they pass `VOLUME_MAX_BYTES` (8 GiB; agent: `work` + `home`, gate: `gate`), hold more than 1,000,000 entries, or
+hold a directory it cannot read. The exported bundle is limited to `RESULT_MAX_BYTES` (512 MiB) by the export step
+and again by the host. What remains:
+- Overshoot: between two walks a fast writer can write past the limit (a few GB at disk speed); the VM's disk is shared
+  with every other container and volume, so a run can still fill it briefly before it is stopped.
+- The stage step (a host-made bundle, at most 4 GiB) and the commit and bundle the init writes after the agent ends
+  are not watched; the export limit bounds what leaves the volume.
+- The fetched pack is stored compressed (at most 512 MiB), but a blob that compresses well can expand far beyond that
+  when the branch is checked out; the object check refuses malformed objects, not large ones.
+- `/tmp` is a tmpfs of 1 GiB in each container and counts against its memory, not the volumes.
 
 ## 5. What is not in this slice
 

@@ -85,6 +85,10 @@ elif MODE == "background":
     subprocess.Popen([sys.executable, "-c", "import time,os; time.sleep(1.5); open('src/late.txt','w').write('x')"])
 elif MODE == "slow":
     time.sleep(30)
+elif MODE == "fill":
+    with open("src/big.bin", "wb") as f:
+        f.write(os.urandom(4 * 1024 * 1024))
+    time.sleep(30)
 print(json.dumps({{"type": "tool_call", "subtype": "completed", "call_id": "1"}}))
 print("I " + json.dumps({{"ok": True, "forged": True}}))
 print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "result": "done",
@@ -684,7 +688,7 @@ class RunBase(Base):
         code = run.execute()
         return run, code
 
-    def assert_clean(self, docker, run, kept=None):
+    def assert_clean(self, docker, run, kept=None, bundle_kept=False):
         self.assertEqual(run.summary["leftovers"], [])
         lab = run.id
         self.assertEqual([n for n, v in docker.volumes.items() if v["labels"].get(nh.RUN_LABEL) == lab],
@@ -692,15 +696,26 @@ class RunBase(Base):
         self.assertEqual([n for n, v in docker.networks.items() if v["labels"].get(nh.RUN_LABEL) == lab], [])
         self.assertEqual([n for n, c in docker.containers.items() if c["labels"].get(nh.RUN_LABEL) == lab], [])
         self.assertIn(nh.LOGIN_VOLUME, docker.volumes)          # the login is never removed by a run
-        for f in ("repo.bundle", "result.bundle", "stage.tar", "gate.tar"):
+        for f in ("repo.bundle", "stage.tar", "gate.tar", "check.git"):
             self.assertFalse((run.dir / f).exists(), f)
+        self.assertEqual((run.dir / "result.bundle").exists(), bundle_kept)
+        if bundle_kept:
+            self.assertEqual(run.summary["result_bundle"], str(run.dir / "result.bundle"))
         refs = subprocess.run(["git", "-C", self.repo, "for-each-ref", "refs/cortados-native"],
                               capture_output=True, text=True).stdout
-        self.assertEqual(refs, "")
+        self.assertEqual(refs, "")                               # the quarantine ref never outlives the run
 
     def branch_head(self, run):
         return subprocess.run(["git", "-C", self.repo, "rev-parse", "--verify", "--quiet",
                                f"refs/heads/cursor/{run.id}"], capture_output=True, text=True).stdout.strip()
+
+    def assert_not_delivered(self, run):
+        self.assertEqual(self.branch_head(run), "")
+        self.assertIsNone(run.summary["branch"])
+        self.assertIsNone(run.summary["commit"])
+        heads = subprocess.run(["git", "-C", self.repo, "for-each-ref", "--format=%(refname)", "refs/heads/"],
+                               capture_output=True, text=True).stdout.split()
+        self.assertEqual(heads, ["refs/heads/main"])
 
 
 class TestRunPass(RunBase):
@@ -829,28 +844,62 @@ class TestRunFailures(RunBase):
         run, code = self.run_with(d)
         self.assertEqual((code, run.summary["verdict"]), (nh.EXIT_FAIL, "FAIL:protected_paths"))
         self.assertEqual(d.run_named("gate"), [])
-        self.assertTrue(self.branch_head(run))          # the work is kept as a branch, not pushed
-        self.assert_clean(d, run)
+        self.assert_not_delivered(run)                  # no branch: only the inert bundle is kept for inspection
+        self.assertTrue(nh.SHA_RE.fullmatch(run.summary["result_commit"]))
+        self.assert_clean(d, run, bundle_kept=True)
 
     def test_unowned_change_fails(self):
         d = self.docker(agent_mode="unowned")
         run, code = self.run_with(d)
         self.assertEqual((code, run.summary["verdict"]), (nh.EXIT_FAIL, "FAIL:owned_paths"))
         self.assertEqual(d.run_named("gate"), [])
-        self.assert_clean(d, run)
+        self.assert_not_delivered(run)
+        self.assert_clean(d, run, bundle_kept=True)
 
     def test_symlink_fails(self):
         d = self.docker(agent_mode="symlink")
         run, code = self.run_with(d)
         self.assertEqual((code, run.summary["verdict"]), (nh.EXIT_FAIL, "FAIL:special_file"))
-        self.assert_clean(d, run)
+        self.assert_not_delivered(run)
+        self.assert_clean(d, run, bundle_kept=True)
 
     def test_failed_acceptance(self):
         d = self.docker(agent_mode="fail_accept")
         run, code = self.run_with(d)
         self.assertEqual((code, run.summary["verdict"]), (nh.EXIT_FAIL, "FAIL:acceptance"))
-        self.assertEqual(run.summary["commit"], self.branch_head(run))     # delivered for inspection
+        self.assert_not_delivered(run)                  # the audit passed, the gate did not: still no branch
         self.assertIn("AssertionError", (run.dir / "gate.log").read_text())
+        # the kept bundle holds the result for inspection, by hand, outside the clone
+        heads = subprocess.run(["git", "bundle", "list-heads", str(run.dir / "result.bundle")],
+                               capture_output=True, text=True).stdout.split()
+        self.assertEqual(heads, [run.summary["result_commit"], "refs/cortados/result"])
+        self.assert_clean(d, run, bundle_kept=True)
+
+    def test_branch_is_created_only_after_audit_and_gate(self):
+        d = self.docker()
+        seen = {}
+        real_audit, real_gate = nh.audit_changes, nh.Run.gate
+
+        def heads():
+            return subprocess.run(["git", "-C", self.repo, "for-each-ref", "--format=%(refname)",
+                                   "refs/heads/", "refs/cortados-native/"], capture_output=True, text=True).stdout.split()
+
+        def audit(*a, **kw):
+            seen["audit"] = heads()
+            return real_audit(*a, **kw)
+
+        def gate(run_self, result, bundle):
+            seen["gate"] = heads()
+            return real_gate(run_self, result, bundle)
+
+        with mock.patch.object(nh, "audit_changes", audit), mock.patch.object(nh.Run, "gate", gate):
+            run, code = self.run_with(d)
+        self.assertEqual(run.summary["verdict"], nh.PASS)
+        quarantine = f"refs/cortados-native/{run.id}/result"
+        self.assertEqual(seen["audit"], [quarantine, "refs/heads/main"])
+        self.assertEqual(seen["gate"], [quarantine, "refs/heads/main"])
+        self.assertEqual(run.summary["commit"], self.branch_head(run))
+        self.assertEqual(run.summary["result_commit"], run.summary["commit"])
         self.assert_clean(d, run)
 
     def test_acceptance_runs_the_base_version_of_protected_files(self):
@@ -858,7 +907,9 @@ class TestRunFailures(RunBase):
         # directly through the init's gate mode on a result that edits it.
         d = self.docker(agent_mode="protected")
         run, _code = self.run_with(d)
-        result = run.summary["commit"]
+        result = run.summary["result_commit"]
+        subprocess.run(["git", "-C", self.repo, "fetch", "-q", str(run.dir / "result.bundle"),
+                        "refs/cortados/result"], check=True)
         init = load_init()
         bundle = Path(self.tmp) / "r.bundle"
         base_bundle = Path(self.tmp) / "b.bundle"
@@ -876,6 +927,7 @@ class TestRunFailures(RunBase):
         with open(tar, "rb") as f, mock.patch("sys.stdout", out):
             rc = init.main(["gate", "--work", str(work), "--base", self.base, "--result", result,
                             "--accept", "python3 -B -m unittest tests.test_fix", "--max-s", "120",
+                            "--max-volume-bytes", str(nh.VOLUME_MAX_BYTES),
                             "--protected", "tests/test_fix.py"], stdin=f)
         # VALUE = 3 and the original test (expects 2) restored: the weakened test does not make it pass
         self.assertEqual(rc, init.GATE_FAIL, out.getvalue())
@@ -895,8 +947,8 @@ class TestRunFailures(RunBase):
         self.assertEqual(run.summary["kept_volume"], kept)
         self.assertTrue((d.volumes[kept]["dir"] / "out" / "result.bundle").is_file())   # the work is still there
         self.assertNotIn(f"cortados-nh-{run.id}-home", d.volumes)                    # the token never is
-        self.assertEqual(self.branch_head(run), "")
-        self.assert_clean(d, run, kept=kept)
+        self.assert_not_delivered(run)
+        self.assert_clean(d, run, kept=kept, bundle_kept=True)
 
     def test_short_token_refused_before_model_turn(self):
         d = self.docker(token_exp=int(time.time()) + 600)
@@ -980,6 +1032,185 @@ class TestRunFailures(RunBase):
             run, code = self.run_with(d)
         self.assertEqual((code, run.summary["verdict"]), (nh.EXIT_REFUSED, nh.BUSY))
         self.assertEqual(d.calls, [])
+
+
+GIT_ENV = {"PATH": os.environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "HOME": "/"}
+
+
+class TestQuarantine(RunBase):
+    """The host's fetch of a result bundle: size, header and objects checked before anything reaches the clone; the
+    result goes only to the quarantine ref."""
+
+    def setUp(self):
+        super().setUp()
+        self.src = str(Path(self.tmp) / "agent-side")
+        subprocess.run(["git", "clone", "-q", self.repo, self.src], check=True, env=GIT_ENV)
+        self.run_ = nh.Run(self.make_inputs(), self.pins, self.docker(), state=self.state)
+        self.run_.dir.mkdir(parents=True)
+
+    def g(self, *a, inp=None):
+        return subprocess.run(["git", "-C", self.src] + list(a), input=inp, capture_output=True, check=True,
+                              env=GIT_ENV).stdout.decode().strip()
+
+    def commit(self, bad=False):
+        Path(self.src, "src", "fix.py").write_text("VALUE = 2\n")
+        self.g("add", "-A")
+        tree = self.g("write-tree")
+        if bad:      # an object fsck refuses (git 2.50 does not check objects on a bundle fetch by itself)
+            body = f"tree {tree}\nparent {self.base}\nauthor a <a> 0 +0000\ncommitter a <a> notatime\n\nm\n"
+            return self.g("hash-object", "-t", "commit", "-w", "--literally", "--stdin", inp=body.encode())
+        return self.g("-c", "user.name=a", "-c", "user.email=a@a", "commit-tree", tree, "-p", self.base, "-m", "ok")
+
+    def bundle(self, sha, refs=("refs/cortados/result",)):
+        for r in refs:
+            self.g("update-ref", r, sha)
+        path = str(self.run_.dir / "result.bundle")
+        self.g("bundle", "create", "-q", path, *refs, "^" + self.base)
+        return path
+
+    def in_clone(self, sha):
+        return subprocess.run(["git", "-C", self.repo, "cat-file", "-e", sha], capture_output=True).returncode == 0
+
+    def refs(self):
+        return subprocess.run(["git", "-C", self.repo, "for-each-ref", "--format=%(refname)"], capture_output=True,
+                              text=True).stdout.split()
+
+    def refused(self, path, reason=nh.DELIVERY_FAILED):
+        with self.assertRaises(nh.Refusal) as cm:
+            self.run_.quarantine(path)
+        self.assertEqual(cm.exception.reason, reason)
+        self.assertEqual(self.refs(), ["refs/heads/main"])
+
+    def test_good_bundle_goes_to_the_quarantine_ref_only(self):
+        sha = self.commit()
+        self.assertEqual(self.run_.quarantine(self.bundle(sha)), sha)
+        self.assertEqual(self.refs(), [f"refs/cortados-native/{self.run_.id}/result", "refs/heads/main"])
+        self.assertFalse(Path(self.repo, ".git", "FETCH_HEAD").exists())
+        self.assertFalse((self.run_.dir / "check.git").exists())
+
+    def test_malformed_object_never_reaches_the_clone(self):
+        sha = self.commit(bad=True)
+        self.refused(self.bundle(sha))
+        self.assertFalse(self.in_clone(sha))
+
+    def test_extra_or_wrong_refs_refused(self):
+        sha = self.commit()
+        for refs in (("refs/cortados/result", "refs/tags/v1"), ("refs/heads/evil",)):
+            with self.subTest(refs=refs):
+                self.refused(self.bundle(sha, refs))
+                self.assertFalse(self.in_clone(sha))
+
+    def test_not_a_bundle_refused(self):
+        path = self.run_.dir / "result.bundle"
+        for data in (b"", b"not a bundle", b"# v2 git bundle\n" + b"x" * (nh.BUNDLE_HEADER_MAX + 10)):
+            with self.subTest(data=data[:20]):
+                path.write_bytes(data)
+                self.refused(str(path))
+
+    def test_oversize_bundle_refused_before_any_git_call(self):
+        sha = self.commit()
+        path = self.bundle(sha)
+        with mock.patch.object(nh, "RESULT_MAX_BYTES", os.path.getsize(path) - 1), \
+                mock.patch.object(nh.subprocess, "run", side_effect=AssertionError("git ran")), \
+                self.assertRaises(nh.Refusal) as cm:
+            self.run_.quarantine(path)
+        self.assertEqual(cm.exception.reason, nh.RESULT_TOO_LARGE)
+        self.assertEqual(self.refs(), ["refs/heads/main"])
+        self.assertFalse(self.in_clone(sha))
+
+    def test_fetch_is_hardened(self):
+        sha = self.commit()
+        path = self.bundle(sha)
+        real, calls = subprocess.run, []
+
+        def spy(argv, *a, **kw):
+            calls.append(list(argv))
+            return real(argv, *a, **kw)
+
+        with mock.patch.object(nh.subprocess, "run", spy):
+            self.run_.quarantine(path)
+        fetch = next(c for c in calls if "fetch" in c)
+        for flag in ("--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--no-auto-maintenance",
+                     "submodule.recurse=false", "fetch.recurseSubmodules=false", "core.hooksPath=/dev/null"):
+            self.assertIn(flag, fetch)
+        self.assertEqual(fetch[-1], f"refs/cortados/result:refs/cortados-native/{self.run_.id}/result")   # no "+"
+        check = next(c for c in calls if "index-pack" in c)
+        self.assertIn("--strict", check)
+        self.assertIn(f"--max-input-size={nh.RESULT_MAX_BYTES}", check)
+
+
+class TestSizeLimits(RunBase):
+    def test_export_over_the_limit_is_aborted(self):
+        d = self.docker()
+        with mock.patch.object(nh, "RESULT_MAX_BYTES", 64):
+            run, code = self.run_with(d)
+        self.assertEqual((code, run.summary["verdict"]), (nh.EXIT_FAIL, nh.RESULT_TOO_LARGE))
+        self.assertIn("--max-bytes", d.run_named("export")[0])
+        self.assertEqual(d.run_named("gate"), [])
+        self.assert_not_delivered(run)
+        self.assert_clean(d, run)                       # an oversize bundle is not kept
+
+    def test_agent_filling_the_volume_is_stopped(self):
+        d = self.docker(agent_mode="fill")
+        started = time.time()
+        with mock.patch.object(nh, "VOLUME_MAX_BYTES", 2 * 1024 * 1024):
+            run, code = self.run_with(d)
+        self.assertLess(time.time() - started, 25)      # stopped, not left to sleep out its 30 s
+        self.assertEqual((code, run.summary["verdict"]), (nh.EXIT_FAIL, nh.VOLUME_LIMIT), run.summary)
+        self.assertIn("--max-volume-bytes", d.run_named("task")[0])
+        self.assertEqual(d.run_named("export"), [])
+        self.assert_not_delivered(run)
+        self.assert_clean(d, run)
+
+    def test_acceptance_filling_the_gate_volume_is_stopped(self):
+        d = self.docker()
+        accept = ("python3 -c \"import os,time; open('big.bin','wb').write(os.urandom(4194304)); "
+                  "time.sleep(30)\"")
+        with mock.patch.object(nh, "VOLUME_MAX_BYTES", 2 * 1024 * 1024):
+            run, code = self.run_with(d, accept=accept)
+        self.assertEqual((code, run.summary["verdict"]), (nh.EXIT_FAIL, nh.VOLUME_LIMIT), run.summary)
+        self.assertIn("--max-volume-bytes", d.run_named("gate")[0])
+        self.assert_not_delivered(run)
+        self.assert_clean(d, run, bundle_kept=True)
+
+
+class TestInitLimits(unittest.TestCase):
+    def setUp(self):
+        self.init = load_init()
+        self.tmp = Path(tempfile.mkdtemp(prefix="nh-lim-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_usage_counts_hard_links_once_and_walks_both_roots(self):
+        a, b = self.tmp / "a", self.tmp / "b"
+        (a / "d").mkdir(parents=True)
+        b.mkdir()
+        (a / "d" / "f").write_bytes(os.urandom(300_000))
+        os.link(a / "d" / "f", b / "g")
+        used = self.init.volume_usage([str(a), str(b)])
+        self.assertGreaterEqual(used, 300_000)
+        self.assertLess(used, 600_000)
+
+    def test_unreadable_directory_or_too_many_entries_count_as_over(self):
+        (self.tmp / "x").mkdir()
+        (self.tmp / "x" / "hidden").mkdir()
+        os.chmod(self.tmp / "x" / "hidden", 0)
+        self.addCleanup(os.chmod, self.tmp / "x" / "hidden", 0o700)
+        self.assertIsNone(self.init.volume_usage([str(self.tmp)]))
+        os.chmod(self.tmp / "x" / "hidden", 0o700)
+        for i in range(5):
+            (self.tmp / f"f{i}").write_text("x")
+        with mock.patch.object(self.init, "MAX_ENTRIES", 3):
+            self.assertIsNone(self.init.volume_usage([str(self.tmp)]))
+
+    def test_export_over_the_limit_writes_nothing(self):
+        (self.tmp / "out").mkdir()
+        (self.tmp / "out" / "result.bundle").write_bytes(b"x" * 100)
+        for limit, want in ((99, (self.init.LIMIT_EXCEEDED, b"")), (100, (0, b"x" * 100))):
+            buf = io.BytesIO()
+            out = io.TextIOWrapper(buf)
+            with mock.patch("sys.stdout", out):
+                rc = self.init.main(["export", "--work", str(self.tmp), "--max-bytes", str(limit)])
+            self.assertEqual((rc, buf.getvalue()), want)
 
 
 class TestLogin(Base):
@@ -1103,20 +1334,59 @@ class TestDockerSmoke(unittest.TestCase):
             p = self.step(vol, "stage", "--work", "/home/cortados", "--base", base, stdin=f)
         self.assertEqual(p.returncode, 0, p.stdout.decode() + p.stderr.decode())
         p = self.step(vol, "agent", "--work", "/home/cortados", "--home", "/home/cortados", "--base", base,
-                      "--model", "fake", "--max-s", "120", "--agent-bin", "/home/cortados/repo/fake-agent")
+                      "--model", "fake", "--max-s", "120", "--max-volume-bytes", str(nh.VOLUME_MAX_BYTES),
+                      "--agent-bin", "/home/cortados/repo/fake-agent")
         out = p.stdout.decode()
         self.assertEqual(p.returncode, 0, out + p.stderr.decode())
         line = nh.init_line(out)
         self.assertTrue(line["ok"] and line["bundle"] and line["exit"] == 0, out)
         result = Path(tmp) / "result.bundle"
-        p = self.step(vol, "export", "--work", "/home/cortados", ro=True)
+        p = self.step(vol, "export", "--work", "/home/cortados", "--max-bytes", "64", ro=True)
+        self.assertEqual((p.returncode, p.stdout), (nh.LIMIT_EXCEEDED, b""))     # over the limit: nothing streamed
+        p = self.step(vol, "export", "--work", "/home/cortados", "--max-bytes", str(nh.RESULT_MAX_BYTES), ro=True)
         self.assertEqual(p.returncode, 0, p.stderr.decode())
         result.write_bytes(p.stdout)
-        fetched = subprocess.run(["git", "-C", repo, "fetch", "-q", str(result),
-                                  "+refs/cortados/result:refs/heads/smoke"], capture_output=True)
-        self.assertEqual(fetched.returncode, 0, fetched.stderr.decode())
-        show = subprocess.run(["git", "-C", repo, "show", "smoke:src/fix.py"], capture_output=True, text=True)
+        # the host's own quarantine path: header, strict object check, fetch into the quarantine ref only
+        run = nh.Run({"repo": repo, "base": base}, {"image": "unused"}, None, run_id="20261204000000-00000000",
+                     state=Path(tmp) / "state")
+        run.dir.mkdir(parents=True)
+        self.assertTrue(nh.SHA_RE.fullmatch(run.quarantine(str(result))))
+        show = subprocess.run(["git", "-C", repo, "show", run.quarantine_ref + ":src/fix.py"], capture_output=True,
+                              text=True)
         self.assertEqual(show.stdout, "VALUE = 2\n")
+
+    def test_volume_watch_stops_a_filling_agent_in_real_image(self):
+        self.bin = os.environ["CORTADOS_NATIVE_SMOKE_DOCKER"]
+        tmp = tempfile.mkdtemp(prefix="nh-smoke-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        repo, _ = make_repo(tmp)
+        fake = Path(repo) / "fake-agent"
+        fake.write_text("#!/bin/sh\ncat > /dev/null\nhead -c 8388608 /dev/urandom > big.bin\nsleep 60\n")
+        fake.chmod(0o755)
+        env = {"PATH": os.environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "HOME": tmp}
+        subprocess.run(["git", "-C", repo, "add", "fake-agent"], check=True, env=env)
+        subprocess.run(["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "a"],
+                       check=True, env=env)
+        base = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        subprocess.run(["git", "-C", repo, "update-ref", "refs/x/base", base], check=True)
+        bundle = Path(tmp) / "repo.bundle"
+        subprocess.run(["git", "-C", repo, "bundle", "create", "-q", str(bundle), "refs/x/base"], check=True)
+        tar = Path(tmp) / "stage.tar"
+        nh._tar(str(tar), {"repo.bundle": str(bundle), "prompt.txt": b"Task:\nsmoke\n"})
+        vol = "cortados-nh-smoke-" + os.urandom(4).hex()
+        self.assertEqual(self.docker("volume", "create", "--label", f"{nh.RUN_LABEL}=smoke", vol).returncode, 0)
+        self.addCleanup(self.docker, "volume", "rm", "-f", vol)
+        with open(tar, "rb") as f:
+            p = self.step(vol, "stage", "--work", "/home/cortados", "--base", base, stdin=f)
+        self.assertEqual(p.returncode, 0, p.stdout.decode() + p.stderr.decode())
+        started = time.time()
+        p = self.step(vol, "agent", "--work", "/home/cortados", "--home", "/home/cortados", "--base", base,
+                      "--model", "fake", "--max-s", "120", "--max-volume-bytes", str(4 * 1024 * 1024),
+                      "--agent-bin", "/home/cortados/repo/fake-agent")
+        out = p.stdout.decode()
+        self.assertEqual(p.returncode, nh.LIMIT_EXCEEDED, out + p.stderr.decode())
+        self.assertEqual(nh.init_line(out)["reason"], "volume_limit", out)
+        self.assertLess(time.time() - started, 45)          # stopped well before the fake's 60 s sleep
 
 
 if __name__ == "__main__":
