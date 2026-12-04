@@ -128,11 +128,14 @@ def learn(days: int = 14) -> dict:
         p = pool_of(rt, model, lane)
         if p and tok:
             tokens[p].append((ts, int(tok)))
+            # Fable draws on its own week AND the account's all-models week (#143), so its work explains both meters.
+            on = [p, p[:-len("fable")] + "all"] if p.endswith(":fable") else [p]
             e = standard_usage.eq_usd(prices.get(str(model or "")), standard_usage.weighted_tokens(i, o, cr, cw))
-            if e is None:
-                unpriced[p] += 1
-            else:
-                eqs[p].append((ts, e))
+            for q in on:
+                if e is None:
+                    unpriced[q] += 1
+                else:
+                    eqs[q].append((ts, e))
     out = {}
     for p, pts in series.items():
         pts.sort()
@@ -146,14 +149,26 @@ def learn(days: int = 14) -> dict:
             if tok <= 0:
                 continue
             num += tok; den += d; n += 1                    # weighted by Δ%: Σtokens / Σ%
-            eq += sum(e for ts, e in eqs.get(p, []) if t0 < ts <= t1)
+        # The $-eq size counts EVERY interval of a window, also those where the meter (whole percents) did not move:
+        # their work is what moves it next time. tokens_per_pct above leaves them out and so reads low, most for the
+        # biggest pool; it stays as it was because the old ranking reads it. Movement with no work of ours in the
+        # interval is direct use of the login and is left out.
+        eq_moved = 0.0
+        for (t0, u0), (t1, u1) in zip(pts, pts[1:]):
+            d = u1 - u0
+            if d < 0 or d > 40 or t1 - t0 > 6 * 3600:
+                continue
+            work = sum(e for ts, e in eqs.get(p, []) if t0 < ts <= t1)
+            if work > 0:
+                eq += work
+                eq_moved += d
         latest = pts[-1][1] if pts else None
         if den > 0:
             tpp = num / den
             out[p] = {"tokens_per_pct": round(tpp), "capacity_tokens": round(100 * tpp), "remaining_tokens": round((100 - latest) * tpp) if latest is not None else None,
                       "latest_used_pct": latest, "intervals": n, "pct_covered": round(den, 1), "confidence": "rough" if den >= 5 else "weak", "lower_bound": True,
                       # scarcity v2 (#147): $-eq per 1 % over the same intervals; a lower bound for the same reason
-                      "eq_per_pct": round(eq / den, 3) if eq > 0 else None, "eq_unpriced_rows": unpriced.get(p, 0)}
+                      "eq_per_pct": round(eq / eq_moved, 3) if eq_moved > 0 else None, "eq_unpriced_rows": unpriced.get(p, 0)}
             # never "good": provider-only ledger, so tokens_per_pct undercounts (see the module caveat)
         else:
             out[p] = {"tokens_per_pct": None, "intervals": 0, "confidence": "none", "latest_used_pct": latest}

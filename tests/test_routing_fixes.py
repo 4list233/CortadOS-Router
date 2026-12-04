@@ -82,6 +82,10 @@ def dec(steps=3, ambiguity=2, novelty=3, blast=0, outward=False, **kw):
 class Base(unittest.TestCase):
     def setUp(self):
         self._keep = (core._sc_mod, core.model_scores, core.lane_health, core._vendor_accounts)
+        # These are #132's ranking rules, which selection.standard_usage_split replaces while it is on: tested with it off.
+        t = json.loads(json.dumps(core.table())); t["selection"]["standard_usage_split"] = {"enabled": False}
+        off = mock.patch.object(core, "table", return_value=t)
+        off.start(); self.addCleanup(off.stop)
         core.model_scores = lambda: MS
         core._vendor_accounts = lambda *a: [dict(x) for x in ACCOUNTS]
         self.now = time.time()

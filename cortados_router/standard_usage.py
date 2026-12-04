@@ -1,6 +1,7 @@
-"""Scarcity v2 step 1 (docs/SCARCITY-V2.md §2, issue #147): one standardized usage figure per pool. SHADOW ONLY.
+"""Scarcity v2 step 1 (docs/SCARCITY-V2.md §2, issue #147): one standardized usage figure per pool.
 
-Nothing here routes. core.resolve and the controller (scarcity_v2.py) read it; `python3 -B cortados_router/core.py
+The live split (selection.standard_usage_split: core.standard_usage_split, room_per_h) and the v2 controller in shadow
+(scarcity_v2.py) read it; `python3 -B cortados_router/core.py
 standard` prints it. Pure functions take their inputs as arguments; the `inputs()` reader is cache-only (it never opens
 a vendor CLI, never writes, and reads router.db / usage.db through read-only connections).
 
@@ -49,6 +50,8 @@ from typing import Any, Callable
 FIVE_HOUR_GATE_PCT = 95.0          # owner item 8: a 5-hour window at or above this takes no new conversation
 STOP_HOURS_BEFORE_RESET = 1.0      # = provider/floor.py STOP_HOURS_BEFORE_RESET (tests pin the two equal)
 MIN_PLANNING_H = 0.25              # never divide by a vanishing horizon: a pool at its reset plans over 15 minutes
+COST_HOURS = 72.0                  # trailing window of cost_factors
+COST_MIN_ROWS = 20                 # conversations a vendor needs before its own cost per conversation is used
 DEMAND_HOURS = 24.0                # trailing window of the demand and absorption forecasts (§3.1)
 OWNER_MAX_SPAN_H = 7 * 24.0        # the owner's direct-use rate is measured over the window so far, at most a week
 SPEND_DOWN_LANES = ("anthropic-api",)   # budgets.json lanes.anthropic-api.spend_down: the grant never refills
@@ -209,7 +212,7 @@ def pool_size(lane: str, sub: str, reading: dict[str, Any], unit_costs: dict[str
     if learned is not None and not rec.get("lower_bound") and rec.get("confidence") in LONG_CONFIDENT:
         return {"K": float(learned), "source": "learned", "confidence": rec.get("confidence")}
     if prior is not None:
-        if learned is not None and rec.get("lower_bound") and learned > prior:
+        if learned is not None and rec.get("lower_bound") and learned > prior and rec.get("confidence") != "weak":
             return {"K": float(learned), "source": "learned", "confidence": "lower-bound above prior"}
         return {"K": float(prior), "source": "prior", "confidence": "owner prior"}
     if learned is not None:
@@ -458,6 +461,57 @@ def owner_direct_rates(history: list[tuple[float, str, str, float]], ledger: lis
     return out
 
 
+def _row_weight(r: dict[str, Any]) -> float:
+    return weighted_tokens(r.get("tok_input"), r.get("tok_output"), r.get("tok_cache_read"), r.get("tok_cache_write"))
+
+
+def cost_factors(rows: list[dict[str, Any]]) -> dict[str, float]:
+    """{lane: weighted tokens one conversation takes there ÷ the average pool's} from flexible routes rows. Compared
+    within the same band and shape (one turn or more), over the same mix for every vendor, because harder work goes to
+    some pools only; a thin cell is drawn to its average. Accounts of one vendor share a figure. A vendor with under
+    COST_MIN_ROWS conversations is left out (its list price stands)."""
+    cells: dict[tuple[Any, bool], dict[str, list[float]]] = {}
+    lanes: dict[str, set[str]] = {}
+    for r in rows:
+        v = base_lane(r["lane"])
+        lanes.setdefault(v, set()).add(r["lane"])
+        c = cells.setdefault((r.get("band"), (r.get("tok_turns") or 1) > 1), {}).setdefault(v, [0.0, 0.0])
+        c[0] += 1
+        c[1] += _row_weight(r)
+    total = sum(w for by in cells.values() for _n, w in by.values())
+    out: dict[str, float] = {}
+    for v, ids in lanes.items():
+        if total <= 0 or sum(by[v][0] for by in cells.values() if v in by) < COST_MIN_ROWS:
+            continue
+        expected = 0.0
+        for by in cells.values():
+            n = sum(c[0] for c in by.values())
+            mean = sum(c[1] for c in by.values()) / n
+            mine = by.get(v, [0.0, 0.0])
+            expected += n * (mine[1] + COST_MIN_ROWS * mean) / (mine[0] + COST_MIN_ROWS)
+        for lane in ids:
+            out[lane] = round(min(4.0, max(0.25, expected / total)), 4)
+    return out
+
+
+def _routed_freely(r: dict[str, Any]) -> bool:
+    """A subscription row the router chose the pool of (not a pin, not degraded, not local) and that has tokens."""
+    return bool(r.get("lane") and not r["lane"].startswith("local") and not r.get("degraded")
+                and r.get("band") != "pin" and r.get("engine") != "pin" and _row_weight(r) > 0)
+
+
+def room_per_h(p: dict[str, Any], price: float, cost_factor: float, stop_pct: float) -> float:
+    """How many average requests a pool can still afford per hour until its reset (owner 2026-12-03):
+        share = % of the pool one request uses = its $-eq on the model this pool would run it on ÷ K
+        room  = (stop line − used %) ÷ share ÷ hours to reset
+    `p` is a pools_from_reading record. Only the ratio between pools matters, so the request is one million weighted
+    tokens on the average pool, `cost_factor` times that here. 0 past the stop line or behind a 5-hour gate."""
+    if (p.get("gate") or {}).get("gated"):
+        return 0.0
+    share = (eq_usd(price, 1e6) or 0.0) * cost_factor / p["K"]
+    return max(0.0, stop_pct - p["used_pct"]) / share / p["H"] if share > 0 else 0.0
+
+
 def demand_from_routes(rows: list[dict[str, Any]], prices: dict[str, float], now: float,
                        hours: float = DEMAND_HOURS) -> dict[str, Any]:
     """The controller's demand forecast from routes rows of the last `hours` (§3.1), all in $-eq per hour.
@@ -540,7 +594,7 @@ def _routes_rows(db: Path, since: float) -> list[dict[str, Any]]:
         if not cols:
             return []
         want = ["ts", "lane", "model", "band", "degraded", "engine", "band_window", "office_run",
-                "tok_input", "tok_output", "tok_cache_read", "tok_cache_write"]
+                "tok_input", "tok_output", "tok_cache_read", "tok_cache_write", "tok_turns"]
         sel = ", ".join(k if k in cols else f"NULL AS {k}" for k in want)
         c.row_factory = sqlite3.Row
         return [dict(r) for r in c.execute(f"SELECT {sel} FROM routes WHERE ts >= ?", (since,))]
@@ -624,8 +678,11 @@ def inputs(home: Path, reading: dict[str, Any], prices: dict[str, float], unit_c
 def _read_inputs(files: tuple[Path, Path, Path], reading: dict[str, Any], prices: dict[str, float],
                  unit_costs: dict[str, Any], cfg: dict[str, Any], now: float) -> dict[str, Any]:
     errors: list[str] = []
+    costs: dict[str, float] = {}
     try:
-        demand = demand_from_routes(_routes_rows(files[0], now - DEMAND_HOURS * 3600), prices, now)
+        rows = _routes_rows(files[0], now - COST_HOURS * 3600)
+        demand = demand_from_routes(rows, prices, now)
+        costs = cost_factors([r for r in rows if _routed_freely(r)])
     except Exception as exc:
         errors.append(f"routes: {type(exc).__name__}")
         demand = demand_from_routes([], prices, now)
@@ -641,7 +698,7 @@ def _read_inputs(files: tuple[Path, Path, Path], reading: dict[str, Any], prices
         owner = owner_direct_rates(_history_rows(files[2], since), _ledger_rows(files[1], since, prices), sizes, now)
     except Exception as exc:
         errors.append(f"owner: {type(exc).__name__}")
-    return {"demand": demand, "owner_pct_h": owner, "errors": errors}
+    return {"demand": demand, "owner_pct_h": owner, "errors": errors, "cost_factor": costs}
 
 
 def table_lines(pools: list[dict[str, Any]]) -> list[str]:

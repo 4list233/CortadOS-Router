@@ -203,6 +203,15 @@ The hard rules come first and cannot be out-voted (`core.resolve`):
 
 **Local models in the table.** A model on the owner's Ollama node has no published scores, so `tables/local-models.json` (`index_proxies`) names its published base model and a deduction, and the builder writes a proxy index (base family index × (1 − deduct), `proxy: true`, with its provenance) to the generated file's separate `local_models` list. Today: `Qwen27b_heretic` as `qwen-27b` (thinking off; Qwen3.8 27B non-reasoning −10 %) and `qwen-27b-think` (thinking on; Qwen3.8 27B reasoning −10 %, only when `max_tokens` ≥ 4096). The provider places a variant wherever it clears S1's required index (never outward, blast-radius-3, R3/R4 or degraded work; not while its node is busy or unavailable); a local lane spends no quota, so it wins where it qualifies. `docs/LOCAL-RESOURCES.md`, "Local models in selection (published proxy index)".
 
+**Which subscription (owner 2026-12-03).** Subscriptions are never compared by % used or raw tokens. Every pool with a qualifying route takes part, in proportion to how many requests like this one it can still afford per hour before its reset:
+
+```
+share = cost of the request on the model this pool would run ÷ the pool's size per 1 %
+room  = (stop line − used %) ÷ share ÷ hours to reset
+```
+
+The size is measured: list-price dollars of the work sent against how far the pool's own meter moved (`unitcost.py` `eq_per_pct`). The cost is the model's price times the tokens a request measurably takes there (`standard_usage.cost_factors`). Every decision records the shares and whether each size was learned or is a prior. `selection.standard_usage_split.enabled: false` in `tables/routing-table.json` turns it off at the next decision, without a restart. While it is on, the underuse split, `ceiling_underuse`, the API pacing share and the switching margin below do not decide, and `cost` only orders the fallback when no pool can be weighed.
+
 **Cost.**
 
 ```

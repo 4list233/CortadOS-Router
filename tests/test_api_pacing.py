@@ -17,6 +17,7 @@ _TABLE = core.table()
 def table_with(pacing):
     """The checked-in table with selection.api_pacing on (True), off (False) or absent (None: table v21's selection)."""
     t = copy.deepcopy(_TABLE)
+    t["selection"]["standard_usage_split"] = {"enabled": False}      # the paced underuse split is one of the rules it replaces
     if pacing is None:
         t["selection"].pop("api_pacing", None)       # (the version number is left as is: it is echoed in each decision)
     else:
