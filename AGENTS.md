@@ -42,7 +42,9 @@ is the long form.
   ranking; the API grant gets its plan's share (`paced_share`; daily and hourly dollars: `api_credits._plan`); sizes learned over reset-bounded spans (`unitcost._span_eq`), Cursor's included month from its routes rows;
   README "How a route is chosen"),
   `transport.py`, `router_db.py` (router.db reader opener — `mode=rw` + `query_only`, never `mode=ro` in a process that
-  also writes it, #99 — and the route-log error counter), `local_resources.py`, `local_gate.py` (token-checked reverse proxy run on a local Ollama node: the
+  also writes it, #99 — the route-log error counter, and the reader backoff of #187: a read that found the db locked
+  holds every reader off for 2 s, doubling to 30 s, jittered, refused at once as `LockedBackoff`; the writer's
+  locked retries are bounded and jittered in `core._write_routes`), `local_resources.py`, `local_gate.py` (token-checked reverse proxy run on a local Ollama node: the
   provider's local lane reaches Ollama only through it; it also serves the node's manual switch at
   `/cortados/local-switch`, read and flipped by `provider/local_switch.py` behind `GET /v1/cortados/local` and
   `POST /v1/cortados/local/switch`), `local_backend.py` (the gate's backend per node, `ollama` | `vllm-mlx`, from

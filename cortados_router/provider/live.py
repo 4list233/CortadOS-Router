@@ -140,6 +140,13 @@ SCOPE = "provider host"     # the tasks section sees this machine's child-task l
 # The orchestrator tree also sees what the hosts' heartbeats carry (#118): `task_hosts` names them.
 TREE_SCOPE = "provider host and heartbeats"
 MEMO_S = 2.0                # GET /v1/cortados/live: N pollers (dashboard tabs, pulse panes) share one collect per 2 s
+# #187: the inputs every view reads alike (the child-task log, tasks.collect's router.db rows, the usage slice) are
+# built once per this long and shared by the fleet view, the Office tree and every pane's ?session= view; only the
+# per-session filter, the session's own peeks and stubs run per poll (Memo.inputs, server.live_view). 3,452 session
+# replies were abandoned on 2026-12-02 when each pane's poll re-read all three. 5 s: the dashboard's live tab polls
+# every 5 s and the pane every 30 s, so N pollers cost at most one read per 5 s and a child's start or end still
+# shows within one dashboard tick (the log's size and mtime are in its key, so a changed log is read at once).
+SHARED_INPUTS_S = 5.0
 DEFAULT_HOSTS = ("air", "studio", "pro")
 HOSTS_ENV = "CORTADOS_LIVE_HOSTS"
 SELF_ENV = "CORTADOS_LIVE_SELF"   # the provider host's known name, when its hostname matches none (hosts_section)
@@ -1792,10 +1799,17 @@ def route_log_errors(stats: Any) -> dict[str, Any] | None:
         return None
     count = lambda k: stats.get(k) if isinstance(stats.get(k), int) and not isinstance(stats.get(k), bool) and stats.get(k) >= 0 else 0  # noqa: E731
     t = stats.get("last_error_type")
+    # #187: the reader backoff in force (router_db.ReadBackoff.view): two counts and the seconds left, or None
+    rb = stats.get("read_backoff")
+    if isinstance(rb, dict) and all(isinstance(rb.get(k), int) and not isinstance(rb.get(k), bool) and rb.get(k) >= 0
+                                    for k in ("locked", "skipped")) and _num(rb.get("retry_in_s")) and rb["retry_in_s"] >= 0:
+        rb = {"locked": rb["locked"], "skipped": rb["skipped"], "retry_in_s": rb["retry_in_s"]}
+    else:
+        rb = None
     return {"count": count("count"), "lost": count("lost"), "recovered": count("recovered"),
             "last_error_type": t if isinstance(t, str) and _TYPE_RE.fullmatch(t) else None,
             "last_error_at": stats.get("last_error_at") if _num(stats.get("last_error_at")) else None,
-            "last_op": stats.get("last_op") if stats.get("last_op") in _LOG_OPS else None}
+            "last_op": stats.get("last_op") if stats.get("last_op") in _LOG_OPS else None, "read_backoff": rb}
 
 
 def routed_section(view: dict[str, Any], now: float, log_errors: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -2388,20 +2402,26 @@ class Memo:
     wait for the one collect in progress and share its bytes. `key` names what must invalidate it early (the heartbeat
     board's generation, so a post shows on the next GET). A collect that raises is not memoised. Up to MEMO_KEYS keys
     are held at once: the fleet view and each pane's ?session= view are polled side by side, and one slot would make
-    them evict each other on every poll."""
+    them evict each other on every poll.
 
-    def __init__(self, ttl_s: float = MEMO_S, clock: Callable[[], float] = time.monotonic):
+    `inputs` (#187) is a second memo, SHARED_INPUTS_S long, for the session-independent inputs a collect reads (built
+    objects, not bytes; the callers treat them as read-only). It has its own flight lock, so a body build in flight
+    may fill it; replacing a server's Memo (tests) replaces both."""
+
+    def __init__(self, ttl_s: float = MEMO_S, clock: Callable[[], float] = time.monotonic,
+                 inputs_ttl_s: float | None = SHARED_INPUTS_S):
         self._ttl, self._clock = ttl_s, clock
         self._lock = threading.Lock()               # guards _hits; never held across a collect
         self._flight = threading.Lock()             # held across a miss
-        self._hits: OrderedDict[Any, tuple[float, bytes]] = OrderedDict()
+        self._hits: OrderedDict[Any, tuple[float, Any]] = OrderedDict()
+        self.inputs: Memo | None = Memo(inputs_ttl_s, clock, None) if inputs_ttl_s is not None else None
 
-    def _fresh(self, key: Any) -> bytes | None:
+    def _fresh(self, key: Any) -> Any:
         with self._lock:
             h = self._hits.get(key)
             return h[1] if h and self._clock() - h[0] < self._ttl else None
 
-    def get(self, key: Any, build: Callable[[], bytes]) -> bytes:
+    def get(self, key: Any, build: Callable[[], Any]) -> Any:
         body = self._fresh(key)
         if body is not None:
             return body

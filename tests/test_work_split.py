@@ -192,7 +192,8 @@ class LogTokensTest(StateBase):
         finally:
             core._db = real
         st = router_db.stats()
-        self.assertEqual((st["count"], st["lost"], st["last_op"]), (2, 1, "log_tokens"))
+        # a locked db gets core.ROUTE_LOG_BUSY_ATTEMPTS attempts (#187), then the write is given up and counted once
+        self.assertEqual((st["count"], st["lost"], st["last_op"]), (core.ROUTE_LOG_BUSY_ATTEMPTS, 1, "log_tokens"))
 
 
 class RoutedTokensTest(StateBase):

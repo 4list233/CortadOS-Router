@@ -459,8 +459,8 @@ resource-pool config)` and the pool line only over nodes the probe reached.
 
 **"no task started from this session" while a start_task was running.** What the code shows:
 
-- Not turn timing. The pane polls on its own 10 s timer (`$.clock.every`), not at the end of a turn; the local log is
-  read every 30 s. A task running for over a minute is past several polls.
+- Not turn timing. The pane polls on its own 30 s timer (`$.clock.every`; 10 s before #187), not at the end of a turn;
+  the local log is read every 30 s. A task running for over a minute is past several polls.
 - Not the Pro→Air join. The Pro's `start_task` sends the origin; the Air's `--remote` start records it in the Air's own
   log, which the session view reads (`HostTasksTest.test_a_task_started_from_the_pro_onto_the_air_needs_no_stub_on_the_air`;
   `WorkSplitSessionTest` uses the same path).

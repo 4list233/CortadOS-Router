@@ -6042,6 +6042,27 @@ class ProviderServer(ThreadingHTTPServer):
         from cortados_router import api_credits, child_tasks, exec_hosts, paths
         now = time.time()
         state = paths.state_dir()
+        # #187: the three inputs that are the same for every view and every session (the child log, tasks.collect's
+        # router.db read, the usage slice) are built once per live.SHARED_INPUTS_S and shared (live.Memo.inputs);
+        # the log's size and mtime are in its key so a new event is never served stale. Everything scoped to the
+        # session (its peeks, its own stubs, the filter) still runs per call below. Read-only by contract: collect
+        # copies what it changes. A server whose memo has no inputs (a test's Memo(inputs_ttl_s=None)) builds each.
+        inputs = self._live_memo.inputs
+        log_path = state / office.CHILD_EVENT_LOG
+
+        def shared(key: tuple, build: Callable[[], Any]) -> Any:
+            return inputs.get((str(state), id(registry)) + key, build) if inputs is not None else build()
+
+        def log_stamp() -> tuple:
+            try:
+                st = os.stat(log_path)
+                return (st.st_mtime_ns, st.st_size)
+            except OSError:
+                return (None, None)                 # no log (or unreadable): the read itself says which
+
+        def child_events():
+            return shared(("child-events",) + log_stamp(),
+                          lambda: office.read_child_events(log_path, now, window_s=live.CHILD_WINDOW_S))
 
         def office_of(events):
             return registry.office.view(events, now=now, errors=[], uncapped=True)
@@ -6053,10 +6074,9 @@ class ProviderServer(ThreadingHTTPServer):
             return {n: list(x.hostnames) for n, x in h.hosts.items()}, h.default
 
         return live.collect(
-            now=now, child_events=lambda: office.read_child_events(state / office.CHILD_EVENT_LOG, now,
-                                                                   window_s=live.CHILD_WINDOW_S),
-            office_view=office_of, tasks_view=lambda: self.tasks_view(registry),
-            usage_view=lambda: self.live_usage_view(registry, now),
+            now=now, child_events=child_events,
+            office_view=office_of, tasks_view=lambda: shared(("tasks",), lambda: self.tasks_view(registry)),
+            usage_view=lambda: shared(("usage",), lambda: self.live_usage_view(registry, now)),
             heartbeats=lambda: registry.live.snapshot(now), backend_sessions=len(registry.sessions),
             peek=child_tasks.peek_local, exec_hosts=hosts, self_host=exec_hosts.short_hostname(),
             # the session endpoint never lists the task dirs: its stubs come from the origin index (remote_stubs_for)
