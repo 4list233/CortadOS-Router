@@ -48,10 +48,15 @@ NIGHT = {"lane_points": 10.0, "cost_rise": 0.10,
          "big_drop": 5.0, "big_drop_share": 0.05,   # ... and at most 5 % of decisions may lose more than 5 points each
          "model_change": 0.25,      # at most a quarter of decisions may change model family
          "new_share": 0.15,         # a family the older set does not know may take at most 15 % of decisions (see accept)
-         "family_jump": 10.0}       # a chosen family's index may rise at most 10 points beyond the median move of all
+         "family_jump": 10.0,       # a chosen family's index may rise at most 10 points beyond the median move of all
+         # per use case and band: a decision collapses when its new model is more than `collapse` points below the older
+         # set's bar for it (the band's reference for the use case, or the earlier pick when that was lower). A group is
+         # refused when `collapse_count` of its decisions collapse, or all of a smaller group; a use case and band with no
+         # recent decision is checked on a standard task shape (PROBE_SHAPES) by the same rule
+         "collapse": 10.0, "collapse_count": 2}
 # ... and against a fixed baseline at most BASELINE_DAYS old, so small nightly moves cannot add up without limit
 DRIFT = {"lane_points": 20.0, "cost_rise": 0.20, "mean_drop": 4.0, "big_drop": 5.0, "big_drop_share": 0.10,
-         "model_change": 0.50, "new_share": 0.40, "family_jump": 20.0}
+         "model_change": 0.50, "new_share": 0.40, "family_jump": 20.0, "collapse": 20.0, "collapse_count": 2}
 BASELINE_DAYS = 28
 LANE_POINTS, COST_RISE = NIGHT["lane_points"], NIGHT["cost_rise"]
 QUIET = (2, 6)                           # local hours the job may run in; a Mac that woke late skips the night
@@ -68,6 +73,14 @@ LOCAL_CONFIG = ("accounts.json", "s1-endpoints.json", "resources.json", "manual-
 WORKING = ("code", "code.tar", "home", "current", "baseline", "raw", "cases.json",
            "replay-current.json", "replay-new.json", "replay-baseline.json")
 PROVIDER = "cortados_router.provider.server"
+# standard task shapes, one per band, replayed for every use case (work kind) on both sets: a use case or band with no
+# recent decision still has its pick checked (guard). The band window holds each shape in its band.
+_SHAPE = {"outward": False, "urgency": "now", "needs_clarification": False, "parts": 0, "diversity": False,
+          "blast_radius": 0, "context_size": 0, "parallelizability": 0}
+PROBE_SHAPES = {"R1": dict(_SHAPE, steps=1, ambiguity=1, novelty=0),
+                "R2": dict(_SHAPE, steps=2, ambiguity=2, novelty=1, context_size=1),
+                "R3": dict(_SHAPE, steps=3, ambiguity=3, novelty=3, blast_radius=2, context_size=2),
+                "R4": dict(_SHAPE, steps=3, ambiguity=3, novelty=3, blast_radius=3, context_size=2)}
 
 
 class Refused(Exception):
@@ -164,11 +177,13 @@ def compare(current, new, limits=NIGHT, label="replay"):
     return problems, {"decisions": n, "lane_share_pct": lanes, "cost_usd": [round(before, 2), round(after, 2)], "priced_in_both": len(both)}
 
 
-def guard(old_scores, new_scores, old_picks, new_picks, limits=NIGHT, accepted=(), label="models"):
+def guard(old_scores, new_scores, old_picks, new_picks, limits=NIGHT, accepted=(), label="models", old_probes=(), new_probes=()):
     """(problems, numbers): what the new set does to the quality of the chosen models, independent of lanes and prices.
     Quality is measured on the OLDER set's scale (its index for the family and the decision's use case), so a source that
     inflates a weak family cannot pass it off as good. A family the older set does not know is placed on that scale by the
-    median move of the families both sets know; it may take at most `new_share` of decisions unless the owner accepted it."""
+    median move of the families both sets know; it may take at most `new_share` of decisions unless the owner accepted it.
+    The same quality is also checked per use case and band (`collapse`), so a small group cannot collapse unseen in the
+    total; `old_probes`/`new_probes` (standard task shapes) cover a use case and band no recent decision shows."""
     old = {m["family"]: m["index"] for m in old_scores.get("models") or []}
     new = {m["family"]: m["index"] for m in new_scores.get("models") or []}
     common = set(old) & set(new)
@@ -182,13 +197,28 @@ def guard(old_scores, new_scores, old_picks, new_picks, limits=NIGHT, accepted=(
         u = use if use in idx else "general"
         return idx[u] - shift.get(u, 0.0) if u in idx else None
 
+    refs = old_scores.get("reference_index") or {}
+
+    def collapsed(a, qa, qb):
+        """The new pick is more than `collapse` points below the older set's bar: the band's reference, or qa if lower.
+        A band without a reference (R0) sets no bar: only the totals above see it."""
+        ref = refs.get(a.get("band")) or {}
+        bar = ref.get(a.get("use") or "general", ref.get("general"))
+        if not _num(bar, 0):
+            return False, None
+        bar = min(qa, bar)
+        return qb < bar - limits["collapse"], bar
+
     n = len(old_picks) or 1
     pairs = [(a, b) for a, b in zip(old_picks, new_picks) if a.get("family") and b.get("family")]
-    drops = []
+    drops, groups = [], {}
     for a, b in pairs:
         qa, qb = (quality(p["family"], a.get("use") or "general") for p in (a, b))
         if qa is not None and qb is not None:
             drops.append(qa - qb)
+            g = groups.setdefault(f"{a.get('use') or 'general'}/{a.get('band')}", [0, 0])
+            g[0] += collapsed(a, qa, qb)[0]
+            g[1] += 1
     mean_drop = math.fsum(drops) / len(drops) if drops else 0.0
     big = sum(d > limits["big_drop"] for d in drops)
     changed = sum(a["family"] != b["family"] for a, b in pairs)
@@ -216,9 +246,25 @@ def guard(old_scores, new_scores, old_picks, new_picks, limits=NIGHT, accepted=(
     for k, j in jumps.items():                   # a fall is only reported: the quality checks above see where its traffic goes
         if j > 0:
             problems.append(f"{label}: {k} rises {j:+g} points beyond the median move (limit {limits['family_jump']:g})")
+    for k, (c, size) in sorted(groups.items()):  # small groups: all of them; larger: a few, never a single outlier
+        if c and c >= min(size, limits["collapse_count"]):
+            problems.append(f"{label}: {k}: {c} of {size} decisions land more than {limits['collapse']:g} index points "
+                            f"below the older set's bar for them (the band's reference, or the earlier pick if lower)")
+    shapes = {(p.get("use") or "general", p.get("band")): p for p in new_probes}
+    for a in old_probes:                         # standard task shapes, only where no recent decision shows the group
+        k, b = (a.get("use") or "general", a.get("band")), shapes.get((a.get("use") or "general", a.get("band"))) or {}
+        if f"{k[0]}/{k[1]}" in groups or not a.get("family") or not b.get("family"):
+            continue
+        qa, qb = (quality(p["family"], k[0]) for p in (a, b))
+        if qa is None or qb is None:
+            continue
+        bad, bar = collapsed(a, qa, qb)
+        if bad:
+            problems.append(f"{label}: {k[0]}/{k[1]} standard task shape moves from {a['family']} to {b['family']} "
+                            f"({qb:g} on the older scale, below {bar:g} by more than {limits['collapse']:g})")
     return problems, {"mean_quality_drop": round(mean_drop, 2), "big_drops": big, "family_changes": changed,
                       "new_families": dict(newcomers), "median_move": {u: round(v, 2) for u, v in shift.items()},
-                      "family_jumps": jumps}
+                      "family_jumps": jumps, "collapsed_groups": {k: g for k, g in sorted(groups.items()) if g[0]}}
 
 
 def changes(old_tiers, new_tiers, old_rows, new_rows):
@@ -293,8 +339,7 @@ def replay_child(cases_file, out_file):
     _, got = core.standard_usage_pools()
     weights = [su.weighted_tokens(*c["tokens"]) for c in given["cases"]]
     typical = statistics.median([w for w in weights if w] or [0])
-    picks = []
-    for c, weight in zip(given["cases"], weights):
+    def pick(c, weight):
         allowed = tuple(p for p in served if c["vendor"] or p[0] not in vendor)
         avoid = {routing.model_key(m) for m in c["avoid"]}
         soft = tuple(p for p in allowed if routing.model_key(p[1]) not in avoid)
@@ -307,9 +352,16 @@ def replay_child(cases_file, out_file):
             need = next((float(x.split("≥ ")[1].split()[0]) for x in r["hard_rules"] if x.startswith("needs index ≥ ")), 0)
             if ch and ch.get("index", need) >= need:
                 break
-        picks.append({"lane": ch.get("lane"), "family": family.get(ch.get("model")), "use": ch.get("use_case"),
-                      "cost": su.eq_usd(prices.get(ch.get("model")), weight or typical)})
-    Path(out_file).write_text(json.dumps({"picks": picks, "errors": got["errors"], "sole_unpriced": sole_unpriced(scores, set(served))}))
+        return {"lane": ch.get("lane"), "family": family.get(ch.get("model")), "use": ch.get("use_case"),
+                "band": r.get("band"), "cost": su.eq_usd(prices.get(ch.get("model")), weight) if weight is not None else None}
+
+    picks = [pick(c, weight or typical) for c, weight in zip(given["cases"], weights)]
+    shapes = [{"key": "band-refresh-probe", "unit": "interactive", "degraded": False, "window": band, "vendor": False,
+               "avoid": [], "answers": dict(shape, work_kind=kind)}
+              for kind in core.WORK_KINDS for band, shape in PROBE_SHAPES.items()]
+    probes = [pick(c, None) for c in shapes]
+    Path(out_file).write_text(json.dumps({"picks": picks, "probes": probes, "errors": got["errors"],
+                                          "sole_unpriced": sole_unpriced(scores, set(served))}))
 
 
 # ---------------------------------------------------------------- steps
@@ -417,10 +469,14 @@ def evaluate(work, current, stage, today, deadline, baseline=None):
     cur, new = got["current"]["picks"], got["new"]["picks"]
     more, report["replay"] = compare(cur, new, NIGHT, "replay")
     ok = accepted()
-    quality, report["models"] = guard(load(current, SCORES), scores, cur, new, NIGHT, ok, "models")
+    shapes = {name: got[name].get("probes") or [] for name in got}
+    quality, report["models"] = guard(load(current, SCORES), scores, cur, new, NIGHT, ok, "models",
+                                      shapes["current"], shapes["new"])
+    base_name = "baseline" if "baseline" in got else "current"
     base_dir, base = (baseline, got["baseline"]["picks"]) if "baseline" in got else (current, cur)
     drift, report["drift"] = compare(base, new, DRIFT, "drift since the baseline")
-    drift_q, report["drift"]["models"] = guard(load(base_dir, SCORES), scores, base, new, DRIFT, ok, "drift since the baseline")
+    drift_q, report["drift"]["models"] = guard(load(base_dir, SCORES), scores, base, new, DRIFT, ok, "drift since the baseline",
+                                               shapes[base_name], shapes["new"])
     share = Counter(p["family"] for p in new)
     report["replay"]["decisions_on_new_models"] = {f: share[f] for f in report["changes"]["new_reachable"] if share[f]}
     return problems + more + quality + drift + drift_q, report

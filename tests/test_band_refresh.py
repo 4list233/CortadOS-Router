@@ -202,6 +202,53 @@ class ModelGuard(unittest.TestCase):
         self.assertEqual((problems, numbers["family_jumps"]), ([], {"f/code": -15.0, "f/general": -15.0}))   # a fall: reported, quality checks decide
 
 
+def grouped(n, use="code", band="R2", family="f"):
+    return [{"lane": "codex", "family": family, "use": use, "band": band, "cost": 1.0} for _ in range(n)]
+
+
+def probes(**families):
+    """One standard task shape per (use case, band) -> the family it picks."""
+    return [{"lane": "codex", "family": f, "use": k.split("_")[0], "band": k.split("_")[1], "cost": None}
+            for k, f in families.items()]
+
+
+class GroupGuard(unittest.TestCase):
+    """Review round 3: the quality guard per use case and band, so a small group cannot collapse unseen in the total."""
+    OLD = dict(scored(f=80, g=78, weak=5, mid=60), reference_index={"R2": {"general": 48, "code": 48}, "R4": {"general": 78, "code": 78}})
+
+    def test_reviewers_case_two_percent_collapse_in_one_band_is_refused(self):
+        base = grouped(980) + grouped(20, band="R4")
+        new = grouped(980) + grouped(20, band="R4", family="weak")      # 80 -> 5 on both scales
+        problems, numbers = br.guard(self.OLD, self.OLD, base, new)
+        self.assertIn("code/R4: 20 of 20 decisions", " ".join(problems))
+        self.assertEqual(numbers["collapsed_groups"], {"code/R4": [20, 20]})
+
+    def test_a_rare_use_case_with_one_decision_is_checked(self):
+        base = grouped(999) + grouped(1, band="R4")
+        problems = br.guard(self.OLD, self.OLD, base, grouped(999) + grouped(1, band="R4", family="weak"))[0]
+        self.assertIn("code/R4: 1 of 1 decisions", " ".join(problems))
+
+    def test_noise_is_not_refused(self):
+        base = grouped(1000)
+        one = [dict(p, family="weak") if i == 0 else p for i, p in enumerate(base)]     # one outlier in a large group
+        self.assertEqual(br.guard(self.OLD, self.OLD, base, one)[0], [])
+        cheaper = grouped(995) + grouped(5, family="mid")              # cheaper but still above the band's old reference
+        self.assertEqual(br.guard(self.OLD, self.OLD, base, cheaper)[0], [])
+        small = grouped(997) + grouped(3, band="R4")                   # a small group moving 2 points
+        self.assertEqual(br.guard(self.OLD, self.OLD, small, grouped(997) + grouped(3, band="R4", family="g"))[0], [])
+        reflex = grouped(997) + grouped(3, band="R0")                  # a band without a reference sets no bar
+        self.assertEqual(br.guard(self.OLD, self.OLD, reflex, grouped(997) + grouped(3, band="R0", family="weak"))[0], [])
+
+    def test_a_use_case_without_recent_decisions_is_checked_by_standard_shapes(self):
+        base = grouped(1000)
+        old_p = probes(code_R2="f", writing_R2="f", writing_R4="f")
+        bad = probes(code_R2="weak", writing_R2="mid", writing_R4="weak")   # code/R2 has decisions: those decide
+        problems = br.guard(self.OLD, self.OLD, base, base, old_probes=old_p, new_probes=bad)[0]
+        self.assertEqual(problems, ["models: writing/R4 standard task shape moves from f to weak "
+                                    "(5 on the older scale, below 78 by more than 10)"])
+        self.assertEqual(br.guard(self.OLD, self.OLD, base, base, old_probes=old_p, new_probes=old_p)[0], [])
+
+
 class Baseline(unittest.TestCase):
     """Follow-up: small nightly moves cannot add up without limit."""
 
@@ -604,6 +651,56 @@ class OneGeneration(unittest.TestCase):
         self.assertTrue(any(x.startswith("needs index") for x in r["hard_rules"]))
         with mock.patch.object(core, "scores_path", return_value=b):
             self.assertEqual(core.model_scores()["generated"], "B")              # outside a decision: the newest set again
+
+    ANSWERS = {"steps": 3, "ambiguity": 2, "blast_radius": 0, "context_size": 0, "novelty": 1, "parallelizability": 0,
+               "outward": False, "work_kind": "code", "urgency": "now", "needs_clarification": False, "parts": 0,
+               "diversity": False}
+
+    def swap_after_first_read(self):
+        """(seen generations, patches): model_scores reads set A first, then B (a refresh lands right after)."""
+        from cortados_router import core
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        seed = json.loads((REPO / "tables" / br.SCORES).read_text())
+        a, b = d / "a.json", d / "b.json"
+        a.write_text(json.dumps(dict(seed, generated="A")))
+        b.write_text(json.dumps(dict(seed, generated="B")))
+        real, seen = core.model_scores, []
+
+        def spy():
+            got = real()
+            seen.append(got and got.get("generated"))
+            return got
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        for p in (mock.patch.object(core, "model_scores", spy), mock.patch.object(core, "lane_health", lambda: {}),
+                  mock.patch.object(core, "scores_path", side_effect=[a] + [b] * 500)):
+            stack.enter_context(p)
+        return seen
+
+    def test_execution_select_reads_one_generation(self):
+        """Review round 3: select() builds its candidates from model_scores() before resolve(); both read one set."""
+        from cortados_router import core, execution_routing
+        seen = self.swap_after_first_read()
+        got = execution_routing.select(core, prompt="fix the failing test", log=False,
+                                       credential_resolver=lambda **kw: None,
+                                       decision={"answers": self.ANSWERS, "degraded": False, "engine": "test", "engine_ms": 1})
+        self.assertTrue(got.get("provider"), got)
+        self.assertGreater(len(seen), 1)
+        self.assertEqual(set(seen), {"A"})
+
+    def test_provider_choose_reads_one_generation(self):
+        """The provider reads model_scores() (served_routes) before execution_routing.select: one set for the request."""
+        from cortados_router import core
+        from cortados_router.provider import routing
+        seen = self.swap_after_first_read()
+
+        def fake_choose(core_, body, **kw):
+            routing.served_routes(core_)
+            return {"seen": core_.model_scores()["generated"]}
+        with mock.patch.object(routing, "_choose", fake_choose):
+            routing.choose(core, {"model": "cortados"}, client="c", conversation_id="x")
+        self.assertEqual(set(seen), {"A"})
 
 
 @unittest.skipUnless(os.path.exists("/usr/bin/python3"), "needs /usr/bin/python3")

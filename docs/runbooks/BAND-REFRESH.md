@@ -32,12 +32,19 @@ exports, starts the exported copy and waits.
   at most 25 % of decisions change model family, and no chosen family's index rises more than 10 points beyond the
   median move of all families (a uniform rescale is not a jump; a larger fall is reported, and the checks before it
   see where that family's traffic goes);
+- the same quality holds per use case and band, so a small group (a rare use case, the top band) cannot collapse
+  unseen in the total: a decision collapses when its new model is more than 10 points below the current set's bar for
+  it (the band's reference for that use case, or the earlier pick when that was lower; R0 has no reference and only the
+  totals see it). A group is refused when 2 of its decisions collapse, or its only one. A cheaper model that still clears
+  the bar is not a collapse, and a single outlier in a large group does not refuse the night. A use case and band with no
+  recent decision is checked on a standard task shape per band (`PROBE_SHAPES`), replayed for every use case on both
+  sets, by the same rule;
 - a family the current set does not know takes at most 15 % of decisions. Its quality is placed on the current scale by
   the median move and must pass the checks above. Beyond 15 % the night keeps the tables and names the family;
   `accept <family>` lifts only the share limit, never the quality checks;
 - against a fixed baseline, the same replay and quality checks hold with wider limits (20 lane points, 20 % cost, 4
   points mean quality, 10 % of decisions losing more than 5 points, 50 % family changes, 40 % new families, 20 points
-  jump). The baseline is the set in use when it was taken and is taken again after 28 days, so small nightly moves add
+  jump, 20 points below the bar per use case and band). The baseline is the set in use when it was taken and is taken again after 28 days, so small nightly moves add
   up to at most that much per 28 days;
 - the checkout is still on the exported commit and clean, and the running provider runs from this checkout and started
   after its router code (`cortados_router/**/*.py`) last changed. Older code misreads newer tables. The job never
@@ -59,7 +66,8 @@ provider are checked again; a change, or a rollback hold, swaps the old set back
 (the set's `.pending` mark removed) and the old set kept as `tables.previous`. A crash before the confirmation is undone
 by the next run or rollback. Every file and folder involved is flushed to disk (`F_FULLFSYNC`) before the step that
 depends on it. The router reads the folder on every decision, so no restart is needed, and one decision reads one
-generation of model scores (`core.resolve` pins the first set it reads). The checkout is never written. After the first
+generation of model scores: the provider's request (`routing.choose`), `execution_routing.select` and `core.resolve`
+pin the first set they read (`core.one_generation`), so the candidate universe and every resolve of one request agree. The checkout is never written. After the first
 publish, a rollback returns to the committed seed. A committed seed with a later build time still wins
 (`paths.generated_table`).
 

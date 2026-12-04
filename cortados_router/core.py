@@ -13,6 +13,7 @@ if _compat_root not in _compat_sys.path:
 
 from cortados_router.compat import getenv as _env_get
 
+import contextlib
 import contextvars
 import json
 import math
@@ -370,18 +371,27 @@ def scores_path() -> Path:
 _scores_pin: contextvars.ContextVar[list | None] = contextvars.ContextVar("cortados_scores_pin", default=None)
 
 
+@contextlib.contextmanager
+def one_generation() -> Any:
+    """Pin one set of model scores for a whole routing decision (the provider's request, execution_routing.select): the
+    first model_scores() read inside it is returned to every later one. Nested pins keep the outermost set."""
+    if _scores_pin.get() is not None:
+        yield
+        return
+    token = _scores_pin.set([])
+    try:
+        yield
+    finally:
+        _scores_pin.reset(token)
+
+
 def _one_generation(fn: Callable[..., Any]) -> Callable[..., Any]:
     import functools
 
     @functools.wraps(fn)
     def pinned(*args: Any, **kw: Any) -> Any:
-        if _scores_pin.get() is not None:
+        with one_generation():
             return fn(*args, **kw)
-        token = _scores_pin.set([])
-        try:
-            return fn(*args, **kw)
-        finally:
-            _scores_pin.reset(token)
     return pinned
 
 

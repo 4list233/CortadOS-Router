@@ -160,8 +160,8 @@ is the long form.
   The Air's nightly refresh is `scripts/band_refresh.py` (installer `scripts/install_band_refresh.sh`): runs from a private
   `git archive` export of the checkout's commit, staged build, checks, replay of recent decisions on copies, a model-quality
   guard on the older scale and a 28-day baseline, atomic publish rechecked around the swap, `rollback`; never restarts the
-  provider. `core.resolve` reads one generation of model scores per decision (`_one_generation`). docs/runbooks/BAND-REFRESH.md;
-  tests `tests/test_band_refresh.py`.
+  provider. One routing decision reads one generation of model scores (`core.one_generation`, pinned by `routing.choose`,
+  `execution_routing.select` and `core.resolve`). docs/runbooks/BAND-REFRESH.md; tests `tests/test_band_refresh.py`.
 - Ops scripts (dry run unless `--apply`, never run unasked): `scripts/rotate_s1_token.py` (#82, every place the S1 token is
   read; docs/runbooks/S1-TOKEN-ROTATION.md), `scripts/air_housekeeping.py` (#52, log rotation, router.db sync, leftovers
   audit; docs/runbooks/AIR-HOUSEKEEPING.md). `cortados_router/codex_install_check.py` (#53) warns at provider start when the

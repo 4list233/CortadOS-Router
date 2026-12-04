@@ -11,6 +11,8 @@ if _compat_root not in _compat_sys.path:
     _compat_sys.path.insert(0, _compat_root)
 
 from collections import OrderedDict
+import contextlib
+import functools
 import hashlib
 import json
 import threading
@@ -75,6 +77,18 @@ def scoring_input(prompt, task_context=None, recall=''):
                    'request_clipped': clipped, 'task_digest': hashlib.sha256(_json(task).encode()).hexdigest()}
 
 
+def _one_generation(fn):
+    """One set of model scores for the whole selection: the candidate universe below and every core.resolve() of the
+    retry loop read the set the first read returned, even when a table refresh is published in between."""
+    @functools.wraps(fn)
+    def pinned(core, *args, **kw):
+        pin = getattr(core, 'one_generation', None)
+        with pin() if callable(pin) else contextlib.nullcontext():
+            return fn(core, *args, **kw)
+    return pinned
+
+
+@_one_generation
 def select(core, *, prompt, session_id='', face='default', platform='', entrypoint='agent',
            turn_id='', api_request_id='', input_fit=None, task_context=None, recall='',
            current_provider='', current_model='', constraints=None, escalate=None,

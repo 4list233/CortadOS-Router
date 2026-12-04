@@ -41,6 +41,7 @@ Owner of two rules:
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
@@ -1582,8 +1583,16 @@ def child_model_band(core, model: str, *, side_query: bool) -> str:
     return max(bands)
 
 
-def choose(core, body: dict[str, Any], *, run_id: str | None = None,
-           side_query_fallback: bool = False, **kwargs) -> dict[str, Any]:
+def choose(core, body: dict[str, Any], **kwargs) -> dict[str, Any]:
+    """The request's routing decision on one set of model scores: served_routes(), execution_routing.select and every
+    core.resolve() in it read the set the first read returned, even when a table refresh is published in between."""
+    pin = getattr(core, "one_generation", None)
+    with pin() if callable(pin) else contextlib.nullcontext():
+        return _choose_pinned(core, body, **kwargs)
+
+
+def _choose_pinned(core, body: dict[str, Any], *, run_id: str | None = None,
+                   side_query_fallback: bool = False, **kwargs) -> dict[str, Any]:
     """#170: only a child run's bare Claude ids are hints; explicit owner pins stay pins."""
     named = side_query_model(dict(body, tools=[])) if run_id else None
     if not named:
