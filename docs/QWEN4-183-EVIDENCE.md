@@ -110,8 +110,9 @@ The installed provider service label/domain is not in this checkout; the operato
 No live inspection, configuration change, service restart, vendor CLI, download, model request, deployment,
 main merge, push, PR or issue edit was performed.
 
-The inherited Ollama prompt estimate is not an exact tokenizer count: rare scripts/emoji/random strings near the
-limit can be underestimated and still truncated. Hardware memory safety, media and actual Ollama thinking behavior
+The Ollama prompt estimate is not an exact tokenizer count. Non-ASCII is held to its byte bound. ASCII is a calibration
+against Qwen4's own tokenizer (QWEN4-183.md, "Context ceiling"). Text built to use only common letter pairs without
+being words can still read 10-14 % low near the limit. Hardware memory safety, media and actual Ollama thinking behavior
 remain operator validation, not proven by fake-backend tests. S1-backed verification and independent review remain outstanding.
 The configured global instructions path was absent; the checked-in instructions, engineering standard and installed
 Stack lifecycle were read.

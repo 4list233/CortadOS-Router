@@ -471,20 +471,74 @@ MIN_ANSWER_TOKENS = 4096
 #   tokens than it has bytes (a byte-fallback tokenizer has the same bound: an unknown character becomes one token per
 #   byte). So 4-byte characters, emoji sequences, CJK and binary-looking text can never be undercounted. It costs CJK
 #   text, which runs about 1-1.5 tokens per 3-byte character, roughly half to two thirds of its real room.
-# - ASCII: prose and code run 3.5-4.3 bytes per token on Qwen's tokenizer, so 3 reads 15-45% high. Text denser than
-#   that (digits are one token each, hashes, base64, symbols) is counted in pieces instead; the larger wins. This part
-#   is a calibrated estimate, not a proof (an exact count needs the tokenizer: a dependency, [ESCALATE]); the
-#   MIN_ANSWER_TOKENS slack is what covers its error.
+# - ASCII: a CALIBRATION, not a proof (review round 5). The only true bound without the tokenizer is one token per
+#   byte, which would refuse most real requests; an exact count needs the tag's merge table shipped as data (about
+#   13 MB for Qwen4), a separate owner decision. Two rules, the larger wins:
+#   * one token per BYTES_PER_TOKEN bytes: prose and code run 3.5-4.5 bytes per token on Qwen4's tokenizer;
+#   * the pieces Qwen4's own pre-tokenizer splits ASCII into (_PIECE, its pattern with \p{L} and \p{N} as ASCII), each
+#     at least one token, priced by kind: a digit 1; punctuation one per 1.5 characters; whitespace one per 8; a
+#     control character one more; letters per case hump (camelCase splits): one token for a hump of up to 10 letters
+#     whose every letter pair is a common one (_COMMON_PAIRS), then one per 3 letters beyond 10 and, from 17 letters,
+#     at least one per 2; a hump with an uncommon pair, or all capitals over 4 letters, one per 1.5 letters (random
+#     letters run 1.5-2 per token).
+#   Calibrated against Qwen4-35B-A3B's tokenizer.json (Hugging Face, 2026-12-05) on 44 texts of 52-180 KB: prose
+#   (repo docs, Python's pydoc topics, man pages), code (Python, JS, TS, shell, a git diff), JSON (tables, a
+#   package-lock), base64, hex, UUIDs, hash lists, UTF-16 bytes, and random letters, words of 2-20 letters in every
+#   case, alphanumerics, punctuation and printable ASCII. Every one reads at or above its real count (1.0-1.5 x;
+#   docs/QWEN4-183.md). Known to read low: text built to use only common letter pairs while being no words (a
+#   random walk over _COMMON_PAIRS) reads 0.86-0.90 of its real count; nothing natural was found to.
 BYTES_PER_TOKEN = 3
-_PIECE = re.compile(r"[_.(/]?[A-Z]?[a-z]+|[A-Z]+|[0-9]|[^\sA-Za-z0-9\x80-\U0010ffff]{1,2}|\s{2,}|\n")
+_PIECE = re.compile(r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\nA-Za-z0-9\x80-\U0010ffff]?([A-Za-z]+)|[0-9]"
+                    r"| ?([^\sA-Za-z0-9\x80-\U0010ffff]+)[\r\n]*|(\s*[\r\n]+|\s+(?!\S)|\s+)")
+_HUMP = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+")
+_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+# The 200 most frequent lower-case letter pairs inside words of English prose and Python code (this repository's
+# docs and provider code, 2026-12-05): about 94 % of the pairs in such text, 30 % of the pairs in random letters.
+_COMMON_PAIRS = frozenset((
+    "ab ac ad ag ai al am an ap ar as at au ay ba be bl bo bu by ca ce ch ck cl co cr ct da de di dl do ds ea ec ed "
+    "ee ef el em en ep eq er es et ev ew ex fa fe ff fi fo fr fu ga ge gi gr ha he hi ho hr ia ic id ie if ig il im in "
+    "io ir is it iv js ke ki ks la ld le lf li ll lo ls lt lu ly ma me mi mo mp na nc nd ne nf ng ni nl nn no ns nt nv "
+    "ny oc od of og ok ol om on oo op or os ot ou ov ow pa pe pi pl po pp pr ps pt pu qu ra rc rd re ri rk rn ro rr rs "
+    "rt ru rv ry sa sc se sh si sk so sp ss st su ta tc te th ti to tr ts tt tu ty ub ud ue ul un up ur us ut va ve vi "
+    "wa we wh wi wn wo wr xc xt yp ys").split())
 TEMPLATE_TOKENS = 512            # the chat template's own text, tool instructions included
 IMAGE_TOKENS = 16384             # the most one image can take (a 16.7 MP image at 1,024 pixels per token)
 
 
+def _hump_tokens(hump: str) -> int:
+    """The letters of one case hump (above)."""
+    n = len(hump)
+    if n == 1:
+        return 1
+    low = hump.lower()
+    if (hump.isupper() and n > 4) or any(low[i:i + 2] not in _COMMON_PAIRS for i in range(n - 1)):
+        return -(-2 * n // 3)                        # one per 1.5 letters
+    if n <= 10:
+        return 1
+    over = 1 + -(-(n - 10) // 3)
+    return max(over, -(-n // 2)) if n >= 17 else over
+
+
+def ascii_pieces(text: str) -> int:
+    """The ASCII part of `text` priced by its pre-tokenizer pieces (above). Non-ASCII characters only split pieces
+    here; their bytes are counted by estimate_tokens."""
+    total = len(_CONTROL.findall(text))
+    for m in _PIECE.finditer(text):
+        letters, punct, space = m.group(1, 2, 3)
+        if letters:
+            total += sum(_hump_tokens(h) for h in _HUMP.findall(letters))
+        elif punct:
+            total += -(-2 * len(punct) // 3)
+        elif space:
+            total += -(-len(space) // 8)
+        else:
+            total += 1                               # a digit or a contraction
+    return total
+
+
 def estimate_tokens(body: dict[str, Any], limit: int = sys.maxsize) -> int:
     """The prompt tokens of a Messages request, estimated high (above): every non-ASCII byte at its worst case of one
-    token; ASCII at the calibrated rate (long random lower-case strings could still take more). Stops counting once
-    over `limit`."""
+    token; ASCII by the calibrated rules (a calibration, not a bound). Stops counting once over `limit`."""
     total = TEMPLATE_TOKENS
     stack: list = [body.get("system"), body.get("messages"), body.get("tools")]
     while stack and total <= limit:
@@ -506,7 +560,7 @@ def estimate_tokens(body: dict[str, Any], limit: int = sys.maxsize) -> int:
             wide = len(data) - narrow                # non-ASCII bytes: one token each, the byte-level worst case
             size = -(-narrow // BYTES_PER_TOKEN)
             if total + size + wide <= limit:         # the pieces only matter while the prompt may still fit
-                size = max(size, len(_PIECE.findall(text)))
+                size = max(size, ascii_pieces(text))
             total += size + wide
     return total
 

@@ -209,6 +209,98 @@ class ContextCeilingTests(test_local_gate.GateHarness):
         self.assertLessEqual(tokens(dashed), -(-len(prose) // 3) + 3 * 50)
         self.assertEqual(self.send({**tool_request(140_000), "max_tokens": 4096})[0], 200)
 
+    # Review round 5, finding 2: letter-dense ASCII. Each generator below was measured with Qwen4-35B-A3B's own
+    # tokenizer.json (byte-level BPE, its pre-tokenizer pattern; 180 KB samples from these generators, seed 183):
+    # bytes per real token. The expectations come from those measured counts, never from the estimator.
+    MEASURED_BYTES_PER_TOKEN = {
+        "lower-case letters, no spaces": 1.89,
+        "random 5-letter words": 2.11,
+        "random 5-letter words, one per line": 1.57,
+        "random mixed-case letters": 1.54,
+        "random CamelCase": 1.61,
+        "base64": 1.36,
+        "UTF-16 text read as bytes": 1.00,
+    }
+
+    @staticmethod
+    def dense_text(kind, size):
+        import base64
+        import string
+        rnd = random.Random(183)
+        low = string.ascii_lowercase
+
+        def words(sep):
+            return sep.join("".join(rnd.choice(low) for _ in range(5)) for _ in range(size // 6 + 1))[:size]
+        return {
+            "lower-case letters, no spaces": lambda: "".join(rnd.choice(low) for _ in range(size)),
+            "random 5-letter words": lambda: words(" "),
+            "random 5-letter words, one per line": lambda: words("\n"),
+            "random mixed-case letters": lambda: "".join(rnd.choice(string.ascii_letters) for _ in range(size)),
+            "random CamelCase": lambda: "".join(rnd.choice(string.ascii_uppercase) + "".join(
+                rnd.choice(low) for _ in range(4)) for _ in range(size // 5 + 1))[:size],
+            "base64": lambda: base64.b64encode(rnd.randbytes(size)).decode()[:size],
+            "UTF-16 text read as bytes": lambda: "".join("\x00" + c for c in code_text(size // 2))[:size],
+        }[kind]()
+
+    def test_the_reviews_letter_dense_cases_are_refused(self):
+        # 180,000 bytes of random lower case without spaces, and of random 5-letter words: measured at about 95K and
+        # 85K real tokens, far over the 65,536-token context. Before the fix both were estimated at 60,524 and served.
+        for kind in ("lower-case letters, no spaces", "random 5-letter words"):
+            with self.subTest(kind):
+                text = self.dense_text(kind, 180_000)
+                self.assertEqual(len(text), 180_000)
+                FakeOllama.seen.clear()
+                code, got = self.send({"model": QWEN4, "max_tokens": 32000,
+                                       "messages": [{"role": "user", "content": text}]})
+                self.assertEqual((code, got["error"]["type"]), (413, "request_too_large"))
+                self.assertEqual(FakeOllama.seen, [])
+
+    def test_letter_dense_text_is_never_admitted_past_its_measured_cost(self):
+        room = self.CONTEXT - local_backend.MIN_ANSWER_TOKENS
+        served = refused = 0
+        for kind, rate in self.MEASURED_BYTES_PER_TOKEN.items():
+            for size in (20_000, 60_000, 90_000, 115_000, 130_000, 150_000):
+                with self.subTest(kind=kind, size=size):
+                    text = self.dense_text(kind, size)
+                    real = len(text) / rate                     # the measured cost of this text
+                    FakeOllama.seen.clear()
+                    code, got = self.send({"model": QWEN4, "max_tokens": 32000,
+                                           "messages": [{"role": "user", "content": text}]})
+                    if real > room:
+                        self.assertEqual(code, 413, kind)
+                        self.assertEqual(FakeOllama.seen, [])
+                    if code == 200:
+                        sent = FakeOllama.seen[0][1]
+                        self.assertLessEqual(real + sent["max_tokens"], self.CONTEXT)    # no silent truncation
+                        served += 1
+                    else:
+                        self.assertEqual(code, 413)
+                        refused += 1
+        self.assertGreater(served, 0)
+        self.assertGreater(refused, 0)
+
+    def test_mixed_ascii_and_non_ascii_is_held_to_the_byte_bound(self):
+        # Review round 5, finding 6 (a): 2 KB of CJK inside ASCII. The ASCII is digits, which Qwen's pre-tokenizer
+        # always splits one per token, so the true worst case of the whole text is known exactly: one token per digit
+        # plus one per non-ASCII byte. Interleaved and in one block, under and over the room.
+        cjk = "".join(chr(0x4E00 + (i * 7919) % 20000) for i in range(683))       # 2,049 bytes
+        room = self.CONTEXT - local_backend.MIN_ANSWER_TOKENS
+        for digits in (55_000, 60_000):
+            ascii_part = "".join(str(i % 10) for i in range(digits))
+            for name, text in (("block", ascii_part[:30_000] + cjk + ascii_part[30_000:]),
+                               ("interleaved", "".join(a + b for a, b in zip(ascii_part, cjk)) + ascii_part[683:])):
+                with self.subTest(digits=digits, layout=name):
+                    worst = digits + len(cjk.encode("utf-8"))
+                    FakeOllama.seen.clear()
+                    code, got = self.send({"model": QWEN4, "max_tokens": 32000,
+                                           "messages": [{"role": "user", "content": text}]})
+                    if worst > room:
+                        self.assertEqual((code, got["error"]["type"]), (413, "request_too_large"))
+                        self.assertEqual(FakeOllama.seen, [])
+                    else:
+                        self.assertEqual(code, 200)
+                        self.assertLessEqual(worst + FakeOllama.seen[0][1]["max_tokens"], self.CONTEXT)
+
     def test_bad_limits_refuse_to_start(self):
         for section in ([], {}, {"models": {}}, {"models": {QWEN4: {}}}, {"models": {QWEN4: {"context_tokens": True}}},
                         {"models": {QWEN4: {"context_tokens": 4096}}}, {"models": {QWEN4: 65536}},
