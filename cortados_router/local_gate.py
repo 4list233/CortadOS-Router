@@ -1005,7 +1005,9 @@ class GateHandler(BaseHTTPRequestHandler):
                 # anything but text; on a vision model (#125) anything outside its still-image policy.
                 parsed = json.loads(body)
                 why, plan = self._content(parsed)
-                body, over = local_backend.fit_context(self.server.backend, body, parsed)   # Ollama's context ceiling
+                over = None
+                if why is None:              # unsupported content is the 400 whatever the model's context (#183)
+                    body, over = local_backend.fit_context(self.server.backend, body, parsed)   # Ollama's ceiling
             except local_backend.Refusal as exc:
                 return self._refuse(exc.status, exc.kind, str(exc))
             except RecursionError:                 # the adapted body re-parsed deeper than the original

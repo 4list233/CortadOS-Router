@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from cortados_router.provider import local_lane, routing, sensitive_notice
-from cortados_router import local_backend
+from cortados_router import local_backend, local_gate
 from tests import test_local_gate, test_provider_local, test_provider_local_auto
 from tests.test_provider_local import FakeOllama
 from tests.provider_fakes import setUpModule, tearDownModule  # noqa: F401  (FAKE_* reach the fake CLIs, #106)
@@ -300,6 +300,18 @@ class ContextCeilingTests(test_local_gate.GateHarness):
                     else:
                         self.assertEqual(code, 200)
                         self.assertLessEqual(worst + FakeOllama.seen[0][1]["max_tokens"], self.CONTEXT)
+
+    def test_unsupported_content_is_the_400_even_for_a_model_without_a_limit(self):
+        # Review round 5, finding 7: a content refusal is answered before the context ceiling is looked at, so content
+        # the model cannot read is the 400 `unsupported` whatever the tag (an unknown one would be the 404). Today only
+        # a vllm-mlx node checks content and only an Ollama node has the ceiling, so the check is made to refuse here.
+        with patch.object(local_gate.GateHandler, "_content", lambda handler, body: ("an image", None)):
+            for model in ("phi:latest", QWEN4):
+                with self.subTest(model=model):
+                    code, got = self.send({**tool_request(10), "model": model})
+                    self.assertEqual((code, got["error"]["type"]), (400, "invalid_request_error"))
+                    self.assertTrue(got["error"]["message"].startswith(local_gate.UNSUPPORTED_MESSAGE))
+        self.assertEqual(FakeOllama.seen, [])
 
     def test_bad_limits_refuse_to_start(self):
         for section in ([], {}, {"models": {}}, {"models": {QWEN4: {}}}, {"models": {QWEN4: {"context_tokens": True}}},
