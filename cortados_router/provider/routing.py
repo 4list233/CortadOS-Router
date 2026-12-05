@@ -3134,6 +3134,36 @@ def _stamp_sensitivity(r: dict[str, Any], sensitive: str | None) -> dict[str, An
     return out
 
 
+# #183 review round 4: sensitivity belongs to the conversation, not to one turn. Once any turn of a local-bound
+# conversation is marked, its history holds that turn's text, so every later turn is treated as marked too, whatever
+# its own header or keywords say: the conversation's route keeps the first detector here (server._turn_sensitivity),
+# and the continuation reroute and the effect-boundary profile read it. Never cleared while the conversation lives.
+SENSITIVE_TAINT_KEY = "sensitive_taint"
+
+
+def conversation_sensitivity(r: dict[str, Any], sensitive: str | None) -> str | None:
+    """This turn's request_sensitivity verdict joined with the conversation's: a positive detector of this turn wins,
+    else the taint the route keeps (SENSITIVE_TAINT_KEY, or the opening turn's own detector mark), else this turn's
+    verdict ("unknown" or None)."""
+    if sensitive not in (None, "unknown"):
+        return sensitive
+    return r.get(SENSITIVE_TAINT_KEY) or r.get(sensitive_notice.DETECTOR_KEY) or sensitive
+
+
+def taint_route(r: dict[str, Any], sensitive: str | None) -> dict[str, Any] | None:
+    """The route with the conversation's taint recorded for this turn's verdict, or None when nothing changes (no
+    mark, or the same one kept). A positive detector replaces an earlier "unknown". The cloud re-route permission
+    (CLOUD_REROUTE_OK) is dropped: it held only while every turn was cleared."""
+    kept = r.get(SENSITIVE_TAINT_KEY)
+    if sensitive is None or kept == sensitive or (kept not in (None, "unknown") and sensitive == "unknown"):
+        return None
+    if kept not in (None, "unknown"):
+        return None                                  # the first positive detector is kept
+    out = {k: v for k, v in r.items() if k != CLOUD_REROUTE_OK}
+    out[SENSITIVE_TAINT_KEY] = sensitive
+    return out
+
+
 def _stamp_cloud(r: dict[str, Any], sensitive: str, skipped: list[str]) -> dict[str, Any]:
     """A cloud route `choose` kept for a request a detector marked (#124): the route carries sensitive_notice.ROUTE_KEY
     (the detector and why the Pro did not take it, categories only), which the server turns into the reply's notice and

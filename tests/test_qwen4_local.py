@@ -321,6 +321,52 @@ class LowThinkingTests(test_provider_local.LocalHarness):
             router.assert_not_called()
         self.assertEqual(len(FakeOllama.seen), count)
 
+    def three_turns(self):
+        """Review round 4, finding 2: an ordinary local conversation (turn 1), a sensitive-marked turn 2, then the
+        unmarked turn 3's body and headers."""
+        from cortados_router.provider import effect_boundary
+        self.reg.local_recheck = lambda body, route: (True, "admitted")
+        headers = {effect_boundary.HOOK_HEADER: "1"}
+        first = {"model": "cortados", "max_tokens": 4096,
+                 "tools": [{"name": name, "input_schema": {"type": "object"}} for name in ("Read", "Bash")],
+                 "messages": [{"role": "user", "content": "list files"}]}
+        FakeOllama.reply = [{"type": "tool_use", "id": "toolu_read", "name": "Read",
+                             "input": {"file_path": "/tmp/example.txt"}}], "tool_use"
+        got = self.post(first, headers=headers)
+        self.assertIn("Bash", [t["name"] for t in FakeOllama.seen[-1][1]["tools"]])
+        second = {**first, "messages": first["messages"] + [
+            {"role": "assistant", "content": got["content"]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": got["content"][0]["id"],
+                                          "content": "now the private part"}]}]}
+        FakeOllama.reply = [{"type": "text", "text": "two"}], "end_turn"
+        got = self.post(second, headers={**headers, "x-cortados-local": "sensitive"})
+        self.assertEqual([t["name"] for t in FakeOllama.seen[-1][1]["tools"]], ["Read"])
+        third = {**second, "messages": second["messages"] + [
+            {"role": "assistant", "content": got["content"]}, {"role": "user", "content": "continue"}]}
+        self.assertEqual(len(self.reg.sessions), 1)
+        return third, headers                                       # no x-cortados-local on turn 3
+
+    def test_unmarked_turn_after_a_sensitive_one_is_never_rerouted(self):
+        import urllib.error
+        third, headers = self.three_turns()
+        self.reg.local_recheck = lambda body, route: (False, "scorer unavailable")
+        count = len(FakeOllama.seen)
+        with patch.object(self.reg, "router", side_effect=AssertionError("must not reroute")) as router:
+            with self.assertRaises(urllib.error.HTTPError) as refused:
+                self.post(third, headers=headers)
+            self.assertEqual(refused.exception.code, 400)
+            router.assert_not_called()
+        self.assertEqual(len(FakeOllama.seen), count)               # nothing reached the node either
+        self.assertEqual(len(self.reg.sessions), 1)                 # the local binding and its history are kept
+
+    def test_unmarked_turn_after_a_sensitive_one_keeps_the_sensitive_profile(self):
+        third, headers = self.three_turns()
+        FakeOllama.reply = [{"type": "text", "text": "three"}], "end_turn"
+        self.post(third, headers=headers)
+        sent = FakeOllama.seen[-1][1]
+        self.assertEqual(sent["model"], QWEN4)
+        self.assertEqual([t["name"] for t in sent["tools"]], ["Read"])   # still no shell
+
     def test_pin_keeps_the_clients_choice(self):
         got = self.sent("sub/qwen4-35b")
         self.assertEqual((got["thinking"], got["output_config"]), ({"type": "adaptive"}, {"effort": "high"}))

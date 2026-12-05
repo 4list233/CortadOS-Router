@@ -4496,9 +4496,9 @@ class Handler(BaseHTTPRequestHandler):
 
             bind_reason = route.get("bind_reason")
             if not route.get("pinned"):
-                local_hdr, valid = _local_header(self.headers)
-                sensitive = routing.request_sensitivity(wire.routing_body(body), route,
-                                                        local_hdr if valid else "sensitive")
+                # This turn's mark, or any earlier turn's (the conversation's taint, #183 review round 4).
+                sensitive = self._turn_sensitivity(session, body, wire)
+                route = session.route or {}
                 bind_reason = routing._stamp_sensitivity(route, sensitive).get("bind_reason")
             if route.get(routing.PICK_LOCAL_KEY):
                 # A local route pick (step 8): the profile is decided per turn, so a later turn a sensitivity detector
@@ -4558,6 +4558,22 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             session.lock.release()
         return outcome
+
+    def _turn_sensitivity(self, session: "LocalSession", body: dict[str, Any], wire: Wire) -> str | None:
+        """The sensitivity of this turn of an automatically bound local conversation, as the conversation's: this
+        turn's detectors (routing.request_sensitivity; a malformed x-cortados-local header counts as the flag), joined
+        with every earlier turn's mark kept on the route (routing.SENSITIVE_TAINT_KEY, #183 review round 4). A mark is
+        persisted on the session's route before anything else reads it, so a later unmarked turn still stays local
+        (no continuation reroute) and keeps the sensitive effect-boundary profile."""
+        route = session.route or {}
+        local_hdr, valid = _local_header(self.headers)
+        sensitive = routing.request_sensitivity(wire.routing_body(body), route, local_hdr if valid else "sensitive")
+        tainted = routing.taint_route(route, sensitive)
+        if tainted is not None:
+            logger.info("route %s: turn marked %s; the conversation stays sensitive", route.get("route_id"),
+                        sensitive_notice.detector(sensitive))
+            session.route = route = tainted
+        return routing.conversation_sensitivity(route, sensitive)
 
     def _local_continuation_why(self, session: "LocalSession", body: dict[str, Any], wire: Wire) -> str | None:
         """The continuation re-check (docs/LOCAL-RESOURCES.md "Continuations of a local-bound conversation"): a
@@ -5412,10 +5428,9 @@ class Handler(BaseHTTPRequestHandler):
         if isinstance(session, LocalSession) and not isinstance(session, (ApiSession, VendorSession)) and not created:
             why = self._local_continuation_why(session, body, wire)
             if why is not None:
+                # This turn's mark or an earlier turn's (the conversation's taint): sensitive history never moves.
+                sensitive = self._turn_sensitivity(session, body, wire)
                 route = session.route or {}
-                local_hdr, valid = _local_header(self.headers)
-                sensitive = routing.request_sensitivity(wire.routing_body(body), route,
-                                                        local_hdr if valid else "sensitive")
                 if (effect_boundary.profile_for(route.get("bind_reason")) != effect_boundary.COST
                         or sensitive is not None):
                     return self._local_continuation_refused(session, wire, why)
