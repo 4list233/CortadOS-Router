@@ -152,10 +152,10 @@ class SessionTests(unittest.TestCase):
             self.assertIn(" -I -S -B ", json.load(src)["hooks"]["PreToolUse"][0]["hooks"][0]["command"])
 
     def test_model_mapping(self):
-        self.assertEqual(session.resolve_model("fable"), "sub/claude-fable-5-1")
+        self.assertEqual(session.resolve_model("fable"), "sub/claude-fable-5-2")
         self.assertEqual(session.resolve_model("opus"), "sub/claude-opus-5-5")
-        self.assertEqual(session.resolve_model("sonnet"), "sub/claude-sonnet-5")
-        self.assertEqual(session.resolve_model("haiku"), "sub/claude-haiku-4-5-20251001")
+        self.assertEqual(session.resolve_model("sonnet"), "sub/claude-sonnet-5-5")
+        self.assertEqual(session.resolve_model("haiku"), "sub/claude-haiku-5-5")
         self.assertEqual(session.resolve_model("claude-opus-5-5"), "sub/claude-opus-5-5")
         self.assertEqual(session.resolve_model("sub/claude-x"), "sub/claude-x")
         self.assertEqual(session.resolve_model("cortados"), "cortados")
@@ -179,7 +179,7 @@ class SessionTests(unittest.TestCase):
             self.assertNotIn("ENABLE_TOOL_SEARCH", json.load(src)["env"])
         for k in session.BLANKED:
             self.assertEqual(env[k], "")
-        self.assertEqual(cmd[:3], ["claude", "--model", "sub/claude-fable-5-1"])
+        self.assertEqual(cmd[:3], ["claude", "--model", "sub/claude-fable-5-2"])
         self.assertIn("--settings", cmd)
         self.assertIn("--append-system-prompt", cmd)
         self.assertIn("MCP", cmd[cmd.index("--append-system-prompt") + 1])
