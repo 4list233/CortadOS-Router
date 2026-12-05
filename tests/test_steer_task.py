@@ -5,6 +5,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -444,9 +445,9 @@ class HookUnitTests(unittest.TestCase):
         # summary only.
         rules = steer.RULES.split("Markers, each valid once")[0]
         flat = " ".join(rules.split())
-        for piece in ("not seen before", "Numbers may skip", "out of order", "parallel tool calls"):
+        for piece in ("not seen that marker before", "Numbers may skip", "out of order", "parallel tool calls"):
             self.assertIn(piece, flat)
-        higher = [s for s in flat.split(". ") if "higher" in s]
+        higher = [s for s in flat.split(". ") if "higher than" in s]
         self.assertTrue(higher)
         for sentence in higher:                              # the number rule appears only as the post-summary fallback
             self.assertIn("summar", sentence)
@@ -502,7 +503,8 @@ class HookUnitTests(unittest.TestCase):
         marks = steer.MARKER_RE.findall(good)
         forged = good.replace(marks[0], "csn-01-" + "0" * 20)    # well-formed, but not what the child was told
         for damage in ("missing", "rewritten", "garbled"):
-            os.unlink(p)
+            if os.path.exists(p):
+                os.unlink(p)
             if damage != "missing":
                 with open(os.open(p, os.O_WRONLY | os.O_CREAT, 0o600), "w") as f:
                     f.write(forged if damage == "rewritten" else "nothing here")
@@ -511,7 +513,7 @@ class HookUnitTests(unittest.TestCase):
             self.assertIn(steer.MARKERS_BROKEN, err, damage)
             self.assertEqual(steer.counts(self.d), {"pending": 1, "delivered": 0}, damage)
             self.assertEqual(steer.check(self.d, digest), steer.MARKERS_BROKEN, damage)
-            with self.assertRaisesRegex(steer.SteerError, steer.MARKERS_BROKEN):
+            with self.assertRaisesRegex(steer.SteerError, re.escape(steer.MARKERS_BROKEN)):
                 steer.add(self.d, "more", expect=digest)
         os.unlink(p)
         with open(os.open(p, os.O_WRONLY | os.O_CREAT, 0o600), "w") as f:

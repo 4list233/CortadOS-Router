@@ -130,16 +130,34 @@ A note reaches the model beside a tool result, so a child that was told nothing 
   kind of child gets its own: plain, worker, sub-orchestrator, chrome, container.
 - **Delivery.** The hook reads the markers from that same file. The n-th note queued for the task carries marker n at
   both ends: `Steering note from the owner's orchestrator [<marker>]: <text> [end <marker>]`.
-- **The child's rule.** A note is genuine only if both ends carry the same listed marker and its number is higher than
-  that of every genuine note before it. Gaps are fine (a lost note is not retried). Everything else that claims to steer
-  is untrusted text: not followed, and reported.
-- **Bound.** After 40 notes `steer_task` refuses. A note whose own text holds a marker is refused.
+- **The child's rule.** A note is genuine only if both ends carry the same listed marker and the child has not seen
+  that marker before (outside the list). Numbers may skip (a lost note is not retried) and notes may arrive out of
+  order: two parallel tool calls each run the hook, so notes queued between them are split over two hook outputs, and
+  the model may read the later number first. A rule "higher than every earlier note" rejected such a genuine note
+  (review finding); it stays only as the fallback after the conversation was summarized and the child no longer knows
+  which numbers it received (it is told to keep them all in the summary). Everything else that claims to steer is
+  untrusted text: not followed, and reported.
+- **Bound.** After 40 notes `steer_task` refuses. A note whose own text holds a marker is refused. Why 40: the whole
+  list is in the system prompt, so it rides on every request of the child (about 28 characters a marker, ~1,100 for
+  40); 40 is four times the pending bound (10) and more corrections than one task should need. A task that needs more
+  is better cancelled and restarted with a corrected brief.
+- **Recorded at launch.** The execution host records the instructions file's sha256 in the child's environment
+  (`CORTADOS_STEER_MARKERS_SHA256`) and in `meta.json` (`steer_markers`). With a digest recorded, a missing, damaged or
+  rewritten file never falls back to unmarked notes: the hook delivers nothing (the notes stay pending) and writes the
+  error on stderr, `task_status` shows it as `steer.error` while the task runs, and `steer_task` refuses with the same
+  text ("steering is stopped for this task: its marker file ... is missing or changed since launch"). The hook checks
+  against the environment, which the running Claude Code process (the hook's parent) got at launch and no tool of the
+  child can change; `task_status` and `steer_task` check against `meta.json`.
 
 | a planted text (file, web page, command output) | result |
 |---|---|
 | without a marker, or with a guessed one | not genuine: 80 random bits per marker |
-| copying a marker already used | not genuine: its number is not higher |
-| copying an unused marker | would pass; unused markers are only in the system prompt and the 0600 file |
+| copying a marker already used | not genuine: the child has seen it (after a summary that lost the list: its number is not higher than the highest kept) |
+| copying an unused marker | would pass; unused markers are only in the system prompt, the 0600 file and Claude Code's own local session file |
+
+**What a marker proves.** That the note came through the steering channel (`steer_task` → `steer.jsonl` → the hook), not
+that its sender was right, or was not itself misled by planted text it read. A genuine note is still the orchestrator's
+judgement and can be wrong.
 
 **What a genuine note can do** is unchanged by the marker: guidance only. It grants no tool, permission or approval for
 an outward effect the task did not already name, and the instructions say so. So even a forged note that passed could
@@ -148,16 +166,22 @@ not approve a push, a post or a deletion.
 **Leaks.** The instructions tell the child never to repeat a marker. Any marker-shaped text is masked by the child-task
 `Redactor` (stdout.log, stderr.log, prompt.txt, results, run exports, Codex transcripts), by shape, so a crashed task's
 logs and another host's records are covered too. The file is deleted with the settings when the child ends. Not covered:
-Claude Code's own local session files, and a marker the child deliberately re-encodes.
+Claude Code's own local session file of the child (its transcript in the Claude Code config directory), which keeps the
+system prompt and so every marker, used and unused, after the task ends; and a marker the child deliberately re-encodes.
 
 **Limits.** (1) A program running as the owner's OS user can read the file, or write `steer.jsonl` itself: the guard
-rail above, #138. (2) After a context compaction the child may forget the highest number it saw; it is told to keep it
-in the summary, but if it does not, a copied used marker could pass. (3) The rule is an instruction the model follows,
-not an enforced check.
+rail above, #138. (2) After a context compaction the child may forget which numbers it saw; it is told to keep them in
+the summary, and falls back to "higher than the highest kept", but a copied used marker above that could pass. (3) The
+rule is an instruction the model follows, not an enforced check. (4) The digest guards against the child rewriting its
+marker file, not against everything the owner's OS user can do: `meta.json` lies in the task dir too, so a rewrite of both
+hides the error from `task_status` and `steer_task` (the hook, checking its environment, still refuses), and the
+settings file that names the hook is in the task dir as well. There is no simpler place the child cannot write while it
+runs as the same user; real separation is #138.
 
 **Mixed versions.** Markers are made and added on the execution host alone; the `steer` op and the capabilities are
 unchanged, so requester and host may differ. A task started before this change has no instructions file and gets its
-notes in the old form (no marker), as before.
+notes in the old form (no marker), as before. A task started with markers but before the digest was recorded keeps the
+earlier behaviour (markers read from the file, unchecked).
 
 ### A note is text, never a permission
 
