@@ -22,7 +22,12 @@ Keys use existing unit-cost identities `lane:pool`: `claude:all`,
   seconds, equal to the current weekly window end.
 
 Missing/invalid policy grants no capacity. Expiry is enforced without requiring a
-new reading; an old policy cannot credit the next weekly window. Keep account
+new reading; an old policy cannot credit the next weekly window. An entry that is
+invalid, expired, or dated for another window (its date more than a minute before, or
+an hour after, this window's end) gives no credit, and the usage view, live view and
+dashboard say why (`manual_reset_note`, "reset credit ignored: …"). The note is display
+only: no admission or routing code reads it. Not detected: a reset used before the meter
+was seen at 100% (see "Consumption"), so never list an account whose reset is used. Keep account
 lane identities stable during a grant; a changed config_dir invalidates old state.
 A separate long sub-pool does not inherit a main pool's reset entitlement.
 Short general windows use the corresponding long pool's remaining credit for
@@ -103,31 +108,22 @@ when another permitted subscription route succeeds. No eligible fallback yields
 a retryable unavailable answer, not a tombstone. Local/API/vendor fallback lanes
 are not implemented by this bridge move; restrictive pins are never widened.
 
-## Air config — DRAFT ONLY, NOT APPLIED
+## Configuration guidance — no live policy included
 
-Create/merge into the Air's live `tables/manual-resets.json` after acceptance:
+Only configure credits that the owner confirms are still unused. Set
+`manual_resets_until` to that pool's current weekly window end; do not reuse a
+previous window's entry. A reset that restarts the week moves that end and makes
+an old entry count for nothing, with a display-only explanation.
+
+Format only, with made-up values (the date is a placeholder, not a real window end):
 
 ```json
-{
-  "claude:all": {
-    "manual_resets": 1,
-    "manual_resets_until": "2026-12-07T19:00:00Z"
-  },
-  "claude#b:all": {
-    "manual_resets": 1,
-    "manual_resets_until": "2026-12-09T12:00:00Z"
-  },
-  "codex:all": {
-    "manual_resets": 2,
-    "manual_resets_until": "2026-12-09T04:47:00Z"
-  }
-}
+{"codex:all": {"manual_resets": 1, "manual_resets_until": "2099-01-01T00:00:00Z"}}
 ```
 
-Exact epochs came from a read-only inspection of the execution host's live
-scarcity.json on December 2. **Codex says December 9 04:47 UTC**, not the brief's
-approximate December 8. Re-check weekly epochs and account identities on the Air
-before applying. No independent Fable reset entitlement is assumed here.
+Re-check the weekly epoch and lane identity before applying any policy. No
+independent Fable reset entitlement is assumed. Live reset counts, account
+identities and window timestamps are deliberately not published here.
 No live file was changed by this task.
 
 ## Ownership and checks

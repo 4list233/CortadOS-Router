@@ -86,6 +86,19 @@ Where the build differs from the text below, and why:
   - pins are not routed by the controller (step 5);
   - no burn-up (6), no drain (7), no dashboard or live view (8).
 
+## Turn-on blockers (2026-12-03 evaluation, #147 #170)
+
+Built on 2026-12-03; the flag stays off. Tests: `tests/test_scarcity_v2_blockers.py`.
+
+| # | Was | Now |
+|---|---|---|
+| B1 | A grant near its date paced above all demand, so every other rate was 0. | Its pace is limited to the demand the API lane may serve (`api_eq_h`: logged S1 answers judged by `core.api_lane_refusal`, never a pin) and to half of all flexible demand. `pick` gives it that fraction of the conversations it may serve. The stop line still ends it. |
+| B2 | Demand was priced at the model that served it. | The cheaper of that model and the controller's logged pick (`v2_pick`). **Gap:** the log keeps the picked pool's base model, not the cheapest base model over all pools. |
+| B3 | Weights assumed cost follows list price. | Price × `cost_factor`: weighted tokens per conversation by vendor, within the same band and shape, over the last 24 h. **Gap:** no controlled comparison exists (the same task on two pools), so harder work inside one band still biases it. |
+| B4 | The owner's rate was lost at a reset. | The last window's rate fills what the new window lacks of 24 h; a full day of new readings replaces it. |
+| B5 | The last 24 h of forced demand was projected to the reset. | 72 h in 4-hour blocks, capped at their 75th percentile. |
+| B6 | Draft credits for used resets; a bad entry was silent. | Configure only owner-confirmed unused credits; a bad entry gives nothing and says why (MANUAL-RESETS.md). |
+
 ## Equal pace (owner decision 2026-12-01, #170)
 
 **Status: design delta, not built.** The build plan is `docs/SCARCITY-V2-EQUAL-PACE-PLAN.md` (stages 2–4; this
