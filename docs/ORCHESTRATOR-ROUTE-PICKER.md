@@ -698,8 +698,9 @@ The proposal above, with these choices where it was silent (the stricter option 
 - **[ESCALATE] E14** (new): E5 (the sensitive rule wins) and E8 (plan and delegate only) meet on a sensitive turn of a
   local pick. The sensitive profile would allow file writes; delegation would send the sensitive text to a cloud
   model. Built: the stricter intersection, `orchestrator-sensitive`: read and plan only, no delegation, no shell, on the
-  picked local model (not the node's `sensitive.model`), decided per turn (a later turn the flag or a keyword marks is
-  fenced so, whatever the opener was; a detector that cannot answer counts as sensitive). S1's sensitivity signal is not
+  picked local model (not the node's `sensitive.model`), from the first marked turn on (a later turn the flag or a
+  keyword marks is fenced so, whatever the opener was, and so is every turn after it, marked or not: the mark stays on
+  the conversation, #183 review round 5, docs/QWEN4-183.md; a detector that cannot answer counts as sensitive). S1's sensitivity signal is not
   asked: a local pick is never scored. Should a sensitive turn instead move to the node's sensitive model?
 - **No hook, no shell.** A client without the hook header gets the profile less the Bash family (delegation stays: it
   needs no client-side path check).

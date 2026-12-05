@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
-from cortados_router.provider import local_lane, routing, sensitive_notice
+from cortados_router.provider import local_lane, routing, sensitive_notice, server
 from cortados_router import local_backend, local_gate
 from tests import test_local_gate, test_provider_local, test_provider_local_auto
 from tests.test_provider_local import FakeOllama
@@ -533,6 +533,195 @@ class LowThinkingTests(test_provider_local.LocalHarness):
     def test_pin_keeps_the_clients_choice(self):
         got = self.sent("sub/qwen4-35b")
         self.assertEqual((got["thinking"], got["output_config"]), ({"type": "adaptive"}, {"effort": "high"}))
+
+
+class ConversationTaintTests(test_provider_local.LocalHarness):
+    """Review round 5: once any turn of a local conversation is marked sensitive, no later path takes its history off
+    the machine (findings 1, 6 b-d). Every cloud backend factory is a tripwire."""
+    KEYWORD = "zebrafish"
+
+    def setUp(self):
+        super().setUp()
+        FakeOllama.tags = [QWEN4, HERETIC]
+        keywords = Path(self.scratch) / "keywords.txt"
+        keywords.write_text(self.KEYWORD + "\n")
+        self.sensitive = {"model": "qwen-27b", "keywords_file": str(keywords)}
+        self.configure(heretic=True)
+        select = patch.object(routing.execution_routing, "select", lambda core_, **kw: json.loads(json.dumps(
+            test_provider_local_auto.S1_ROUTE)))                        # S1 would pick a cloud model (codex-cli)
+        select.start()
+        self.addCleanup(select.stop)
+        routing._auto_down.clear()
+        self.reg.local_recheck = lambda body, route: (True, "admitted")
+        self.cloud = []
+
+        def tripwire(name):
+            def factory(*a, **kw):
+                self.cloud.append(name)
+                raise AssertionError(f"a cloud backend ({name}) was opened")
+            return factory
+        self.reg._factories = {name: tripwire(name) for name in server.SESSION_FACTORIES}
+
+    def configure(self, heretic):
+        """The Pro's two models; with `heretic`, a sensitive section naming Heretic (its keyword list included)."""
+        qwen4_config(self.scratch, f"http://127.0.0.1:{self.ollama.server_port}",
+                     **({"sensitive": self.sensitive} if heretic else {}))
+
+    HOOKED = {"x-cortados-boundary-hook": "1", "X-Claude-Code-Session-Id": "5c0e6c1e-taint"}   # as Claude Code sends
+
+    def opener(self):
+        return {"model": "cortados", "max_tokens": 4096,
+                "tools": [{"name": name, "input_schema": {"type": "object"}} for name in ("Read", "Bash")],
+                "messages": [{"role": "user", "content": "list files"}]}
+
+    def turn(self, body, reply, user, headers=None, status=200):
+        """The next request of the conversation: `body`'s messages, the model's `reply` and the person's `user`
+        content. Returns (status, answer or error) and the request."""
+        nxt = {**body, "messages": body["messages"] + [{"role": "assistant", "content": reply},
+                                                       {"role": "user", "content": user}]}
+        return self.status_of(nxt, headers), nxt
+
+    def status_of(self, body, headers=None):
+        import urllib.error
+        try:
+            return 200, self.post(body, headers={**self.HOOKED, **(headers or {})})
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+
+    def marked_conversation(self, mark):
+        """Turn 1 ordinary (Qwen4, auto_route, shell offered), turn 2 marked by `mark` ("flag": the header; "keyword":
+        the node's keyword list). Returns turn 2's request and its reply content."""
+        FakeOllama.reply = [{"type": "tool_use", "id": "toolu_read", "name": "Read",
+                             "input": {"file_path": "/tmp/example.txt"}}], "tool_use"
+        first = self.opener()
+        code, got = self.status_of(first)
+        self.assertEqual(code, 200, got)
+        self.assertEqual(FakeOllama.seen[-1][1]["model"], QWEN4)
+        self.assertIn("Bash", [t["name"] for t in FakeOllama.seen[-1][1]["tools"]])
+        result = {"type": "tool_result", "tool_use_id": got["content"][0]["id"], "content": "notes"}
+        FakeOllama.reply = [{"type": "text", "text": "two"}], "end_turn"
+        if mark == "flag":
+            (code, got2), second = self.turn(first, got["content"], [result], {"x-cortados-local": "sensitive"})
+        else:
+            (code, got2), second = self.turn(first, got["content"], [
+                result, {"type": "text", "text": f"now the {self.KEYWORD} part"}])
+        self.assertEqual(code, 200, got2)
+        self.assertEqual([t["name"] for t in FakeOllama.seen[-1][1]["tools"]], ["Read"])
+        self.assertEqual(len(self.reg.sessions), 1)
+        return second, got2["content"]
+
+    def session(self):
+        (s,) = self.reg.sessions.values()
+        return s
+
+    def test_a_keyword_mark_taints_the_conversation(self):
+        # Finding 6 (b): the mark came from the keyword list, not a header; turn 3 has neither.
+        second, reply = self.marked_conversation("keyword")
+        self.assertEqual(self.session().route.get(routing.SENSITIVE_TAINT_KEY), "keyword")
+        FakeOllama.reply = [{"type": "text", "text": "three"}], "end_turn"
+        (code, got), _ = self.turn(second, reply, "continue")
+        self.assertEqual(code, 200, got)
+        sent = FakeOllama.seen[-1][1]
+        self.assertEqual((sent["model"], [t["name"] for t in sent["tools"]]), (QWEN4, ["Read"]))   # no shell
+        self.assertEqual(self.cloud, [])
+
+    def test_the_taint_survives_a_rebuild(self):
+        # Finding 6 (c): the client compacts the history (Registry.rebuild); the rebuilt conversation keeps the mark.
+        second, reply = self.marked_conversation("flag")
+        old = self.session()
+        third = {**second, "messages": second["messages"] + [{"role": "assistant", "content": reply},
+                                                             {"role": "user", "content": "continue"}]}
+        compacted = {**third, "messages": [{"role": "user", "content": "Summary."}] + third["messages"][-2:]}
+        FakeOllama.reply = [{"type": "text", "text": "three"}], "end_turn"
+        code, got = self.status_of(compacted)
+        self.assertEqual(code, 200, got)
+        self.assertIsNot(self.session(), old)                           # rebuilt
+        self.assertEqual(self.session().route.get(routing.SENSITIVE_TAINT_KEY), "flag")
+        sent = FakeOllama.seen[-1][1]
+        self.assertEqual((sent["model"], [t["name"] for t in sent["tools"]]), (QWEN4, ["Read"]))
+        self.assertEqual(self.cloud, [])
+
+    def fork(self):
+        """Turn 3: unmarked, in another band window (x-cortados-band: R2), which forks the conversation."""
+        second, reply = self.marked_conversation("flag")
+        count = len(FakeOllama.seen)
+        FakeOllama.reply = [{"type": "text", "text": "three"}], "end_turn"
+        (code, got), _ = self.turn(second, reply, "continue", {routing.BAND_HEADER: "R2"})
+        return code, got, count
+
+    def test_a_fork_with_no_local_model_for_it_is_refused_never_cloud(self):
+        # Finding 1 / 6 (d): no sensitive model on the node, so the marked history has nowhere local to go.
+        self.configure(heretic=False)
+        code, got, count = self.fork()
+        self.assertEqual(code, 400, got)
+        self.assertIn("marked sensitive", got["error"]["message"])
+        self.assertEqual(self.cloud, [])                                 # no cloud backend was ever opened
+        self.assertEqual(len(FakeOllama.seen), count)                   # nor anything sent locally
+        self.assertEqual(len(self.reg.sessions), 1)                     # the original conversation is untouched
+
+    def test_a_fork_goes_to_the_sensitive_model_and_keeps_the_mark(self):
+        code, got, count = self.fork()
+        self.assertEqual(code, 200, got)
+        self.assertEqual(self.cloud, [])
+        sent = FakeOllama.seen[-1][1]
+        self.assertEqual(len(FakeOllama.seen), count + 1)
+        self.assertEqual(sent["model"], HERETIC)                         # the node's sensitive model
+        self.assertNotIn("Bash", [t["name"] for t in sent.get("tools") or []])
+        forked = [s for s in self.reg.sessions.values() if s.route.get(server.ASKED_WINDOW_KEY)]
+        self.assertEqual(len(forked), 1)
+        self.assertEqual(forked[0].route.get(routing.SENSITIVE_TAINT_KEY), "flag")
+
+
+class PickLocalTaintTests(test_provider_local.LocalHarness):
+    """Finding 3 / 6 (e): a `cortados@local:<model>` route pick whose turn 2 is marked sensitive keeps read-and-plan
+    for every later turn: no shell and no delegation (start_task / route_task run on cloud models)."""
+    MODEL = "cortados@local:qwen-27b"
+    HOOKED = {"x-cortados-boundary-hook": "1", "X-Claude-Code-Session-Id": "6a1d0c3e-local-taint"}
+
+    def setUp(self):
+        super().setUp()
+        self.reg.local_recheck = lambda b, route: (_ for _ in ()).throw(AssertionError("a pick is not rescored"))
+        self.selects = []
+
+        def select(core_, **kw):
+            self.selects.append(kw)
+            return {"router": "x", "error": "no cloud route in this test"}
+        select_patch = patch.object(routing.execution_routing, "select", select)
+        select_patch.start()
+        self.addCleanup(select_patch.stop)
+
+    def post_turn(self, body, headers=None):
+        return self.post(body, headers={**self.HOOKED, **(headers or {})})
+
+    def offered(self):
+        return {t["name"] for t in FakeOllama.seen[-1][1].get("tools") or []}
+
+    def test_a_later_unmarked_turn_has_no_shell_and_no_delegation(self):
+        from cortados_router.provider import effect_boundary
+        forbidden = {"Bash"} | set(effect_boundary.DELEGATION_TOOLS)
+        names = ["Read", "Grep", "Bash"] + sorted(effect_boundary.DELEGATION_TOOLS)
+        first = {"model": self.MODEL, "max_tokens": 256, "system": "You are Claude Code.",
+                 "tools": [{"name": n, "description": n, "input_schema": {"type": "object", "properties": {}}}
+                           for n in names],
+                 "messages": [{"role": "user", "content": "plan the release"}]}
+        FakeOllama.reply = [{"type": "tool_use", "id": "toolu_node_own", "name": "Read",
+                             "input": {"file_path": "/tmp/notes.md"}}], "tool_use"
+        got = self.post_turn(first)
+        self.assertTrue(forbidden <= self.offered())                    # turn 1: the orchestrator profile
+        second = {**first, "messages": first["messages"] + [
+            {"role": "assistant", "content": got["content"]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": got["content"][0]["id"],
+                                          "content": "notes"}]}]}
+        FakeOllama.reply = [{"type": "text", "text": "two"}], "end_turn"
+        got = self.post_turn(second, {"x-cortados-local": "sensitive"})
+        self.assertEqual(self.offered() & forbidden, set())             # turn 2, marked
+        third = {**second, "messages": second["messages"] + [{"role": "assistant", "content": got["content"]},
+                                                             {"role": "user", "content": "now start the tasks"}]}
+        FakeOllama.reply = [{"type": "text", "text": "three"}], "end_turn"
+        self.post_turn(third)                                           # turn 3: no header, no keyword
+        self.assertEqual(self.offered() & forbidden, set())
+        self.assertEqual(len(self.reg.sessions), 1)
+        self.assertEqual(self.selects, [])                              # never routed to a cloud model either
 
 
 if __name__ == "__main__":

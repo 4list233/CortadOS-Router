@@ -3134,11 +3134,22 @@ def _stamp_sensitivity(r: dict[str, Any], sensitive: str | None) -> dict[str, An
     return out
 
 
-# #183 review round 4: sensitivity belongs to the conversation, not to one turn. Once any turn of a local-bound
-# conversation is marked, its history holds that turn's text, so every later turn is treated as marked too, whatever
-# its own header or keywords say: the conversation's route keeps the first detector here (server._turn_sensitivity),
-# and the continuation reroute and the effect-boundary profile read it. Never cleared while the conversation lives.
+# #183 review round 4: sensitivity belongs to the conversation, not to one turn. Once any turn of a local conversation
+# (automatically bound, or a local route pick: review round 5) is marked, its history holds that turn's text, so every
+# later turn is treated as marked too, whatever its own header or keywords say: the conversation's route keeps the
+# first detector here (server._turn_sensitivity), and the continuation reroute and the effect-boundary profile read it.
+# A conversation opened from its history (a fork into another band window or pick, a re-open, a move) inherits it
+# (inherited_sensitivity; server._open_conversation `inherited`). Never cleared while the conversation lives, also when
+# the mark was a detector's doubt ("unknown"): fail closed.
 SENSITIVE_TAINT_KEY = "sensitive_taint"
+
+
+def inherited_sensitivity(r: dict[str, Any] | None) -> str | None:
+    """The sensitivity mark a conversation's route carries for its whole history: the taint a marked later turn left
+    (SENSITIVE_TAINT_KEY), else the opening turn's own detector (sensitive_notice.DETECTOR_KEY, "unknown" included),
+    else None. A conversation opened from that history is routed as marked."""
+    r = r or {}
+    return r.get(SENSITIVE_TAINT_KEY) or r.get(sensitive_notice.DETECTOR_KEY) or None
 
 
 def conversation_sensitivity(r: dict[str, Any], sensitive: str | None) -> str | None:
@@ -3153,7 +3164,12 @@ def conversation_sensitivity(r: dict[str, Any], sensitive: str | None) -> str | 
 def taint_route(r: dict[str, Any], sensitive: str | None) -> dict[str, Any] | None:
     """The route with the conversation's taint recorded for this turn's verdict, or None when nothing changes (no
     mark, or the same one kept). A positive detector replaces an earlier "unknown". The cloud re-route permission
-    (CLOUD_REROUTE_OK) is dropped: it held only while every turn was cleared."""
+    (CLOUD_REROUTE_OK) is dropped: it held only while every turn was cleared.
+
+    Fail closed (#183 review round 5): "unknown" (a detector that could not answer: an unreadable keyword list or
+    local config) taints too, and permanently, even when the doubt was transient and the next turn's detectors answer
+    again. The turn whose text could not be checked stays in the history, so doubt counts for the whole
+    conversation."""
     kept = r.get(SENSITIVE_TAINT_KEY)
     if sensitive is None or kept == sensitive or (kept not in (None, "unknown") and sensitive == "unknown"):
         return None

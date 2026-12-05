@@ -4247,14 +4247,21 @@ class Handler(BaseHTTPRequestHandler):
 
     def _open_conversation(self, turn, body: dict[str, Any], wire: Wire, *, one_shot: bool, floor: float | None,
                            scope: str | None, pick: "routing.Pick | None" = None, also_exclude: str | None = None,
-                           seed: list | None = None, failed: "tuple[dict, BackendUnavailable] | None" = None):
+                           seed: list | None = None, failed: "tuple[dict, BackendUnavailable] | None" = None,
+                           inherited: str | None = None):
         """Route and open a new conversation (or a one-shot) for `turn`: the session, or None when the request was
         refused (the answer is sent). `pick`: the request's route pick or band window (routing.route_pick), already
         validated by _messages: its window clamps S1's band, a model set restricts the candidates.
         `seed`: a fork's inherited history as a transcript (Fork; Registry.new).
         `also_exclude`: a model to keep the route off on top of the client's x-cortados-exclude-model (a local model
         whose node cannot hold the request: the caller's re-route).
-        `failed`: the route whose backend did not start, and why: this call is its one further attempt (#198)."""
+        `failed`: the route whose backend did not start, and why: this call is its one further attempt (#198).
+        `inherited`: the sensitivity mark of the conversation whose history this one is opened from
+        (routing.inherited_sensitivity; #183 review round 5). The request is routed as marked (the x-cortados-local:
+        sensitive flag), and the new conversation must stay on this machine: a local route keeps the mark
+        (routing.SENSITIVE_TAINT_KEY), any other route is refused before anything is opened
+        (_sensitive_history_refused), never the cloud with a notice. A sub/ pin, the person's own choice of model,
+        is left to its pin."""
         reg = self.server.registry
         route = backend = None
         if one_shot:                                    # before routing, as a conversation's: no quota reserved yet
@@ -4282,6 +4289,8 @@ class Handler(BaseHTTPRequestHandler):
             local, valid = _local_header(self.headers)
             if not valid:
                 return self._error(400, "invalid_request_error", _LOCAL_BAD, wire)
+            if inherited:                               # the history carries a marked turn: routed as marked
+                local = "sensitive"
             workload = routing.workload_hint(self.headers.get(routing.WORKLOAD_HEADER))   # unknown: logged, ignored
             try:
                 route_fn = reg.router if one_shot else reg.route_new
@@ -4334,6 +4343,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(503, "overloaded_error", f"cortados: {route['error']}", wire,
                                    reason="no route of the route pick is available" if route.get("pick_refused") else
                                    "no route is available")
+            if inherited:
+                if route.get("local") and str(route.get("provider") or "").startswith(local_lane.LANE_PREFIX):
+                    route = {k: v for k, v in route.items() if k != local_lane.CLOUD_REROUTE_OK}
+                    route[routing.SENSITIVE_TAINT_KEY] = inherited
+                elif not _any_window(route):
+                    if not one_shot:
+                        reg.release_opening()           # route_new's reservation: nothing is opened on this route
+                    elif backend is not None:
+                        reg.release_transient(backend)
+                    return self._sensitive_history_refused(wire, route.get("route_id"), inherited)
             # A degraded fallback is a warning (#132: at INFO, an hour of 98 % degraded calls went unnoticed).
             logger.log(logging.WARNING if route.get("degraded") else logging.INFO, "route %s: %s/%s band %s%s",
                        route["route_id"], route["provider"], route["model"], route["band"],
@@ -4380,7 +4399,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._open_conversation(
                 turn, dict(body, _no_vendor_lanes=True, **{routing.AVOID_LANE_KEY: _route_lane(route)}), wire,
                 one_shot=one_shot, floor=floor, scope=scope, pick=pick, also_exclude=also_exclude, seed=seed,
-                failed=(route, exc))
+                failed=(route, exc), inherited=inherited)
         except BridgeError as exc:                  # the backend refused to start (version pin, isolation, login)
             logger.warning("backend start failed: %s", exc)
             return self._error(502, "api_error", str(exc), wire, reason=failure_diagnostic(exc))
@@ -4495,18 +4514,21 @@ class Handler(BaseHTTPRequestHandler):
                 session.history.append(anthropic_wire.reply_fingerprint(blocks))
 
             bind_reason = route.get("bind_reason")
-            if not route.get("pinned"):
-                # This turn's mark, or any earlier turn's (the conversation's taint, #183 review round 4).
+            if not route.get("pinned") or route.get(routing.PICK_LOCAL_KEY):
+                # This turn's mark, or any earlier turn's (the conversation's taint, #183 review rounds 4 and 5), kept
+                # on the route under this turn lock. A sub/ pin is the person's own choice of model and keeps its
+                # per-turn semantics.
                 sensitive = self._turn_sensitivity(session, body, wire)
                 route = session.route or {}
-                bind_reason = routing._stamp_sensitivity(route, sensitive).get("bind_reason")
-            if route.get(routing.PICK_LOCAL_KEY):
-                # A local route pick (step 8): the profile is decided per turn, so a later turn a sensitivity detector
-                # marks is read-and-plan only (E5), whatever the opener was. A malformed x-cortados-local header
-                # counts as the flag: the stricter choice.
-                local_hdr, valid = _local_header(self.headers)
-                bind_reason, _detector = routing.pick_local_reason(wire.routing_body(body),
-                                                                   local_hdr if valid else "sensitive")
+                if route.get(routing.PICK_LOCAL_KEY):
+                    # A local route pick (step 8): once any turn is marked, read-and-plan only (E5) for the rest of the
+                    # conversation, so no later turn can hand the marked history to start_task / route_task (cloud
+                    # models). A malformed x-cortados-local header counts as the flag (_turn_sensitivity); a detector
+                    # that cannot answer ("unknown") counts too, the stricter choice (routing.pick_local_reason).
+                    bind_reason = (effect_boundary.PICK_LOCAL_REASON if sensitive is None
+                                   else effect_boundary.PICK_LOCAL_SENSITIVE_REASON)
+                else:
+                    bind_reason = routing._stamp_sensitivity(route, sensitive).get("bind_reason")
             try:
                 outcome = local_lane.serve(self, body, local["node"], local["model"], echo_model=turn.model,
                                            reply=reply, auto_routed=not route.get("pinned"),
@@ -4559,17 +4581,20 @@ class Handler(BaseHTTPRequestHandler):
             session.lock.release()
         return outcome
 
-    def _turn_sensitivity(self, session: "LocalSession", body: dict[str, Any], wire: Wire) -> str | None:
-        """The sensitivity of this turn of an automatically bound local conversation, as the conversation's: this
-        turn's detectors (routing.request_sensitivity; a malformed x-cortados-local header counts as the flag), joined
-        with every earlier turn's mark kept on the route (routing.SENSITIVE_TAINT_KEY, #183 review round 4). A mark is
-        persisted on the session's route before anything else reads it, so a later unmarked turn still stays local
-        (no continuation reroute) and keeps the sensitive effect-boundary profile."""
+    def _turn_sensitivity(self, session: "LocalSession", body: dict[str, Any], wire: Wire, *,
+                          persist: bool = True) -> str | None:
+        """The sensitivity of this turn of a local conversation (automatically bound, or a local route pick), as the
+        conversation's: this turn's detectors (routing.request_sensitivity; a malformed x-cortados-local header counts
+        as the flag), joined with every earlier turn's mark kept on the route (routing.SENSITIVE_TAINT_KEY, #183 review
+        round 4). With `persist` (only under the conversation's turn lock, review round 5) a mark is kept on the
+        session's route before anything else reads it, so a later unmarked turn still stays local (no continuation
+        reroute) and keeps the sensitive effect-boundary profile. Without it nothing is written: a check made before
+        the lock (the continuation re-check's refusal), for a turn that is then refused unsent."""
         route = session.route or {}
         local_hdr, valid = _local_header(self.headers)
         sensitive = routing.request_sensitivity(wire.routing_body(body), route, local_hdr if valid else "sensitive")
         tainted = routing.taint_route(route, sensitive)
-        if tainted is not None:
+        if tainted is not None and persist:
             logger.info("route %s: turn marked %s; the conversation stays sensitive", route.get("route_id"),
                         sensitive_notice.detector(sensitive))
             session.route = route = tainted
@@ -4615,6 +4640,22 @@ class Handler(BaseHTTPRequestHandler):
             "outside it (or could not be checked), so it needs a cloud model; it was not sent. Start a new "
             "conversation (it is routed again) or pin a cloud model with sub/<model>."),
             headers={"x-should-retry": "false"})
+
+    def _sensitive_history_refused(self, wire: Wire, rid: Any, detector: str) -> None:
+        """#183 review round 5: a conversation opened from the history of one a sensitivity detector marked (a fork into
+        another band window or route pick, a re-open, a move) found no route on this machine. That history holds the
+        marked turn, so it is refused (400, `x-should-retry: false`), as a failed continuation of a sensitive local
+        conversation is (_local_continuation_refused), never sent to the cloud with a notice. Logs the route id and
+        the detector category only."""
+        logger.warning("route %s: history marked %s has no local route; refused, not sent to the cloud", rid,
+                       sensitive_notice.detector(detector))
+        self._note_refusal(400, "invalid_request_error",
+                           reason="a conversation carrying a sensitive-marked history found no local route")
+        self._json(400, wire.error_json(
+            "invalid_request_error",
+            "cortados: this conversation's history includes a turn marked sensitive, so it stays on this machine, and "
+            "no local model can take it now; it was not sent. Continue in the conversation's own model and band, or "
+            "start a new conversation."), headers={"x-should-retry": "false"})
 
     def _move_off_api(self, old: "ApiSession", turn, body: dict[str, Any], wire: Wire, *, floor: float | None,
                       scope: str | None, pick: "routing.Pick | None", cause: str | None = None,
@@ -4666,8 +4707,11 @@ class Handler(BaseHTTPRequestHandler):
                         return self._error(400, "invalid_request_error", f"cortados: the history cannot be replayed: "
                                            f"{exc}", wire, reason="the request does not parse on this wire")
                     old_rid = (old.route or {}).get("route_id")
+                    # Re-read under the old conversation's lock (#183 review round 5): a turn marked meanwhile keeps
+                    # this history on the machine, or refused.
                     new = self._open_conversation(turn, open_body, wire, one_shot=False, floor=floor, scope=scope,
-                                                  pick=pick, seed=seed)
+                                                  pick=pick, seed=seed,
+                                                  inherited=routing.inherited_sensitivity(old.route))
                     if new is None:
                         return None                     # refused; the answer is sent, the old binding kept
                     # The old binding goes first (#169): from here on only the new conversation holds this history,
@@ -5372,7 +5416,11 @@ class Handler(BaseHTTPRequestHandler):
         except LostSession as exc:
             return self._error(409, "invalid_request_error", str(exc), wire)
         open_body, reopen_seed = body, None
+        # #183 review round 5: a conversation opened from another's history (the fork below, the re-open) carries that
+        # conversation's sensitivity mark, so a marked turn in the history never reaches the cloud through it.
+        inherited = None
         if rebuild is not None and self._vendor_lane_retired(rebuild.session):
+            inherited = routing.inherited_sensitivity(rebuild.session.route)
             # R2 finding 3: an automatic vendor conversation whose lane is now off (or its configuration invalid) is
             # never rebuilt on that lane (that would 503 forever): it is opened afresh through the router, vendor and
             # local lanes excluded, with its whole history as the seed. A pin keeps its error (Registry._new).
@@ -5403,6 +5451,7 @@ class Handler(BaseHTTPRequestHandler):
                                reason="the band window or route pick is invalid")
         seed = None
         if fork_of is not None:
+            inherited = routing.inherited_sensitivity(fork_of.route)
             try:
                 seed = anthropic_wire.rebuild_transcript(wire.history_messages(body))
             except (wire.WireError, RecursionError) as exc:
@@ -5421,7 +5470,7 @@ class Handler(BaseHTTPRequestHandler):
         findable = seed is not None
         if session is None:
             session = self._open_conversation(turn, open_body, wire, one_shot=one_shot, floor=floor, scope=scope,
-                                              pick=pick, seed=seed)
+                                              pick=pick, seed=seed, inherited=inherited)
             fork_hold.close()                           # published (or refused): an identical request may look again
             if session is None:
                 return                                  # refused; the answer is sent
@@ -5429,7 +5478,10 @@ class Handler(BaseHTTPRequestHandler):
             why = self._local_continuation_why(session, body, wire)
             if why is not None:
                 # This turn's mark or an earlier turn's (the conversation's taint): sensitive history never moves.
-                sensitive = self._turn_sensitivity(session, body, wire)
+                # Read only (no turn lock is held here, review round 5): a refused turn is never sent, and the move
+                # re-reads the taint under the old conversation's lock (_move_off_lane), so a concurrent marked turn
+                # is not missed.
+                sensitive = self._turn_sensitivity(session, body, wire, persist=False)
                 route = session.route or {}
                 if (effect_boundary.profile_for(route.get("bind_reason")) != effect_boundary.COST
                         or sensitive is not None):
@@ -5491,7 +5543,8 @@ class Handler(BaseHTTPRequestHandler):
                               **{routing.NO_LOCAL_KEY: True})
             retry_seed = anthropic_wire.rebuild_transcript(wire.history_messages(body)) if turn.history else seed
             session = self._open_conversation(turn, retry_body, wire, one_shot=one_shot, floor=floor, scope=scope,
-                                              pick=pick, seed=retry_seed)
+                                              pick=pick, seed=retry_seed,
+                                              inherited=inherited or routing.inherited_sensitivity(failed_route))
             if session is None:
                 return
             old_rid, new_rid = failed_route.get("route_id"), (session.route or {}).get("route_id")
@@ -5535,7 +5588,7 @@ class Handler(BaseHTTPRequestHandler):
                        else "answered the opening turn with an HTTP 5xx before any byte reached the client")
             bound = session.route or {}
             session = self._open_conversation(turn, body, wire, one_shot=one_shot, floor=floor, scope=scope,
-                                              pick=pick, seed=seed,
+                                              pick=pick, seed=seed, inherited=inherited,
                                               also_exclude=str((moved.get("model") or {}).get("id") or ""))
             if session is None:
                 return
