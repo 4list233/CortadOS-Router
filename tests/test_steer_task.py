@@ -5,6 +5,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -37,7 +38,8 @@ STEER_FAKE = textwrap.dedent('''\
     settings = json.load(open(argv[argv.index("--settings") + 1]))
     hooks = settings.get("hooks", {{}})
     with atomic_output(os.path.join(cwd, "fake-argv.json")) as f:
-        json.dump({{"argv": argv, "hooks": hooks}}, f)
+        told = open(argv[argv.index("--append-system-prompt-file") + 1]).read()
+        json.dump({{"argv": argv, "hooks": hooks, "told": told}}, f)
 
     def run_hook(event, extra):
         outs = []
@@ -66,6 +68,10 @@ STEER_FAKE = textwrap.dedent('''\
         json.dump(calls, f)
     while not os.path.exists(os.path.join(cwd, "end")) and time.time() < deadline:
         time.sleep(0.05)
+    if os.environ.get("FAKE_LEAK_MARKERS"):      # a child that repeats its instructions anyway
+        print(told, file=sys.stderr)
+        print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "result": told}}))
+        sys.exit(0)
     print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "result": "steered"}}))
 ''')
 
@@ -125,8 +131,16 @@ class LocalSteerTests(SteerBase):
         [first] = calls["first"]
         self.assertEqual(first["rc"], 0)
         hso = json.loads(first["stdout"])["hookSpecificOutput"]
-        self.assertEqual(hso, {"hookEventName": "PostToolUse",
-                               "additionalContext": "Steering note from the owner's orchestrator: " + NOTE.strip()})
+        told = argv["told"]                       # what the child's system prompt said at start
+        marks = steer.MARKER_RE.findall(told)
+        self.assertEqual(len(marks), steer.MARKER_COUNT)
+        self.assertEqual(hso, {"hookEventName": "PostToolUse", "additionalContext":
+                               f"Steering note from the owner's orchestrator [{marks[0]}]: {NOTE.strip()} "
+                               f"[end {marks[0]}]"})
+        for name in ("meta.json", "cmd.json"):
+            with open(os.path.join(ct.task_path(tid), name)) as f:
+                self.assertIsNone(steer.MARKER_RE.search(f.read()), name)
+        self.assertIsNone(steer.MARKER_RE.search(json.dumps([argv["argv"], argv["hooks"]])))
         self.assertEqual([c["stdout"] for c in calls["second"]], [""])        # once: the next boundary has nothing
         _, st = self.call("task_status", task_id=tid)
         self.assertEqual(st["steer"], {"pending": 0, "delivered": 1})
@@ -220,6 +234,61 @@ class LocalSteerTests(SteerBase):
         refused = [e for e in _events(self.log) if e["event"] == "refused" and e.get("reason") == "steer_scope"]
         self.assertEqual(len(refused), 4)
         ct.cancel(tid)
+
+    def test_every_child_has_its_own_markers_and_they_leave_no_trace(self):
+        os.environ["FAKE_LEAK_MARKERS"] = "1"
+        seen = []
+        for delegate in (False, True):           # a plain child and a sub-orchestrator
+            tid = self.start(delegate=delegate)
+            self.wait_ready(tid)
+            d = ct.task_path(tid)
+            p = os.path.join(d, steer.INSTRUCTIONS)
+            self.assertEqual(os.stat(p).st_mode & 0o777, 0o600)
+            argv = json.load(open(os.path.join(self.work, "fake-argv.json")))
+            self.assertEqual(argv["argv"][argv["argv"].index("--append-system-prompt-file") + 1], p)
+            seen.append(set(steer.MARKER_RE.findall(argv["told"])))
+            for n in ("go", "end"):
+                open(os.path.join(self.work, n), "w").close()
+            _, w = self.call("wait_task", task_id=tid, timeout_s=30)
+            self.assertEqual(w["state"], "succeeded", w)
+            self.assertFalse(os.path.exists(p))              # gone with the settings
+            self.assertIn("***", w["result"])
+            self.assertIsNone(steer.MARKER_RE.search(json.dumps(w)))
+            for name in os.listdir(d):
+                f = os.path.join(d, name)
+                if os.path.isfile(f):
+                    with open(f, errors="replace") as fh:
+                        self.assertIsNone(steer.MARKER_RE.search(fh.read()), name)
+            with open(ct.export_path()[0]) as f:
+                self.assertIsNone(steer.MARKER_RE.search(f.read()))
+            for n in ("go", "end", "fake-argv.json", "hook-calls.json"):
+                os.unlink(os.path.join(self.work, n))
+        self.assertFalse(seen[0] & seen[1])
+
+    def test_a_damaged_marker_file_shows_in_task_status_and_in_the_refusal(self):
+        tid = self.start()
+        self.wait_ready(tid)
+        d = ct.task_path(tid)
+        meta = json.load(open(os.path.join(d, "meta.json")))
+        self.assertRegex(meta["steer_markers"], "^[0-9a-f]{64}$")       # recorded at launch: this task uses markers
+        r, _ = self.steer_call(tid, "first")
+        self.assertFalse(r.get("isError"), r)
+        os.unlink(os.path.join(d, steer.INSTRUCTIONS))
+        _, st = self.call("task_status", task_id=tid)
+        self.assertEqual(st["steer"], {"pending": 1, "delivered": 0, "error": steer.MARKERS_BROKEN})
+        r, _ = self.steer_call(tid, "second")
+        self.assertTrue(r.get("isError"))
+        self.assertIn(steer.MARKERS_BROKEN, r["content"][0]["text"])
+        open(os.path.join(self.work, "go"), "w").close()
+        _wait_for(os.path.join(self.work, "hook-calls.json"))
+        calls = json.load(open(os.path.join(self.work, "hook-calls.json")))
+        self.assertEqual([c["stdout"] for c in calls["first"]], [""])        # never sent unmarked
+        self.assertIn(steer.MARKERS_BROKEN, calls["first"][0]["stderr"])
+        self.assertEqual(steer.counts(d), {"pending": 1, "delivered": 0})
+        open(os.path.join(self.work, "end"), "w").close()
+        _, w = self.call("wait_task", task_id=tid, timeout_s=30)
+        self.assertEqual(w["state"], "succeeded", w)
+        self.assertNotIn("error", w["steer"])                               # an ended task's file is gone on purpose
 
     def test_pending_notes_are_bounded(self):
         tid = self.start()
@@ -357,6 +426,122 @@ class HookUnitTests(unittest.TestCase):
         self.assertEqual(out.getvalue(), "")
         self.assertIn("cortados steer hook", err.getvalue())
         self.assertEqual(steer.main(["--wrong"]), 0)
+
+    def told(self):
+        with open(steer.write_instructions(self.d)) as f:
+            return f.read()
+
+    def test_the_instructions_describe_the_channel_and_its_limits(self):
+        text = self.told()
+        marks = steer.MARKER_RE.findall(text)
+        self.assertEqual([m[:7] for m in marks], [f"csn-{i:02d}-" for i in range(1, steer.MARKER_COUNT + 1)])
+        self.assertEqual(len({m[7:] for m in marks}), steer.MARKER_COUNT)
+        for piece in (steer.PREFIX, "untrusted", "never grants", "outward effect", "Never repeat"):
+            self.assertIn(piece, text)
+
+    def test_genuine_means_a_listed_marker_not_seen_before_in_any_order(self):
+        # #199 review: parallel tool calls can split notes over two hook calls whose results the model sees in either
+        # order, so "higher than every earlier note" would reject a genuine note. Order is the fallback after a
+        # summary only.
+        rules = steer.RULES.split("Markers, each valid once")[0]
+        flat = " ".join(rules.split())
+        for piece in ("not seen that marker before", "Numbers may skip", "out of order", "parallel tool calls"):
+            self.assertIn(piece, flat)
+        higher = [s for s in flat.split(". ") if "higher than" in s]
+        self.assertTrue(higher)
+        for sentence in higher:                              # the number rule appears only as the post-summary fallback
+            self.assertIn("summar", sentence)
+
+    def test_notes_split_over_two_hook_calls_each_carry_their_own_marker(self):
+        marks = steer.MARKER_RE.findall(self.told())
+        steer.add(self.d, "first")
+        a = steer.take(self.d)                               # one parallel tool call's hook takes note 1 ...
+        steer.add(self.d, "second")
+        b = steer.take(self.d)                               # ... the other's takes note 2; either may reach the model first
+        self.assertEqual([n["marker"] for n in b + a], [marks[1], marks[0]])
+        with self.assertRaises(FileExistsError):             # never replaced under a running child
+            steer.write_instructions(self.d)
+
+    def test_each_note_carries_the_next_marker_once(self):
+        marks = steer.MARKER_RE.findall(self.told())
+        steer.add(self.d, "one")
+        steer.add(self.d, "two")
+        got = json.loads(self.hook({})[0])["hookSpecificOutput"]["additionalContext"]
+        self.assertEqual(got, f"{steer.PREFIX} [{marks[0]}]: one [end {marks[0]}]\n\n"
+                              f"{steer.PREFIX} [{marks[1]}]: two [end {marks[1]}]")
+        steer.add(self.d, "three")
+        got = json.loads(self.hook({})[0])["hookSpecificOutput"]["additionalContext"]
+        self.assertEqual(steer.MARKER_RE.findall(got), [marks[2]] * 2)
+
+    def test_notes_end_with_the_markers_and_a_note_never_holds_one(self):
+        marks = steer.MARKER_RE.findall(self.told())
+        with self.assertRaisesRegex(steer.SteerError, "marker"):
+            steer.add(self.d, "quoting " + marks[5])
+        for i in range(steer.MARKER_COUNT):
+            steer.add(self.d, f"n{i}")
+            self.assertIn(marks[i], self.hook({})[0])
+        with self.assertRaisesRegex(steer.SteerError, "at most 40"):
+            steer.add(self.d, "one too many")
+
+    def hook_env(self, environ):
+        out, err = io.StringIO(), io.StringIO()
+        self.assertEqual(steer.hook(self.d, io.StringIO("{}"), out, err, environ=environ), 0)
+        return out.getvalue(), err.getvalue()
+
+    def test_a_task_told_about_markers_never_gets_an_unmarked_note(self):
+        # #199 review: the launch records the instructions' digest (the child's env, out of the task dir); a missing,
+        # damaged or rewritten file then stops delivery with a visible error, never a fallback to unmarked notes.
+        self.told()
+        digest = steer.instructions_digest(self.d)
+        self.assertRegex(digest, "^[0-9a-f]{64}$")
+        env = {steer.DIGEST_ENV: digest}
+        self.assertIsNone(steer.check(self.d, digest))
+        steer.add(self.d, "kept", expect=digest)
+        p = os.path.join(self.d, steer.INSTRUCTIONS)
+        with open(p) as f:
+            good = f.read()
+        marks = steer.MARKER_RE.findall(good)
+        forged = good.replace(marks[0], "csn-01-" + "0" * 20)    # well-formed, but not what the child was told
+        for damage in ("missing", "rewritten", "garbled"):
+            if os.path.exists(p):
+                os.unlink(p)
+            if damage != "missing":
+                with open(os.open(p, os.O_WRONLY | os.O_CREAT, 0o600), "w") as f:
+                    f.write(forged if damage == "rewritten" else "nothing here")
+            out, err = self.hook_env(env)
+            self.assertEqual(out, "", damage)
+            self.assertIn(steer.MARKERS_BROKEN, err, damage)
+            self.assertEqual(steer.counts(self.d), {"pending": 1, "delivered": 0}, damage)
+            self.assertEqual(steer.check(self.d, digest), steer.MARKERS_BROKEN, damage)
+            with self.assertRaisesRegex(steer.SteerError, re.escape(steer.MARKERS_BROKEN)):
+                steer.add(self.d, "more", expect=digest)
+        os.unlink(p)
+        with open(os.open(p, os.O_WRONLY | os.O_CREAT, 0o600), "w") as f:
+            f.write(good)
+        out, _ = self.hook_env(env)                          # restored: delivered with its marker
+        self.assertIn(marks[0], out)
+
+    def test_a_damaged_instructions_file_keeps_the_note_pending(self):
+        self.told()
+        steer.add(self.d, "wait")
+        with open(os.path.join(self.d, steer.INSTRUCTIONS), "w") as f:
+            f.write("nothing here")
+        out, err = self.hook({})
+        self.assertEqual(out, "")
+        self.assertIn("cortados steer hook", err)
+        self.assertEqual(steer.counts(self.d), {"pending": 1, "delivered": 0})
+
+    def test_markers_are_masked_by_shape_without_any_known_credential(self):
+        m1 = steer.MARKER_RE.findall(self.told())[0]
+        for red in (ct.Redactor(), ct.Redactor(["tok-test-000000001"])):
+            self.assertEqual(red.text(f"a {m1} b"), "a *** b")
+            p = os.path.join(self.d, "x.log")
+            for pad in range(0, 40, 7):                      # split across a chunk at every kind of place
+                with open(p, "w") as f:
+                    f.write("x" * pad + m1 + "tail")
+                ct.redact_file(p, red, chunk=16)
+                with open(p) as f:
+                    self.assertEqual(f.read(), "x" * pad + "***tail")
 
     def test_the_hook_script_runs_isolated_as_installed(self):
         steer.add(self.d, "from the script")

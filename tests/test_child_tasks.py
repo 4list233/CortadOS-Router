@@ -84,6 +84,9 @@ FAKE = textwrap.dedent('''\
                    "claudecode": os.environ.get("CLAUDECODE"),
                    "headers": os.environ.get("ANTHROPIC_CUSTOM_HEADERS"),
                    "pythonpath": os.environ.get("PYTHONPATH"), "pid": os.getpid(),
+                   "told_sha": (lambda p: p and __import__("hashlib").sha256(open(p, "rb").read()).hexdigest())(
+                       sys.argv[sys.argv.index("--append-system-prompt-file") + 1]
+                       if "--append-system-prompt-file" in sys.argv else None),
                    "settings": (lambda p: p and {{"mode": os.stat(p).st_mode & 0o777, "body": json.load(open(p))}})(
                        sys.argv[sys.argv.index("--settings") + 1] if "--settings" in sys.argv else None),
                    "mcp": (lambda p: p and json.load(open(p)))(
@@ -91,7 +94,9 @@ FAKE = textwrap.dedent('''\
                    "env": {{k: os.environ.get(k) for k in ("CORTADOS_PROVIDER_TOKEN", "CORTADOS_PROVIDER_URL",
                            "CORTADOS_PROVIDER_TOKEN_FILE", "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_MODEL",
                            "ANTHROPIC_DEFAULT_OPUS_MODEL", "CLAUDE_CONFIG_DIR", "ANTHROPIC_BASE_URL",
-                           "ANTHROPIC_AUTH_TOKEN", "HOME", "PATH", "ENABLE_TOOL_SEARCH")}}}}, f)
+                           "ANTHROPIC_AUTH_TOKEN", "HOME", "PATH", "ENABLE_TOOL_SEARCH",
+                           "CLAUDE_CODE_BRIDGE_PROMPT_SHA256", "CLAUDE_CODE_BRIDGE_MCP_CARRIER",
+                           "CORTADOS_STEER_MARKERS_SHA256")}}}}, f)
     publish_ready()
     if mode == "sleep":
         time.sleep(60)
@@ -3117,6 +3122,24 @@ class ChildTaskTests(ChildTaskBase):
         self.assertIn("--chrome", a)
         self.assertNotIn("--no-chrome", a)
 
+    def test_bridge_variables_never_reach_a_child_and_the_marker_digest_does(self):
+        # #199 review: a requester running inside a provider-bridged Claude Code session must not hand the bridge's
+        # prompt digest or MCP carrier to its child; every child gets its own steering-marker digest instead.
+        os.environ.update({"CLAUDE_CODE_BRIDGE_PROMPT_SHA256": "0" * 64, "CLAUDE_CODE_BRIDGE_MCP_CARRIER": "carrier",
+                           "CORTADOS_STEER_MARKERS_SHA256": "f" * 64})
+        for chrome in (False, True):
+            tid = self.start(**({"chrome": True} if chrome else {}))
+            d = ct.task_path(tid)
+            _, w = self.call("wait_task", task_id=tid, timeout_s=30)
+            self.assertEqual(w["state"], "succeeded", w)
+            seen = _load(os.path.join(self.work, "fake-argv.json"))
+            digest = seen["told_sha"]               # the instructions file the child read at start
+            self.assertRegex(digest or "", "^[0-9a-f]{64}$")
+            self.assertIsNone(seen["env"]["CLAUDE_CODE_BRIDGE_PROMPT_SHA256"], chrome)
+            self.assertIsNone(seen["env"]["CLAUDE_CODE_BRIDGE_MCP_CARRIER"], chrome)
+            self.assertEqual(seen["env"]["CORTADOS_STEER_MARKERS_SHA256"], digest)
+            self.assertEqual(_load(os.path.join(d, "meta.json"))["steer_markers"], digest)
+
     def test_chrome_login_mode_env_and_argv(self):
         os.environ.update({"ANTHROPIC_BASE_URL": "http://x.invalid", "ANTHROPIC_AUTH_TOKEN": "tok-test-000000001",
                            "ANTHROPIC_API_KEY": "sk-ant-test-" + "0" * 40, "ANTHROPIC_CUSTOM_HEADERS": "h: v", "ANTHROPIC_UNIX_SOCKET": "/s",
@@ -3162,6 +3185,8 @@ class ChildTaskTests(ChildTaskBase):
                   "mcp__playwright", "mcp__puppeteer", "mcp__cortados-route"):
             self.assertIn(t, dis)
         self.assertIn("mcp__claude-in-chrome__", a[a.index("--append-system-prompt") + 1])
+        self.assertEqual(a[a.index("--append-system-prompt-file") + 1],
+                         os.path.join(os.path.dirname(sp), ct.steer_notes.INSTRUCTIONS))     # #199: login mode too
         # crash logs are released when the fingerprints are []: safe only while every launch-token key is forbidden
         self.assertLessEqual(set(ct.LAUNCH_TOKEN_KEYS), set(ct.LOGIN_FORBIDDEN_ENV))
         self.assertIn("SSH_AUTH_SOCK", ct.LOGIN_FORBIDDEN_ENV)

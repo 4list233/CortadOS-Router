@@ -83,7 +83,9 @@ is the long form.
   `cost_controls.py` (#137: spend caps per Stack profile, off in `tables/spend-caps.json`, an owner decision; with
   `provider/spend.py`, and `scripts/cost_report.py` for the daily report; docs/COST-CONTROLS.md),
   `steer.py` (standalone: a task's `steer.jsonl` note store and the child's PostToolUse/PostToolUseFailure hook that
-  hands pending notes to its main loop as `additionalContext`, once; installed by `session.py --steer-dir`),
+  hands pending notes to its main loop as `additionalContext`, once, each with a one-time marker listed in the child's
+  system prompt (`steer-instructions.txt`, #199; its sha256 recorded at launch in the child's env and meta.json, a
+  missing or changed file stops delivery with a visible error); installed by `session.py --steer-dir`),
   `stack.py` (#133 stage 1, opt-in: a `start_task` with `profile`/`playbook`/`role` resolves the CortadOS Stack bundle
   on the execution host from `~/.config/cortados/stack.json`'s pinned clean checkout, merges its hooks after the router's,
   sets `CSTACK_*` (incl. `CSTACK_MODE`) with matching `PACK_*` aliases; optional task-file fields `acceptance` / `owned_paths` /

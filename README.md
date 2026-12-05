@@ -1204,7 +1204,7 @@ export succeeded (see "Task run export" below). A task record that
 - Steering (`steer_task(task_id, message)`, docs/STEER-TASK.md): the main session (any task), or a sub-orchestrator
   (its own workers), sends a note of at most 2000 printable characters to a RUNNING child; the child's PostToolUse hook
   (`cortados_router/steer.py`, installed in its settings file) hands it to the child's main loop after its next tool
-  call, once, as `additionalContext` ("Steering note from the owner's orchestrator: …"). Remote tasks: forwarded to the
+  call, once, as `additionalContext` ("Steering note from the owner's orchestrator [marker]: …", a one-time marker the child was told at start, #199). Remote tasks: forwarded to the
   host by id (remote op `steer`, a required host capability). `task_status` shows `steer: {pending, delivered}`;
   `child-tasks.jsonl` gets `steer_sent` / `steer_delivered` with ids only, never the text. The Office stays read-only.
   Who may steer is a guard rail at the same trust level as cancel/start (every task runs as the owner's OS user; real

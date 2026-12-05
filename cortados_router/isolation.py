@@ -382,6 +382,7 @@ CONTAINER_ENV = frozenset({
     "DISABLE_AUTOUPDATER", "DISABLE_TELEMETRY", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",   # quiet switches
     "CORTADOS_CHILD_TASK", "CORTADOS_TASK_ID", "CORTADOS_TASK_DEPTH", "CORTADOS_TASK_DELEGATE",   # claims (checked)
     "CORTADOS_WHOLE_SESSION", "CORTADOS_DELEGATE_BUDGET", "CORTADOS_PROVIDER_URL",
+    "CORTADOS_STEER_MARKERS_SHA256",  # the steering hook's check of its marker file (#199 review; a digest, no secret)
     "CSTACK_NODE", "PACK_NODE",     # covered by the prefixes too; named for the stage 4 reader
 })
 CONTAINER_ENV_PREFIXES = ("LC_", "CSTACK_", "PACK_")      # locale categories; the Stack's own variables (#133)

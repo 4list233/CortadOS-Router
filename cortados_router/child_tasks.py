@@ -12,6 +12,7 @@ Layout per task (all under a verified private 0700 directory, default ~/.config/
   prompt.txt    the task text, fed to `claude -p` on stdin (never argv: argv is world-readable in `ps` and size-capped);
                 redacted in place by the runner with the logs once the child has exited
   session-*.json the launcher's 0600 settings (holds the provider token; never printed)
+  steer-instructions.txt the child's steering rules and one-time markers (0600, #199); removed with the settings
   stdout.log    claude's `--output-format stream-json` events, ending in its result record;  stderr.log  claude's diagnostics
   result.json   written by the runner when the child ends: exit code, end time, cancelled/timed-out flags
   cancelled     marker written by cancel_task before it signals the runner's process group
@@ -296,7 +297,9 @@ def wait_max_s(env=None) -> float:
 
 NESTED_ENV = "CORTADOS_CHILD_TASK"  # set in every child (a claim: depth itself comes from caller_identity, not from this)
 # Claude Code refuses to start inside another Claude Code session when it sees this; the child is a fresh session.
-STRIP_ENV = ("CLAUDECODE",)
+# The provider bridge's own variables (the requesting session may itself be a bridged one) describe THAT session's
+# prompt and MCP carrier, never the child's (#199 review). A login child drops them by its CLAUDE_CODE_ prefix too.
+STRIP_ENV = ("CLAUDECODE", "CLAUDE_CODE_BRIDGE_PROMPT_SHA256", "CLAUDE_CODE_BRIDGE_MCP_CARRIER")
 MANAGED_DIRS = session.MANAGED_SETTINGS_DIRS   # tests point this elsewhere
 # Children load the same ~/.claude/CLAUDE.md as the user's top-level sessions, whose ORCHESTRATOR directive says to
 # delegate via start_task/route_task; this tells the child unambiguously that it is the delegate.
@@ -727,6 +730,8 @@ class Redactor(redact.Redactor):
                             "provider token and could not be redacted safely (check CORTADOS_PROVIDER_TOKEN and the "
                             "token file)")
         super().__init__(toks)
+        # Steering markers (#199) are masked by shape, so whoever redacts need not know the task's own list.
+        self._re = re.compile("|".join([re.escape(t) for t in self.tokens] + [steer_notes.MARKER_PATTERN]))
 
 
 def pin_model(name) -> str:
@@ -1072,10 +1077,11 @@ def _prune_index(root: str, index: str, errors: list | None = None) -> None:
 
 
 def _remove_settings(d: str) -> list:
-    """Delete the launcher's token-bearing settings file(s) in a task dir; returns the names removed."""
+    """Delete the launcher's token-bearing settings file(s) and the steering markers in a task dir; returns the names
+    removed."""
     gone = []
     for name in os.listdir(d):
-        if name.startswith("session-") and name.endswith(".json"):
+        if (name.startswith("session-") and name.endswith(".json")) or name == steer_notes.INSTRUCTIONS:
             try:
                 os.unlink(os.path.join(d, name))
                 gone.append(name)
@@ -2985,8 +2991,11 @@ def _prepare(d, task_id, task, cwd, orchestrator, permission_mode, tools, provid
             raise TaskError(f"start_task refused: {exc}") from None
     cmd[0] = exe
     _add_child_directive(cmd, SUB_ORCHESTRATOR_DIRECTIVE if delegate else CHILD_DIRECTIVE)
+    steer_flag, steer_digest = _steer_instructions(d)
+    cmd += steer_flag
     env[NESTED_ENV] = "1"
     _set_task_env(env, task_id, depth, delegate)
+    env[steer_notes.DIGEST_ENV] = steer_digest          # read by the steering hook (#199 review)
     # Fingerprints (sha256, never the secrets) of the credentials this child runs with: if the runner dies before it
     # redacts the logs, they may be shown later only when today's credentials provably cover all of these.
     launch_fps = credential_fingerprints(launch_tokens(env))
@@ -3003,6 +3012,7 @@ def _prepare(d, task_id, task, cwd, orchestrator, permission_mode, tools, provid
             "chrome": chrome, "max_s": max_s, "runner_pid": None, "cred_fingerprints": launch_fps,
             "host": host_name, "launch": "launchd" if launchd else "spawn", "depth": depth, "delegate": bool(delegate),
             "steer": True,                      # its settings carry the steering hook: steer() may queue notes for it
+            "steer_markers": steer_digest,      # it was told about markers: never steered without them (#199 review)
             "workspace": {"kind": workspace["kind"], "repo": workspace.get("name"), "branch": workspace.get("branch")} if workspace else None,
             # argv carries only the model, settings path and flags; the token lives in the 0600 settings file and env.
             "argv": cmd[1:], **({"office": office} if office else {}),
@@ -3076,11 +3086,13 @@ def _prepare_login(d, task_id, task, cwd, orchestrator, permission_mode, tools, 
         raise TaskError(f"cannot prepare the child session: {exc}") from None
     with open(os.open(settings, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
         json.dump({"enabledPlugins": {session.PLUGIN_ID: False}, "hooks": steer_hooks}, f)
+    steer_flag, steer_digest = _steer_instructions(d)
     cmd += ["--settings", settings, "--disallowedTools", ",".join(CHROME_DISALLOWED_TOOLS), "--chrome",
-            "--append-system-prompt", CHILD_DIRECTIVE + "\n\n" + CHROME_DIRECTIVE]
+            "--append-system-prompt", CHILD_DIRECTIVE + "\n\n" + CHROME_DIRECTIVE, *steer_flag]
     env = login_env(os.environ)
     env[NESTED_ENV] = "1"
     _set_task_env(env, task_id, depth, False)
+    env[steer_notes.DIGEST_ENV] = steer_digest
     launch_fps = credential_fingerprints(launch_tokens(env))   # the allowlist admits none, so this is []
     with open(os.open(os.path.join(d, "prompt.txt"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w",
               encoding="utf-8") as f:
@@ -3091,7 +3103,7 @@ def _prepare_login(d, task_id, task, cwd, orchestrator, permission_mode, tools, 
             # Login-mode children never route through CortadOS, so carry no Office identity into lifecycle events.
             "max_s": max_s, "runner_pid": None, "cred_fingerprints": launch_fps, "argv": cmd[1:],
             "host": host_name, "launch": "launchd" if launchd else "spawn", "depth": depth, "delegate": False,
-            "steer": True,
+            "steer": True, "steer_markers": steer_digest,
             "workspace": {"kind": workspace["kind"], "repo": workspace.get("name"), "branch": workspace.get("branch")} if workspace else None}
     _write_json(os.path.join(d, "cmd.json"), {"argv": cmd, **_run_spec(cwd, max_s, meta, workspace, ws_root, launchd, True)})
     _write_json(os.path.join(d, "meta.json"), meta)
@@ -3107,6 +3119,16 @@ def _set_task_env(env: dict, task_id: str, depth: int, delegate: bool) -> None:
         env[TASK_DELEGATE_ENV] = "1"
     else:
         env.pop(TASK_DELEGATE_ENV, None)        # never inherited from a sub-orchestrator by its workers
+
+
+def _steer_instructions(d: str) -> tuple:
+    """(the flag that puts the task's steering rules and markers (#199) in the child's system prompt, the file's
+    sha256). A file, not argv: argv is readable in `ps` and kept in meta.json and cmd.json. Claude Code puts this text
+    before the --append-system-prompt text (checked with 2.1.336), so the child directive stays the final word. The
+    digest goes to the child's env (steer_notes.DIGEST_ENV, what the hook checks) and meta.json (what task_status and
+    steer() check)."""
+    path = steer_notes.write_instructions(d)
+    return ["--append-system-prompt-file", path], steer_notes.instructions_digest(d)
 
 
 def _add_child_directive(cmd: list, directive: str = CHILD_DIRECTIVE) -> None:
@@ -3607,6 +3629,10 @@ def status(task_id, red=None, provider_url="", token="", deadline=None) -> dict:
             out["steer"] = steer_notes.counts(d)        # counts only: the note text never leaves the task dir here
         except (OSError, steer_notes.SteerError) as exc:
             out["steer"] = {"error": f"steering notes unreadable: {type(exc).__name__}"}
+        if state == "running" and meta.get("steer_markers"):   # the file is removed on purpose when the task ends
+            broken = steer_notes.check(d, meta["steer_markers"])
+            if broken:
+                out["steer"]["error"] = broken
     kids = children_of(d)
     if kids:
         # ids while it runs; with states once the runner recorded its end-of-run report (_children_report). Shown
@@ -4345,7 +4371,7 @@ def steer(task_id, text) -> dict:
         raise TaskError(f"steer_task refused: task {task_id} was started before steering existed (its session has no "
                         "steering hook), so a note could never reach it")
     try:
-        sid, pending = steer_notes.add(d, note)
+        sid, pending = steer_notes.add(d, note, meta.get("steer_markers") or None)
     except steer_notes.SteerError as exc:
         raise TaskError(f"steer_task refused: {exc}") from None
     log_event("steer_sent", task_id=task_id, steer_id=sid,
@@ -5997,9 +6023,9 @@ def redact_stream_file(path: str, red: "Redactor") -> int:
 def redact_file(path: str, red: "Redactor", chunk: int = 1 << 20) -> None:
     """Rewrite `path` with every token replaced, streaming (a carried overlap keeps a token split across chunks whole),
     via a unique temp file and an atomic rename."""
-    if not red.tokens or not os.path.exists(path):
+    if red._re is None or not os.path.exists(path):
         return
-    longest = max(len(t) for t in red.tokens)
+    longest = max([len(t) for t in red.tokens] + [steer_notes.MARKER_CHARS])
     fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(path) + ".", suffix=".tmp", dir=os.path.dirname(path))
     try:
         with open(path, encoding="utf-8", errors="replace", newline="") as src, \
