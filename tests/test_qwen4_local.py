@@ -1,6 +1,7 @@
 """#183: committed example is a runnable local catalog, with no live configuration."""
 import json
 import os
+import random
 from pathlib import Path
 import tempfile
 import unittest
@@ -149,6 +150,64 @@ class ContextCeilingTests(test_local_gate.GateHarness):
         self.assertGreaterEqual(tokens("7" * 50_000), 50_000)                   # Qwen: one token per digit
         self.assertGreaterEqual(tokens("中" * 50_000), 50_000)
         self.assertGreater(tokens("3fA9" * 12_500), 1.5 * tokens("word " * 10_000))
+
+    # Review round 4, finding 1: adverse input. The expected limits come from the worst case of a byte-level BPE
+    # tokenizer (Qwen's): its base vocabulary has a token per byte value and merges only join tokens, so a string never
+    # takes more tokens than its UTF-8 bytes. The texts below are all non-ASCII, so that worst case is exactly
+    # len(text.encode()); the test never asks the estimator what to expect.
+    @staticmethod
+    def adverse_texts():
+        rnd = random.Random(183)
+        return {
+            "U+10FFFF": "\U0010ffff" * 40_000,                     # the review's example: 4 bytes each
+            "4-byte just over the room": "\U0010ffff" * 15_500,  # 62,000 bytes > 65,536 - 4,096; old estimate ~21K
+            "emoji ZWJ": "\U0001F468‍\U0001F469‍\U0001F467" * 3_000,
+            "CJK": "".join(chr(rnd.randrange(0x4E00, 0x9FFF)) for _ in range(25_000)),
+            "binary-looking": "".join(chr(rnd.randrange(0x80, 0x800)) for _ in range(40_000)),
+            "astral random": "".join(chr(rnd.randrange(0x10000, 0x10FFFF)) for _ in range(20_000)),
+            "small emoji": "\U0001F600" * 3_000,
+        }
+
+    def test_adverse_text_is_never_admitted_past_its_worst_case(self):
+        served = refused = 0
+        for name, text in self.adverse_texts().items():
+            with self.subTest(name):
+                worst = len(text.encode("utf-8"))
+                body = {"model": QWEN4, "max_tokens": 32000, "messages": [{"role": "user", "content": text}]}
+                FakeOllama.seen.clear()
+                code, got = self.send(body)
+                if worst > self.CONTEXT - local_backend.MIN_ANSWER_TOKENS:
+                    self.assertEqual((code, got["error"]["type"]), (413, "request_too_large"))
+                    self.assertEqual(FakeOllama.seen, [])
+                    refused += 1
+                else:
+                    self.assertEqual(code, 200)
+                    sent = FakeOllama.seen[0][1]
+                    self.assertLessEqual(worst + sent["max_tokens"], self.CONTEXT)    # no silent truncation
+                    self.assertGreaterEqual(sent["max_tokens"], local_backend.MIN_ANSWER_TOKENS)
+                    served += 1
+        self.assertGreater(served, 0)
+        self.assertGreater(refused, 0)
+
+    def test_the_reviews_example_is_refused(self):
+        body = {"model": QWEN4, "max_tokens": 32000, "messages": [{"role": "user", "content": "\U0010ffff" * 40_000}]}
+        self.assertEqual(self.send(body)[0], 413)
+        self.assertEqual(FakeOllama.seen, [])
+
+    def test_ordinary_text_keeps_its_room(self):
+        # ASCII prose and code are counted as before (3 bytes a token, already 15-45% high): no room is lost.
+        prose = ("The router scores each request, then picks the cheapest capable route. " * 2_000)[:140_000]
+
+        def tokens(text):                       # the text's own share, the request's structure taken off
+            body = {"messages": [{"role": "user", "content": text}]}
+            return local_backend.estimate_tokens(body) - local_backend.estimate_tokens({**body, "messages": [
+                {"role": "user", "content": ""}]})
+        for text in (prose, code_text(140_000)):
+            self.assertLessEqual(tokens(text), -(-len(text) // 3))
+        # Typographic punctuation in English costs only its own bytes: an em dash 3 tokens, not 1.
+        dashed = prose.replace(". ", "\u2014 ", 50)
+        self.assertLessEqual(tokens(dashed), -(-len(prose) // 3) + 3 * 50)
+        self.assertEqual(self.send({**tool_request(140_000), "max_tokens": 4096})[0], 200)
 
     def test_bad_limits_refuse_to_start(self):
         for section in ([], {}, {"models": {}}, {"models": {QWEN4: {}}}, {"models": {QWEN4: {"context_tokens": True}}},

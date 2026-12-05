@@ -457,24 +457,34 @@ def adapt_messages_body(cfg: dict[str, Any], raw: bytes) -> bytes:
 
 
 # The context ceiling of an Ollama node (#183). Ollama 0.40.21's /v1/messages always drops the oldest messages of a
-# prompt over num_ctx and says nothing: its `truncate: false` exists on /api/chat only, and it serves no token count
-# (source: anthropic/anthropic.go, server/prompt.go, server/routes.go). So the gate sizes the prompt itself, per model
+# prompt over num_ctx and says nothing: its `truncate: false` exists on /api/chat only (MessagesRequest has no such
+# field and leaves ChatRequest.Truncate unset, read as true), and it serves no token count (source at tag v0.40.21:
+# anthropic/anthropic.go, server/prompt.go, server/routes.go). So the gate sizes the prompt itself, per model
 # from `ollama.models.<tag>.context_tokens`, and refuses before Ollama sees it.
 # The room an answer must have, whatever max_tokens asks: thinking counts against max_tokens, so less than this ends a
 # low-thinking turn before its answer (local_lane.THINK_MIN_MAX_TOKENS has the same reason). It is also the least slack
 # left for the estimate's error.
 MIN_ANSWER_TOKENS = 4096
-# The estimate. Prose and code run 3.5-4.3 bytes per token on Qwen's tokenizer, so 3 reads 15-45% high. Text that is
-# denser than that (digits are one token each, hashes, base64, symbols) is counted in pieces instead; the larger wins.
+# The estimate, per string, in two parts (#183 review round 4: it must not read low, or Ollama truncates in silence).
+# - Non-ASCII: one token per UTF-8 byte. That is the worst case, not a rate: Qwen's tokenizer is byte-level BPE, whose
+#   base vocabulary has one token per byte value, and every merge only joins tokens, so no byte string takes more
+#   tokens than it has bytes (a byte-fallback tokenizer has the same bound: an unknown character becomes one token per
+#   byte). So 4-byte characters, emoji sequences, CJK and binary-looking text can never be undercounted. It costs CJK
+#   text, which runs about 1-1.5 tokens per 3-byte character, roughly half to two thirds of its real room.
+# - ASCII: prose and code run 3.5-4.3 bytes per token on Qwen's tokenizer, so 3 reads 15-45% high. Text denser than
+#   that (digits are one token each, hashes, base64, symbols) is counted in pieces instead; the larger wins. This part
+#   is a calibrated estimate, not a proof (an exact count needs the tokenizer: a dependency, [ESCALATE]); the
+#   MIN_ANSWER_TOKENS slack is what covers its error.
 BYTES_PER_TOKEN = 3
-_PIECE = re.compile(r"[_.(/]?[A-Z]?[a-z]+|[A-Z]+|[0-9]|[^\x00-\x7f]|[^\sA-Za-z0-9\x80-\U0010ffff]{1,2}|\s{2,}|\n")
+_PIECE = re.compile(r"[_.(/]?[A-Z]?[a-z]+|[A-Z]+|[0-9]|[^\sA-Za-z0-9\x80-\U0010ffff]{1,2}|\s{2,}|\n")
 TEMPLATE_TOKENS = 512            # the chat template's own text, tool instructions included
 IMAGE_TOKENS = 16384             # the most one image can take (a 16.7 MP image at 1,024 pixels per token)
 
 
 def estimate_tokens(body: dict[str, Any], limit: int = sys.maxsize) -> int:
-    """The prompt tokens of a Messages request, estimated high (above). Not a proof: rare scripts, emoji sequences and
-    long random lower-case strings can take more. Stops counting once over `limit`."""
+    """The prompt tokens of a Messages request, estimated high (above): every non-ASCII byte at its worst case of one
+    token; ASCII at the calibrated rate (long random lower-case strings could still take more). Stops counting once
+    over `limit`."""
     total = TEMPLATE_TOKENS
     stack: list = [body.get("system"), body.get("messages"), body.get("tools")]
     while stack and total <= limit:
@@ -491,8 +501,13 @@ def estimate_tokens(body: dict[str, Any], limit: int = sys.maxsize) -> int:
             stack += v
         elif v is not None:
             text = v if isinstance(v, str) else str(v)
-            size = -(-len(text.encode("utf-8", "surrogatepass")) // BYTES_PER_TOKEN)
-            total += size if total + size > limit else max(size, len(_PIECE.findall(text)))
+            data = text.encode("utf-8", "surrogatepass")
+            narrow = len(text.encode("ascii", "ignore"))
+            wide = len(data) - narrow                # non-ASCII bytes: one token each, the byte-level worst case
+            size = -(-narrow // BYTES_PER_TOKEN)
+            if total + size + wide <= limit:         # the pieces only matter while the prompt may still fit
+                size = max(size, len(_PIECE.findall(text)))
+            total += size + wide
     return total
 
 
