@@ -727,8 +727,9 @@ class SharedGateTests(SensitiveBase):
     def test_r2_blast_two_flag_and_auto_route_stays_cloud(self):
         self.band("R2")
         self.answers(blast_radius=2)
+        self.assertCloud(self.choose(local="sensitive"))          # never offered to auto_route (#183)
         with self.assertLogs(routing.logger, level="INFO") as cm:
-            self.assertCloud(self.choose(local="sensitive"))
+            self.assertCloud(self.choose())
         self.assertTrue(any("local auto-route not taken" in rec.getMessage() and "blast_radius 2" in rec.getMessage()
                             for rec in cm.records))
         self.assertEqual(self.probes, [])

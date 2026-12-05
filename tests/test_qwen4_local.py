@@ -1,0 +1,253 @@
+"""#183: committed example is a runnable local catalog, with no live configuration."""
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+from cortados_router.provider import local_lane, routing, sensitive_notice
+from cortados_router import local_backend
+from tests import test_local_gate, test_provider_local, test_provider_local_auto
+from tests.test_provider_local import FakeOllama
+from tests.provider_fakes import setUpModule, tearDownModule  # noqa: F401  (FAKE_* reach the fake CLIs, #106)
+
+QWEN4, HERETIC = "qwen4-35b-64k:latest", "Qwen27b_heretic:latest"
+
+
+def qwen4_config(directory, base_url, **ollama):
+    """The committed example's Pro models on a fake node, at the path the local harnesses already point the provider to."""
+    config = json.loads((Path(__file__).resolve().parents[1] / "tables/resources.example.json").read_text())
+    block = config["nodes"][-1]["ollama"]
+    for key in ("token_file_env", "base_url_env", "sensitive"):
+        block.pop(key)
+    block.update(base_url=base_url, **ollama)
+    path = Path(directory) / "resources.json"
+    path.write_text(json.dumps(config))
+    return str(path)
+
+
+class Qwen4CatalogTests(unittest.TestCase):
+    def test_example_pins_auto_and_sensitive(self):
+        config = json.loads((Path(__file__).resolve().parents[1] / "tables/resources.example.json").read_text())
+        block = config["nodes"][-1]["ollama"]
+        block.pop("token_file_env")
+        block.pop("base_url_env")
+        block["base_url"] = "http://127.0.0.1:11435"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "resources.json"
+            path.write_text(json.dumps(config))
+            with patch.dict(os.environ, {local_lane.CONFIG_ENV: str(path)}):
+                # routing.choose_pinned strips sub/ before local_lane.find.
+                pin = "sub/qwen4-35b"
+                node, model = local_lane.find(pin.removeprefix("sub/"))
+                self.assertEqual(model["id"], "qwen4-35b-64k:latest")
+                self.assertEqual(node["auto_route"]["model"], model)
+                self.assertEqual(node["auto_route"]["bands"], ["R0"])
+                self.assertEqual(node["sensitive"]["model"]["id"], "Qwen27b_heretic:latest")
+                self.assertFalse(node["index_route"])
+                self.assertEqual(model["context_length"], 65536)
+                for asked, expected in [("low", "low"), ("medium", "low"), ("high", "high"), ("xhigh", "xhigh")]:
+                    body = local_lane._node_body({"max_tokens": 20, "output_config": {"effort": asked}}, model)
+                    self.assertNotIn("thinking", body)
+                    self.assertEqual(body["output_config"]["effort"], expected)
+                default = local_lane._node_body({"max_tokens": 4096}, model)
+                self.assertNotIn("thinking", default)
+                self.assertEqual(default["output_config"], {"effort": "low"})
+                off = local_lane._node_body({"thinking": {"type": "disabled"}}, model)
+                self.assertEqual(off["thinking"], {"type": "disabled"})
+                heretic = local_lane._node_body({}, node["sensitive"]["model"])
+                self.assertEqual(heretic["thinking"], {"type": "disabled"})
+                body = local_lane._node_body({"thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}}, model)
+                self.assertEqual(body["thinking"]["type"], "adaptive")
+                self.assertEqual(body["output_config"]["effort"], "high")
+        backend = local_backend.check({"backend": "ollama", "upstream": "http://127.0.0.1:11434"})
+        self.assertEqual(backend["backend"], "ollama")
+        self.assertIsNone(backend["governor"])
+
+
+# What Claude Code sends: 32000 max_tokens, adaptive thinking and an effort meant for the cloud model it asked for.
+CLAUDE_CODE = {"max_tokens": 32000, "thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}}
+
+
+def code_text(chars):
+    """Tool output of a given size, shaped like the source files Claude Code reads."""
+    line = "    def read_value(self, key: str) -> int:\n        return self.values.get(key, 0)  # the default\n"
+    return (line * (chars // len(line) + 1))[:chars]
+
+
+def tool_request(chars, **extra):
+    return {"model": QWEN4, "max_tokens": 32000, "system": "You are a coding agent.",
+            "tools": [{"name": "Read", "description": "Read a file",
+                       "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}}],
+            "messages": [{"role": "user", "content": "read the file"},
+                         {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Read",
+                                                            "input": {"path": "a.py"}}]},
+                         {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1",
+                                                       "content": code_text(chars)}]}], **extra}
+
+
+class ContextCeilingTests(test_local_gate.GateHarness):
+    """Fix 1: Ollama's /v1/messages silently drops old messages over num_ctx, so the gate refuses them first."""
+    CONTEXT = 65536
+
+    def setUp(self):
+        super().setUp()
+        FakeOllama.tags = [QWEN4, HERETIC]
+        self.gate.backend = local_backend.check({"backend": "ollama", "ollama": {"models": {
+            QWEN4: {"context_tokens": self.CONTEXT}, HERETIC: {"context_tokens": 65536}}}})
+
+    def send(self, body):
+        code, raw = self.call("/v1/messages", body, {"authorization": "Bearer " + test_local_gate.TOKEN})
+        return code, json.loads(raw)
+
+    def test_over_context_prompt_is_the_never_fits_413_and_reaches_nothing(self):
+        for chars in (300_000, 1_000_000):
+            code, got = self.send(tool_request(chars))
+            self.assertEqual((code, got["error"]["type"]), (413, "request_too_large"))
+            self.assertTrue(got["error"]["message"].startswith(local_lane.GATE_TOO_LARGE))   # the provider reroutes it
+        self.assertEqual(FakeOllama.seen, [])
+
+    def test_typical_120k_character_tool_request_is_served_with_max_tokens_lowered(self):
+        code, _ = self.send(tool_request(120_000))
+        self.assertEqual(code, 200)
+        sent = FakeOllama.seen[0][1]
+        self.assertLess(sent["max_tokens"], 32000)
+        self.assertGreaterEqual(sent["max_tokens"], local_backend.MIN_ANSWER_TOKENS)
+        self.assertEqual(sent, {**tool_request(120_000), "max_tokens": sent["max_tokens"]})   # nothing else changes
+
+    def test_request_with_room_is_relayed_unchanged(self):
+        for body in (tool_request(51_000), tool_request(1_000, max_tokens=20)):
+            FakeOllama.seen.clear()
+            self.assertEqual(self.send(body)[0], 200)
+            self.assertEqual(FakeOllama.seen[0][1], body)
+
+    def test_less_than_the_minimum_answer_room_is_refused_whatever_max_tokens_asks(self):
+        size = local_backend.estimate_tokens(tool_request(60_000))
+        self.gate.backend["contexts"][QWEN4] = size + local_backend.MIN_ANSWER_TOKENS
+        self.assertEqual(self.send(tool_request(60_000))[0], 200)
+        self.assertEqual(FakeOllama.seen[0][1]["max_tokens"], local_backend.MIN_ANSWER_TOKENS)
+        self.gate.backend["contexts"][QWEN4] -= 1
+        self.assertEqual(self.send(tool_request(60_000))[0], 413)
+        self.assertEqual(self.send(tool_request(60_000, max_tokens=20))[0], 413)
+
+    def test_the_limit_is_configuration(self):
+        self.assertEqual(self.send(tool_request(250_000))[0], 413)
+        self.gate.backend = local_backend.check({"backend": "ollama", "ollama": {"models": {
+            QWEN4: {"context_tokens": 131072}}}})
+        self.assertEqual(self.send(tool_request(250_000))[0], 200)
+
+    def test_a_model_without_a_configured_limit_is_refused_once_limits_are_configured(self):
+        self.assertEqual(self.send({**tool_request(10), "model": "phi:latest"})[0], 404)
+        self.assertEqual(FakeOllama.seen, [])
+
+    def test_tag_spelling_is_ollamas(self):
+        self.assertEqual(self.send({**tool_request(1_000_000), "model": "QWEN4-35b-64k"})[0], 413)
+
+    def test_dense_text_counts_for_more_than_prose(self):
+        def tokens(text):
+            return local_backend.estimate_tokens({"messages": [{"role": "user", "content": text}]})
+        self.assertGreaterEqual(tokens("7" * 50_000), 50_000)                   # Qwen: one token per digit
+        self.assertGreaterEqual(tokens("中" * 50_000), 50_000)
+        self.assertGreater(tokens("3fA9" * 12_500), 1.5 * tokens("word " * 10_000))
+
+    def test_bad_limits_refuse_to_start(self):
+        for section in ([], {}, {"models": {}}, {"models": {QWEN4: {}}}, {"models": {QWEN4: {"context_tokens": True}}},
+                        {"models": {QWEN4: {"context_tokens": 4096}}}, {"models": {QWEN4: 65536}},
+                        {"models": {QWEN4: {"context_tokens": 65536, "num_ctx": 1}}}):
+            with self.subTest(section), self.assertRaises(local_backend.BackendConfigError):
+                local_backend.check({"backend": "ollama", "ollama": section})
+
+
+class SensitiveNeverQwen4Tests(test_provider_local_auto.AutoLocalBase):
+    """Fix 2: Heretic missing from the node, Qwen4 available, an R0 request auto_route would take."""
+
+    def setUp(self):
+        super().setUp()
+        keywords = Path(self.dir) / "keywords.txt"
+        keywords.write_text("zebrafish\n")
+        os.environ[local_lane.CONFIG_ENV] = qwen4_config(
+            self.dir, "http://127.0.0.1:9", index_route=True,
+            sensitive={"model": "qwen-27b", "keywords_file": str(keywords), "refusal_fallback": True})
+        self.tags = {QWEN4}
+
+    def test_sensitive_request_goes_to_the_cloud_with_the_notice(self):
+        for text, local in (("list the files", "sensitive"), ("list the zebrafish files", None),
+                            ("list the zebrafish files", "prefer")):
+            with self.subTest(text=text, local=local):
+                r = self.choose(test_provider_local_auto.body(text), local=local)
+                self.assertS1Route(r)
+                self.assertIn(sensitive_notice.ROUTE_KEY, r)
+
+    def test_ordinary_request_still_runs_on_qwen4(self):
+        self.assertEqual(self.choose()["model"], QWEN4)
+
+
+class LowThinkingTests(test_provider_local.LocalHarness):
+    """Fix 3, through the provider to the (fake) node, in the shape Claude Code really sends."""
+
+    def setUp(self):
+        super().setUp()
+        FakeOllama.tags = [QWEN4, HERETIC]
+        qwen4_config(self.scratch, f"http://127.0.0.1:{self.ollama.server_port}")
+        select = patch.object(routing.execution_routing, "select", lambda core_, **kw: json.loads(json.dumps(
+            test_provider_local_auto.S1_ROUTE)))
+        select.start()
+        self.addCleanup(select.stop)
+        routing._auto_down.clear()
+
+    def sent(self, model, **extra):
+        self.post({"model": model, "messages": [{"role": "user", "content": "hi"}], **CLAUDE_CODE, **extra})
+        return FakeOllama.seen[-1][1]
+
+    def test_automatic_turn_runs_at_low_whatever_the_client_asked(self):
+        for extra in ({}, {"thinking": {"type": "enabled", "budget_tokens": 8000}}, {"output_config": {"effort": "xhigh"}}):
+            got = self.sent("cortados", **extra)
+            self.assertEqual(got["model"], QWEN4)
+            self.assertNotIn("thinking", got)                       # "enabled" is always high on Ollama
+            self.assertEqual(got["output_config"], {"effort": "low"})
+
+    def test_automatic_turn_with_thinking_disabled_stays_off(self):
+        self.assertEqual(self.sent("cortados", thinking={"type": "disabled"})["thinking"], {"type": "disabled"})
+
+    def test_later_sensitive_turn_keeps_qwen4_but_removes_shell(self):
+        from cortados_router.provider import effect_boundary
+        self.reg.local_recheck = lambda body, route: (True, "admitted")
+        first = {"model": "cortados", "max_tokens": 4096,
+                 "tools": [{"name": name, "input_schema": {"type": "object"}}
+                           for name in ("Read", "Bash")],
+                 "messages": [{"role": "user", "content": "list files"}]}
+        FakeOllama.reply = [{"type": "tool_use", "id": "toolu_read", "name": "Read",
+                             "input": {"file_path": "/tmp/example.txt"}}], "tool_use"
+        headers = {effect_boundary.HOOK_HEADER: "1"}
+        got = self.post(first, headers=headers)
+        self.assertIn("Bash", [t["name"] for t in FakeOllama.seen[-1][1]["tools"]])
+        follow = {**first, "messages": first["messages"] + [
+            {"role": "assistant", "content": got["content"]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": got["content"][0]["id"],
+                                          "content": "continue privately"}]}]}
+        FakeOllama.reply = [{"type": "text", "text": "done"}], "end_turn"
+        self.post(follow, headers={**headers, "x-cortados-local": "sensitive"})
+        sent = FakeOllama.seen[-1][1]
+        self.assertEqual(sent["model"], QWEN4)
+        self.assertEqual([t["name"] for t in sent["tools"]], ["Read"])
+        self.assertEqual(len(self.reg.sessions), 1)
+        # An admission failure must not move this newly sensitive history to cloud.
+        import urllib.error
+        self.reg.local_recheck = lambda body, route: (False, "scorer unavailable")
+        follow["messages"] += [{"role": "assistant", "content": [{"type": "text", "text": "done"}]},
+                               {"role": "user", "content": "continue"}]
+        count = len(FakeOllama.seen)
+        with patch.object(self.reg, "router", side_effect=AssertionError("must not reroute")) as router:
+            with self.assertRaises(urllib.error.HTTPError) as refused:
+                self.post(follow, headers={**headers, "x-cortados-local": "sensitive"})
+            self.assertEqual(refused.exception.code, 400)
+            router.assert_not_called()
+        self.assertEqual(len(FakeOllama.seen), count)
+
+    def test_pin_keeps_the_clients_choice(self):
+        got = self.sent("sub/qwen4-35b")
+        self.assertEqual((got["thinking"], got["output_config"]), ({"type": "adaptive"}, {"effort": "high"}))
+
+
+if __name__ == "__main__":
+    unittest.main()

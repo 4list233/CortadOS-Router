@@ -59,6 +59,7 @@ import argparse
 import json
 import os
 import plistlib
+import re
 import sys
 import urllib.parse
 from pathlib import Path
@@ -273,6 +274,8 @@ def check(raw: Any, path: str | None = None) -> dict[str, Any]:
         extra = check_extra_args(section.get("extra_args", []))
         out.update(served_model=model["served_model_name"].strip(), model={"key": name, **model}, serve=serve,
                    venv=venv, extra_args=extra)
+    if backend == "ollama" and "ollama" in raw:
+        out["contexts"] = _check_ollama(raw["ollama"])
     if backend == "strata":
         out.update(_check_strata(raw))
         model = out["model"]
@@ -447,6 +450,85 @@ def adapt_messages_body(cfg: dict[str, Any], raw: bytes) -> bytes:
         return json.dumps(body).encode()
     except RecursionError:
         raise Refusal(400, "invalid_request_error", TOO_DEEP) from None
+
+
+# The context ceiling of an Ollama node (#183). Ollama 0.40.21's /v1/messages always drops the oldest messages of a
+# prompt over num_ctx and says nothing: its `truncate: false` exists on /api/chat only, and it serves no token count
+# (source: anthropic/anthropic.go, server/prompt.go, server/routes.go). So the gate sizes the prompt itself, per model
+# from `ollama.models.<tag>.context_tokens`, and refuses before Ollama sees it.
+# The room an answer must have, whatever max_tokens asks: thinking counts against max_tokens, so less than this ends a
+# low-thinking turn before its answer (local_lane.THINK_MIN_MAX_TOKENS has the same reason). It is also the least slack
+# left for the estimate's error.
+MIN_ANSWER_TOKENS = 4096
+# The estimate. Prose and code run 3.5-4.3 bytes per token on Qwen's tokenizer, so 3 reads 15-45% high. Text that is
+# denser than that (digits are one token each, hashes, base64, symbols) is counted in pieces instead; the larger wins.
+BYTES_PER_TOKEN = 3
+_PIECE = re.compile(r"[_.(/]?[A-Z]?[a-z]+|[A-Z]+|[0-9]|[^\x00-\x7f]|[^\sA-Za-z0-9\x80-\U0010ffff]{1,2}|\s{2,}|\n")
+TEMPLATE_TOKENS = 512            # the chat template's own text, tool instructions included
+IMAGE_TOKENS = 16384             # the most one image can take (a 16.7 MP image at 1,024 pixels per token)
+
+
+def estimate_tokens(body: dict[str, Any], limit: int = sys.maxsize) -> int:
+    """The prompt tokens of a Messages request, estimated high (above). Not a proof: rare scripts, emoji sequences and
+    long random lower-case strings can take more. Stops counting once over `limit`."""
+    total = TEMPLATE_TOKENS
+    stack: list = [body.get("system"), body.get("messages"), body.get("tools")]
+    while stack and total <= limit:
+        v = stack.pop()
+        if isinstance(v, dict):
+            if v.get("type") == "image":
+                total += IMAGE_TOKENS
+            total += 2 * len(v)                  # quotes, colon and comma, or the template's role and block marks
+            for k, item in v.items():
+                if k != "signature" or v.get("type") != "thinking":      # Ollama never renders the signature
+                    stack += (k, item)
+        elif isinstance(v, list):
+            total += len(v)
+            stack += v
+        elif v is not None:
+            text = v if isinstance(v, str) else str(v)
+            size = -(-len(text.encode("utf-8", "surrogatepass")) // BYTES_PER_TOKEN)
+            total += size if total + size > limit else max(size, len(_PIECE.findall(text)))
+    return total
+
+
+def _check_ollama(section: Any) -> dict[str, int]:
+    """The `ollama` section, {"models": {"<tag>": {"context_tokens": N}}}, as {normalised tag: N}. N is the num_ctx the
+    tag is served with."""
+    models = section.get("models") if isinstance(section, dict) else None
+    if not isinstance(models, dict) or not models:
+        raise BackendConfigError('ollama must be {"models": {"<tag>": {"context_tokens": <num_ctx>}}}')
+    out = {}
+    for tag, m in models.items():
+        n = m.get("context_tokens") if isinstance(m, dict) else None
+        if isinstance(n, bool) or not isinstance(n, int) or n <= MIN_ANSWER_TOKENS:
+            raise BackendConfigError(f"ollama.models.{tag}.context_tokens must be an integer over {MIN_ANSWER_TOKENS}")
+        unknown = [k for k in m if k != "context_tokens" and not k.startswith("_")]
+        if unknown:
+            raise BackendConfigError(f"ollama.models.{tag}: unknown key {unknown[0]!r}")
+        out[_normal(tag).casefold()] = n
+    return out
+
+
+def fit_context(cfg: dict[str, Any], raw: bytes, body: Any) -> tuple[bytes, str | None]:
+    """(the request as the backend gets it, why its prompt can never fit or None) under the Ollama context ceiling.
+    `body` is `raw` parsed. A prompt that leaves less than MIN_ANSWER_TOKENS is refused; one whose max_tokens exceeds
+    the room left is sent with max_tokens lowered to it. Without an `ollama` section (and on the other backends)
+    nothing is checked. With one, a model it does not name is a 404: its num_ctx is unknown."""
+    contexts = cfg.get("contexts")
+    if not contexts:
+        return raw, None
+    model = body.get("model") if isinstance(body, dict) else None
+    context = contexts.get(_normal(model).casefold()) if isinstance(model, str) else None
+    if context is None:
+        raise Refusal(404, "not_found_error", "model has no context_tokens in this node's backend config")
+    room = context - estimate_tokens(body, context)
+    if room < MIN_ANSWER_TOKENS:
+        return raw, f"the prompt leaves under {MIN_ANSWER_TOKENS} tokens for an answer in the {context}-token context"
+    asked = body.get("max_tokens")
+    if isinstance(asked, int) and asked > room:
+        return json.dumps({**body, "max_tokens": room}).encode(), None
+    return raw, None
 
 
 def guard_refusal(status: int, raw: bytes) -> str | None:

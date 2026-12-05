@@ -1038,6 +1038,22 @@ def main():
             record(name + (" (escalated)" if esc else " (S1 judged it within Sol 6.1: not escalated)"),
                    "PASS" if ok else "FAIL", json.dumps(hard))
 
+    # #183: exercise the new exact Ollama tag through the real decide/provider route seam,
+    # not a borrowed published index. R0 explicit routing remains available without a score.
+    qwen_tag = "qwen4-35b-64k:latest"
+    q = runner.run(["-c", LOCAL_SCENARIO.replace("verify/local:tag", qwen_tag)],
+                   prefix="verify-router-qwen4-", timeout=300)
+    try:
+        qr = _last_json(q)
+        if failed_calls(qr, ("up",)):
+            record("Qwen4 explicit local routing without a proxy score", "BLOCKED", unreachable)
+        else:
+            record("Qwen4 explicit local routing without a proxy score",
+                   "PASS" if qr["up"].get("provider") == "local-pro" and qr["up"].get("model") == qwen_tag else "FAIL",
+                   json.dumps(qr["up"]))
+    except (ValueError, IndexError):
+        record("Qwen4 explicit local routing without a proxy score", "FAIL", (q.stderr or q.stdout)[-300:])
+
     p = runner.run(["-c", LOCAL_SCENARIO], prefix="verify-router-local-", timeout=300)
     try:
         r = _last_json(p)

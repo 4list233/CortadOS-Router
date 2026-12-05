@@ -330,7 +330,7 @@ def complete(body: dict[str, Any], node: dict[str, Any], model: dict[str, Any], 
     if fence:
         body, dropped = fence.tools_for_node(body)
         effect_boundary.log_dropped(dropped)
-    out = _node_body(body, model)        # the model's thinking (variant or off-unless-asked), as the relay sends it
+    out = _node_body(body, model, automatic=boundary)        # the model's thinking (variant or off-unless-asked), as the relay sends it
     out["stream"] = False
     data = json.dumps(out).encode()
     conn = _connection(node["base_url"], node["connect_timeout_s"])
@@ -418,7 +418,9 @@ def _context_length(m: dict[str, Any], nid: str, mid: str) -> int:
 #   off-unless-asked  (default) a request without `thinking` is sent with {"type": "disabled"}, which Ollama honours
 #                     (observed on 0.40.16: text only, end_turn); a client's own `thinking` is passed through.
 #   passthrough       the request is relayed as the client sent it: for a model or node that rejects the field.
-THINKING_MODES = ("off-unless-asked", "passthrough")
+# #183: Qwen4 needs low reasoning for reliable tool calls at longer context (owner measurement).
+# No thinking field + output_config.effort low selects that level on Ollama >=0.40.21.
+THINKING_MODES = ("off-unless-asked", "passthrough", "low-unless-asked")
 THINKING_DEFAULT = "off-unless-asked"
 
 
@@ -427,6 +429,8 @@ def _thinking_mode(m: dict[str, Any], nid: str, mid: str) -> str:
     v = m.get("thinking")
     if v is None:
         return THINKING_DEFAULT
+    if v == "low-unless-asked" and (not isinstance(m.get("efforts"), list) or "low" not in m["efforts"]):
+        raise LocalConfigError(f"node {nid}: model {mid}: low-unless-asked requires efforts containing low", nid)
     if v not in THINKING_MODES:
         raise LocalConfigError(f"node {nid}: model {mid}: thinking must be one of {', '.join(THINKING_MODES)}, "
                                f"got {v!r}", nid)
@@ -755,7 +759,7 @@ def client_asked_thinking(body: dict[str, Any]) -> bool:
     return isinstance(t, dict) and t.get("type") != "disabled"
 
 
-def _node_body(body: dict[str, Any], model: dict[str, Any]) -> dict[str, Any]:
+def _node_body(body: dict[str, Any], model: dict[str, Any], automatic: bool = False) -> dict[str, Any]:
     """The request as the node gets it: `model` rewritten to the node's tag and, under off-unless-asked, thinking
     turned off when the client did not ask for it (a missing field, or one of another shape). An index-routed think
     variant (`variant_thinking` "on") the client did not ask to think is sent thinking enabled with think_budget, or
@@ -769,6 +773,20 @@ def _node_body(body: dict[str, Any], model: dict[str, Any]) -> dict[str, Any]:
     _with_effort(out, model.get("efforts"))
     if model.get("thinking_forced_off"):
         out["thinking"] = {"type": "disabled"}
+        return out
+    if model.get("thinking") == "low-unless-asked" and not model.get("variant_thinking"):
+        # An automatic turn's thinking and effort were meant for a cloud model: low, unless thinking is disabled.
+        # A pin keeps the client's thinking and supported effort, and gets low only when it named neither.
+        if automatic and client_asked_thinking(body):
+            out.pop("thinking")                  # Ollama reads "enabled" as high whatever the effort
+        if automatic and "thinking" not in out:
+            oc = out.get("output_config")
+            out["output_config"] = {**(oc if isinstance(oc, dict) else {}), "effort": "low"}
+        elif "thinking" not in body:
+            oc = out.get("output_config")
+            oc = dict(oc) if isinstance(oc, dict) else {}
+            oc.setdefault("effort", "low")
+            out["output_config"] = oc
         return out
     if client_asked_thinking(body):
         return out
@@ -1176,7 +1194,7 @@ def _serve(handler, body: dict[str, Any], node: dict[str, Any], model: dict[str,
     if fence:
         body, dropped = fence.tools_for_node(body)
         effect_boundary.log_dropped(dropped)
-    data = json.dumps(_node_body(body, model)).encode()
+    data = json.dumps(_node_body(body, model, automatic=auto_routed)).encode()
     # Safety net (#108): an auto-routed turn the client did not ask to think on, which still ended on max_tokens with
     # no text or tool_use, is answered with an error naming the cause instead of a silent empty answer. Not retried:
     # thinking was already asked off (or the model is set to passthrough), so the same request would fail the same

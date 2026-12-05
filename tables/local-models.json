@@ -16,7 +16,8 @@
        "note": "the same weights with thinking on: Artificial Analysis 'Qwen3.8 27B (Reasoning)', 33.7 intelligence / 68.1 coding, -10%"}
     ],
     "not_mapped": {
-      "_doc": "Pin-only until their published base model is identified with certainty in scores.csv (do not guess: a wrong base model would route real work on a borrowed score).",
+      "_doc": "Pins and explicit auto_route remain available; no index selection until their published base model is identified with certainty in scores.csv (do not guess: a wrong base model would route real work on a borrowed score).",
+      "qwen4-35b-64k:latest": "Qwen4-35B-A3B: no exact published reasoning or non-reasoning entry in scores.csv, and no Artificial Analysis Qwen4 score found (2026-12-04). Both qwen4-35b (off) and qwen4-35b-think (on) remain unmapped; pin and explicit R0 auto_route only. Future deduct 0.1 is provisional, owner-adjustable; do not borrow Qwen3.x scores.",
       "Huihui_Qwen_9b": "'Huihui Qwythos 9B': a community fine-tune whose base is not stated in its name; scores.csv has qwen3-5-9b, qwen3.5-9B and qwen3-8b, but no Qwen3.8 9B, and which (if any) it derives from is not known",
       "Huihui_Qwen3.8": "'Huihui Qwen3.8 Abliterated (17 GB)': the size suggests the 27B, but the parameter count and whether it is the reasoning or instruct build are not stated",
       "Phi_4": "'Phi-4 Heretic (Q4_K_M, 9.1 GB)': 9.1 GB fits a 14B at Q4_K_M, which is phi-4 but also phi-4-reasoning (not in scores.csv); scores.csv's phi-4 is a candidate, not a certainty",

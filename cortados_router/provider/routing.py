@@ -2119,7 +2119,9 @@ def _choose_route(core, body: dict[str, Any], *, probe: object, client: str, con
                                                                              or []) +
                                 [f"route pick {route_pick.label} overridden: sensitive"]}}
             _log_moved(core, body, r, client=client, conversation_id=conversation_id)
-        if not r.get("local") and not restrict:
+        # A request a detector marked is the sensitive model's or the cloud's (with the notice), never a cost rule's
+        # (#183). "unknown" is a detector that could not answer, not a mark: it keeps the cost rules.
+        if not r.get("local") and not restrict and sensitive in (None, "unknown"):
             r = auto_local(core, body, r, client=client, conversation_id=conversation_id, excluded=hit_any)
         if r.get("local"):
             r = _stamp_sensitivity(r, sensitive)

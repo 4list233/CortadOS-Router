@@ -4495,6 +4495,11 @@ class Handler(BaseHTTPRequestHandler):
                 session.history.append(anthropic_wire.reply_fingerprint(blocks))
 
             bind_reason = route.get("bind_reason")
+            if not route.get("pinned"):
+                local_hdr, valid = _local_header(self.headers)
+                sensitive = routing.request_sensitivity(wire.routing_body(body), route,
+                                                        local_hdr if valid else "sensitive")
+                bind_reason = routing._stamp_sensitivity(route, sensitive).get("bind_reason")
             if route.get(routing.PICK_LOCAL_KEY):
                 # A local route pick (step 8): the profile is decided per turn, so a later turn a sensitivity detector
                 # marks is read-and-plan only (E5), whatever the opener was. A malformed x-cortados-local header
@@ -5408,7 +5413,11 @@ class Handler(BaseHTTPRequestHandler):
             why = self._local_continuation_why(session, body, wire)
             if why is not None:
                 route = session.route or {}
-                if effect_boundary.profile_for(route.get("bind_reason")) != effect_boundary.COST:
+                local_hdr, valid = _local_header(self.headers)
+                sensitive = routing.request_sensitivity(wire.routing_body(body), route,
+                                                        local_hdr if valid else "sensitive")
+                if (effect_boundary.profile_for(route.get("bind_reason")) != effect_boundary.COST
+                        or sensitive is not None):
                     return self._local_continuation_refused(session, wire, why)
                 session = self._move_off_lane(
                     session, turn, body, wire, floor=floor, scope=scope, pick=pick,

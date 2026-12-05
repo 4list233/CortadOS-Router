@@ -344,14 +344,15 @@ class SensitivityPrecedenceTests(unittest.TestCase):
             out = routing._stamp_sensitivity({**moved, local_lane.CLOUD_REROUTE_OK: True}, verdict)
             self.assertNotIn(local_lane.CLOUD_REROUTE_OK, out, verdict)
 
-    def test_choose_binds_a_keyword_request_moved_by_a_cost_rule_as_sensitive(self):
-        # keyword + auto_route / index: the sensitive move was not taken, a COST rule bound the request. It is still
-        # sensitive by a detector: never cleared for the cloud re-route, and the effect boundary's profile is SENSITIVE.
+    def test_choose_never_offers_a_keyword_request_to_a_cost_rule(self):
+        # keyword + auto_route / index: the sensitive move was not taken. No COST rule may bind the request (#183): it
+        # keeps its cloud route, with the notice. If one ever did, _stamp_sensitivity still gives it the SENSITIVE profile.
         for reason in ("auto_route", "index"):
             got = self._choose(self.secret(), reason)
-            self.assertNotIn(local_lane.CLOUD_REROUTE_OK, got, reason)
-            self.assertEqual(got["bind_reason"], "keyword", reason)
-            self.assertEqual(effect_boundary.profile_for(got["bind_reason"]), effect_boundary.SENSITIVE)
+            self.assertNotIn("local", got, reason)
+            self.assertIn(routing.sensitive_notice.ROUTE_KEY, got, reason)
+            stamped = routing._stamp_sensitivity({"route_id": "r1", "local": {}, "bind_reason": reason}, "keyword")
+            self.assertEqual(effect_boundary.profile_for(stamped["bind_reason"]), effect_boundary.SENSITIVE)
             clean = self._choose(body("hello"), reason)              # a request no detector marks keeps its cost bind
             self.assertIs(clean[local_lane.CLOUD_REROUTE_OK], True, reason)
             self.assertEqual(clean["bind_reason"], reason)
@@ -511,8 +512,8 @@ class SensitiveFlagNodeErrorTests(RerouteEndToEndBase):
 
 
 class KeywordAutoRouteNodeErrorTests(RerouteEndToEndBase):
-    """A keyword-sensitive request the sensitive move did not take (its model, phi, excluded by the client) that the R0
-    auto_route rule then bound: sensitive by a detector, so it takes the keyword bind and never reaches the cloud."""
+    """A keyword-sensitive request the sensitive move did not take (its model, phi, excluded by the client) is never
+    bound by the R0 auto_route rule (#183): it is served in the cloud with the notice, and the node sees nothing."""
     BAND = "R0"
     HEADERS_OPEN = {"x-cortados-exclude-model": "phi:latest"}
 
@@ -523,10 +524,14 @@ class KeywordAutoRouteNodeErrorTests(RerouteEndToEndBase):
                                 "refusal_fallback": False},
                      keywords=f"{SECRET_TERM}\n", auto_route={"model": "qwen-27b", "bands": ["R0", "R1"]})
 
-    def test_a_pre_byte_500_is_answered_and_never_leaves_the_machine(self):
-        self.assertAnsweredLocally(self.HEADERS_OPEN, text=f"explain the {SECRET_TERM}", streams=(False, True))
-        self.assertEqual(self.routes[0][1]["local"]["model"]["id"], TAG)          # bound by auto_route's model
-        self.assertEqual(self.routes[0][1].get("bind_reason"), "keyword")         # but as sensitive
+    def test_the_auto_route_model_never_sees_it(self):
+        for stream in (False, True):
+            self.routes.clear()
+            code, _ = self.send(self.request(f"explain the {SECRET_TERM}", stream), self.HEADERS_OPEN)
+            self.assertEqual((code, self.node_posts()), (200, []))
+            ((_, route),) = self.routes
+            self.assertEqual(route["provider"], "claude-cli")
+            self.assertIn(routing.sensitive_notice.ROUTE_KEY, route)
 
     def test_without_the_keyword_auto_route_is_still_rerouted(self):
         self.assertRerouted(self.HEADERS_OPEN)

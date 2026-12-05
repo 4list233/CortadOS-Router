@@ -1003,13 +1003,17 @@ class GateHandler(BaseHTTPRequestHandler):
                 body = local_backend.adapt_messages_body(self.server.backend, raw)
                 # Refused before any admission (adapt_messages_body checked the body parses): on a text-only model
                 # anything but text; on a vision model (#125) anything outside its still-image policy.
-                why, plan = self._content(json.loads(body))
+                parsed = json.loads(body)
+                why, plan = self._content(parsed)
+                body, over = local_backend.fit_context(self.server.backend, body, parsed)   # Ollama's context ceiling
             except local_backend.Refusal as exc:
                 return self._refuse(exc.status, exc.kind, str(exc))
             except RecursionError:                 # the adapted body re-parsed deeper than the original
                 return self._refuse(400, "invalid_request_error", local_backend.TOO_DEEP)
             if why is not None:
                 return self._unsupported(why)
+            if over is not None:
+                return self._too_large(self.server.admission.snapshot(), over)
         # Admission: hold LOCK_SH on the node lock from here until the response is fully relayed. A trainer holds
         # LOCK_EX for its whole run (studio_capacity.training_gate), so the kernel guarantees no request reaches
         # Ollama while training runs, and the trainer cannot start while this request is in flight.
@@ -1417,6 +1421,7 @@ def main(argv=None) -> int:
         print(json.dumps({"listen": f"{listen}:{a.port}", "upstream": upstream, "token_file": a.token_file,
                           "backend": backend["backend"], "backend_config": backend["path"],
                           "served_model": backend["served_model"], "governor": backend["governor"],
+                          "context_tokens": backend.get("contexts"),
                           "token": f"ok ({len(token)} chars, " + ("ACL owner-only)" if gate_platform.WINDOWS
                                                                   else "mode 0600)"), "routes": sorted(f"{m} {p}" for m, p in ROUTES),
                           "switch_endpoint": f"GET/POST {SWITCH_PATH}",

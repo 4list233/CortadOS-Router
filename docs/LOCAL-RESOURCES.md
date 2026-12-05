@@ -1,3 +1,5 @@
+> **2026-12-04 #183:** Pro ordinary R0 work moves to Ollama `qwen4-35b-64k:latest` (`qwen4-35b`); sensitive stays installed Heretic `qwen-27b`. Context starts at a provisional 65536, not native 1M or the historical MLX 128k. No published Qwen4 proxy index yet. See [migration spec and exact switch-over/rollback](QWEN4-183.md). Historical MLX instructions below are not the new Pro deployment.
+
 # Local resources and the home cluster
 
 Use the home Mac Studio as the stable coordinator. The RTX 3060 worker connects
@@ -13,10 +15,10 @@ links between workers still determine whether distributed inference is useful.
 | M2 Air | 16 GiB unified physical memory | Same shared memory | Optional |
 | M5 Max Pro | 48 GiB unified physical memory | Same shared memory | Traveling client |
 
-These are inventory figures, not live free memory. The reliable Studio + PC pair
-has 44 GiB nominal GPU/unified capacity; the Air brings that to 60 GiB. The PC's
-32 GiB RAM is CPU-offload capacity, not an extra 32 GiB of VRAM. The collector
-reports WSL's VM memory limit separately from Windows' physical RAM inventory.
+These hardware reference figures are not live free memory or an available pool size.
+Host RAM is CPU-offload capacity, not extra VRAM. The collector reports WSL's VM
+memory limit separately from Windows' physical RAM inventory. Keep actual fleet
+capacity and usage readings in private operator records.
 
 ## Opt-in integration
 
@@ -168,7 +170,7 @@ in selection (Local models in selection, below). The provider reads the same fil
 | `index_route` | `true` (default) or `false`: whether this node's models with a published proxy index are offered in selection (Local models in selection, below); anything else is refused |
 | `max_inflight` | positive integer, default 1: how many turns this provider is relaying to the node at once make it busy; a busy node is not offered by the index route (pins and the manual `auto_route` are unaffected) |
 | `probe_timeout_s` / `connect_timeout_s` / `read_timeout_s` | `/api/tags` probe (2), connect (3), wait per response chunk (300; a first model load can take a minute); each must be positive |
-| `models[]` | `id` (the Ollama tag, required), `alias` (the short pin name), `name` (display name), `context_length` (a positive integer of tokens; default 32768 when absent, the input-fit gate; set it to the node's Ollama context; the owner's decision is 128k, 131072, on the Pro); `thinking` (`"off-unless-asked"`, the default, or `"passthrough"`; anything else is refused: Thinking models, below); `efforts` (optional: the reasoning-effort levels the node accepts, a non-empty list from `low`, `medium`, `high`, `xhigh`, `max`; absent, the client's effort is dropped: Reasoning effort, below) |
+| `models[]` | `id` (the Ollama tag, required), `alias` (the short pin name), `name` (display name), `context_length` (a positive integer of tokens; default 32768 when absent, the input-fit gate; set it to the node's Ollama context; Qwen4's provisional limit is 65536; older MLX examples use 131072); `thinking` (`"off-unless-asked"`, the default, `"passthrough"`, or `"low-unless-asked"` (#183: requires efforts including low, automatic turns always run at low unless thinking is disabled; a pin keeps the client's choice and gets low only when it names none); anything else is refused: Thinking models, below); `efforts` (optional: the reasoning-effort levels the node accepts, a non-empty list from `low`, `medium`, `high`, `xhigh`, `max`; absent, the client's effort is dropped: Reasoning effort, below) |
 
 Pin names (aliases and tags, case-insensitive) must be unique across nodes. Behaviour:
 
@@ -219,8 +221,7 @@ It can be flipped:
 The last two go provider → gate: `GET /v1/cortados/local` and `POST /v1/cortados/local/switch {"node", "on"}` on the
 provider (owner token; `provider/local_switch.py`), which call the node's gate at `GET`/`POST /cortados/local-switch`
 with the node's gate token (`token_file_env` above; a node without one is refused with a 409). A node that did not
-answer the GET (503: asleep, offline, gate down) is not asked again by every poll (#187: the PC's gate timed out
-3,607 times in three hours on 2026-12-02): `local_switch.NodeBackoff` repeats the last error from memory for 30 s,
+answer the GET (503: asleep, offline, gate down) is not asked again by every poll (#187): `local_switch.NodeBackoff` repeats the last error from memory for 30 s,
 doubling per consecutive failure to 2 min, and the row says so (`error` names the hold; `backoff` {failures,
 retry_in_s, last_failed_at}); the owner's POST always asks, and an answer clears the hold. On the node the gate
 writes or removes the switch file through `local_resources.set_local_switch` (atomic: a private temp file renamed into
@@ -621,8 +622,8 @@ answer its probe (on the Pro: AC power + manual switch + gate up) and list the m
 `context_length`. A request that fails any check keeps S1's route, and the reason is logged; if a detector marked it,
 the reply tells the owner so ("Sensitive requests answered in the cloud" below). When a request moves, the
 routes row is rewritten under the same route_id as for auto-route, with a `sensitive: flag|keyword|refusal|s1` or
-`local: prefer` hard-rules entry. The sensitive check runs before auto-route; a request it does not move still goes
-through auto-route as before.
+`local: prefer` hard-rules entry. The sensitive check runs before auto-route. A request a detector marked that it does
+not move stays on its cloud route, with the notice, and never reaches auto-route or the index route (#183).
 
 **Privacy of the logs.** The provider log names only the rule (`sensitive: keyword`, `sensitive: flag`,
 `sensitive: refusal`, `local: prefer`), the route id, the node/model and a metadata reason. It never logs which keyword
@@ -825,7 +826,9 @@ Decisions tables show it in a "sensitive in cloud" column.
 
 **Context length must match the node.** A model's `context_length` here is only the provider's input-fit gate; Ollama
 uses the node's own `OLLAMA_CONTEXT_LENGTH` (or Ollama.app's setting). Set the node to the same value, or requests the
-provider admits get truncated by Ollama. The gate does not check this at startup.
+provider admits get truncated by Ollama. The gate does not check this at startup. With `ollama.models.<tag>.context_tokens`
+in the node's `local-backend.json` (#183) the gate refuses a prompt over that limit (413) and lowers `max_tokens` to the
+room left; set it to the tag's `num_ctx`. The estimate and its error: [QWEN4-183.md](QWEN4-183.md), "Context ceiling".
 
 A launchd template is `integrations/local-gate/com.cortados.local-gate.plist` (RunAtLoad + KeepAlive; placeholders
 only). Check a setup with `python3 -m cortados_router.local_gate --listen <tailscale-ip> --print-config` (validates the
@@ -1960,7 +1963,7 @@ fixed reason the provider may repeat (`node_policy.REFUSALS`, kept in step with 
 | signed-in sessions (WTSEnumerateSessions, from session 0) | `owner activity unknown` when unreadable | none active (signed out, disconnected remote desktop): nothing can be full-screen, passes |
 | each active session's own activity record | `full-screen app running` / `owner activity unknown` (missing, stale, malformed, another session's or an earlier logon's) / `owner active` (only with the option on) | the record names its session (id, user, logon time) and must match; the writer writes every 5 s and `activity_stale_s` 20 allows four misses; `idle_after_s` null (off, owner 2026-11-24): a number turns "no input for N s" back on |
 | GPU (nvidia-smi `utilization.gpu`) | `GPU busy with another program` / `GPU state unknown` | `gpu_busy_pct` 40: compositing, an animated wallpaper and video decode stay well under it. Read only while the gate is quiet (`own_gpu_settle_s` 1.5 after its last turn; the check waits that out); while its own turn runs the last quiet reading stands for at most `own_gpu_skip_max_s` 60, then unknown |
-| memory load (GlobalMemoryStatusEx) | `memory load high` | off by default: with the model loaded free RAM measured ~0.4 GiB (~99 %) |
+| memory load (GlobalMemoryStatusEx) | `memory load high` | off by default; validate available RAM privately with the deployed model |
 
 Why an activity writer: `GetLastInputInfo` and `SHQueryUserNotificationState` answer for the caller's session only,
 and the gate runs in session 0 (a startup task, up with nobody signed in), where they would always say idle. So

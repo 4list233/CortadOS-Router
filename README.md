@@ -1,3 +1,5 @@
+> **2026-12-04 #183:** Pro ordinary R0 work moves to Ollama `qwen4-35b-64k:latest` (`qwen4-35b`); sensitive stays installed Heretic `qwen-27b`. Context starts at a provisional 65536, not native 1M or the historical MLX 128k. No published Qwen4 proxy index yet. See [migration spec and exact switch-over/rollback](docs/QWEN4-183.md). Historical MLX instructions below are not the new Pro deployment.
+
 # CortadOS Router
 
 A model router. For every LLM call it decides **which model, on which subscription** should run it — Claude Code, Codex, Cursor, a local model — and sends the call there. The goal is one place that spends the cheapest capable resource for each request across a fleet of machines and subscriptions, instead of every tool reaching for the same frontier model.
