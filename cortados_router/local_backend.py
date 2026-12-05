@@ -4,7 +4,8 @@ docs/LOCAL-RESOURCES.md "PC node (Strata)"). Read by the gate (local_gate.py) at
 by scripts/install_mlx_backend.sh (through this module's CLI) to build the vllm-mlx LaunchAgent. Stdlib only.
 
 Config: a JSON file on the node, default ~/.config/cortados/local-backend.json (CORTADOS_LOCAL_BACKEND_CONFIG or the
-gate's --backend-config). No file means `ollama` with no governor: the gate behaves exactly as before this file existed.
+gate's --backend-config). No file means `ollama` with no governor and no context limits, so the gate serves GET /api/tags
+but refuses every model request until `ollama.models.<tag>.context_tokens` is configured (#183, fit_context).
 Example with every key and its reason: tables/local-backend.example.json.
 
 Why no protocol translator: vllm-mlx 0.6.0 serves the Anthropic Messages API itself (POST /v1/messages, read from its
@@ -224,7 +225,8 @@ def load(path: str | None = None, *, explicit: bool = False) -> dict[str, Any]:
         if explicit:
             raise BackendConfigError(f"backend config {p} not found")
         return {"backend": "ollama", "upstream": None, "served_model": None, "model": None, "serve": None,
-                "governor": None, "read_timeout_s": None, "node_policy": None, "max_inflight": None, "path": None}
+                "governor": None, "read_timeout_s": None, "node_policy": None, "max_inflight": None, "path": None,
+                "contexts": {}}
     try:
         with open(p, encoding="utf-8") as f:
             raw = json.load(f)
@@ -274,8 +276,10 @@ def check(raw: Any, path: str | None = None) -> dict[str, Any]:
         extra = check_extra_args(section.get("extra_args", []))
         out.update(served_model=model["served_model_name"].strip(), model={"key": name, **model}, serve=serve,
                    venv=venv, extra_args=extra)
-    if backend == "ollama" and "ollama" in raw:
-        out["contexts"] = _check_ollama(raw["ollama"])
+    if backend == "ollama":
+        # Fail closed (#183 review): without `ollama.models` no model has a known context, so fit_context refuses
+        # every model request; the gate warns at startup (missing_contexts_warning). GET /api/tags still works.
+        out["contexts"] = _check_ollama(raw["ollama"]) if "ollama" in raw else {}
     if backend == "strata":
         out.update(_check_strata(raw))
         model = out["model"]
@@ -513,15 +517,17 @@ def _check_ollama(section: Any) -> dict[str, int]:
 def fit_context(cfg: dict[str, Any], raw: bytes, body: Any) -> tuple[bytes, str | None]:
     """(the request as the backend gets it, why its prompt can never fit or None) under the Ollama context ceiling.
     `body` is `raw` parsed. A prompt that leaves less than MIN_ANSWER_TOKENS is refused; one whose max_tokens exceeds
-    the room left is sent with max_tokens lowered to it. Without an `ollama` section (and on the other backends)
-    nothing is checked. With one, a model it does not name is a 404: its num_ctx is unknown."""
-    contexts = cfg.get("contexts")
-    if not contexts:
+    the room left is sent with max_tokens lowered to it. Other backends are not checked here. On Ollama it fails
+    closed: a model with no `ollama.models.<tag>.context_tokens` (no section at all, or a section not naming it) is a
+    404, because its num_ctx is unknown and Ollama would silently drop the oldest messages of a prompt over it."""
+    if cfg.get("backend", "ollama") != "ollama":
         return raw, None
+    contexts = cfg.get("contexts") or {}
     model = body.get("model") if isinstance(body, dict) else None
     context = contexts.get(_normal(model).casefold()) if isinstance(model, str) else None
     if context is None:
-        raise Refusal(404, "not_found_error", "model has no context_tokens in this node's backend config")
+        raise Refusal(404, "not_found_error", MISSING_CONTEXT if not contexts else
+                      "model has no ollama.models.<tag>.context_tokens in this node's backend config")
     room = context - estimate_tokens(body, context)
     if room < MIN_ANSWER_TOKENS:
         return raw, f"the prompt leaves under {MIN_ANSWER_TOKENS} tokens for an answer in the {context}-token context"
@@ -529,6 +535,20 @@ def fit_context(cfg: dict[str, Any], raw: bytes, body: Any) -> tuple[bytes, str 
     if isinstance(asked, int) and asked > room:
         return json.dumps({**body, "max_tokens": room}).encode(), None
     return raw, None
+
+
+# The refusal of every model request on an Ollama node whose backend config has no `ollama.models` section, and the
+# gate's startup warning for it (missing_contexts_warning).
+MISSING_CONTEXT = ("this node's backend config has no ollama.models section, so no model has a context_tokens limit "
+                   "and model requests are refused (set ollama.models.<tag>.context_tokens to each tag's num_ctx)")
+
+
+def missing_contexts_warning(cfg: dict[str, Any]) -> str | None:
+    """The gate's startup warning when an Ollama node has no context limits configured (every model request will be
+    refused), or None."""
+    if cfg.get("backend", "ollama") == "ollama" and not cfg.get("contexts"):
+        return MISSING_CONTEXT
+    return None
 
 
 def guard_refusal(status: int, raw: bytes) -> str | None:

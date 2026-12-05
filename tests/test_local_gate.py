@@ -15,9 +15,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-from cortados_router import local_gate, studio_capacity
+from cortados_router import local_backend, local_gate, studio_capacity
 from cortados_router.provider import local_lane
 from tests.test_provider_local import FakeOllama, LocalHarness, TAG, write_config
+
+
+def ollama_backend() -> dict:
+    """A validated Ollama backend config naming the fixture tags' context limits: an Ollama gate without them refuses
+    every model request (#183, fail closed)."""
+    return local_backend.check({"backend": "ollama", "ollama": {"models": {
+        TAG: {"context_tokens": 32768}, "phi:latest": {"context_tokens": 32768}}}})
 from tests.provider_fakes import setUpModule, tearDownModule  # noqa: F401  (FAKE_* reach the fake CLIs, #106)
 
 TOKEN = "a" * 40
@@ -47,7 +54,7 @@ class GateHarness(unittest.TestCase):
         self.addCleanup(FakeOllama.reset)
         self.gate = local_gate.GateServer(("127.0.0.1", 0), token=TOKEN,
                                           upstream=f"http://127.0.0.1:{self.ollama.server_port}", read_timeout=5,
-                                          max_connections=self.MAX_CONNECTIONS)
+                                          max_connections=self.MAX_CONNECTIONS, backend=ollama_backend())
         threading.Thread(target=self.gate.serve_forever, daemon=True).start()
         self.url = f"http://127.0.0.1:{self.gate.server_port}"
 
@@ -588,7 +595,8 @@ class UncappedGateTests(unittest.TestCase):
 
     def _gate(self, **kw):
         gate = local_gate.GateServer(("127.0.0.1", 0), token=TOKEN,
-                                     upstream=f"http://127.0.0.1:{self.ollama.server_port}", read_timeout=10, **kw)
+                                     upstream=f"http://127.0.0.1:{self.ollama.server_port}", read_timeout=10,
+                                     **{"backend": ollama_backend(), **kw})
         threading.Thread(target=gate.serve_forever, daemon=True).start()
         self.addCleanup(gate.server_close)
         self.addCleanup(gate.shutdown)
@@ -724,7 +732,8 @@ class ProviderThroughGateTests(LocalHarness):
         allowed.start()
         self.addCleanup(allowed.stop)
         self.gate = local_gate.GateServer(("127.0.0.1", 0), token=TOKEN,
-                                          upstream=f"http://127.0.0.1:{self.ollama.server_port}", read_timeout=5)
+                                          upstream=f"http://127.0.0.1:{self.ollama.server_port}", read_timeout=5,
+                                          backend=ollama_backend())
         threading.Thread(target=self.gate.serve_forever, daemon=True).start()
         self.tok_dir = tempfile.mkdtemp()
         os.environ[local_lane.CONFIG_ENV] = write_config(self.scratch, f"http://127.0.0.1:{self.gate.server_port}",

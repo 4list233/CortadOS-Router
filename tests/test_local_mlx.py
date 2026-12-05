@@ -1598,7 +1598,8 @@ class MlxGateBoundTests(MlxGateHarness):
         self.assertEqual(self.call("/v1/messages", MSG)[0], 200)            # the gate still serves
 
     def test_an_ollama_node_does_not_refuse_images(self):
-        self.gate.backend = {"backend": "ollama", "served_model": None, "governor": None}
+        self.gate.backend = {"backend": "ollama", "served_model": None, "governor": None,
+                             "contexts": {TAG.casefold(): CONTEXT}}
         body = {**MSG, "messages": [{"role": "user", "content": [
             {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "A" * 40}}]}]}
         self.assertEqual(self.call("/v1/messages", body)[0], 200)        # Ollama's own model decides
@@ -1610,7 +1611,8 @@ class OllamaGovernedGateTests(MlxGateHarness):
 
     def setUp(self):
         super().setUp()
-        self.gate.backend = {"backend": "ollama", "served_model": None, "governor": None}
+        self.gate.backend = {"backend": "ollama", "served_model": None, "governor": None,
+                             "contexts": {TAG.casefold(): CONTEXT}}
 
     def test_the_body_bound_and_no_other_call(self):
         FakeVllm.hold = threading.Event()

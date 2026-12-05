@@ -826,9 +826,12 @@ Decisions tables show it in a "sensitive in cloud" column.
 
 **Context length must match the node.** A model's `context_length` here is only the provider's input-fit gate; Ollama
 uses the node's own `OLLAMA_CONTEXT_LENGTH` (or Ollama.app's setting). Set the node to the same value, or requests the
-provider admits get truncated by Ollama. The gate does not check this at startup. With `ollama.models.<tag>.context_tokens`
-in the node's `local-backend.json` (#183) the gate refuses a prompt over that limit (413) and lowers `max_tokens` to the
-room left; set it to the tag's `num_ctx`. The estimate and its error: [QWEN4-183.md](QWEN4-183.md), "Context ceiling".
+provider admits get truncated by Ollama. An Ollama gate needs `ollama.models.<tag>.context_tokens` in the node's
+`local-backend.json` (#183), set to each tag's `num_ctx`: the gate refuses a prompt over that limit (413) and lowers
+`max_tokens` to the room left. It fails closed: a model request for a tag the section does not name, or any model
+request when the section (or the whole file) is missing, is refused with a 404 naming the missing setting, and the gate
+logs a warning at startup when the section is missing. `GET /api/tags` is still served, so health checks pass. The
+vllm-mlx and Strata backends are not affected. The estimate and its error: [QWEN4-183.md](QWEN4-183.md), "Context ceiling".
 
 A launchd template is `integrations/local-gate/com.cortados.local-gate.plist` (RunAtLoad + KeepAlive; placeholders
 only). Check a setup with `python3 -m cortados_router.local_gate --listen <tailscale-ip> --print-config` (validates the

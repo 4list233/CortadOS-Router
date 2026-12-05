@@ -2,7 +2,7 @@
  "_comment": "The local gate's backend on its node (the Pro). Copy to ~/.config/cortados/local-backend.json ON THE PRO (or point CORTADOS_LOCAL_BACKEND_CONFIG / the gate's --backend-config at it). No file = Ollama, no governor (the gate as before). backend: \"ollama\" | \"vllm-mlx\"; switching is this one value plus a gate restart (docs/LOCAL-RESOURCES.md, MLX backend: switch and rollback). The model path is config: a 6-bit copy is another vllm_mlx.models entry and vllm_mlx.model names the one served. Read by cortados_router/local_backend.py; scripts/install_mlx_backend.sh builds the vllm-mlx LaunchAgent from it.",
  "backend": "vllm-mlx",
  "ollama": {
-  "_comment": "Read only when backend is ollama (#183). context_tokens is the num_ctx the tag is served with: a prompt over it is refused (413), max_tokens is lowered to the room left. Once this section exists, a model it does not name is refused. To serve 131072, raise the tag's num_ctx and this value, then restart the gate.",
+  "_comment": "Read only when backend is ollama (#183). context_tokens is the num_ctx the tag is served with: a prompt over it is refused (413), max_tokens is lowered to the room left. A model it does not name is refused (404), and without this section an Ollama gate refuses every model request and warns at startup (fail closed); GET /api/tags still works. To serve 131072, raise the tag's num_ctx and this value, then restart the gate.",
   "models": {
    "qwen4-35b-64k:latest": {"context_tokens": 65536},
    "Qwen27b_heretic:latest": {"context_tokens": 65536}

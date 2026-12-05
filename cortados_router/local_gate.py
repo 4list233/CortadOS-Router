@@ -1449,6 +1449,9 @@ def main(argv=None) -> int:
             return 2
     logger.info("local gate on %s:%s -> %s %s (%d forwarded routes, governor %s)", listen, a.port, backend["backend"],
                 upstream, len(ROUTES), "on" if governor else "off")
+    missing = local_backend.missing_contexts_warning(backend)
+    if missing:
+        logger.warning("local gate: %s", missing)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

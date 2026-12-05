@@ -158,6 +158,83 @@ class ContextCeilingTests(test_local_gate.GateHarness):
                 local_backend.check({"backend": "ollama", "ollama": section})
 
 
+class FailClosedContextTests(test_local_gate.GateHarness):
+    """#183 review: an Ollama gate with no configured context limit for a model refuses that model's requests (Ollama
+    would truncate an oversized prompt silently); health checks (GET /api/tags) keep working; vllm-mlx is unchanged."""
+
+    def setUp(self):
+        super().setUp()
+        FakeOllama.tags = [QWEN4, HERETIC]
+
+    def send(self, body):
+        code, raw = self.call("/v1/messages", body, {"authorization": "Bearer " + test_local_gate.TOKEN})
+        return code, json.loads(raw)
+
+    def tags(self):
+        return self.call("/api/tags", headers={"authorization": "Bearer " + test_local_gate.TOKEN})
+
+    def test_no_section_refuses_every_model_request_naming_the_setting(self):
+        self.gate.backend = local_backend.check({"backend": "ollama"})
+        for model in (QWEN4, HERETIC):
+            code, got = self.send({**tool_request(10), "model": model})
+            self.assertEqual((code, got["error"]["type"]), (404, "not_found_error"))
+            self.assertIn("ollama.models", got["error"]["message"])
+            self.assertIn("context_tokens", got["error"]["message"])
+        self.assertEqual(FakeOllama.seen, [])
+        code, raw = self.tags()
+        self.assertEqual(code, 200)
+        self.assertIn(QWEN4, raw)
+
+    def test_no_config_file_is_the_same_as_no_section(self):
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(local_backend.CONFIG_ENV, None)
+            with patch.object(local_backend, "DEFAULT_CONFIG", os.path.join(d, "absent.json")):
+                self.gate.backend = local_backend.load()
+        self.assertEqual(self.send(tool_request(10))[0], 404)
+        self.assertEqual(FakeOllama.seen, [])
+        self.assertEqual(self.tags()[0], 200)
+
+    def test_section_without_the_requested_model_refuses_only_that_model(self):
+        self.gate.backend = local_backend.check({"backend": "ollama", "ollama": {"models": {
+            QWEN4: {"context_tokens": 65536}}}})
+        code, got = self.send({**tool_request(10), "model": HERETIC})
+        self.assertEqual((code, got["error"]["type"]), (404, "not_found_error"))
+        self.assertIn("context_tokens", got["error"]["message"])
+        self.assertEqual(FakeOllama.seen, [])
+        self.assertEqual(self.send(tool_request(10))[0], 200)                  # the configured model is still served
+        self.assertEqual(FakeOllama.seen[0][1], tool_request(10))
+        self.assertEqual(self.tags()[0], 200)
+
+    def test_startup_warning_only_when_an_ollama_node_has_no_section(self):
+        self.assertIsNotNone(local_backend.missing_contexts_warning(local_backend.check({"backend": "ollama"})))
+        self.assertIsNone(local_backend.missing_contexts_warning(local_backend.check(
+            {"backend": "ollama", "ollama": {"models": {QWEN4: {"context_tokens": 65536}}}})))
+        for other in ({"backend": "vllm-mlx", "contexts": None}, {"backend": "strata"}):
+            self.assertIsNone(local_backend.missing_contexts_warning(other))
+
+    def test_gate_logs_the_warning_at_startup(self):
+        class Stub:
+            def __init__(self, *a, **kw):
+                pass
+
+            def serve_forever(self):
+                raise KeyboardInterrupt
+
+        with tempfile.TemporaryDirectory() as d:
+            cfg = os.path.join(d, "local-backend.json")
+            Path(cfg).write_text(json.dumps({"backend": "ollama"}))
+            argv = ["--listen", "127.0.0.1", "--token-file", test_local_gate.token_file(d), "--no-studio-gate",
+                    "--backend-config", cfg]
+            with patch.object(test_local_gate.local_gate, "GateServer", Stub), \
+                    self.assertLogs(test_local_gate.local_gate.logger, "WARNING") as logs:
+                self.assertEqual(test_local_gate.local_gate.main(argv), 0)
+        self.assertTrue(any(local_backend.MISSING_CONTEXT in line for line in logs.output))
+
+    def test_vllm_mlx_is_not_checked_here(self):
+        cfg = {"backend": "vllm-mlx", "contexts": None}
+        self.assertEqual(local_backend.fit_context(cfg, b"{}", {"model": "anything"}), (b"{}", None))
+
+
 class SensitiveNeverQwen4Tests(test_provider_local_auto.AutoLocalBase):
     """Fix 2: Heretic missing from the node, Qwen4 available, an R0 request auto_route would take."""
 
